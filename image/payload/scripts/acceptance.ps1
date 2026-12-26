@@ -397,6 +397,9 @@ function Get-AcceptanceProviders {
     }
     $p['StateWriter'] = { param($Record) Write-RiseEnforcementState -Record $Record }
     $p['Repair'] = { param($Step) Invoke-RiseAppLockerRepairStep -Step $Step -Apply }
+    # Staan de omgezette bestanden van AppLocker er nog en zijn ze van na het zetten van het beleid (Test-RiseAppLockerArtifactsFresh: state fresh, stale, missing of unknown)? Alleen lezen. Voor de kanarie met -Ladder: zijn ze er niet of te oud,
+    # dan handhaaft AppLocker na deze opstart niet voor er een omzetting is geweest en gaat de kanarie meteen de ladder in.
+    $p['AppLockerArtifacts'] = { Test-RiseAppLockerArtifactsFresh }
     # De rechten op een map, de uitvoer van icacls (alleen lezen), voor het logboek (zie Format-RiseAclLines).
     $p['AclText'] = {
         param($Path)
@@ -1221,7 +1224,25 @@ function Invoke-Canary {
         $canaryAttempt = [pscustomobject]@{ Id = 'canary'; Kind = 'exec'; Program = (Join-Path (Join-Path $env:SystemRoot 'System32') 'cmd.exe'); Arguments = '/c exit 42'; ExpectedExit = 42; Expect = 'blocked'; Target = $null; Plant = $null; Effect = $null; RefusalExit = @(); Absent = $false; Match = 'cmd.exe'; Layers = @('applocker'); Seconds = 10; Members = $null; Group = '' }
         $began = & $P['Now']
         $context = @{ P = $P; Attempt = $canaryAttempt; Token = $token; User = $userName; Logon = $logonSecret; Sid = $sid; Number = 0; Records = $records; Began = $began; BootTime = $bootTime; ApplyTime = $applyTime }
-        $blocked = [bool] (Invoke-CanaryWindow -Context $context -Seconds ($MaxMinutes * 60) -Every $IntervalSeconds)
+        # Met -Ladder eerst de omgezette bestanden van AppLocker bekijken. Ontbreken ze of zijn ze ouder dan het moment waarop het beleid is gezet, dan is het beleid in deze opstart niet omgezet en handhaaft AppLocker niet: [GEMETEN op een trage
+        # VM van 2026.12.6] de eerste blokkade kwam pas op +414 s, na de omzetting op +409 s. Een venster van MaxMinutes minuten wachten helpt dan niet; het script doet een enkele poging (die staat in de tijdlijn) en gaat meteen de ladder in.
+        # Zijn de bestanden nieuw of niet te lezen (unknown), dan blijft het venster zoals het was.
+        $windowSeconds = $MaxMinutes * 60
+        $immediateLadder = $false
+        if ($Ladder) {
+            $artifacts = $null
+            try { $artifacts = & $P['AppLockerArtifacts'] }
+            catch { Write-RiseLog -Message ('de omgezette bestanden van AppLocker zijn niet te lezen: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 120)) -Level WARN }
+            $artifactState = [string] (Get-RiseAnyProperty $artifacts @('State'))
+            if (-not $artifactState) { $artifactState = 'unknown' }
+            $artifactSince = Get-RiseAnyProperty $artifacts @('Since')
+            Write-RiseLog -Message ('omgezette bestanden van AppLocker: ' + $artifactState + ' (' + (ConvertTo-RiseAscii -Text ([string] (Get-RiseAnyProperty $artifacts @('Detail'))) -MaxLength 160) + ')' + $(if ($null -ne $artifactSince) { '; vergeleken met ' + (Format-RiseTime -Time ([datetime] $artifactSince)) } else { '' }))
+            if ($artifactState -ceq 'missing' -or $artifactState -ceq 'stale') {
+                $immediateLadder = $true
+                $windowSeconds = 0
+            }
+        }
+        $blocked = [bool] (Invoke-CanaryWindow -Context $context -Seconds $windowSeconds -Every $IntervalSeconds)
         if (-not $blocked -and $Ladder) {
             # Geen blokkade binnen de tijd: de herstelladder (dezelfde stappen als de ladder van de pipeline), elke stap gevolgd door een korte kanarie met hetzelfde account. Is AppIDSvc gestopt, dan eerst starten.
             $ladderSteps = New-Object System.Collections.Generic.List[string]
@@ -1229,7 +1250,7 @@ function Invoke-Canary {
             try { $serviceNow = [string] (& $P['ServiceStatus'] 'AppIDSvc') } catch { $serviceNow = '' }
             if ($serviceNow -cne 'Running') { [void] $ladderSteps.Add('start-service') }
             foreach ($ladderName in 'converter-task', 'service-restart', 'gpupdate') { [void] $ladderSteps.Add($ladderName) }
-            Write-RiseLog -Message ('geen blokkade na ' + $MaxMinutes + ' minuten; de herstelladder: ' + ($ladderSteps -join ', ')) -Level WARN
+            Write-RiseLog -Message $(if ($immediateLadder) { 'geen blokkade bij de eerste poging en de omgezette bestanden van AppLocker zijn niet nieuw; meteen de herstelladder (geen venster van ' + $MaxMinutes + ' minuten): ' + ($ladderSteps -join ', ') } else { 'geen blokkade na ' + $MaxMinutes + ' minuten; de herstelladder: ' + ($ladderSteps -join ', ') }) -Level WARN
             foreach ($ladderStep in $ladderSteps) {
                 $repair = $null
                 try { $repair = & $P['Repair'] $ladderStep }

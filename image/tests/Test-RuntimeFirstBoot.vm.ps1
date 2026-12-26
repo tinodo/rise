@@ -118,7 +118,9 @@ function New-FirstBootProviders {
         }.GetNewClosure()
         Listeners          = { , @(135, 445, 3389) }
         # Het bewijs van de omzetting van AppLocker (stap 4b: Invoke-RiseAppLockerProof met de echte machine) en RiseShell.exe --validate (de eigen controle): geen van beide raakt de machine aan.
-        AppLockerProof     = { param($ProofSince) $clock.Proofs++; $seen.ProofSince = $ProofSince; [void] $events.Add('applocker-proof'); [pscustomobject]@{ Ok = $true; Code = 'applied'; Via = '8001'; Seconds = 1; Steps = @() } }.GetNewClosure()
+        # AppLockerSetSince is het moment waarop het beleid is gezet (min een speling), waarvanaf het bewijs telt als apply-profile wordt overgeslagen; $null is onbekend (dan telt de opstart van Windows).
+        AppLockerProof     = { param($ProofSince) $clock.Proofs++; $seen.ProofSince = $ProofSince; [void] $events.Add('applocker-proof'); [pscustomobject]@{ Ok = $true; Code = 'applied'; Via = 'bestanden'; Seconds = 1; Steps = @() } }.GetNewClosure()
+        AppLockerSetSince  = { $null }
         ShellValidation    = { [pscustomobject]@{ ExitCode = 0; Output = 'OK profile=exam-sample apps=1'; TimedOut = $false } }
         FirewallProfiles   = { , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' },
                 [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' },
@@ -768,11 +770,11 @@ Invoke-ImageTest -Name 'first-boot: het AppLocker-bewijs (stap 4b) mislukt na de
     }
 }
 
-Invoke-ImageTest -Name 'first-boot: een herstelstap van het AppLocker-bewijs staat als code van de stap, en een tweede poging na een overgeslagen apply-profile zoekt vanaf de opstart van Windows' -Action {
+Invoke-ImageTest -Name 'first-boot: een herstelstap van het AppLocker-bewijs staat als code van de stap, en een tweede poging na een overgeslagen apply-profile zoekt vanaf het moment waarop het beleid is gezet, anders vanaf de opstart van Windows' -Action {
     $environment = New-FirstBootEnvironment
     try {
         $setup = New-FirstBootProviders -Environment $environment
-        $setup.Providers['AppLockerProof'] = { param($ProofSince) $environment.Clock.Proofs++; $environment.Seen.ProofSince = $ProofSince; [pscustomobject]@{ Ok = $true; Code = 'repaired-converter-task'; Via = '8001'; Seconds = 90; Steps = @([pscustomobject]@{ Step = 'converter-task'; Ok = $true; Detail = 'x'; After = 30 }) } }.GetNewClosure()
+        $setup.Providers['AppLockerProof'] = { param($ProofSince) $environment.Clock.Proofs++; $environment.Seen.ProofSince = $ProofSince; [pscustomobject]@{ Ok = $true; Code = 'repaired-converter-task'; Via = 'bestanden'; Seconds = 90; Steps = @([pscustomobject]@{ Step = 'converter-task'; Ok = $true; Detail = 'x'; After = 30 }) } }.GetNewClosure()
         $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
         Assert-Equal 0 $result.Exit ('de eerste start slaagt na een herstelstap: ' + $result.Text)
         $step = @((Read-FirstBootState -Environment $environment).steps | Where-Object { $_.name -eq 'applocker-proof' })[0]
@@ -782,7 +784,8 @@ Invoke-ImageTest -Name 'first-boot: een herstelstap van het AppLocker-bewijs sta
         Remove-FirstBootEnvironment -Environment $environment
     }
 
-    # Strandt de eerste poging op de eigen controle en slaagt de tweede zonder apply-profile (al toegepast), dan telt het bewijs vanaf de opstart van Windows: de omzetting kan in de eerste poging zijn gebeurd.
+    # Strandt de eerste poging op de eigen controle en slaagt de tweede zonder apply-profile (al toegepast), dan telt het bewijs vanaf het moment waarop het beleid is gezet (de omzetting kan in de eerste poging zijn gebeurd, ook voor een
+    # herstart), en als dat niet bekend is vanaf de opstart van Windows.
     $environment = New-FirstBootEnvironment
     try {
         $setup = New-FirstBootProviders -Environment $environment
@@ -795,7 +798,44 @@ Invoke-ImageTest -Name 'first-boot: een herstelstap van het AppLocker-bewijs sta
         Assert-Equal 0 $result.Exit ('tweede poging: ' + $result.Text)
         Assert-Equal 1 $environment.Clock.Applies 'apply-profile is niet opnieuw gedraaid'
         Assert-Equal 2 $environment.Clock.Proofs 'het bewijs is opnieuw gevraagd'
-        Assert-Equal $environment.Clock.Boot ([datetime] $environment.Seen.ProofSince) 'vanaf de opstart van Windows'
+        Assert-Equal $environment.Clock.Boot ([datetime] $environment.Seen.ProofSince) 'het moment van zetten is onbekend: vanaf de opstart van Windows'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Is het moment van zetten bekend (de wijzigingstijd van state\applocker.sha256 min de speling), dan telt het bewijs vanaf dat moment en niet vanaf de opstart: de omzetting kan voor de herstart zijn gebeurd.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $good = $setup.Providers['FirewallRules']
+        $setup.Providers['FirewallRules'] = { , @('rise-azure-wireserver', 'rise-testapp-license', 'rise-edge-sites-1', 'ingebouwde-regel') }
+        [void] (Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply)
+        $setSince = [datetime]::SpecifyKind([datetime] '2026-12-21T11:40:00', 'Utc')
+        $setup.Providers['AppLockerSetSince'] = { $setSince }.GetNewClosure()
+        $setup.Providers['FirewallRules'] = $good
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('tweede poging: ' + $result.Text)
+        Assert-Equal 1 $environment.Clock.Applies 'apply-profile is niet opnieuw gedraaid'
+        Assert-Equal $setSince ([datetime] $environment.Seen.ProofSince) 'het bewijs telt vanaf het moment waarop het beleid is gezet, ruim voor de opstart van Windows'
+        Assert-True ([datetime] $environment.Seen.ProofSince -lt $environment.Clock.Boot) 'dat is eerder dan de opstart'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Een haak die niet antwoordt: de opstart van Windows, geen fout.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $good = $setup.Providers['FirewallRules']
+        $setup.Providers['FirewallRules'] = { , @('rise-azure-wireserver', 'rise-testapp-license', 'rise-edge-sites-1', 'ingebouwde-regel') }
+        [void] (Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply)
+        $setup.Providers['AppLockerSetSince'] = { throw 'state niet te lezen' }
+        $setup.Providers['FirewallRules'] = $good
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('tweede poging: ' + $result.Text)
+        Assert-Equal $environment.Clock.Boot ([datetime] $environment.Seen.ProofSince) 'zonder antwoord: vanaf de opstart van Windows'
     }
     finally {
         Remove-FirstBootEnvironment -Environment $environment

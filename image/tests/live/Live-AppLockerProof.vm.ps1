@@ -67,7 +67,7 @@ try {
     $logPath = Join-Path '@@ROOT@@' 'logs\first-boot.log'
     foreach ($line in @([System.IO.File]::ReadAllLines($logPath))) { Write-OutLine ('LOG ' + $line) }
 
-    # 4. Een controle zonder -Apply voor een begin in de toekomst: er is geen NIEUWE 8001.
+    # 4. Een controle zonder -Apply voor een begin in de toekomst: er zijn geen NIEUWE omgezette bestanden.
     $plain = Invoke-RiseAppLockerProof -Since ([datetime]::UtcNow.AddMinutes(10))
     Write-OutLine ('RESULT plainCode=' + $plain.Code)
 
@@ -134,7 +134,7 @@ Invoke-ImageTest -Name 'Live: het bewijs van de omzetting van AppLocker met de e
         Assert-Equal 'applied' $facts['setMode'] 'het beleid is gezet en teruggelezen (auditmodus)'
         Assert-Equal 'True' $facts['proofOk'] ('het bewijs slaagt: ' + $facts['proofCode'])
         Assert-True ($facts['proofCode'] -cmatch '\A(applied|repaired-(start-service|converter-task|service-restart|gpupdate))\z') ('de code van het bewijs: ' + $facts['proofCode'])
-        Assert-True ($facts['proofVia'] -ceq '8001' -or $facts['proofVia'] -ceq 'Exe.AppLocker') ('de omzetting is gezien via een 8001 of een nieuwe Exe.AppLocker: ' + $facts['proofVia'])
+        Assert-Equal 'bestanden' $facts['proofVia'] ('de omzetting is gezien aan de omgezette bestanden (Appx, Exe, Msi en Script nieuwer dan het begin), niet aan een melding: ' + $facts['proofVia'])
         Assert-True ([int] $facts['proofSeconds'] -lt 200) ('het bewijs is begrensd in tijd (25 seconden wachten, drie stappen van hoogstens 40 seconden): ' + $facts['proofSeconds'])
         foreach ($step in $steps) { Assert-True ($step -match ' ok=(True|False) na [0-9]+ s: ') ('een stap heeft een uitkomst en een tijd: ' + $step) }
         Assert-True ($logLines.Count -ge 10) ('het logboek van de eerste start heeft de regels van het bewijs: ' + $logLines.Count)

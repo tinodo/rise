@@ -10,8 +10,9 @@ Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseVm.psm1')
 #   service           de staat van AppIDSvc bij het begin (Running of Stopped)
 #   convertOn         de haak waarvan de aanroep de omzetting veroorzaakt (StartService, StartConverter, StopService, GroupPolicyRefresh), of niets
 #   convertAtSeconds  de omzetting komt vanzelf na zo veel seconden sinds het begin van de test (zoals de vertraagde omzetting na een verse service: gemeten 110 tot 130 seconden)
-#   convertVia        8001 (standaard) of Exe.AppLocker: wat de omzetting laat zien
-#   eventsThrow, filesThrow, serviceThrows, srpThrows, taskThrows, policyFilesThrows   de haak gooit een fout
+#   convertVia        both (standaard: twee meldingen 8001 en de vier omgezette bestanden), files (alleen de bestanden) of 8001 (alleen de meldingen: wat een trage VM deed, en geen bewijs)
+#   policyTime        de wijzigingstijd van state\applocker.sha256 (het moment waarop het beleid is gezet); zonder dit scenario is het bestand er niet
+#   eventsThrow, filesThrow, serviceThrows, srpThrows, taskThrows, policyFilesThrows, policyTimeThrows   de haak gooit een fout
 #   startFails, stopFails, converterFails, gpupdateFails  de actie mislukt (of gooit een fout)
 function New-ProofWorld {
     param([hashtable] $Scenario = @{})
@@ -39,19 +40,30 @@ function global:Get-ProofExit {
     return [int] $Value
 }
 
-# De omzetting laten gebeuren: een 8001 (of een nieuwe Exe.AppLocker) op het huidige moment.
+# Een omgezet bestand neerzetten of vervangen (de omzetting schrijft elk bestand opnieuw): naam, lengte en wijzigingstijd.
+function global:Set-ProofFile {
+    param($World, [string] $Name, [datetime] $Time, [int64] $Length = 700)
+    foreach ($old in @($World.Files.ToArray() | Where-Object { $_.Name -ceq $Name })) { [void] $World.Files.Remove($old) }
+    [void] $World.Files.Add([pscustomobject]@{ Name = $Name; Length = $Length; Time = $Time })
+}
+
+# De omzetting laten gebeuren op het huidige moment: twee meldingen 8001 en/of de vijf omgezette bestanden (de bestanden die het team op een VM zag: Appx, Dll, Exe, Msi en Script).
 function global:Add-ProofConversion {
     param($World)
     if ($World.Converted) { return }
     $World.Converted = $true
-    $via = '8001'
+    $via = 'both'
     if ($World.Scenario.ContainsKey('convertVia')) { $via = [string] $World.Scenario['convertVia'] }
-    if ($via -ceq '8001') {
+    if ($via -ceq 'both' -or $via -ceq '8001') {
         [void] $World.Events.Add([pscustomobject]@{ Time = $World.Clock.AddSeconds(0.5); Id = 8001 })
         [void] $World.Events.Add([pscustomobject]@{ Time = $World.Clock.AddSeconds(0.6); Id = 8001 })
     }
-    else {
-        [void] $World.Files.Add([pscustomobject]@{ Name = 'Exe.AppLocker'; Length = [int64] 24222; Time = $World.Clock.AddSeconds(0.5) })
+    if ($via -ceq 'both' -or $via -ceq 'files') {
+        $offset = 0.5
+        foreach ($name in 'Appx.AppLocker', 'Dll.AppLocker', 'Exe.AppLocker', 'Msi.AppLocker', 'Script.AppLocker') {
+            Set-ProofFile -World $World -Name $name -Time $World.Clock.AddSeconds($offset) -Length 24222
+            $offset += 0.1
+        }
     }
 }
 
@@ -80,6 +92,11 @@ function New-ProofProviders {
     $p['CompiledFiles'] = {
         if ($w.Scenario.ContainsKey('filesThrow')) { throw 'map niet te lezen' }
         , @($w.Files.ToArray())
+    }.GetNewClosure()
+    $p['PolicyTime'] = {
+        if ($w.Scenario.ContainsKey('policyTimeThrows')) { throw 'state niet te lezen' }
+        if ($w.Scenario.ContainsKey('policyTime')) { return $w.Scenario['policyTime'] }
+        return $null
     }.GetNewClosure()
     $p['ConverterTask'] = {
         if ($w.Scenario.ContainsKey('taskThrows')) { throw 'taak niet gevonden' }
@@ -144,49 +161,124 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: de nephaken dekken alle haken van Get-
     Assert-True ($overridden.ContainsKey('Onbekend')) 'een eigen haak wordt bewaard'
 }
 
-Invoke-ImageTest -Name 'AppLocker-bewijs: Test-RiseAppLockerConverted ziet een 8001 of een nieuwe Exe.AppLocker sinds het begin, met twee seconden speling, en geen bewijs zonder die' -Action {
+Invoke-ImageTest -Name 'AppLocker-bewijs: het bewijs zijn de omgezette bestanden (Appx, Exe, Msi en Script) die er allemaal zijn en niet ouder dan het begin, met twee seconden speling; een 8001 is geen bewijs' -Action {
     $world = New-ProofWorld
     $p = New-ProofProviders -World $world
     $none = Test-RiseAppLockerConverted -Since $world.Start -Providers $p
     Assert-True (-not $none.Converted -and $none.Via -eq '' -and $none.Applied -eq 0) 'zonder meldingen en bestanden is er geen bewijs'
+    Assert-Equal 'missing' $none.Compiled.State 'de bestanden ontbreken'
+    Assert-Equal 'Appx.AppLocker,Exe.AppLocker,Msi.AppLocker,Script.AppLocker' ($none.Compiled.Missing -join ',') 'de vier bestanden die het beleid hoort te maken'
 
-    [void] $world.Events.Add([pscustomobject]@{ Time = $world.Start.AddSeconds(-30); Id = 8001 })
-    Assert-True (-not (Test-RiseAppLockerConverted -Since $world.Start -Providers $p).Converted) 'een 8001 van 30 seconden voor het begin telt niet'
-    [void] $world.Events.Add([pscustomobject]@{ Time = $world.Start.AddSeconds(-1.5); Id = 8001 })
-    $slack = Test-RiseAppLockerConverted -Since $world.Start -Providers $p
-    Assert-True ($slack.Converted -and $slack.Via -ceq '8001') 'een 8001 anderhalve seconde voor het begin telt wel (speling voor de klok)'
-    $world.Events.Clear()
-
-    [void] $world.Events.Add([pscustomobject]@{ Time = $world.Start.AddSeconds(5); Id = 8000 })
-    $failed = Test-RiseAppLockerConverted -Since $world.Start -Providers $p
-    Assert-True (-not $failed.Converted -and $failed.Failed -eq 1) 'een 8000 (niet omgezet) is geen bewijs en wordt geteld'
+    # Een 8001 is een melding, geen bewijs: de bouw van 2026.12.6 logde er twee zonder dat een bestand veranderde.
     [void] $world.Events.Add([pscustomobject]@{ Time = $world.Start.AddSeconds(6); Id = 8001 })
     [void] $world.Events.Add([pscustomobject]@{ Time = $world.Start.AddSeconds(7); Id = 8001 })
-    $found = Test-RiseAppLockerConverted -Since $world.Start -Providers $p
-    Assert-True ($found.Converted -and $found.Via -ceq '8001' -and $found.Applied -eq 2 -and $found.Failed -eq 1) 'een 8001 is bewijs'
-    Assert-Equal $world.Start.AddSeconds(6) $found.Time 'de tijd is die van de eerste 8001'
+    [void] $world.Events.Add([pscustomobject]@{ Time = $world.Start.AddSeconds(8); Id = 8000 })
+    $eventsOnly = Test-RiseAppLockerConverted -Since $world.Start -Providers $p
+    Assert-True (-not $eventsOnly.Converted -and $eventsOnly.Via -eq '' -and $null -eq $eventsOnly.Time) 'twee meldingen 8001 zonder bestanden zijn geen bewijs'
+    Assert-True ($eventsOnly.Applied -eq 2 -and $eventsOnly.Failed -eq 1) 'ze worden wel geteld, voor het logboek'
     $world.Events.Clear()
 
-    [void] $world.Files.Add([pscustomobject]@{ Name = 'Appx.AppLocker'; Length = [int64] 852; Time = $world.Start.AddSeconds(10) })
-    Assert-True (-not (Test-RiseAppLockerConverted -Since $world.Start -Providers $p).Converted) 'alleen Exe.AppLocker telt'
-    [void] $world.Files.Add([pscustomobject]@{ Name = 'Exe.AppLocker'; Length = [int64] 24222; Time = $world.Start.AddSeconds(-60) })
-    Assert-True (-not (Test-RiseAppLockerConverted -Since $world.Start -Providers $p).Converted) 'een Exe.AppLocker van voor het begin telt niet'
-    $world.Files.Clear()
-    [void] $world.Files.Add([pscustomobject]@{ Name = 'Exe.AppLocker'; Length = [int64] 24222; Time = $world.Start.AddSeconds(3) })
-    $viaFile = Test-RiseAppLockerConverted -Since $world.Start -Providers $p
-    Assert-True ($viaFile.Converted -and $viaFile.Via -ceq 'Exe.AppLocker' -and $viaFile.Applied -eq 0) 'een nieuwe Exe.AppLocker is bewijs'
-    Assert-Equal $world.Start.AddSeconds(3) $viaFile.Time 'met zijn wijzigingstijd'
+    # De bestanden van voor het begin (een eerdere omzetting) tellen niet, ook niet als ze er allemaal zijn.
+    foreach ($name in 'Appx.AppLocker', 'Exe.AppLocker', 'Msi.AppLocker', 'Script.AppLocker') { Set-ProofFile -World $world -Name $name -Time $world.Start.AddSeconds(-60) }
+    $old = Test-RiseAppLockerConverted -Since $world.Start -Providers $p
+    Assert-True (-not $old.Converted -and $old.Compiled.State -ceq 'stale') 'bestanden van een minuut voor het begin zijn geen bewijs'
+    Assert-Equal 'Appx.AppLocker,Exe.AppLocker,Msi.AppLocker,Script.AppLocker' ($old.Compiled.Stale -join ',') 'ze staan als te oud genoemd'
 
-    # Een haak die niet antwoordt, is geen bewijs; de andere haak telt nog.
-    $world2 = New-ProofWorld -Scenario @{ eventsThrow = $true; filesThrow = $true }
+    # Een deel van de bestanden is niet genoeg: de omzetting schrijft ze na elkaar, en een poging halverwege moet blijven wachten.
+    Set-ProofFile -World $world -Name 'Exe.AppLocker' -Time $world.Start.AddSeconds(3)
+    $partial = Test-RiseAppLockerConverted -Since $world.Start -Providers $p
+    Assert-True (-not $partial.Converted -and $partial.Compiled.Stale.Count -eq 3) 'alleen Exe.AppLocker is nieuw: nog geen bewijs'
+    Set-ProofFile -World $world -Name 'Appx.AppLocker' -Time $world.Start.AddSeconds(3.1)
+    Set-ProofFile -World $world -Name 'Msi.AppLocker' -Time $world.Start.AddSeconds(3.2)
+    Assert-True (-not (Test-RiseAppLockerConverted -Since $world.Start -Providers $p).Converted) 'drie van de vier is nog geen bewijs'
+    Set-ProofFile -World $world -Name 'Script.AppLocker' -Time $world.Start.AddSeconds(3.4)
+    $done = Test-RiseAppLockerConverted -Since $world.Start -Providers $p
+    Assert-True ($done.Converted -and $done.Via -ceq 'bestanden' -and $done.Compiled.State -ceq 'fresh') 'alle vier nieuw: bewijs'
+    Assert-Equal $world.Start.AddSeconds(3.4) $done.Time 'de tijd is die van het laatste bestand'
+    Assert-Equal 0 $done.Applied 'er was geen enkele 8001: de bestanden zijn genoeg'
+
+    # Dll.AppLocker (de collectie staat op NotConfigured) en andere bestanden doen niet mee; de naam telt zonder op hoofdletters te letten.
+    $world2 = New-ProofWorld
     $p2 = New-ProofProviders -World $world2
-    $broken = Test-RiseAppLockerConverted -Since $world2.Start -Providers $p2
-    Assert-True (-not $broken.Converted) 'zonder antwoord geen bewijs'
-    Assert-True ($broken.Notes -match 'events: Get-WinEvent: toegang geweigerd' -and $broken.Notes -match 'bestanden: map niet te lezen') ('de notities zeggen waarom: ' + $broken.Notes)
-    $world3 = New-ProofWorld -Scenario @{ eventsThrow = $true }
+    foreach ($name in 'appx.applocker', 'EXE.APPLOCKER', 'Msi.AppLocker', 'script.AppLocker') { Set-ProofFile -World $world2 -Name $name -Time $world2.Start.AddSeconds(1) }
+    Set-ProofFile -World $world2 -Name 'Dll.AppLocker' -Time $world2.Start.AddSeconds(-3600)
+    Set-ProofFile -World $world2 -Name 'Iets.anders' -Time $world2.Start.AddSeconds(-3600)
+    Assert-True ((Test-RiseAppLockerConverted -Since $world2.Start -Providers $p2).Converted) 'Dll.AppLocker en andere bestanden doen niet mee, de hoofdletters ook niet'
+
+    # Twee seconden speling voor de klok, niet meer.
+    $world3 = New-ProofWorld
     $p3 = New-ProofProviders -World $world3
-    [void] $world3.Files.Add([pscustomobject]@{ Name = 'Exe.AppLocker'; Length = [int64] 1; Time = $world3.Start.AddSeconds(1) })
-    Assert-True ((Test-RiseAppLockerConverted -Since $world3.Start -Providers $p3).Converted) 'de gebeurtenissen niet te lezen maar het bestand is er: bewijs'
+    foreach ($name in 'Appx.AppLocker', 'Exe.AppLocker', 'Msi.AppLocker', 'Script.AppLocker') { Set-ProofFile -World $world3 -Name $name -Time $world3.Start.AddSeconds(-1.5) }
+    Assert-True ((Test-RiseAppLockerConverted -Since $world3.Start -Providers $p3).Converted) 'anderhalve seconde voor het begin telt nog (speling voor de klok)'
+    Set-ProofFile -World $world3 -Name 'Script.AppLocker' -Time $world3.Start.AddSeconds(-2.5)
+    Assert-True (-not (Test-RiseAppLockerConverted -Since $world3.Start -Providers $p3).Converted) 'tweeenhalve seconde ervoor niet meer'
+
+    # Een haak die niet antwoordt, is geen bewijs; zonder bestanden helpt ook een melding niet.
+    $world4 = New-ProofWorld -Scenario @{ eventsThrow = $true; filesThrow = $true }
+    $p4 = New-ProofProviders -World $world4
+    $broken = Test-RiseAppLockerConverted -Since $world4.Start -Providers $p4
+    Assert-True (-not $broken.Converted -and $broken.Compiled.State -ceq 'unreadable') 'zonder antwoord geen bewijs'
+    Assert-True ($broken.Notes -match 'events: Get-WinEvent: toegang geweigerd' -and $broken.Notes -match 'bestanden: map niet te lezen') ('de notities zeggen waarom: ' + $broken.Notes)
+    $world5 = New-ProofWorld -Scenario @{ eventsThrow = $true }
+    $p5 = New-ProofProviders -World $world5
+    foreach ($name in 'Appx.AppLocker', 'Exe.AppLocker', 'Msi.AppLocker', 'Script.AppLocker') { Set-ProofFile -World $world5 -Name $name -Time $world5.Start.AddSeconds(1) }
+    Assert-True ((Test-RiseAppLockerConverted -Since $world5.Start -Providers $p5).Converted) 'de meldingen niet te lezen maar de bestanden zijn er: bewijs'
+}
+
+Invoke-ImageTest -Name 'AppLocker-bewijs: Get-RiseAppLockerSetSince is het moment van zetten min 60 seconden, en $null als dat niet bekend is; Test-RiseAppLockerArtifactsFresh vergelijkt de bestanden daarmee' -Action {
+    $world = New-ProofWorld
+    $p = New-ProofProviders -World $world
+    Assert-True ($null -eq (Get-RiseAppLockerSetSince -Providers $p)) 'zonder state\applocker.sha256 is het moment onbekend'
+    $unknown = Test-RiseAppLockerArtifactsFresh -Providers $p
+    Assert-True ($unknown.State -ceq 'unknown' -and $null -eq $unknown.Since -and $unknown.Detail -match 'applocker\.sha256') 'onbekend: de kanarie doet dan wat ze deed'
+    $thrown = New-ProofWorld -Scenario @{ policyTimeThrows = $true }
+    Assert-True ($null -eq (Get-RiseAppLockerSetSince -Providers (New-ProofProviders -World $thrown))) 'een haak die niet antwoordt: onbekend'
+
+    $set = $world.Start.AddSeconds(500)
+    $known = New-ProofWorld -Scenario @{ policyTime = $set }
+    $pk = New-ProofProviders -World $known
+    Assert-Equal $set.AddSeconds(-60) (Get-RiseAppLockerSetSince -Providers $pk) 'de wijzigingstijd min de speling van 60 seconden'
+
+    # Geen bestanden: missing.
+    $missing = Test-RiseAppLockerArtifactsFresh -Providers $pk
+    Assert-True ($missing.State -ceq 'missing' -and $missing.Missing.Count -eq 4 -and $missing.Since -eq $set.AddSeconds(-60)) 'zonder bestanden: missing'
+    Assert-True ($missing.Detail -match 'ontbreekt: Appx\.AppLocker, Exe\.AppLocker, Msi\.AppLocker, Script\.AppLocker') ('met de namen: ' + $missing.Detail)
+
+    # Bestanden van ruim voor het zetten (een eerdere omzetting): stale.
+    foreach ($name in 'Appx.AppLocker', 'Exe.AppLocker', 'Msi.AppLocker', 'Script.AppLocker') { Set-ProofFile -World $known -Name $name -Time $set.AddSeconds(-600) }
+    $stale = Test-RiseAppLockerArtifactsFresh -Providers $pk
+    Assert-True ($stale.State -ceq 'stale' -and $stale.Stale.Count -eq 4) 'bestanden van 10 minuten voor het zetten: stale'
+    Assert-True ($stale.Detail -match 'ouder dan het begin: Appx\.AppLocker') ('met de namen: ' + $stale.Detail)
+
+    # Een snelle VM zet binnen een seconde om en de vingerafdruk wordt iets later geschreven: bestanden van tot 60 seconden voor dat bestand zijn goed. Daarbuiten niet.
+    foreach ($name in 'Appx.AppLocker', 'Exe.AppLocker', 'Msi.AppLocker', 'Script.AppLocker') { Set-ProofFile -World $known -Name $name -Time $set.AddSeconds(-4) }
+    $fast = Test-RiseAppLockerArtifactsFresh -Providers $pk
+    Assert-True ($fast.State -ceq 'fresh' -and $fast.Time -eq $set.AddSeconds(-4)) 'bestanden 4 seconden voor de vingerafdruk (een snelle VM): fresh'
+    Set-ProofFile -World $known -Name 'Exe.AppLocker' -Time $set.AddSeconds(-90)
+    Assert-Equal 'stale' (Test-RiseAppLockerArtifactsFresh -Providers $pk).State 'een bestand van 90 seconden ervoor: stale'
+    Set-ProofFile -World $known -Name 'Exe.AppLocker' -Time $set.AddSeconds(45)
+    Assert-Equal 'fresh' (Test-RiseAppLockerArtifactsFresh -Providers $pk).State 'en na het zetten is fresh'
+
+    # Een map die niet te lezen is, is onbekend (geen oordeel), geen stale.
+    $unreadable = New-ProofWorld -Scenario @{ policyTime = $set; filesThrow = $true }
+    $result = Test-RiseAppLockerArtifactsFresh -Providers (New-ProofProviders -World $unreadable)
+    Assert-True ($result.State -ceq 'unknown' -and $result.Detail -match 'niet te lezen') 'de map niet te lezen: unknown'
+}
+
+Invoke-ImageTest -Name 'AppLocker-bewijs: de vier bestanden van het bewijs zijn de collecties die het beleid van RISE aanzet (Dll staat uit); een wijziging van het beleid breekt deze toets' -Action {
+    Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseAppControl.psm1')
+    try {
+        $xml = Get-RiseAppLockerXml -PolicyRoot (Join-Path $script:RuntimeRepositoryRoot 'image\policy') -Apps @([pscustomobject]@{ Path = 'C:\Program Files\RISE Testapp\testapp.exe' }) -ShellPath 'C:\Program Files\RISE\Shell\RiseShell.exe' -ShellHash ('a' * 64)
+        $document = New-Object System.Xml.XmlDocument
+        $document.LoadXml($xml)
+        $enabled = @($document.SelectNodes('/AppLockerPolicy/RuleCollection') | Where-Object { $_.GetAttribute('EnforcementMode') -cne 'NotConfigured' } | ForEach-Object { $_.GetAttribute('Type') + '.AppLocker' } | Sort-Object)
+        $named = & (Get-Module RiseVm) { @($script:RiseAppLockerCompiledFiles | Sort-Object) }
+        Assert-Equal ($enabled -join ',') ($named -join ',') 'de bestanden die het bewijs eist zijn de collecties die het beleid aanzet'
+        Assert-True ($enabled.Count -eq 4 -and $enabled -notcontains 'Dll.AppLocker') 'Appx, Exe, Msi en Script; niet Dll'
+    }
+    finally {
+        Remove-Module -Name RiseAppControl -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Invoke-ImageTest -Name 'AppLocker-bewijs: de momentopname is alleen lezen, ASCII, kort per regel en zonder de inhoud van een regel, en een haak die faalt geeft niet te lezen' -Action {
@@ -201,8 +293,9 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: de momentopname is alleen lezen, ASCII
     Assert-True ($text -match 'momentopname begin' -and $text -match 'AppIDSvc Running/Auto, proces 4321 gestart -30\.0s') 'de dienst en de starttijd van haar proces ten opzichte van het begin'
     Assert-True ($text -match 'stuurprogramma appid Running, applockerfltr Stopped') 'de stuurprogramma''s'
     Assert-True ($text -match '7036 van Application Identity .*running -20\.0s') 'de melding 7036'
-    Assert-True ($text -match '8001 \(omgezet\): \+4\.0s' -and $text -match '8000 \(niet omgezet\): geen') 'de 8001 en 8000'
+    Assert-True ($text -match '8001 \(melding, telt niet als bewijs\): \+4\.0s' -and $text -match '8000 \(niet omgezet\): geen') 'de 8001 en 8000'
     Assert-True ($text -match 'Exe\.AppLocker 24222 B \+4\.5s') 'de omgezette bestanden'
+    Assert-True ($text -match 'bewijs \(de bestanden Appx, Exe, Msi en Script nieuwer dan het begin\): ontbreekt: Appx\.AppLocker, Msi\.AppLocker, Script\.AppLocker') 'het bewijs: welke bestanden nog ontbreken'
     Assert-True ($text -match 'taak PolicyConverter: Disabled, laatste run geen, resultaat 267011') 'de taak'
     Assert-True ($text -match 'Srp\\Gp: RuleCount:DWord:4 LastGpNotifyTime:QWord:8; RuleCount 13' -and $text -match 'SrpV2: Exe modus=0 regels=2 grootste=21145 ; Dll afwezig') 'Srp\Gp en SrpV2: namen, soorten en lengtes'
     Assert-True ($text -match 'Registry\.pol \(machine\): 52000 B, gewijzigd -5\.0s, 40 regels \(REG_NONE 12, SrpV2 12\)' -and $text -match 'gpt\.ini \(machine\): versie 131074, 3 extensies') 'Registry.pol en gpt.ini'
@@ -274,9 +367,9 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: elke herstelstap doet wat hij zegt, in
 Invoke-ImageTest -Name 'AppLocker-bewijs: is het beleid al omgezet, dan is het bewijs applied en doet de ladder niets' -Action {
     $world = New-ProofWorld
     $p = New-ProofProviders -World $world
-    [void] $world.Events.Add([pscustomobject]@{ Time = $world.Start.AddSeconds(3); Id = 8001 })
+    foreach ($name in 'Appx.AppLocker', 'Dll.AppLocker', 'Exe.AppLocker', 'Msi.AppLocker', 'Script.AppLocker') { Set-ProofFile -World $world -Name $name -Time $world.Start.AddSeconds(3) }
     $result = Invoke-Proof -World $world -Providers $p -Apply
-    Assert-True ($result.Ok -and $result.Code -ceq 'applied' -and $result.Via -ceq '8001') ('applied: ' + $result.Code)
+    Assert-True ($result.Ok -and $result.Code -ceq 'applied' -and $result.Via -ceq 'bestanden') ('applied: ' + $result.Code)
     Assert-Equal 0 @($result.Steps).Count 'geen herstelstap'
     Assert-Equal 0 $world.Calls.Count 'geen actie op de machine'
     Assert-Equal 0 $world.Sleeps 'geen seconde gewacht'
@@ -299,11 +392,29 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: de omzetting komt binnen de wachttijd 
     Assert-Equal 0 $world.Calls.Count 'geen actie op de machine'
     Assert-True ($result.Seconds -ge 14 -and $result.Seconds -le 18) ('na ongeveer 14 seconden: ' + $result.Seconds)
 
-    # Via een nieuwe Exe.AppLocker in plaats van een 8001.
-    $world2 = New-ProofWorld -Scenario @{ convertAtSeconds = 6; convertVia = 'Exe.AppLocker' }
+    # De bestanden zijn genoeg, ook zonder een melding 8001.
+    $world2 = New-ProofWorld -Scenario @{ convertAtSeconds = 6; convertVia = 'files' }
     $p2 = New-ProofProviders -World $world2
     $result2 = Invoke-Proof -World $world2 -Providers $p2 -Apply
-    Assert-True ($result2.Ok -and $result2.Code -ceq 'applied' -and $result2.Via -ceq 'Exe.AppLocker') 'ook een nieuwe Exe.AppLocker is bewijs'
+    Assert-True ($result2.Ok -and $result2.Code -ceq 'applied' -and $result2.Via -ceq 'bestanden') 'de bestanden zijn bewijs, een melding is niet nodig'
+}
+
+Invoke-ImageTest -Name 'AppLocker-bewijs: een omzetting die alleen als 8001 in het logboek staat (zoals op de trage VM van 2026.12.6) is geen bewijs: de ladder, en daarna applocker-conversion-failed' -Action {
+    $world = New-ProofWorld -Scenario @{ convertAtSeconds = 5; convertVia = '8001' }
+    $p = New-ProofProviders -World $world
+    $result = Invoke-Proof -World $world -Providers $p -Apply
+    Assert-Equal 2 $world.Events.Count 'de nepwereld logde twee meldingen 8001'
+    Assert-True (-not $result.Ok -and $result.Code -ceq 'applocker-conversion-failed') ('geen bewijs zonder bestanden: ' + $result.Code)
+    Assert-Equal 'converter-task,service-restart,gpupdate' (@($result.Steps | ForEach-Object { $_.Step }) -join ',') 'de hele ladder is gedaan'
+    Assert-Equal 0 $world.Files.Count 'er is geen bestand geschreven'
+
+    # Schrijft een stap van de ladder daarna wel de bestanden, dan is dat bewijs, ook als er al eerder een 8001 was.
+    $healing = New-ProofWorld -Scenario @{ convertAtSeconds = 5; convertVia = '8001' }
+    $ph = New-ProofProviders -World $healing
+    $ph['StopService'] = { param($Name) [void] $healing.Calls.Add('StopService ' + $Name); $healing.Service = 'Stopped'; foreach ($file in 'Appx.AppLocker', 'Exe.AppLocker', 'Msi.AppLocker', 'Script.AppLocker') { Set-ProofFile -World $healing -Name $file -Time $healing.Clock.AddSeconds(0.5) }; return 0 }.GetNewClosure()
+    $repaired = Invoke-Proof -World $healing -Providers $ph -Apply
+    Assert-True ($repaired.Ok -and $repaired.Code -ceq 'repaired-service-restart' -and $repaired.Via -ceq 'bestanden') ('de stap die de bestanden schrijft herstelt: ' + $repaired.Code)
+    Assert-Equal 'converter-task,service-restart' (@($repaired.Steps | ForEach-Object { $_.Step }) -join ',') 'tot en met die stap'
 }
 
 Invoke-ImageTest -Name 'AppLocker-bewijs: een gestopte service wordt eerst gestart, en komt de omzetting daarna, dan is de code repaired-start-service' -Action {
@@ -386,10 +497,11 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: alles wat gebeurt staat in het logboek
         $log = [IO.File]::ReadAllText((Join-Path $workspace 'RISE\logs\first-boot.log'))
         Assert-True ($log -cmatch '\A[\x20-\x7e\r\n]+\z') 'het logboek is ASCII'
         foreach ($part in 'applocker: bewijs van de omzetting sinds 2026-12-25T12:00:00Z', 'applocker: momentopname begin', 'applocker: geen omzetting na 25 seconden; de herstelladder: converter-task, service-restart, gpupdate',
-            'applocker: stap converter-task: ok \(aanzetten ok; starten ok\)', 'applocker: stap service-restart: ok', 'applocker: momentopname na service-restart', 'applocker: bewijs geleverd: repaired-service-restart na [0-9]+ seconden \(omgezet via 8001 \+[0-9.]+s\)') {
+            'applocker: geen omgezette bestanden die nieuw genoeg zijn \(ontbreekt: Appx\.AppLocker, Exe\.AppLocker, Msi\.AppLocker, Script\.AppLocker\); 8001 gezien sinds het begin: 0 \(een melding bewijst de omzetting niet\)',
+            'applocker: stap converter-task: ok \(aanzetten ok; starten ok\)', 'applocker: stap service-restart: ok', 'applocker: momentopname na service-restart', 'applocker: bewijs geleverd: repaired-service-restart na [0-9]+ seconden \(omgezet via bestanden \+[0-9.]+s\)') {
             Assert-True ($log -match $part) ('het logboek noemt: ' + $part)
         }
-        $failedWorld = New-ProofWorld
+        $failedWorld = New-ProofWorld -Scenario @{ convertAtSeconds = 3; convertVia = '8001' }
         $pf = New-ProofProviders -World $failedWorld
         Start-RiseLog -Name 'first-boot-2'
         $failed = Invoke-Proof -World $failedWorld -Providers $pf -Apply
@@ -397,6 +509,7 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: alles wat gebeurt staat in het logboek
         $log2 = [IO.File]::ReadAllText((Join-Path $workspace 'RISE\logs\first-boot-2.log'))
         Assert-True ($log2 -match '\[ERROR\] .*applocker: bewijs NIET geleverd: applocker-conversion-failed') 'een mislukt bewijs staat als ERROR'
         Assert-True ($log2 -match '\[WARN\] .*applocker: geen omzetting na 25 seconden') 'het begin van de ladder staat als WARN'
+        Assert-True ($log2 -match '\[WARN\] .*applocker: geen omgezette bestanden die nieuw genoeg zijn .*8001 gezien sinds het begin: 2 ') 'twee meldingen 8001 zonder bestanden staan in het logboek, met de opmerking dat ze niets bewijzen'
     }
     finally {
         Stop-RiseLog
