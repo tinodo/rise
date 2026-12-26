@@ -386,16 +386,17 @@ function Invoke-FirstBoot {
         $proofSince = [datetime] (& $now)
         $applied = Read-RiseJsonSafe -Path (Get-RisePath -Name AppliedFile)
         if ((Test-RiseObject $applied) -and ((Get-RisePropertyValue $applied 'profileSha256') -ceq $profileHash)) {
+            # Het beleid van AppLocker is in een eerdere poging gezet (hetzelfde profiel geeft hetzelfde beleid) en de omzetting kan sindsdien, ook voor een herstart, zijn gebeurd: de bestanden van die omzetting zijn bewijs.
+            # Het bewijs telt daarom vanaf het moment waarop het beleid toen is gezet (state\applocker.sha256, min een speling), ook als het profiel opnieuw wordt toegepast; pas als dat moment niet bekend is geldt de opstart
+            # van Windows (stap overgeslagen) of het begin van deze stap (opnieuw toegepast). Oudere bestanden zijn geen bewijs: dan volgt de herstelladder.
+            $setSince = $null
+            try { $setSince = & (Get-Provider 'AppLockerSetSince' { Get-RiseAppLockerSetSince }) } catch { $setSince = $null }
+            if ($null -ne $setSince) { $proofSince = [datetime] $setSince }
             $self = Invoke-SelfCheck -Profile $profile -Ceiling $ceiling -ServiceResults $serviceResults
             $failedBefore = @($self.Checks.Keys | Where-Object { -not $self.Checks[$_] })
             if ($failedBefore.Count -eq 0) {
                 $skipApply = $true
-                # De stap wordt overgeslagen: het beleid is in een eerdere poging gezet en de omzetting kan sindsdien (ook voor een herstart) zijn gebeurd. Het bewijs telt daarom vanaf het moment waarop het beleid is gezet
-                # (state\applocker.sha256, min een speling), en pas als dat niet bekend is vanaf de opstart van Windows. Oudere bestanden zijn geen bewijs: dan volgt de herstelladder.
-                $setSince = $null
-                try { $setSince = & (Get-Provider 'AppLockerSetSince' { Get-RiseAppLockerSetSince }) } catch { $setSince = $null }
-                if ($null -ne $setSince) { $proofSince = [datetime] $setSince }
-                elseif ($null -ne $self.BootTime -and $null -ne (ConvertTo-RiseUtcTime $self.BootTime)) { $proofSince = [datetime] (ConvertTo-RiseUtcTime $self.BootTime) }
+                if ($null -eq $setSince -and $null -ne $self.BootTime -and $null -ne (ConvertTo-RiseUtcTime $self.BootTime)) { $proofSince = [datetime] (ConvertTo-RiseUtcTime $self.BootTime) }
             }
             else {
                 Write-RiseLog -Message ('profiel was al toegepast maar de eigen controle mislukt (' + ($failedBefore -join ',') + '); het wordt opnieuw toegepast') -Level WARN

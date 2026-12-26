@@ -931,7 +931,34 @@ Invoke-ImageTest -Name 'first-boot: een profiel dat al is toegepast wordt alleen
         Remove-FirstBootEnvironment -Environment $environment
     }
 
-    # Herstelt het opnieuw toepassen wat mis was, dan slaagt de eerste start.
+    # Herstelt het opnieuw toepassen wat mis was, dan slaagt de eerste start. Het bewijs van AppLocker telt dan vanaf het moment waarop het beleid de eerste keer is gezet (hetzelfde profiel, hetzelfde beleid), niet vanaf het begin van de tweede poging.
+    $environment = New-FirstBootEnvironment
+    try {
+        $setup = New-FirstBootProviders -Environment $environment
+        $clock = $environment.Clock
+        $seen = $environment.Seen
+        $setup.Providers['FirewallRules'] = {
+            if ($clock.Applies -lt 2) { return , @('ingebouwde-regel') }
+            $plan = $seen.Plans[$seen.Plans.Count - 1]
+            return , @($plan | Where-Object { $_.Operation -ceq 'CreateRule' } | ForEach-Object { $_.Name })
+        }.GetNewClosure()
+        $earlierSet = [datetime]::SpecifyKind([datetime] '2026-12-21T11:30:00', 'Utc')
+        $setup.Providers['AppLockerSetSince'] = { $earlierSet }.GetNewClosure()
+        [void] (Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply)
+        $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
+        Assert-Equal 0 $result.Exit ('na het opnieuw toepassen klopt alles: ' + $result.Text)
+        Assert-Equal 2 $environment.Clock.Applies 'opnieuw toegepast'
+        $state = Read-FirstBootState -Environment $environment
+        Assert-Equal 'success' $state.result 'geslaagd'
+        $step = @($state.steps | Where-Object { $_.name -eq 'apply-profile' })[0]
+        Assert-Equal 'reapplied' $step.code 'de stap meldt reapplied'
+        Assert-Equal $earlierSet ([datetime] $environment.Seen.ProofSince) 'het bewijs telt vanaf het moment waarop het beleid de eerste keer is gezet'
+    }
+    finally {
+        Remove-FirstBootEnvironment -Environment $environment
+    }
+
+    # Zonder dat moment (geen state\applocker.sha256) telt het begin van de stap bij opnieuw toepassen, zoals voorheen.
     $environment = New-FirstBootEnvironment
     try {
         $setup = New-FirstBootProviders -Environment $environment
@@ -943,13 +970,10 @@ Invoke-ImageTest -Name 'first-boot: een profiel dat al is toegepast wordt alleen
             return , @($plan | Where-Object { $_.Operation -ceq 'CreateRule' } | ForEach-Object { $_.Name })
         }.GetNewClosure()
         [void] (Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply)
+        $secondStart = $environment.Clock.Now
         $result = Invoke-FirstBoot -Environment $environment -Providers $setup.Providers -Apply
         Assert-Equal 0 $result.Exit ('na het opnieuw toepassen klopt alles: ' + $result.Text)
-        Assert-Equal 2 $environment.Clock.Applies 'opnieuw toegepast'
-        $state = Read-FirstBootState -Environment $environment
-        Assert-Equal 'success' $state.result 'geslaagd'
-        $step = @($state.steps | Where-Object { $_.name -eq 'apply-profile' })[0]
-        Assert-Equal 'reapplied' $step.code 'de stap meldt reapplied'
+        Assert-True ([datetime] $environment.Seen.ProofSince -ge $secondStart) 'zonder moment van zetten: vanaf het begin van stap 4 van deze poging'
     }
     finally {
         Remove-FirstBootEnvironment -Environment $environment
