@@ -209,9 +209,10 @@ function Invoke-BuildPolicyScript {
         AllowSkeleton = $true
     }
     # De controle van de schrijfrechten op de platformpaden leest de echte map WindowsAzure van de machine; ook met de echte gereedschappen vervangt de test hem door de nep (de live toets Live-PlatformPaths meet ze echt).
-    $platformHooks = $Hooks
-    if ($null -eq $platformHooks) { $platformHooks = New-BuildPolicyHooks }
-    $arguments['PlatformPathChecker'] = $platformHooks.PlatformPathChecker
+    $platformChecker = $null
+    if ($null -ne $Hooks -and $null -ne $Hooks.PSObject.Properties['PlatformPathChecker']) { $platformChecker = $Hooks.PlatformPathChecker }
+    if ($null -eq $platformChecker) { $platformChecker = (New-BuildPolicyHooks).PlatformPathChecker }
+    $arguments['PlatformPathChecker'] = $platformChecker
     if (-not $RealTools) {
         if ($null -eq $Hooks) { $Hooks = New-BuildPolicyHooks }
         $arguments['Compiler'] = $Hooks.Compiler
