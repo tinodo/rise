@@ -399,6 +399,57 @@ Invoke-ImageTest -Name 'Deel 11 en 12: de mappen bin en bin\lib, en de compacte 
     Assert-True ($missing.Json.state -eq 'missing') 'state missing'
     $unknown = Invoke-DiagnosePart -Part 12 -Provider (New-FakeProvider -Override @{ StateFile = { param($Path) throw 'geen toegang' }; Task = { param($Name) throw 'geen toegang' } })
     Assert-True ($unknown.Json.state -eq 'unknown' -and $unknown.Json.task -eq 'unknown') 'een bron die faalt geeft unknown, geen missing'
+    Assert-True ($present.Text.Contains('STAAT appLockerProof: ONTBREEKT in first-boot.json')) 'een bron zonder bewijs van stap 4b zegt dat het ontbreekt'
+}
+
+Invoke-ImageTest -Name 'Deel 12: het bewijs van stap 4b (appLockerProof) uit een echt first-boot.json, met de stappen van de ladder, of de regel dat het veld ontbreekt' -Action {
+    $work = New-TestWorkspace
+    try {
+        $stateFolder = Join-Path $work 'state'
+        New-Item -ItemType Directory -Path $stateFolder | Out-Null
+        $file = Join-Path $stateFolder 'first-boot.json'
+        $head = '{"result":"running","failure":"","attempts":1,"pendingReboot":false,"steps":[{"name":"applocker-proof","status":"ok","code":"","time":"2026-12-24T01:19:00Z"}]'
+        # De standaardbron voor first-boot.json, niet de nepbron: het echte bestand wordt gelezen.
+        $provider = New-FakeProvider
+        $provider.Remove('StateFile')
+
+        $proof = ',"appLockerProof":{"result":"pending-after-restart","code":"applocker-proof-pending","via":"service-restart","since":"2026-12-24T01:12:00Z","finished":"2026-12-24T01:18:11Z","convertedTime":null,"seconds":371,"steps":[{"step":"start-service","ok":true,"after":3,"detail":"AppIDSvc draait"},{"step":"converter-task","ok":false,"after":40,"detail":"geen omgezet bestand"},{"step":"gpupdate","ok":false,"after":190,"detail":"AppIDSvc draait, geen .AppLocker-bestand"}]}}'
+        [IO.File]::WriteAllText($file, ($head + $proof), (New-Object System.Text.UTF8Encoding($false)))
+        $with = Invoke-DiagnosePart -Part 12 -Provider $provider -Root $work
+        Assert-Report -Run $with -Part 12 -Where 'met bewijs'
+        Assert-True ($with.Text.Contains('STAAT appLockerProof result=pending-after-restart code=applocker-proof-pending via=service-restart seconds=371 since=2026-12-24T01:12:00Z finished=2026-12-24T01:18:11Z convertedTime=null stappen=3')) 'de kop van het bewijs: uitkomst, code, weg, seconden, tijden en geen omgezet bestand'
+        Assert-True ($with.Text.Contains('STAAT appLockerProof stap start-service ok=True after=3 detail=AppIDSvc draait')) 'de eerste stap'
+        Assert-True ($with.Text.Contains('STAAT appLockerProof stap converter-task ok=False after=40 detail=geen omgezet bestand')) 'een stap die niet hielp'
+        Assert-True ($with.Text.Contains('STAAT appLockerProof stap gpupdate ok=False after=190')) 'de volgende stap van de ladder'
+        Assert-True ($with.Json.state -eq 'present') 'de resultaatregel: state present'
+
+        $converted = $proof.Replace('"convertedTime":null', '"convertedTime":"2026-12-24T01:12:41Z"').Replace('pending-after-restart', 'proven')
+        [IO.File]::WriteAllText($file, ($head + $converted), (New-Object System.Text.UTF8Encoding($false)))
+        $proven = Invoke-DiagnosePart -Part 12 -Provider $provider -Root $work
+        Assert-True ($proven.Text.Contains('STAAT appLockerProof result=proven code=applocker-proof-pending')) 'proven met de code van het bestand'
+        Assert-True ($proven.Text.Contains('convertedTime=2026-12-24T01:12:41Z')) 'het tijdstip van het omgezette bestand'
+
+        # Meer stappen dan er getoond worden: de rest wordt geteld, niet stil weggelaten.
+        $many = @()
+        foreach ($i in 1..10) { $many += ('{"step":"gpupdate","ok":false,"after":' + $i + ',"detail":"stap ' + $i + '"}') }
+        $manyProof = ',"appLockerProof":{"result":"pending-after-restart","code":"applocker-proof-pending","via":"gpupdate","since":"2026-12-24T01:12:00Z","finished":"2026-12-24T01:18:11Z","convertedTime":null,"seconds":371,"steps":[' + ($many -join ',') + ']}}'
+        [IO.File]::WriteAllText($file, ($head + $manyProof), (New-Object System.Text.UTF8Encoding($false)))
+        $cut = Invoke-DiagnosePart -Part 12 -Provider $provider -Root $work
+        Assert-Report -Run $cut -Part 12 -Where 'met tien stappen'
+        Assert-True ($cut.Text.Contains('stappen=10')) 'het aantal stappen in de kop'
+        Assert-True ($cut.Text.Contains('STAAT appLockerProof nog 2 stappen niet getoond')) 'de rest wordt geteld'
+
+        # Een first-boot.json van voor deze eigenschap, of met de waarde null: de regel zegt dat het veld ontbreekt.
+        foreach ($tail in '}', ',"appLockerProof":null}') {
+            [IO.File]::WriteAllText($file, ($head + $tail), (New-Object System.Text.UTF8Encoding($false)))
+            $without = Invoke-DiagnosePart -Part 12 -Provider $provider -Root $work
+            Assert-True ($without.Text.Contains('STAAT appLockerProof: ONTBREEKT in first-boot.json')) "zonder bewijs ($tail)"
+            Assert-True (-not $without.Text.Contains('STAAT appLockerProof result=')) "geen kop zonder bewijs ($tail)"
+        }
+    }
+    finally {
+        Remove-TestWorkspace -Path $work
+    }
 }
 
 Invoke-ImageTest -Name 'Uitvoer: hoogstens 3300 bytes, de resultaatregel onderaan, het oudste van een logboek valt weg en niets valt buiten de grens' -Action {

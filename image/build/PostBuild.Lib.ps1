@@ -45,13 +45,14 @@ $script:StablePolls = 3
 $script:FirstBootFailureCheckFromPoll = 2
 
 # Het bewijs van de VM zelf (image/payload/README.md, 'AppLocker handhaaft'; PR 3b van de eigenaar van de payload, #99): de taak RISE Boot Canary bewijst bij elke opstart, 45 seconden na het opstarten, dat AppLocker een student weigert, en
-# probeert zo nodig een herstelladder (samen hoogstens ongeveer 9 minuten). De namen zijn gecontroleerd tegen Test-RiseEnforcementProven in RiseVm.psm1 (main ec18f77). Tot er een uitkomst voor deze opstart is (geen staat, een andere
+# probeert zo nodig een herstelladder in de volgorde converter-task, gpupdate, service-restart (Get-RiseAppLockerLadder in RiseVm.psm1). Cijfers van de eigenaar van de payload (een rekensom
+# uit de vensters, NIET gemeten op een Azure-VM): de eerste start (stap 4b) in het slechtste geval ongeveer 6 minuten, de kanarie na de herstart in het slechtste geval ongeveer 12 minuten. De namen zijn gecontroleerd tegen Test-RiseEnforcementProven in RiseVm.psm1 (main ec18f77). Tot er een uitkomst voor deze opstart is (geen staat, een andere
 # opstart, de fase niet boot of de staat running), zegt de probe applocker-proof-pending: dat is wachten, geen eindtoestand. applocker-not-enforcing (de staat never: de kanarie van de VM blokkeerde nooit, ook niet na de ladder) en
 # applocker-proof-error (de staat error: de kanarie kon niet starten) zijn in elke modus een fout: AppLocker staat altijd op Enabled.
 $script:ProofPendingReason = 'applocker-proof-pending'
 $script:ProofFailureReasons = @('applocker-not-enforcing', 'applocker-proof-error')
 # Hoeveel minuten de pipeline hoogstens wacht op dat bewijs: het wachten telt zoveel minuten niet mee voor de tijdslimiet van de eerste start of van na de herstart (een korte limiet, zoals de 5 minuten van de overlay-configuratie, mag een VM die zichzelf
-# herstelt niet afkappen) en blijft het bewijs daarna uit, dan is applocker-proof-pending de eindtoestand van de probe en een fout van de VM in het oordeel (de kanarie en de ladder van de VM duren samen tot ongeveer 9 minuten; een VM waarop de taak niet draait, houdt de run zo niet vast).
+# herstelt niet afkappen) en blijft het bewijs daarna uit, dan is applocker-proof-pending de eindtoestand van de probe en een fout van de VM in het oordeel (15 minuten dekt de ongeveer 12 minuten van de kanarie na de herstart in het slechtste geval; register-host.ps1 -EnforcementWaitSeconds 600 dekt het gewone pad en 900 het slechtste; een VM waarop de taak niet draait, houdt de run zo niet vast).
 $script:ProofPendingMinutes = 15
 
 # De echte staat van de Entra-join (dsregcmd /status op de VM) komt binnen enkele minuten na de extensie; de pipeline wacht hoogstens zo lang.

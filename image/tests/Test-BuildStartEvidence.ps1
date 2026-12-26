@@ -668,6 +668,57 @@ Invoke-ImageTest -Name 'De sectie Opstart en AppLocker: een ander formaat van en
     Assert-True ($staleText.Contains('de staat geldt NIET voor de huidige opstart (bootTime 2026-12-25 08:00:00Z, Windows startte op 2026-12-25 09:45:00Z)')) "een andere opstart: de staat geldt er niet voor`n$staleText"
 }
 
+Invoke-ImageTest -Name 'De sectie Opstart en AppLocker: het bewijs van stap 4b uit first-boot.json (appLockerProof): result, code, via, seconds, since, finished, convertedTime en de herstelstappen, met de seconden ten opzichte van de opstart; ontbreekt het veld (een oudere versie) dan zegt de sectie dat, en zonder regel van het script staat het als NIET gelezen' -Action {
+    $withProof = @(($enforcementLines | Where-Object { $_ -notlike 'EERSTESTAP *' }) + @(
+            'BEWIJS4B result=pending-after-restart code=applocker-conversion-failed via=ladder seconden=380 sinds=2026-12-25T09:36:30Z klaar=2026-12-25T09:42:50Z omgezet=- stappen=3'
+            'BEWIJS4B-STAP 1 stap=converter-task ok=ja na=25 detail=aanzetten ok; starten ok'
+            'BEWIJS4B-STAP 2 stap=gpupdate ok=ja na=70 detail=gpupdate 0; wachten tot AppIDSvc 140 s draait'
+            'BEWIJS4B-STAP 3 stap=service-restart ok=nee na=225 detail=NIET uitgevoerd: pid 4812 gelijk'
+            'EERSTESTAP naam=applocker-proof status=success code=applocker-conversion-failed tijd=2026-12-25T09:42:50Z'))
+    $answers = New-AllStartParts
+    $answers['enforcement'] = New-StartPartText -Part 'enforcement' -Lines $withProof
+    $result = New-PatternResult
+    $result.StartEvidence = New-EvidenceFrom -Parts $answers
+    $text = @(Get-StartEvidenceSectionLine -Result $result) -join "`n"
+    foreach ($needle in @(
+            'Het bewijs van stap 4b (appLockerProof in first-boot.json)',
+            'pending-after-restart dat de omzetting binnen de ladder niet is gezien',
+            '| result | pending-after-restart | - | - |',
+            '| code | applocker-conversion-failed | - | - |',
+            '| via | ladder | - | - |',
+            '| seconds | 380 | - | - |',
+            '| since | 2026-12-25 09:36:30Z |',
+            '| finished | 2026-12-25 09:42:50Z |',
+            '| convertedTime | null: geen omgezet bestand gezien | - | - |',
+            '| Nr | Stap | Gelukt | Na (s) | Detail |',
+            '| 1 | converter-task | ja | 25 | aanzetten ok; starten ok |',
+            '| 2 | gpupdate | ja | 70 | gpupdate 0; wachten tot AppIDSvc 140 s draait |',
+            '| 3 | service-restart | nee | 225 | NIET uitgevoerd: pid 4812 gelijk |')) {
+        Assert-True ($text.Contains($needle)) "het bewijs van stap 4b: $needle`n$text"
+    }
+    Assert-True ($text.IndexOf('Het bewijs van stap 4b (appLockerProof') -lt $text.IndexOf('De stappen van de eerste start (first-boot.json')) 'het bewijs staat voor de stappen van de eerste start'
+
+    $proven = New-AllStartParts
+    $proven['enforcement'] = New-StartPartText -Part 'enforcement' -Lines @(($enforcementLines | Where-Object { $_ -notlike 'EERSTESTAP *' }) + @('BEWIJS4B result=proven code=applied via=files seconden=6 sinds=2026-12-25T09:37:20Z klaar=2026-12-25T09:37:26Z omgezet=2026-12-25T09:37:25Z stappen=0'))
+    $provenResult = New-PatternResult
+    $provenResult.StartEvidence = New-EvidenceFrom -Parts $proven
+    $provenText = @(Get-StartEvidenceSectionLine -Result $provenResult) -join "`n"
+    Assert-True ($provenText.Contains('| result | proven | - | - |') -and $provenText -match '\| convertedTime \| 2026-12-25 09:37:25Z \|' -and $provenText.Contains('Het bewijs had geen herstelstappen')) "proven zonder stappen`n$provenText"
+
+    $older = New-AllStartParts
+    $older['enforcement'] = New-StartPartText -Part 'enforcement' -Lines @(($enforcementLines | Where-Object { $_ -notlike 'EERSTESTAP *' }) + @('BEWIJS4B ontbreekt: first-boot.json heeft geen appLockerProof (de stap is nog niet gedaan, of het image is van voor deze eigenschap)'))
+    $olderResult = New-PatternResult
+    $olderResult.StartEvidence = New-EvidenceFrom -Parts $older
+    $olderText = @(Get-StartEvidenceSectionLine -Result $olderResult) -join "`n"
+    Assert-True ($olderText.Contains('Het bewijs van stap 4b (appLockerProof in first-boot.json): ontbreekt: first-boot.json heeft geen appLockerProof') -and -not $olderText.Contains('| result |')) "een oudere versie: de sectie zegt dat het veld ontbreekt`n$olderText"
+
+    $none = New-AllStartParts
+    $noneResult = New-PatternResult
+    $noneResult.StartEvidence = New-EvidenceFrom -Parts $none
+    $noneText = @(Get-StartEvidenceSectionLine -Result $noneResult) -join "`n"
+    Assert-True ($noneText.Contains('Het bewijs van stap 4b (appLockerProof in first-boot.json): NIET gelezen: het script gaf er geen regel over')) "zonder regel van het script: NIET gelezen`n$noneText"
+}
+
 Invoke-ImageTest -Name 'De sectie Opstart en AppLocker: de kanarie of het logboek dat er niet is (een image zonder kanarie bij het opstarten) staat als NIET gelezen met de reden, ook zonder geslaagde eerste start' -Action {
     $answers = New-AllStartParts
     $answers['enforcement'] = New-StartPartText -Part 'enforcement' -Lines @('TIJD nu=2026-12-25T10:00:00Z', 'OPSTART tijd=2026-12-25T09:45:00Z', 'EERSTESTART niet gelezen (first-boot.json bestaat niet)', 'STAAT niet gelezen (het bestand bestaat niet)', 'BESTAND naam=enforcement.json map=state niet gelezen (het bestand bestaat niet)') -Json '{"ok":true,"part":"enforcement","fields":0,"files":0,"items":0,"steps":0,"limited":false}'
