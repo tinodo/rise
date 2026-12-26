@@ -157,7 +157,7 @@ function Invoke-TestVmCycle {
         if ($experimentPhase -ceq 'prestart') {
             $result.Stage = $experimentStep
             $result.Experiment = Invoke-TimedStep -Steps $steps -Name $experimentStep -Clock $clock -Action {
-                Invoke-AppIdExperiment -Session $session -Name $experimentName
+                Invoke-AppIdExperiment -Session $session -Name $experimentName -Context $Context
             }
             foreach ($warning in @(Get-ExperimentWarning -Experiment $result.Experiment)) { $warnings.Add($warning) }
         }
@@ -276,7 +276,7 @@ function Invoke-TestVmCycle {
         if ($experimentPhase -ceq 'after-first-start') {
             $result.Stage = $experimentStep
             $result.Experiment = Invoke-TimedStep -Steps $steps -Name $experimentStep -Clock $clock -Action {
-                Invoke-AppIdExperiment -Session $session -Name $experimentName
+                Invoke-AppIdExperiment -Session $session -Name $experimentName -Context $Context
             }
             foreach ($warning in @(Get-ExperimentWarning -Experiment $result.Experiment)) { $warnings.Add($warning) }
         }
@@ -483,7 +483,7 @@ function Invoke-TestVmCycle {
         if ($experimentPhase -ceq 'after-restart') {
             $result.Stage = $experimentStep
             $result.Experiment = Invoke-TimedStep -Steps $steps -Name $experimentStep -Clock $clock -Action {
-                Invoke-AppIdExperiment -Session $session -Name $experimentName
+                Invoke-AppIdExperiment -Session $session -Name $experimentName -Context $Context
             }
             foreach ($warning in @(Get-ExperimentWarning -Experiment $result.Experiment)) { $warnings.Add($warning) }
         }

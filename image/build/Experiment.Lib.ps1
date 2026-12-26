@@ -11,6 +11,9 @@ Set-StrictMode -Version Latest
 #   appid-meting     als LAATSTE stap van de test (na de herstart, de probe, de aanvalstest en de eindstand): de meting van de eigenaar van de payload (runcommand\Run-AppIdMeasurement.ps1) van AppIDSvc midden in een examen:
 #                    stoppen, herstarten, sc failure en crash. Geen foutinjectie om iets na te bootsen maar een meting met vier vragen (AppLocker open bij een gestopte dienst, doorlopende handhaving na een herstart, de rechten
 #                    van een gewone gebruiker, de herstelacties); zie AppIdMeasurement.Lib.ps1.
+#   knop-proef       als LAATSTE stap van de test: de PROEF van de herstelknop van de gehandhaafde variant zelf, zonder gehandhaafd beleid: de knop (dezelfde taak en acties: CiTool --update-policy met een auditkopie met een
+#                    hogere versie van een al aanwezig auditbeleid, dan shutdown /r) gaat na 4 minuten af en de pipeline leest daarna of ze afging, de afsluitcodes van CiTool (uit de geschiedenis van Taakplanner), of de VM
+#                    terugkwam en welke versie van het beleid na het herstel actief is; zie ButtonProof.Lib.ps1.
 # Alleen mode test, alleen in een eigen configuratie, nooit bij een bouw of een controle (de preflight weigert de sleutel). De samenvatting zegt bovenaan 'EXPERIMENT: foutinjectie <naam>; de test telt nooit als
 # geslaagd' en de test van de VM slaagt nooit (Get-ExperimentProblem). De pipeline beoordeelt de uitkomst niet als bewijs: de sectie zegt wat de VM deed en wat de test daarna mat, naast de verwachting; wat niet gemeten is,
 # staat als NIET gemeten. Het script (runcommand\Run-AppIdExperiment.ps1) verandert alleen de dienst Application Identity en nooit het beleid.
@@ -35,7 +38,7 @@ $script:ExperimentLineLength = 300
 #   Outcome   { param($Effect, $Data, $Experiment) } geeft de uitkomst in een zin (zonder Outcome: de velden van de resultaatregel)
 #   Compare   { param($Result, $Pattern) } geeft @{ Measured = <tekst>; Checks = @(match, contradict of unknown, ...) } en eventueel Verdict (een eigen oordeel): wat de test mat, naast de verwachting (zonder Compare: NIET vast te stellen)
 # Optioneel, voor een experiment dat zijn eigen uitvoering en sectie heeft (appid-meting):
-#   Run       { param($Session, $Name) } draait het experiment en geeft een object in de vorm van Invoke-AppIdExperiment (zonder Run: de Run Command met RISE-EXPERIMENT, twee pogingen)
+#   Run       { param($Session, $Name, $Context) } draait het experiment en geeft een object in de vorm van Invoke-AppIdExperiment (zonder Run: de Run Command met RISE-EXPERIMENT, twee pogingen); Context is de context van de teststap
 #   Section   { param($Result, $Experiment) } geeft de regels van de sectie na de uitkomst (zonder Section: de regels van de VM in een blok)
 #   Noun      het woord in de waarschuwing (standaard 'foutinjectie'); het kader bovenaan blijft 'EXPERIMENT: foutinjectie <naam>'
 #   Consequence  de zin achter de waarschuwing (standaard: wat de rest van de test meet, is NIET de beoogde toestand van een trage VM)
@@ -135,6 +138,22 @@ $script:ExperimentDefinitions = [ordered]@{
         Outcome = { param($Effect, $Data, $Experiment) Get-AppIdMeasurementOutcome -Effect $Effect -Data $Data -Experiment $Experiment }
         Compare = { param($Result, $Pattern) Get-AppIdMeasurementCompare -Result $Result -Pattern $Pattern }
         Section = { param($Result, $Experiment) Get-AppIdMeasurementSection -Result $Result -Experiment $Experiment }
+    }
+    'knop-proef' = @{
+        Script = 'Build-AppControlVariant.ps1'
+        Phase = 'after-restart'
+        Step = 'experiment-knop'
+        Announce = 'plaatst als laatste stap op de test-VM de herstelknop van de gehandhaafde variant (dezelfde taak en acties, zonder gehandhaafd beleid: de herstelkopie is een auditkopie met een hogere versie van een auditbeleid dat er al staat) met een korte tijd van 4 minuten en leest daarna of ze afging, de afsluitcodes van CiTool, of de VM terugkwam en welke versie van het beleid actief is (ongeveer 15 minuten; de VM wordt door de knop herstart)'
+        What = 'als laatste stap van de test (na de herstart, de probe, de aanvalstest, de lagen, de eindstand en de herstelladder) plaatste de pipeline de herstelknop van de gehandhaafde variant (`runcommand\Build-AppControlVariant.ps1`: de taak RISE-Variant-Recovery als SYSTEM met `CiTool.exe --update-policy` naar een auditkopie met een hogere versie van een al aanwezig, onschuldig auditbeleid en daarna `shutdown /r`, dezelfde taak en acties als in een gehandhaafde ronde) met een korte tijd van 4 minuten, ZONDER gehandhaafd beleid: de gehandhaafde variant die het bouwscript ook maakt, is nooit geactiveerd. Het bouwscript zette ook de geschiedenis van Taakplanner aan (het logboek Microsoft-Windows-TaskScheduler/Operational), waarin Windows zelf van elke actie vastlegt wanneer ze begon en met welke afsluitcode ze eindigde. Daarna wachtte de pipeline tot de knop afging en de VM terugkwam en las de taak, de geschiedenis van Taakplanner en de staat van de beleidsregels (CiTool --list-policies).'
+        Expected = 'Verwacht: de knop gaat af (de geschiedenis van Taakplanner toont de acties), CiTool geeft afsluitcode 0, de VM herstart en de agent antwoordt weer, en na de herstart is de herstelversie (de auditkopie met de hogere versie) van het beleid actief.'
+        Noun = 'proef'
+        Consequence = 'of de herstelknop werkt, is NIET (volledig) gemeten'
+        Closing = 'Deze proef zegt of de herstelknop zelf werkt, zonder gehandhaafd beleid dat haar acties kan blokkeren; dat de test van deze VM nooit slaagt, komt door het kader van het experiment. De knop herstartte de VM als laatste stap: alles wat de test eerder mat, is niet beinvloed.'
+        Run = { param($Session, $Name, $Context) Invoke-ButtonProof -Session $Session -Name $Name -Context $Context }
+        Effect = { param($Data, $Experiment) Get-ButtonProofEffect -Data $Data -Experiment $Experiment }
+        Outcome = { param($Effect, $Data, $Experiment) Get-ButtonProofOutcome -Effect $Effect -Data $Data -Experiment $Experiment }
+        Compare = { param($Result, $Pattern) Get-ButtonProofCompare -Result $Result -Pattern $Pattern }
+        Section = { param($Result, $Experiment) Get-ButtonProofSection -Result $Result -Experiment $Experiment }
     }
 }
 
@@ -339,12 +358,16 @@ function Invoke-AppIdExperiment {
         [object] $Session,
 
         [Parameter(Mandatory)]
-        [string] $Name
+        [string] $Name,
+
+        [AllowNull()]
+        [object] $Context = $null
     )
 
-    # Een experiment met een eigen uitvoering (de haak Run in de tabel, bijvoorbeeld appid-meting) draait zelf; de rest draait hieronder met de Run Command met RISE-EXPERIMENT.
+    # Een experiment met een eigen uitvoering (de haak Run in de tabel, bijvoorbeeld appid-meting of knop-proef) draait zelf, met de context van de teststap (de checkout voor de bronnen van een variant); de rest draait
+    # hieronder met de Run Command met RISE-EXPERIMENT.
     $runHook = Get-ExperimentHook -Definition (Get-ExperimentDefinition -Name $Name) -Name 'Run'
-    if ($null -ne $runHook) { return (& $runHook $Session $Name) }
+    if ($null -ne $runHook) { return (& $runHook $Session $Name $Context) }
 
     $state = [pscustomobject]@{
         Name = $Name; Attempted = $true; Ok = $false; Skipped = $false; Detail = ''; Data = $null; Lines = @(); Truncated = $false

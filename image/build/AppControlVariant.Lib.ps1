@@ -167,6 +167,7 @@ function New-AppControlVariantState {
         Canary = $null
         Window = $null
         Task = $null
+        History = $null
         Removal = $null
         PostMortem = $false
         Seconds = 0
@@ -276,6 +277,20 @@ function New-VariantScriptText {
     return ($prefix.ToString() + (Get-RunCommandScriptText -Name $Name))
 }
 
+# PowerShell 7 maakt van een ISO-tijd in JSON een DateTime, en [string] daarvan geeft een tekst die ConvertTo-LayersUtc niet leest (de opstarttijd, de laatste uitvoering en het begin van de taak waren daardoor leeg).
+# Deze functie geeft een veld van de resultaatregel als tekst, en een tijd in de vorm die het VM-script zelf gebruikt (yyyy-MM-ddTHH:mm:ssZ).
+function ConvertTo-VariantFieldText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Value
+    )
+
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+    return [string] $Value
+}
+
 # De laatste regel '<marker> {json}' uit de uitvoer van een script, als object, of $null.
 function ConvertFrom-VariantMarker {
     [CmdletBinding()]
@@ -349,7 +364,7 @@ function Invoke-VariantControl {
         [object] $Session,
 
         [Parameter(Mandatory)]
-        [ValidateSet('state', 'activate', 'task', 'remove', 'window')]
+        [ValidateSet('state', 'activate', 'task', 'remove', 'window', 'history')]
         [string] $Part,
 
         [System.Collections.IDictionary] $Extra = @{},
@@ -374,7 +389,7 @@ function Get-VariantState {
 
     $run = Invoke-VariantControl -Session $Session -Part 'state' -TimeoutSeconds $TimeoutSeconds
     $json = $run.Json
-    $field = { param([string] $Name) $v = Get-OptionalProperty -InputObject $json -Name $Name -Default $null; if ($null -eq $v) { '' } else { [string] $v } }
+    $field = { param([string] $Name) ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $json -Name $Name -Default $null) }
     $auditOf = { param([string] $Name) $t = & $field $Name; if ($t -eq 'true') { $true } elseif ($t -eq 'false') { $false } else { $null } }
     $read = ($run.Ok -and $null -ne $json)
     return [pscustomobject]@{
@@ -522,9 +537,96 @@ function Get-VariantTask {
         Lines = @($run.Lines)
         Found = $(if ($found -eq 'true') { $true } elseif ($found -eq 'false') { $false } else { $null })
         Ran = $(if ($ran -eq 'true') { $true } elseif ($ran -eq 'false') { $false } else { $null })
-        LastRunUtc = $(if ($null -ne $json) { ConvertTo-LayersUtc -Text ([string] (Get-OptionalProperty -InputObject $json -Name 'last' -Default '')) } else { $null })
+        LastRunUtc = $(if ($null -ne $json) { ConvertTo-LayersUtc -Text (ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $json -Name 'last' -Default '')) } else { $null })
         LastResult = [string] (Get-OptionalProperty -InputObject $json -Name 'lastResult' -Default '')
     }
+}
+
+# De geschiedenis van de herstelknop volgens Taakplanner (deel history van het controlescript; het logboek zet Build-AppControlVariant.ps1 aan): wat Windows zelf vastlegde van de taak: wanneer ze begon, wanneer elke actie
+# begon en met welke afsluitcode ze klaar was. Zo is 'afgegaan' en de afsluitcode van CiTool te lezen zonder dat de taak iets schrijft. Enabled is $null als het deel niet antwoordde. Events heeft per gebeurtenis Time, Id,
+# Action (alleen de bestandsnaam van het programma), Code (ResultCode) en Error (ErrorCode); CiExits zijn de afsluitcodes van de acties met CiTool, in volgorde, en RebootExit die van de actie die de VM herstart.
+function Get-VariantHistory {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    $run = Invoke-VariantControl -Session $Session -Part 'history'
+    $json = $run.Json
+    $field = { param([string] $Name) ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $json -Name $Name -Default $null) }
+    $events = [System.Collections.Generic.List[object]]::new()
+    foreach ($line in @($run.Lines)) {
+        $match = [regex]::Match([string] $line, '^GEBEURTENIS (?<time>\S+) id=(?<id>[0-9]+) actie=(?<action>\S+) code=(?<code>\S+) fout=(?<error>\S+)$')
+        if (-not $match.Success) { continue }
+        $events.Add([pscustomobject]@{
+                Time = (ConvertTo-LayersUtc -Text $match.Groups['time'].Value)
+                Id = [int] $match.Groups['id'].Value
+                Action = $match.Groups['action'].Value
+                Code = $match.Groups['code'].Value
+                Error = $match.Groups['error'].Value
+            })
+    }
+    $read = ($run.Ok -and $null -ne $json)
+    $enabledText = $(if ($read) { & $field 'enabled' } else { '' })
+    $exits = $(if ($read) { & $field 'ciExits' } else { '' })
+    $number = { param([string] $Name) $n = [int] 0; if ($read -and [int]::TryParse((& $field $Name), [ref] $n)) { $n } else { -1 } }
+    return [pscustomobject]@{
+        Ok = $read
+        Reached = $run.Reached
+        Detail = $run.Detail
+        Lines = @($run.Lines)
+        Enabled = $(if ($enabledText -eq 'true') { $true } elseif ($enabledText -eq 'false') { $false } else { $null })
+        Events = @($events)
+        Count = & $number 'events'
+        Started = $(if ($read) { ConvertTo-LayersUtc -Text (& $field 'started') } else { $null })
+        ActionsStarted = & $number 'actions'
+        ActionsDone = & $number 'done'
+        ActionFailures = & $number 'failed'
+        CiExits = @($(if ($exits) { @($exits -split ':' | Where-Object { $_ }) } else { @() }))
+        RebootExit = $(if ($read) { & $field 'rebootExit' } else { '' })
+    }
+}
+
+# De afsluitcode van Taakplanner als tekst: 0 is 0, een groot getal (een HRESULT zonder teken) ook als hexadecimaal, een streepje of leeg is niet gemeld.
+function Format-VariantResultCode {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Code
+    )
+
+    $number = [int64] 0
+    if ([string]::IsNullOrEmpty($Code) -or $Code -eq '-' -or -not [int64]::TryParse($Code, [ref] $number)) { return 'niet gemeld' }
+    if ($number -gt 65535) { return "$number (0x$($number.ToString('X')))" }
+    return [string] $number
+}
+
+# De geschiedenis van de herstelknop in een zin voor de samenvatting, voor de variant en voor de proef: of Taakplanner ze vastlegde, wanneer de taak begon en per actie met welke afsluitcode ze klaar was.
+function Get-VariantHistoryText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $History
+    )
+
+    if ($null -eq $History) { return 'de geschiedenis van Taakplanner is NIET gelezen' }
+    if ((Get-OptionalProperty -InputObject $History -Name 'Ok' -Default $false) -ne $true) { return "de geschiedenis van Taakplanner is NIET gelezen ($(Get-OptionalProperty -InputObject $History -Name 'Detail' -Default 'geen antwoord'))" }
+    if ((Get-OptionalProperty -InputObject $History -Name 'Enabled' -Default $null) -ne $true) { return 'de geschiedenis van Taakplanner stond NIET aan: Windows legde niet vast wat de acties van de taak deden' }
+    if ($History.Count -le 0) { return 'de geschiedenis van Taakplanner staat aan maar heeft geen enkele gebeurtenis van de taak: de taak is niet gestart' }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $parts.Add("de taak begon om $(if ($History.Started -is [datetime]) { Format-UtcStamp -Time $History.Started } else { 'een niet te lezen tijd' })")
+    $done = @($History.Events | Where-Object { $_.Id -eq 201 })
+    $started = @($History.Events | Where-Object { $_.Id -eq 200 })
+    foreach ($item in $started) {
+        $end = @($done | Where-Object { $_.Action -eq $item.Action } | Select-Object -First 1)
+        $parts.Add("actie $($item.Action) $(if ($item.Time -is [datetime]) { "om $(Format-UtcStamp -Time $item.Time)" }) $(if ($end.Count -gt 0) { "klaar met afsluitcode $(Format-VariantResultCode -Code $end[0].Code)" } else { 'zonder bericht dat ze klaar was' })")
+    }
+    $failed = @($History.Events | Where-Object { $_.Id -in 101, 202, 203 })
+    foreach ($item in $failed) {
+        $parts.Add("MISLUKT: gebeurtenis $($item.Id)$(if ($item.Action -ne '-') { " bij $($item.Action)" }), code $(Format-VariantResultCode -Code $(if ($item.Error -ne '-') { $item.Error } else { $item.Code }))")
+    }
+    return ($parts -join '; ')
 }
 
 function Remove-VariantTask {
@@ -608,8 +710,8 @@ function Read-VariantWindow {
         PublisherCount = [int] (Get-OptionalProperty -InputObject $json -Name 'publishers' -Default 0)
         FolderCount = [int] (Get-OptionalProperty -InputObject $json -Name 'folders' -Default 0)
         Capped = ([string] (Get-OptionalProperty -InputObject $json -Name 'capped' -Default '') -eq 'true')
-        First = [string] (Get-OptionalProperty -InputObject $json -Name 'first' -Default '')
-        Last = [string] (Get-OptionalProperty -InputObject $json -Name 'last' -Default '')
+        First = ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $json -Name 'first' -Default '')
+        Last = ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $json -Name 'last' -Default '')
         Items = @($blocks)
         Publishers = @($publishers)
         Folders = @($folders)
@@ -816,6 +918,8 @@ function Invoke-VariantPostMortem {
     if ($null -eq $State.ActivatedUtc) { return }
     $State.Window = Read-VariantWindow -Session $Session -Since $State.ActivatedUtc -BlockNames @($State.BlockNames)
     $State.Task = Get-VariantTask -Session $Session
+    # Wat Windows zelf vastlegde van de acties van de herstelknop (CiTool en shutdown): of de knop afging en met welke afsluitcodes.
+    $State.History = Get-VariantHistory -Session $Session
 }
 
 # Leest of de herstelknop afging (de taak en de versies van de beleidsregels) en zet Fired en FiredEvidence. Leest ook de staat van de VM.
@@ -962,8 +1066,8 @@ function Invoke-AppControlVariantStart {
         if ($skippedByBuild) { $notes.Add("de bouwstap sloeg een beleid over dat op de VM al gehandhaafd was ($skippedByBuild)") }
         $builtUtc = & $clock
         Add-VariantTime -State $State -Name 'gebouwd, herstelknop geplaatst' -Utc $builtUtc
-        $nowVm = ConvertTo-LayersUtc -Text ([string] $build.Json.nowUtc)
-        $fireVm = ConvertTo-LayersUtc -Text ([string] $build.Json.fireUtc)
+        $nowVm = ConvertTo-LayersUtc -Text (ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $build.Json -Name 'nowUtc' -Default ''))
+        $fireVm = ConvertTo-LayersUtc -Text (ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $build.Json -Name 'fireUtc' -Default ''))
         $State.RecoveryUtc = $(if ($null -ne $nowVm -and $null -ne $fireVm) { $builtUtc.AddSeconds(($fireVm - $nowVm).TotalSeconds) } else { $builtUtc.AddMinutes($State.RecoveryMinutes) })
         $State.GraceUntilUtc = $State.RecoveryUtc.AddMinutes($script:VariantRestartMarginMinutes)
         # Vanaf hier is de herstelknop er: de bewaker wacht op de VM tot het venster plus de herstart voorbij is, in plaats van na 10 minuten op te geven.
@@ -1315,6 +1419,9 @@ function Get-AppControlVariantSectionLine {
         }
         $firedText = $(if ($state.Fired -eq $true) { 'JA' } elseif ($state.Fired -eq $false) { 'nee' } else { 'niet te zeggen' })
         $lines.Add("- Herstelknop (taak als SYSTEM met CiTool --update-policy per beleid en shutdown /r): gepland om $(Get-VariantTimeText -Utc $state.RecoveryUtc) (venster van de pipeline tot $(Get-VariantTimeText -Utc $state.GraceUntilUtc)); afgegaan: $firedText$(if ($state.FiredEvidence) { " ($($state.FiredEvidence))" } else { '' }); $(if ($null -ne $state.Removal -and $state.Removal.Removed) { 'weggehaald na de tests' } elseif ($state.Fired -eq $true) { 'een eenmalige taak die is afgegaan' } else { 'niet weggehaald (zie hierboven)' }).")
+        if ($null -ne $state.History) {
+            $lines.Add("- Geschiedenis van de herstelknop volgens Taakplanner (Microsoft-Windows-TaskScheduler/Operational, door de bouwstap aangezet): $(Get-VariantHistoryText -History $state.History).")
+        }
     }
     elseif ($null -ne $build) {
         $lines.Add("- Bouwstap op de VM: mislukt ($($build.Reason)): $($build.Detail)")
@@ -1408,7 +1515,7 @@ function Get-AppControlVariantSectionLine {
         $lines.Add("- POST-MORTEM: de gehandhaafde ronde brak de VM-agent: dit werd geblokkeerd: $(Get-VariantBlockedText -Window $window).")
     }
     $lines.Add('')
-    $lines.Add("- NIET gemeten: of Run Command in het gehandhaafde venster FullLanguage of Constrained Language Mode draait (de staat hierboven meldt de taalmodus als de VM antwoordde), of CiTool --update-policy een beleid zonder optie 16 (de verbodsbasis) pas na de herstart laadt en een beleid met optie 16 (de toegestane lijst) direct, of een taak met drie acties (CiTool per beleid en shutdown) alle acties uitvoert ook als een ervan faalt, of de agent en de extensies de bestanden van de verbodslijst of de platformonderdelen van de toegestane lijst nodig hebben, en of dit beleid van de variant hetzelfde is als wat een gebouwd image krijgt: Build-Policy.ps1 maakt ook de pakketten en de AppLocker-regels; deze variant gebruikt dezelfde generatoren voor de gevraagde beleidsregels.")
+    $lines.Add("- NIET gemeten: of Run Command in het gehandhaafde venster FullLanguage of Constrained Language Mode draait (de staat hierboven meldt de taalmodus als de VM antwoordde), of CiTool --update-policy een beleid zonder optie 16 (de verbodsbasis) pas na de herstart laadt en een beleid met optie 16 (de toegestane lijst) direct, of een taak met drie acties (CiTool per beleid en shutdown) alle acties uitvoert ook als een ervan faalt (de geschiedenis van Taakplanner hierboven toont per actie wat Windows vastlegde, maar alleen als de VM terugkwam; een proef van de knop zonder gehandhaafd beleid is het experiment knop-proef), of de agent en de extensies de bestanden van de verbodslijst of de platformonderdelen van de toegestane lijst nodig hebben, en of dit beleid van de variant hetzelfde is als wat een gebouwd image krijgt: Build-Policy.ps1 maakt ook de pakketten en de AppLocker-regels; deze variant gebruikt dezelfde generatoren voor de gevraagde beleidsregels.")
     $lines.Add('')
     return @($lines)
 }

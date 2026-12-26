@@ -87,7 +87,7 @@ foreach ($path in $buildScript, $controlScript) {
         [void] [System.Management.Automation.Language.Parser]::ParseFile($path, [ref] $tokens, [ref] $errors)
         Assert-Equal 0 $errors.Count "$name parst zonder fouten ($(@($errors | ForEach-Object { $_.Message }) -join '; '))"
         Assert-True ((@(Get-Content -LiteralPath $path | Select-Object -First 2) -join ' ') -match '^# ') "$name begint met een toelichting"
-        Assert-True ([IO.File]::ReadAllText($path).Length -lt 30000) "$name blijft ruim onder de 40 KB voor Run Command ($([IO.File]::ReadAllText($path).Length) tekens)"
+        Assert-True ([IO.File]::ReadAllText($path).Length -lt 36000) "$name blijft ruim onder de 40 KB voor Run Command ($([IO.File]::ReadAllText($path).Length) tekens met commentaar; de tekst die naar de VM gaat, is korter: zie Test-BuildVariant.ps1)"
     }
 }
 
@@ -118,8 +118,11 @@ Invoke-ImageTest -Name 'Build-AppControlVariant.ps1: verandert alleen de map van
     Assert-True ($source -notmatch 'Invoke-Expression|\biex\b|Start-Process|Restart-Computer|Stop-Computer|Set-AppLocker|Set-Service|Set-NetFirewall|Set-ItemProperty|New-ItemProperty|Out-File|Add-Content|Set-Content|Copy-Item|(?<!Re)Move-Item|--remove-policy|Unregister-ScheduledTask') 'geen herstart, geen uitvoer van tekst, geen schrijfcmdlet buiten de map van de variant'
     Assert-Equal 1 ([regex]::Matches($source, "'--update-policy `"'").Count) '--update-policy staat op een plek als argument van een actie van de taak (elders alleen in een melding)'
     Assert-True ($source -notmatch '&\s*\$(ciTool|shutdown)\b') 'het script roept CiTool en shutdown nergens zelf aan (alleen --list-policies leest, in de bron CiToolList)'
-    Assert-Equal 1 ([regex]::Matches($source, '&\s*\$exe').Count) 'de enige aanroep van een programma is de bron CiToolList (--list-policies)'
+    Assert-Equal 1 ([regex]::Matches($source, '&\s*\$exe').Count) 'de enige aanroep van CiTool is de bron CiToolList (--list-policies)'
     Assert-True ($source -match "--list-policies -json") 'dat is --list-policies'
+    Assert-Equal 2 ([regex]::Matches($source, '&\s*\$wevtutil').Count) 'wevtutil wordt twee keer aangeroepen, alleen in de bron EnableHistory: sl (aanzetten) en gl (teruglezen)'
+    Assert-Equal 1 ([regex]::Matches($source, "\`$wevtutil sl '").Count) 'sl staat op een plek'
+    Assert-True ($source -match "\`$wevtutil sl 'Microsoft-Windows-TaskScheduler/Operational' /e:true" -and $source -match "\`$wevtutil gl 'Microsoft-Windows-TaskScheduler/Operational'") 'sl en gl gaan alleen over het logboek van Taakplanner'
     Assert-True ($source.Contains("('--update-policy `"' + `$role.RecoveryCip + '`"')")) '--update-policy staat in het argument van een actie van de taak, per beleid met de herstelvariant'
     Assert-Equal 1 ([regex]::Matches($source, "System32\\shutdown\.exe").Count) 'shutdown.exe staat alleen als pad van de laatste actie'
     Assert-Equal 2 ([regex]::Matches($source, 'Remove-Item').Count) 'Remove-Item komt op twee plekken voor: de submappen en de stukken, allebei onder de map van de variant'
@@ -139,6 +142,7 @@ function New-BuildRecord {
         Task = ''
         Files = ''
         Inventory = ''
+        History = ''
         Registered = $null
         Active = @(
             @{ Id = $denyId; Name = 'RISE-AppControl-Deny-Audit'; Version = '1.0.0.0'; Enforced = 'True'; Options = @('Enabled:Unsigned System Integrity Policy', 'Enabled:Audit Mode') }
@@ -165,6 +169,7 @@ $RiseVariantProviders = @{
     }
     RegisterTask = {
         param($Name, $When, $Actions, $LimitMinutes)
+        $Record.Calls = $Record.Calls + 'RegisterTask'
         if ($Record.Task -eq 'fail') { throw 'registreren mislukte' }
         $Record.Registered = @{ Name = $Name; When = $When; Actions = @($Actions); Limit = $LimitMinutes }
     }
@@ -172,6 +177,11 @@ $RiseVariantProviders = @{
         param($Name)
         if ($null -ne $Record.Registered -and $Record.Task -ne 'missing') { return @{ Found = $true; State = 'Ready'; Next = $Record.Registered.When; Actions = @($Record.Registered.Actions).Count } }
         @{ Found = $false }
+    }
+    EnableHistory = {
+        $Record.Calls = $Record.Calls + 'EnableHistory'
+        if ($Record.History -eq 'fail') { throw 'wevtutil kapot' }
+        @{ Enabled = ($Record.History -ne 'off'); Detail = 'wevtutil sl gaf afsluitcode 0' }
     }
     RiseFiles = {
         param($RiseRoot, $ShellExe)
@@ -246,6 +256,9 @@ Invoke-ImageTest -Name 'Build-AppControlVariant.ps1: pakt de stukken uit, maakt 
         Assert-Equal ($denyIdText + '.cip') $deny.cip 'de naam van het beleidsbestand is de beleids-ID (hoofdletters, accolades)'
         Assert-True ($deny.rules -eq $blockCount -and $blockCount -gt 20) "alle $blockCount verbodsregels van block-list.json staan in het beleid"
         Assert-True ($json.minutes -eq 60 -and (ConvertTo-IsoText $json.nowUtc) -eq '2026-12-25T11:00:00Z' -and (ConvertTo-IsoText $json.fireUtc) -eq '2026-12-25T12:00:00Z' -and (ConvertTo-IsoText $json.bootUtc) -eq '2026-12-25T10:05:00Z') "de tijden: nu, het tijdstip van de herstelknop (60 minuten later) en de opstarttijd: $($run.Last)"
+        Assert-True ($json.history -eq 'true' -and $run.Text.Contains('VARIANT taakgeschiedenis van Taakplanner: aan (wevtutil sl gaf afsluitcode 0)')) "de geschiedenis van Taakplanner staat aan en de pipeline krijgt het in de resultaatregel`n$($run.Text)"
+        $order = @($run.Record.Calls | Where-Object { $_ -in 'EnableHistory', 'RegisterTask' })
+        Assert-Equal 'EnableHistory,RegisterTask' ($order -join ',') 'de geschiedenis gaat aan voor de taak wordt geregistreerd (zo staan het registreren en de eerste uitvoering erin)'
 
         $enforcedXml = Join-Path $run.Root 'enforced\deny.xml'
         $recoveryXml = Join-Path $run.Root 'recovery\deny.xml'
@@ -403,7 +416,26 @@ Invoke-ImageTest -Name 'Build-AppControlVariant.ps1: de herstelvariant krijgt oo
     }
 }
 
-Invoke-ImageTest -Name 'Build-AppControlVariant.ps1: weigert een pakket dat niet klopt (SHA-256, lengte, stuk ontbreekt, bestand, naam, dubbel, vorm, ontbrekend bestand, kapotte module) en een knop buiten 10 tot en met 90 minuten, zonder iets te registreren' -Action {
+Invoke-ImageTest -Name 'Build-AppControlVariant.ps1: de geschiedenis van Taakplanner gaat voor de taak aan; lukt dat niet of staat ze daarna niet aan, dan gaat de bouw door met een melding; een knop van 4 minuten (de proef van de knop) is toegestaan en de taak heeft dan nog steeds alleen CiTool en shutdown als acties' -Action {
+    $work = New-TestWorkspace
+    try {
+        $off = Invoke-Build -Work $work -Name 'geschiedenis-uit' -RecordInit @{ History = 'off' }
+        Assert-True ($off.Json.ok -eq $true -and $off.Json.history -eq 'false' -and $null -ne $off.Record.Registered -and $off.Text.Contains('VARIANT taakgeschiedenis van Taakplanner: NIET aan (wevtutil sl gaf afsluitcode 0)')) "de geschiedenis staat na het aanzetten niet aan: de bouw gaat door, de resultaatregel zegt het`n$($off.Text)"
+        $failed = Invoke-Build -Work $work -Name 'geschiedenis-kapot' -RecordInit @{ History = 'fail' }
+        Assert-True ($failed.Json.ok -eq $true -and $failed.Json.history -eq 'false' -and $null -ne $failed.Record.Registered -and $failed.Text.Contains('VARIANT taakgeschiedenis van Taakplanner: NIET aan (wevtutil kapot)')) "een bron die faalt: de bouw gaat door met een melding`n$($failed.Text)"
+        $short = Invoke-Build -Work $work -Name 'knop-4' -Minutes 4
+        Assert-True ($short.Json.ok -eq $true -and $short.Json.minutes -eq 4 -and (ConvertTo-IsoText $short.Json.fireUtc) -eq '2026-12-25T11:04:00Z') "een knop van 4 minuten: $($short.Last)"
+        Assert-Equal '2026-12-25T11:04:00.0000000Z' $short.Record.Registered.When.ToUniversalTime().ToString('o') 'de taak gaat af 4 minuten na nu'
+        Assert-Equal 2 @($short.Record.Registered.Actions).Count 'de taak heeft nog steeds alleen twee acties: CiTool met de herstelvariant en shutdown (de geschiedenis van Taakplanner vervangt elke markering door een extra actie)'
+        Assert-True ($short.Record.Registered.Actions[0].Exe.EndsWith('System32\CiTool.exe') -and $short.Record.Registered.Actions[1].Exe.EndsWith('System32\shutdown.exe')) 'CiTool en shutdown'
+        Assert-True ($short.Text.Length -lt 3900) "past in een Run Command ($($short.Text.Length) tekens)"
+    }
+    finally {
+        Remove-TestWorkspace -Path $work
+    }
+}
+
+Invoke-ImageTest -Name 'Build-AppControlVariant.ps1: weigert een pakket dat niet klopt (SHA-256, lengte, stuk ontbreekt, bestand, naam, dubbel, vorm, ontbrekend bestand, kapotte module) en een knop buiten 3 tot en met 90 minuten, zonder iets te registreren' -Action {
     $work = New-TestWorkspace
     try {
         $wrongName = @(@{ Name = 'RiseAppControlPolicy.psm1'; Bytes = $moduleBytes }, @{ Name = 'evil.ps1'; Bytes = [Text.Encoding]::ASCII.GetBytes('x') })
@@ -422,7 +454,7 @@ Invoke-ImageTest -Name 'Build-AppControlVariant.ps1: weigert een pakket dat niet
             @{ Name = 'bestandslengte'; Reason = 'file-sha256'; Args = @{ Entries = $wrongFileLength } }
             @{ Name = 'ontbreekt'; Reason = 'empty'; Args = @{ Entries = $missingFile } }
             @{ Name = 'module'; Reason = 'module'; Args = @{ Entries = $brokenModule } }
-            @{ Name = 'kort'; Reason = 'param'; Args = @{ Minutes = 5 } }
+            @{ Name = 'kort'; Reason = 'param'; Args = @{ Minutes = 2 } }
             @{ Name = 'lang'; Reason = 'param'; Args = @{ Minutes = 91 } }
         )
         foreach ($case in $cases) {
@@ -503,6 +535,27 @@ for ($i = 1; $i -le 25; $i++) {
 }
 $manyEventsXml = ($manyEvents -join "`n")
 
+# De gebeurtenissen van Taakplanner (Microsoft-Windows-TaskScheduler/Operational) zoals wevtutil qe /f:xml ze geeft, de oudste eerst: 106 de taak is geregistreerd, 100 de taak begon, 200 een actie begon, 201 een actie was
+# klaar met haar afsluitcode (ResultCode), 203 een actie kon niet starten (ErrorCode). De velden zijn die van de documentatie van derden (TaskName, TaskInstanceId, ActionName, ResultCode); op een echte VM zijn ze niet gemeten.
+function New-TaskEventXml {
+    param([int] $Id, [string] $Time, [string] $Action = '', [string] $Result = '', [string] $ErrorCode = '', [string] $Name = '\RISE-Variant-Test')
+    $data = ('<Data Name="TaskName">' + $Name + '</Data><Data Name="TaskInstanceId">{' + $activity1 + '}</Data>')
+    if ($Action) { $data += ('<Data Name="ActionName">' + $Action + '</Data>') }
+    if ($Result) { $data += ('<Data Name="ResultCode">' + $Result + '</Data>') }
+    if ($ErrorCode) { $data += ('<Data Name="ErrorCode">' + $ErrorCode + '</Data>') }
+    return ('<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-TaskScheduler" Guid="{' + $providerGuid + '}"/><EventID>' + $Id + '</EventID><Version>1</Version><Level>4</Level><TimeCreated SystemTime="' + $Time + '"/><EventRecordID>1</EventRecordID><Channel>Microsoft-Windows-TaskScheduler/Operational</Channel><Computer>vm-risetest-1</Computer></System><EventData Name="Taak">' + $data + '</EventData></Event>')
+}
+$ciToolPath = 'C:\Windows\System32\CiTool.exe'
+$shutdownPath = 'C:\Windows\System32\shutdown.exe'
+$historyXml = (@(
+        (New-TaskEventXml -Id 106 -Time '2026-12-25T11:00:05.1000000Z')
+        (New-TaskEventXml -Id 100 -Time '2026-12-25T11:04:00.3456789Z')
+        (New-TaskEventXml -Id 200 -Time '2026-12-25T11:04:01.0000000Z' -Action $ciToolPath)
+        (New-TaskEventXml -Id 201 -Time '2026-12-25T11:04:02.0000000Z' -Action $ciToolPath -Result '0')
+        (New-TaskEventXml -Id 200 -Time '2026-12-25T11:04:02.5000000Z' -Action $shutdownPath)
+        (New-TaskEventXml -Id 201 -Time '2026-12-25T11:04:02.9000000Z' -Action $shutdownPath -Result '0')
+    ) -join "`n")
+
 function New-ControlRecord {
     param([hashtable] $Init = @{})
     $record = @{
@@ -522,6 +575,9 @@ function New-ControlRecord {
         Remove = ''
         Events = ''
         EventsXml = $eventsXml
+        History = ''
+        HistoryEnabled = $true
+        HistoryXml = $historyXml
         Policies = @(
             @{ Name = 'RISE-AppControl-Deny'; Version = '1.0.0.1'; Enforced = 'True'; Authorized = 'True'; Options = @('Enabled:Unsigned System Integrity Policy', 'Enabled:Advanced Boot Options Menu', 'Enabled:Boot Audit On Failure', 'Enabled:Script Enforcement', 'Enabled:Dynamic Code Security') }
             @{ Name = 'RISE-AppControl-Allow-Audit'; Version = '1.0.0.0'; Enforced = 'True'; Authorized = 'True'; Options = @('Enabled:Unsigned System Integrity Policy', ' enabled:audit mode ') }
@@ -572,6 +628,12 @@ $RiseVariantProviders = @{
         $Record.Calls = $Record.Calls + ('Events ' + $Log + ' ' + $Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') + ' ' + $Max)
         if ($Record.Events -eq 'fail') { throw 'wevtutil qe mislukte' }
         @([regex]::Matches($Record.EventsXml, '(?s)<Event[ >].*?</Event>') | ForEach-Object { $_.Value })
+    }
+    History = {
+        param($Name, $Max)
+        $Record.Calls = $Record.Calls + ('History ' + $Name + ' ' + $Max)
+        if ($Record.History -eq 'fail') { throw 'wevtutil qe mislukte' }
+        @{ Enabled = $Record.HistoryEnabled; Events = @([regex]::Matches($Record.HistoryXml, '(?s)<Event[ >].*?</Event>') | ForEach-Object { $_.Value }) }
     }
 }
 '@
@@ -654,6 +716,49 @@ Invoke-ImageTest -Name 'Control-AppControlVariant.ps1 deel task: bestaat de hers
     Assert-True ($absent.Json.ok -eq $true -and $absent.Json.found -eq 'false' -and $absent.Json.ran -eq 'false' -and $absent.Text.Contains('bestaat niet')) 'een taak die er niet is'
     $broken = Invoke-Control -Part 'task' -RecordInit @{ TaskInfo = 'fail' }
     Assert-True ($broken.Json.ok -eq $false -and $broken.Json.found -eq 'unknown' -and $broken.Text.Contains('TAAK niet gelezen (taken niet te lezen)')) 'een bron die faalt: ok false, onbekend'
+}
+
+Invoke-ImageTest -Name 'Control-AppControlVariant.ps1 deel history: de geschiedenis van de herstelknop volgens Taakplanner: of het logboek aan staat, per gebeurtenis van de taak de tijd, het nummer, het programma en de code, en wat de pipeline nodig heeft (wanneer de taak begon, de acties, de afsluitcode van CiTool en van de herstart); gemaskeerd en begrensd' -Action {
+    $run = Invoke-Control -Part 'history'
+    $json = $run.Json
+    Assert-True ($null -ne $json -and $json.ok -eq $true -and $json.part -eq 'history') "een geldige resultaatregel`n$($run.Text)"
+    Assert-True ($json.enabled -eq 'true' -and $json.events -eq 6 -and (ConvertTo-IsoText $json.started) -eq '2026-12-25T11:04:00Z' -and $json.actions -eq 2 -and $json.done -eq 2 -and $json.failed -eq 0 -and $json.ciExits -eq '0' -and $json.rebootExit -eq '0') "aan, 6 gebeurtenissen, de taak begon om 11:04:00, twee acties klaar met afsluitcode 0: $($run.Last)"
+    Assert-True ($run.Text.Contains('GESCHIEDENIS van Taakplanner aan; 6 gebeurtenissen van de taak RISE-Variant-Test; acties gestart 2, klaar 2, mislukt 0')) "de kop`n$($run.Text)"
+    Assert-True ($run.Text.Contains('GEBEURTENIS 2026-12-25T11:04:00Z id=100 actie=- code=- fout=-') -and $run.Text.Contains('GEBEURTENIS 2026-12-25T11:04:01Z id=200 actie=CiTool.exe code=- fout=-') -and $run.Text.Contains('GEBEURTENIS 2026-12-25T11:04:02Z id=201 actie=CiTool.exe code=0 fout=-') -and $run.Text.Contains('id=201 actie=shutdown.exe code=0 fout=-')) 'de gebeurtenissen: tijd (zonder fracties), nummer, alleen de bestandsnaam van het programma en de code'
+    $order = @($run.Output | Where-Object { $_ -like 'GEBEURTENIS *' } | ForEach-Object { [regex]::Match($_, 'id=([0-9]+)').Groups[1].Value })
+    Assert-Equal '106,100,200,201,200,201' ($order -join ',') 'de oudste eerst, zoals wevtutil qe /rd:false ze geeft'
+    Assert-Equal 'History RISE-Variant-Test 60' (@($run.Record.Calls)[0]) 'de bron kreeg de naam van de taak en de grens'
+    Assert-True ($run.Text -notmatch '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' -and $run.Text -notmatch 'C:\\Windows' -and $run.Text.StartsWith('VARIANT-CONTROL begin history')) 'geen TaskInstanceId en geen pad in de uitvoer'
+    Assert-True ($run.Chars -lt 3900 -and @($run.Output | Where-Object { $_ -cnotmatch '^[\x20-\x7e]*$' }).Count -eq 0) "ASCII en korter dan 4096 tekens ($($run.Chars))"
+
+    # Het logboek staat niet aan: niets vastgelegd, en de pipeline hoort dat te lezen.
+    $off = Invoke-Control -Part 'history' -RecordInit @{ HistoryEnabled = $false; HistoryXml = '' }
+    Assert-True ($off.Json.ok -eq $true -and $off.Json.enabled -eq 'false' -and $off.Json.events -eq 0 -and $off.Json.started -eq '' -and $off.Text.Contains('GESCHIEDENIS van Taakplanner UIT (er is niets vastgelegd); 0 gebeurtenissen')) "een logboek dat uit staat`n$($off.Text)"
+    # CiTool faalt (een HRESULT als getal) en de VM herstart toch: de codes komen er zoals ze zijn in, en een actie die niet start telt als mislukt.
+    $failedXml = (@(
+            (New-TaskEventXml -Id 100 -Time '2026-12-25T11:04:00.0000000Z')
+            (New-TaskEventXml -Id 200 -Time '2026-12-25T11:04:01.0000000Z' -Action $ciToolPath)
+            (New-TaskEventXml -Id 201 -Time '2026-12-25T11:04:02.0000000Z' -Action $ciToolPath -Result '2147942405')
+            (New-TaskEventXml -Id 203 -Time '2026-12-25T11:04:02.5000000Z' -Action $shutdownPath -ErrorCode '2147943660')
+        ) -join "`n")
+    $failed = Invoke-Control -Part 'history' -RecordInit @{ HistoryXml = $failedXml }
+    Assert-True ($failed.Json.ok -eq $true -and $failed.Json.ciExits -eq '2147942405' -and $failed.Json.rebootExit -eq '' -and $failed.Json.failed -eq 1 -and $failed.Json.actions -eq 1 -and $failed.Json.done -eq 1) "de afsluitcode van CiTool en een actie die niet startte: $($failed.Last)"
+    Assert-True ($failed.Text.Contains('id=203 actie=shutdown.exe code=- fout=2147943660')) 'de foutcode van een actie die niet startte'
+    # Twee acties met CiTool (de verbodsbasis en de toegestane lijst): de codes staan in volgorde.
+    $bothXml = (@(
+            (New-TaskEventXml -Id 100 -Time '2026-12-25T11:04:00.0000000Z')
+            (New-TaskEventXml -Id 201 -Time '2026-12-25T11:04:02.0000000Z' -Action $ciToolPath -Result '0')
+            (New-TaskEventXml -Id 201 -Time '2026-12-25T11:04:03.0000000Z' -Action $ciToolPath -Result '5')
+        ) -join "`n")
+    $both = Invoke-Control -Part 'history' -RecordInit @{ HistoryXml = $bothXml }
+    Assert-True ($both.Json.ciExits -eq '0:5') "de codes van twee CiTool-acties in volgorde, gescheiden door een dubbele punt (een komma haalt de masker uit een waarde): $($both.Last)"
+    # Veel gebeurtenissen: de eerste 24, de rest geteld.
+    $manyHistory = (@(1..30 | ForEach-Object { New-TaskEventXml -Id 200 -Time ('2026-12-25T11:05:{0:D2}.0000000Z' -f $_) -Action $ciToolPath }) -join "`n")
+    $many = Invoke-Control -Part 'history' -RecordInit @{ HistoryXml = $manyHistory }
+    Assert-True ($many.Json.events -eq 30 -and $many.Json.actions -eq 30 -and @($many.Output | Where-Object { $_ -like 'GEBEURTENIS *' }).Count -eq 24 -and $many.Text.Contains('GESCHIEDENIS nog 6 gebeurtenissen niet getoond') -and $many.Chars -lt 3900) "30 gebeurtenissen: 24 getoond, 6 geteld`n$($many.Last)"
+    # Een bron die faalt: ok false en onbekend.
+    $broken = Invoke-Control -Part 'history' -RecordInit @{ History = 'fail' }
+    Assert-True ($broken.Json.ok -eq $false -and $broken.Json.enabled -eq 'unknown' -and $broken.Json.events -eq 0 -and $broken.Text.Contains('GESCHIEDENIS niet gelezen (wevtutil qe mislukte)')) 'een bron die faalt: ok false, onbekend'
 }
 
 Invoke-ImageTest -Name 'Control-AppControlVariant.ps1 deel remove: haalt de herstelknop weg en controleert dat ze weg is; ok false als ze blijft staan' -Action {
@@ -793,7 +898,7 @@ if ($null -ne $windowsPowerShell) {
     Invoke-ImageTest -Name 'Constrained Language Mode: elk deel van het controlescript draait met de nepbronnen in een kindproces (Windows PowerShell 5.1) zonder blokkade en geeft dezelfde uitvoer als in FullLanguage' -Action {
         $work = New-TestWorkspace
         try {
-            foreach ($part in 'state', 'activate', 'task', 'remove', 'window') {
+            foreach ($part in 'state', 'activate', 'task', 'remove', 'window', 'history') {
                 $full = Invoke-ControlChild -Work $work -Part $part -Clm $false -Real $false
                 $clm = Invoke-ControlChild -Work $work -Part $part -Clm $true -Real $false
                 Assert-Equal 0 $full.ExitCode "deel $part : het kindproces slaagt in FullLanguage ($($full.Stderr) $($full.Stdout))"
@@ -823,7 +928,7 @@ if ($null -ne $windowsPowerShell) {
         try {
             foreach ($clmMode in $false, $true) {
                 $mode = $(if ($clmMode) { 'Constrained Language Mode' } else { 'FullLanguage' })
-                foreach ($part in 'state', 'activate', 'task', 'remove', 'window', 'onbekend') {
+                foreach ($part in 'state', 'activate', 'task', 'remove', 'window', 'history', 'onbekend') {
                     $run = Invoke-ControlChild -Work $work -Part $part -Clm $clmMode -Real $true -Cip 'C:\Windows\Temp\ergens-anders\enforced\x.cip'
                     Assert-Equal 0 $run.ExitCode "$mode, deel ${part}: het kindproces slaagt ($($run.Stderr) $($run.Stdout))"
                     Assert-True ($run.Stdout -match "(?m)^VARIANT-CONTROL begin $part\r?$") "$mode, deel ${part}: de eerste regel"
@@ -835,6 +940,7 @@ if ($null -ne $windowsPowerShell) {
                     if ($part -eq 'activate') { Assert-True ($run.Stdout.Contains('"reason":"param"')) "$mode : een pad buiten de map wordt geweigerd" }
                     if ($part -eq 'task') { Assert-True ($run.Stdout.Contains('"found":"false"')) "$mode : de taak die er niet is" }
                     if ($part -eq 'remove') { Assert-True ($run.Stdout.Contains('"existed":"false"')) "$mode : een taak die er niet is, wordt niet aangeraakt" }
+                    if ($part -eq 'history' -and $run.Stdout.Contains('"ok":true')) { Assert-True ($run.Stdout -match '"enabled":"(true|false)","events":0,') "$mode : het echte logboek van Taakplanner wordt gelezen met de vraag naar een taak die er niet is: geen gebeurtenissen (de vraag en de opdracht van wevtutil kloppen; een machine die het logboek niet mag lezen, geeft ok false)`n$($run.Stdout)" }
                 }
             }
         }
