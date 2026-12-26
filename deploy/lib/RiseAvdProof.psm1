@@ -16,7 +16,11 @@ Import-Module (Join-Path $PSScriptRoot 'RiseProof.psm1')
 $script:ComputeApiVersion = '2024-07-01'
 $script:ExtensionName = 'AADLoginForWindows'
 $script:RunCommandName = 'rise-avd-agent'
+$script:RunCommandRetryName = 'rise-avd-agent-b'
 $script:FirstRunCommandName = 'rise-avd-first'
+$script:ReadyRunCommandName = 'rise-avd-ready'
+# The value of the protected parameter of the readiness check after the first restart: the guest script says whether it arrived intact.
+$script:ReadyPingValue = 'probe'
 $script:CheckRunCommandName = 'rise-avd-check'
 $script:CiRunCommandName = 'rise-avd-ci'
 # The Code Integrity log is 1 MB and circular by default: the events about the AVD components, which come after the
@@ -844,6 +848,125 @@ function ConvertFrom-ProofAvdBootTime {
     return $null
 }
 
+function ConvertTo-ProofAvdSafeText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text,
+
+        [AllowNull()]
+        [string] $Secret = '',
+
+        [ValidateRange(10, 1000)]
+        [int] $MaxLength = 200
+    )
+
+    # A short, single-line, ASCII version of a text that a VM wrote (an error stream, a message of the Run Command handler) and
+    # that is shown in the summary: the secret itself, anything that looks like a token or a long key, identifiers, mail
+    # addresses and private addresses are masked, and a workflow command (a line that starts with two colons) cannot form.
+    if ([string]::IsNullOrWhiteSpace($Text)) {
+        return ''
+    }
+    $safe = [string] $Text
+    if ($Secret -and $Secret.Length -ge 8) {
+        $safe = $safe.Replace($Secret, '<token>')
+    }
+    $safe = Protect-RiseText -Text $safe
+    $safe = [regex]::Replace($safe, '[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,})?', '<token>')
+    $safe = [regex]::Replace($safe, '[A-Za-z0-9+/=_-]{32,}', '<lang>')
+    $safe = [regex]::Replace($safe, '(?i)[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}', '<mail>')
+    $safe = [regex]::Replace($safe, '\b(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b', '<ip>')
+    $safe = [regex]::Replace($safe, '(?i)([A-Z]:\\Users\\)[^\\\s]+', '${1}<user>')
+    $safe = [regex]::Replace($safe, '\s+', ' ')
+    $safe = [regex]::Replace($safe, '[^\x20-\x7E]', '?')
+    $safe = $safe.Replace('::', ': :').Trim()
+    if ($safe.Length -gt $MaxLength) {
+        $safe = $safe.Substring(0, $MaxLength) + '...'
+    }
+    return $safe
+}
+
+function Get-ProofAvdRunCommandDetail {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $View,
+
+        [AllowNull()]
+        [string] $Secret = ''
+    )
+
+    # What a Run Command says about itself when it did not end well: the exit code, how long it ran, the message of the handler, the
+    # start of the error stream and, when the script printed no fact at all, of the output. Short, single-line and masked
+    # (ConvertTo-ProofAvdSafeText). Without this a Run Command that fails before its script runs says nothing but Failed.
+    if ($null -eq $View) {
+        return 'geen uitvoeringsgegevens van het Run Command'
+    }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $exit = [string] (Get-ProofValue -InputObject $View -Name 'exitCode' -Default '')
+    if ($exit -match '^-?[0-9]{1,10}$') {
+        $parts.Add("exitcode $exit")
+    }
+    $started = [datetimeoffset]::MinValue
+    $ended = [datetimeoffset]::MinValue
+    if ([datetimeoffset]::TryParse(
+            [string] (Get-ProofValue -InputObject $View -Name 'startTime' -Default ''),
+            [System.Globalization.CultureInfo]::InvariantCulture,
+            [System.Globalization.DateTimeStyles]::AssumeUniversal,
+            [ref] $started) -and
+        [datetimeoffset]::TryParse(
+            [string] (Get-ProofValue -InputObject $View -Name 'endTime' -Default ''),
+            [System.Globalization.CultureInfo]::InvariantCulture,
+            [System.Globalization.DateTimeStyles]::AssumeUniversal,
+            [ref] $ended) -and $ended -ge $started) {
+        $parts.Add("liep $([int] [math]::Round(($ended - $started).TotalSeconds)) s")
+    }
+    $message = ConvertTo-ProofAvdSafeText -Text ([string] (Get-ProofValue -InputObject $View -Name 'executionMessage' -Default '')) -Secret $Secret -MaxLength 120
+    if ($message) {
+        $parts.Add("melding: $message")
+    }
+    $errorText = ConvertTo-ProofAvdSafeText -Text ([string] (Get-ProofValue -InputObject $View -Name 'error' -Default '')) -Secret $Secret -MaxLength 240
+    $parts.Add($(if ($errorText) { "foutstroom: $errorText" } else { 'foutstroom leeg' }))
+    $output = [string] (Get-ProofValue -InputObject $View -Name 'output' -Default '')
+    if ((ConvertFrom-ProofAvdFacts -Output $output).Count -eq 0) {
+        $outputText = ConvertTo-ProofAvdSafeText -Text $output -Secret $Secret -MaxLength 160
+        $parts.Add($(if ($outputText) { "uitvoer zonder feiten: $outputText" } else { 'uitvoer leeg' }))
+    }
+    return ($parts -join '; ')
+}
+
+function ConvertFrom-ProofAvdHandlerLog {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output,
+
+        [AllowNull()]
+        [string] $Secret = ''
+    )
+
+    # The lines of guest\Get-RunCommandLog.ps1: a header and lines of three kinds (f: a file that the Run Command handler left, o: the
+    # start of one of its stdout or stderr files, l: a line of its logs). Only a line of exactly one of these shapes counts, and
+    # each is masked once more here; at most 40 lines.
+    $header = ''
+    $rows = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in @(([string] $Output) -split "`r?`n")) {
+        $match = [regex]::Match($line, '^RISE-HANDLER-LOG dirs=(?<dirs>[0-9]{1,3})\s*$')
+        if ($match.Success) {
+            $header = "$($match.Groups['dirs'].Value) map(pen) van de Run Command-handler gevonden"
+            continue
+        }
+        $match = [regex]::Match($line, '^(?<kind>[fol]) (?<rest>[ -~]{1,170})\s*$')
+        if ($match.Success -and $rows.Count -lt 40) {
+            $text = ConvertTo-ProofAvdSafeText -Text $match.Groups['rest'].Value -Secret $Secret -MaxLength 170
+            if ($text) {
+                $rows.Add("$($match.Groups['kind'].Value) $text")
+            }
+        }
+    }
+    return [pscustomobject]@{ Header = $header; Rows = @($rows) }
+}
+
 function Invoke-ProofAvdGuestCheck {
     [CmdletBinding()]
     param(
@@ -869,33 +992,47 @@ function Invoke-ProofAvdGuestCheck {
         [string] $Name = '',
 
         [ValidateRange(30, 3600)]
-        [int] $ScriptTimeoutSeconds = 300
+        [int] $ScriptTimeoutSeconds = 300,
+
+        [hashtable] $ProtectedParameters = @{}
     )
 
-    # Asks every VM what it looks like from inside: one managed Run Command per VM, without a secret,
-    # read until it ends, deleted again. The answer per VM is a state and the allow-listed facts. A Run Command that is
-    # deleted is deleted in the background: a call that needs another one gives it a name of its own.
+    # Asks every VM what it looks like from inside: one managed Run Command per VM, read until it ends, deleted again. The answer
+    # per VM is a state, the allow-listed facts and, when the Run Command did not end well, a short masked detail. A Run Command that
+    # is deleted is deleted in the background: a call that needs another one gives it a name of its own. Protected parameters
+    # (never a real secret here: the readiness check sends a harmless value) test the path that the registration token takes.
     $runName = $(if ($Name) { $Name } else { $script:CheckRunCommandName })
     $results = @{}
     $submitted = [System.Collections.Generic.List[object]]::new()
     foreach ($item in $Hosts) {
+        $properties = @{
+            source = @{ script = $ScriptText }
+            asyncExecution = $true
+            timeoutInSeconds = $ScriptTimeoutSeconds
+        }
+        if ($ProtectedParameters.Count -gt 0) {
+            $properties['protectedParameters'] = @(
+                foreach ($key in @($ProtectedParameters.Keys)) {
+                    @{ name = [string] $key; value = [string] $ProtectedParameters[$key] }
+                }
+            )
+        }
         $put = Invoke-ProofAvdRest `
             -Method put -ResourceId "$($item.VmId)/runCommands/$runName" `
             -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
             -Body @{
                 location = $item.Region
-                properties = @{
-                    source = @{ script = $ScriptText }
-                    asyncExecution = $true
-                    timeoutInSeconds = $ScriptTimeoutSeconds
-                }
+                properties = $properties
             } `
             -RetrySeconds $PollSeconds
         if ($put.Success) {
             $submitted.Add($item)
         }
         else {
-            $results[$item.VmName] = [pscustomobject]@{ State = 'niet gestart'; Facts = @{}; Output = ''; Reason = (Get-ProofFailureReason -Text $put.FailureText) }
+            $results[$item.VmName] = [pscustomobject]@{
+                State = 'niet gestart'; Facts = @{}; Output = ''; Reason = (Get-ProofFailureReason -Text $put.FailureText)
+                Detail = (Get-ProofFailureReason -Text $put.FailureText)
+            }
         }
     }
     [void] (Wait-ProofAvdCondition `
@@ -915,18 +1052,21 @@ function Invoke-ProofAvdGuestCheck {
                 if ($execution -notin @('Succeeded', 'Failed', 'TimedOut', 'Canceled')) {
                     continue
                 }
+                $viewOutput = [string] (Get-ProofValue -InputObject $view -Name 'output' -Default '')
+                $viewFacts = ConvertFrom-ProofAvdFacts -Output $viewOutput
                 $results[$item.VmName] = [pscustomobject]@{
                     State = $execution
-                    Facts = ConvertFrom-ProofAvdFacts -Output ([string] (Get-ProofValue -InputObject $view -Name 'output' -Default ''))
-                    Output = [string] (Get-ProofValue -InputObject $view -Name 'output' -Default '')
+                    Facts = $viewFacts
+                    Output = $viewOutput
                     Reason = ''
+                    Detail = $(if ($execution -ne 'Succeeded' -or $viewFacts.Count -eq 0) { Get-ProofAvdRunCommandDetail -View $view } else { '' })
                 }
             }
             return (@($submitted | Where-Object { -not $results.ContainsKey($_.VmName) }).Count -eq 0)
         })
     foreach ($item in $submitted) {
         if (-not $results.ContainsKey($item.VmName)) {
-            $results[$item.VmName] = [pscustomobject]@{ State = 'tijdslimiet'; Facts = @{}; Output = ''; Reason = '' }
+            $results[$item.VmName] = [pscustomobject]@{ State = 'tijdslimiet'; Facts = @{}; Output = ''; Reason = ''; Detail = 'niet klaar binnen de tijd' }
         }
         [void] (Invoke-ProofAvdRest `
             -Method delete -ResourceId "$($item.VmId)/runCommands/$runName" `
@@ -1864,6 +2004,16 @@ function Invoke-ProofAvd {
                 FirstSeconds = '-'
                 FirstPending = '-'
                 FirstRestartSeconds = $null
+                FirstRestartDoneUtc = $null
+                ReadyAttempts = 0
+                ReadySeconds = $null
+                ReadyUptime = '-'
+                ReadyLang = '-'
+                ReadyDetails = [System.Collections.Generic.List[string]]::new()
+                RegisterAttempts = 0
+                RegisterDetails = [System.Collections.Generic.List[string]]::new()
+                HandlerLogWanted = $false
+                HandlerLog = $null
                 RegisterGate = '-'
                 RegisterSeconds = '-'
                 EnforceState = '-'
@@ -2089,6 +2239,7 @@ function Invoke-ProofAvd {
                         $item = @($restartHosts | Where-Object { $_.VmName -eq $done.VmName })[0]
                         if ($done.Success) {
                             $item.FirstRestartSeconds = ($done.CompletedUtc - $restartStart).TotalSeconds
+                            $item.FirstRestartDoneUtc = $done.CompletedUtc
                         }
                         else {
                             $item.Failure = 'herstart na de eerste start: niet gelukt'
@@ -2096,8 +2247,66 @@ function Invoke-ProofAvd {
                         }
                     }
                 }
+
+                # Before the registration the VM must answer again, with a Run Command that carries a protected parameter, like the
+                # registration does. The first registration of run 51865543911 came back Failed within 40 seconds on every host,
+                # without a single fact in its output, about 30 seconds after the restart; the cause is not known, and this check
+                # tells whether a Run Command with a protected parameter works right after a restart and, if not, how long it takes.
+                $state.Phases['eerste-start'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+                $phaseStart = [datetime]::UtcNow
+                $readyHosts = @($firstHosts | Where-Object { $_.Stage -eq 'extension-done' })
+                $maxReadyAttempts = 4
+                for ($readyAttempt = 1; $readyAttempt -le $maxReadyAttempts; $readyAttempt++) {
+                    $waiting = @($readyHosts | Where-Object { $_.Stage -eq 'extension-done' -and $_.ReadyAttempts -eq 0 })
+                    if ($waiting.Count -eq 0 -or [datetime]::UtcNow -ge $DeadlineUtc) {
+                        break
+                    }
+                    $readyAnswers = Invoke-ProofAvdGuestCheck `
+                        -Hosts $waiting -SubscriptionId $SubscriptionId -ScriptText $firstScript `
+                        -TimeoutMinutes (3 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds `
+                        -Name "$script:ReadyRunCommandName$readyAttempt" -ProtectedParameters @{ Ping = $script:ReadyPingValue }
+                    foreach ($item in $waiting) {
+                        $answer = $readyAnswers[$item.VmName]
+                        $facts = if ($null -ne $answer) { $answer.Facts } else { @{} }
+                        if ($null -ne $answer -and $answer.State -eq 'Succeeded' -and $facts.ContainsKey('result') -and $facts['result'] -eq 'ok' -and
+                            $facts.ContainsKey('ping') -and $facts['ping'] -eq 'ok') {
+                            $item.ReadyAttempts = $readyAttempt
+                            $item.ReadySeconds = $(if ($null -ne $item.FirstRestartDoneUtc) { ([datetime]::UtcNow - $item.FirstRestartDoneUtc).TotalSeconds } else { $null })
+                            foreach ($pair in @(@('uptime', 'ReadyUptime'), @('langmode', 'ReadyLang'))) {
+                                if ($facts.ContainsKey($pair[0])) {
+                                    $item.($pair[1]) = $facts[$pair[0]]
+                                }
+                            }
+                            continue
+                        }
+                        $why = if ($null -eq $answer) {
+                            'geen antwoord'
+                        }
+                        elseif ($answer.State -eq 'Succeeded') {
+                            "antwoord zonder bewijs dat de beschermde parameter heel aankwam (ping $(if ($facts.ContainsKey('ping')) { $facts['ping'] } else { 'ontbreekt' }))"
+                        }
+                        else {
+                            "$($answer.State): $($answer.Detail)"
+                        }
+                        $item.ReadyDetails.Add("poging ${readyAttempt}: $why")
+                        if ($null -ne $answer -and $facts.Count -eq 0) {
+                            $item.HandlerLogWanted = $true
+                        }
+                    }
+                    if ($readyAttempt -lt $maxReadyAttempts -and $PollSeconds -gt 0 -and
+                        @($readyHosts | Where-Object { $_.Stage -eq 'extension-done' -and $_.ReadyAttempts -eq 0 }).Count -gt 0) {
+                        Start-Sleep -Seconds $PollSeconds
+                    }
+                }
+                foreach ($item in @($readyHosts | Where-Object { $_.Stage -eq 'extension-done' -and $_.ReadyAttempts -eq 0 })) {
+                    $item.Failure = "na de eerste herstart: de VM draait geen Run Command met een beschermde parameter ($($item.ReadyDetails.Count) poging(en))"
+                    $item.Stage = 'failed'
+                }
+                $state.Phases['gereed'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
             }
-            $state.Phases['eerste-start'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+            if (-not $state.Phases.Contains('eerste-start')) {
+                $state.Phases['eerste-start'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+            }
         }
         # 5. The agent: one managed Run Command per VM; the token is a protected parameter. With -AgentInstall image
         # the Run Command waits for the first start of the image and lets register-host.ps1 of the image do the work.
@@ -2115,9 +2324,9 @@ function Invoke-ProofAvd {
             $item.InstallVia = $AgentInstall
         }
         $removeRunCommand = {
-            param($Item)
+            param($Item, $RunName)
             $delete = Invoke-ProofAvdRest `
-                -Method delete -ResourceId "$($Item.VmId)/runCommands/$script:RunCommandName" `
+                -Method delete -ResourceId "$($Item.VmId)/runCommands/$RunName" `
                 -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
                 -Attempts 2 -RetrySeconds $PollSeconds
             $Item.RunCommand = if ($delete.Success -or $delete.NotFound) { 'deleted' } else { 'delete-failed' }
@@ -2142,92 +2351,122 @@ function Invoke-ProofAvd {
                 }
             }
         }
-        foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'extension-done' })) {
-            $put = Invoke-ProofAvdRest `
-                -Method put -ResourceId "$($item.VmId)/runCommands/$script:RunCommandName" `
-                -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
-                -Body @{
-                    location = $item.Region
-                    properties = @{
-                        source = @{ script = $guestScript }
-                        protectedParameters = @(@{ name = 'RegistrationToken'; value = $token })
-                        asyncExecution = $true
-                        timeoutInSeconds = 1500
-                    }
-                } `
-                -RetrySeconds $PollSeconds
-            if ($put.Success) {
-                $item.RunCommand = 'submitted'
-                $item.Stage = 'script'
+        # The registration is tried twice: a Run Command that ends without a single fact in its output never ran its script (a
+        # failure of the Run Command itself, like the one of run 51865543911), and a second attempt under another name says
+        # whether that is a one-off. What the Run Command said about itself is kept for the summary.
+        $registerNames = @($script:RunCommandName, $script:RunCommandRetryName)
+        for ($registerAttempt = 1; $registerAttempt -le $registerNames.Count; $registerAttempt++) {
+            $runName = $registerNames[$registerAttempt - 1]
+            $registering = @($hosts | Where-Object { $_.Stage -eq 'extension-done' })
+            if ($registering.Count -eq 0 -or [datetime]::UtcNow -ge $DeadlineUtc) {
+                break
             }
-            else {
-                $item.Failure = "agent: $(Get-ProofFailureReason -Text $put.FailureText)"
-                $item.Stage = 'failed'
+            if ($registerAttempt -gt 1) {
+                Write-ProofAvdLog ("AVD: de registratie van {0} VM('s) gaf geen antwoord van het script; een tweede poging onder een andere naam." -f $registering.Count)
             }
-        }
-        [void] (Wait-ProofAvdCondition `
-            -TimeoutMinutes (18 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds `
-            -Condition {
-                foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'script' })) {
-                    $get = Invoke-ProofAvdRest `
-                        -Method get -ResourceId "$($item.VmId)/runCommands/$script:RunCommandName" `
-                        -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
-                        -QueryParameters @('$expand=instanceView') -Attempts 1
-                    if (-not $get.Success) {
-                        continue
-                    }
-                    $view = Get-ProofValue -InputObject (
-                        Get-ProofValue -InputObject $get.Data -Name 'properties') -Name 'instanceView'
-                    $execution = [string] (Get-ProofValue -InputObject $view -Name 'executionState' -Default '')
-                    if ($execution -notin @('Succeeded', 'Failed', 'TimedOut', 'Canceled')) {
-                        continue
-                    }
-                    $facts = ConvertFrom-ProofAvdFacts -Output ([string] (Get-ProofValue -InputObject $view -Name 'output' -Default ''))
-                    foreach ($pair in @(
-                        @('aadjoined', 'AadJoined'),
-                        @('agentexit', 'AgentExit'),
-                        @('bootloaderexit', 'BootLoaderExit'),
-                        @('regexit', 'RegisterExit'),
-                        @('langmode', 'LanguageMode'),
-                        @('auditset', 'AuditSet'),
-                        @('regate', 'RegisterGate'),
-                        @('regseconds', 'RegisterSeconds'),
-                        @('enfstate', 'EnforceState'),
-                        @('enfafter', 'EnforceAfter'),
-                        @('enfrepair', 'EnforceRepair')
-                    )) {
-                        if ($facts.ContainsKey($pair[0])) {
-                            $item.($pair[1]) = $facts[$pair[0]]
+            foreach ($item in $registering) {
+                $item.RegisterAttempts = $registerAttempt
+                $put = Invoke-ProofAvdRest `
+                    -Method put -ResourceId "$($item.VmId)/runCommands/$runName" `
+                    -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
+                    -Body @{
+                        location = $item.Region
+                        properties = @{
+                            source = @{ script = $guestScript }
+                            protectedParameters = @(@{ name = 'RegistrationToken'; value = $token })
+                            asyncExecution = $true
+                            timeoutInSeconds = 1500
                         }
-                    }
-                    if ($AgentInstall -eq 'image' -and $facts.ContainsKey('regexit')) {
-                        # One script installs both: the columns of the table show the exit code of that script.
-                        $item.AgentExit = $facts['regexit']
-                        $item.BootLoaderExit = $facts['regexit']
-                    }
-                    $item.ScriptDoneUtc = [datetime]::UtcNow
-                    if ($execution -eq 'Succeeded' -and $facts['result'] -eq 'ok' -and $item.AadJoined -eq 'YES') {
-                        $item.NeedsReboot = ($item.AgentExit -eq '3010' -or $item.BootLoaderExit -eq '3010')
-                        $item.Stage = 'script-done'
-                    }
-                    else {
-                        $reason = if ($facts.ContainsKey('error')) { $facts['error'] } else { $execution }
-                        if ($facts.ContainsKey('reason') -and $facts['reason'] -ne 'none') {
-                            $reason += " ($($facts['reason']))"
-                        }
-                        $item.Failure = "agent: $reason"
-                        $item.Stage = 'failed'
-                    }
-                    # The Run Command holds the token as a protected parameter: it goes now.
-                    & $removeRunCommand $item
+                    } `
+                    -RetrySeconds $PollSeconds
+                if ($put.Success) {
+                    $item.RunCommand = 'submitted'
+                    $item.Stage = 'script'
                 }
-                return (@($hosts | Where-Object { $_.Stage -eq 'script' }).Count -eq 0)
-            })
-        foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'script' })) {
-            $item.Failure = 'agent: niet klaar binnen de tijd'
-            $item.Stage = 'failed'
-            # The script may still be running in the VM: take the Run Command away with its token.
-            & $removeRunCommand $item
+                else {
+                    $item.Failure = "agent: $(Get-ProofFailureReason -Text $put.FailureText)"
+                    $item.Stage = 'failed'
+                }
+            }
+            [void] (Wait-ProofAvdCondition `
+                -TimeoutMinutes (18 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds `
+                -Condition {
+                    foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'script' })) {
+                        $get = Invoke-ProofAvdRest `
+                            -Method get -ResourceId "$($item.VmId)/runCommands/$runName" `
+                            -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
+                            -QueryParameters @('$expand=instanceView') -Attempts 1
+                        if (-not $get.Success) {
+                            continue
+                        }
+                        $view = Get-ProofValue -InputObject (
+                            Get-ProofValue -InputObject $get.Data -Name 'properties') -Name 'instanceView'
+                        $execution = [string] (Get-ProofValue -InputObject $view -Name 'executionState' -Default '')
+                        if ($execution -notin @('Succeeded', 'Failed', 'TimedOut', 'Canceled')) {
+                            continue
+                        }
+                        $facts = ConvertFrom-ProofAvdFacts -Output ([string] (Get-ProofValue -InputObject $view -Name 'output' -Default ''))
+                        foreach ($pair in @(
+                            @('aadjoined', 'AadJoined'),
+                            @('agentexit', 'AgentExit'),
+                            @('bootloaderexit', 'BootLoaderExit'),
+                            @('regexit', 'RegisterExit'),
+                            @('langmode', 'LanguageMode'),
+                            @('auditset', 'AuditSet'),
+                            @('regate', 'RegisterGate'),
+                            @('regseconds', 'RegisterSeconds'),
+                            @('enfstate', 'EnforceState'),
+                            @('enfafter', 'EnforceAfter'),
+                            @('enfrepair', 'EnforceRepair')
+                        )) {
+                            if ($facts.ContainsKey($pair[0])) {
+                                $item.($pair[1]) = $facts[$pair[0]]
+                            }
+                        }
+                        if ($AgentInstall -eq 'image' -and $facts.ContainsKey('regexit')) {
+                            # One script installs both: the columns of the table show the exit code of that script.
+                            $item.AgentExit = $facts['regexit']
+                            $item.BootLoaderExit = $facts['regexit']
+                        }
+                        $item.ScriptDoneUtc = [datetime]::UtcNow
+                        if ($execution -eq 'Succeeded' -and $facts['result'] -eq 'ok' -and $item.AadJoined -eq 'YES') {
+                            $item.NeedsReboot = ($item.AgentExit -eq '3010' -or $item.BootLoaderExit -eq '3010')
+                            $item.Stage = 'script-done'
+                            if ($item.RegisterDetails.Count -gt 0) {
+                                $state.Notes.Add("Bij $($item.ComputerName) gaf de eerste poging van de registratie geen antwoord van het script; de tweede poging slaagde.")
+                            }
+                        }
+                        else {
+                            if ($facts.Count -eq 0) {
+                                $item.RegisterDetails.Add("poging ${registerAttempt}: $execution; $(Get-ProofAvdRunCommandDetail -View $view -Secret $token)")
+                                $item.HandlerLogWanted = $true
+                            }
+                            if ($facts.Count -eq 0 -and $registerAttempt -lt $registerNames.Count) {
+                                $item.Stage = 'extension-done'
+                            }
+                            else {
+                                $reason = if ($facts.ContainsKey('error')) { $facts['error'] } else { $execution }
+                                if ($facts.ContainsKey('reason') -and $facts['reason'] -ne 'none') {
+                                    $reason += " ($($facts['reason']))"
+                                }
+                                if ($item.RegisterAttempts -gt 1) {
+                                    $reason += " ($($item.RegisterAttempts) pogingen)"
+                                }
+                                $item.Failure = "agent: $reason"
+                                $item.Stage = 'failed'
+                            }
+                        }
+                        # The Run Command holds the token as a protected parameter: it goes now.
+                        & $removeRunCommand $item $runName
+                    }
+                    return (@($hosts | Where-Object { $_.Stage -eq 'script' }).Count -eq 0)
+                })
+            foreach ($item in @($hosts | Where-Object { $_.Stage -eq 'script' })) {
+                $item.Failure = 'agent: niet klaar binnen de tijd'
+                $item.Stage = 'failed'
+                # The script may still be running in the VM: take the Run Command away with its token.
+                & $removeRunCommand $item $runName
+            }
         }
         $state.Phases['agent'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
 
@@ -2509,7 +2748,7 @@ function Invoke-ProofAvd {
         $phaseStart = [datetime]::UtcNow
         $diagnose = @($hosts | Where-Object {
             $_.Stage -eq 'failed' -and
-            ($_.Failure -like 'agent:*' -or $_.Failure -like 'registratie:*' -or $_.Failure -like 'herstart:*')
+            ($_.Failure -like 'agent:*' -or $_.Failure -like 'registratie:*' -or $_.Failure -like 'herstart:*' -or $_.Failure -like 'na de eerste herstart:*')
         })
         if ($diagnose.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
             $answers = Invoke-ProofAvdGuestCheck `
@@ -2562,6 +2801,28 @@ function Invoke-ProofAvd {
                 }
             }
             $state.Phases['diagnose'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+        }
+
+        # 9b2. A Run Command that ended without a single fact never ran its script: what did the Run Command handler in the VM write
+        # down about it? One Run Command for every host where that happened, also for a host that got through on the second attempt.
+        $handlerHosts = @($hosts | Where-Object { $_.HandlerLogWanted })
+        if ($handlerHosts.Count -gt 0 -and [datetime]::UtcNow -lt $DeadlineUtc) {
+            $phaseStart = [datetime]::UtcNow
+            $handlerText = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Get-RunCommandLog.ps1'))
+            $handlerAnswers = Invoke-ProofAvdGuestCheck `
+                -Hosts $handlerHosts -SubscriptionId $SubscriptionId -ScriptText $handlerText -Name 'rise-avd-handler' `
+                -TimeoutMinutes (3 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds
+            foreach ($item in $handlerHosts) {
+                $answer = $handlerAnswers[$item.VmName]
+                $parsed = $(if ($null -ne $answer -and $answer.State -eq 'Succeeded') { ConvertFrom-ProofAvdHandlerLog -Output $answer.Output } else { $null })
+                if ($null -ne $parsed -and $parsed.Header) {
+                    $item.HandlerLog = $parsed
+                }
+                else {
+                    $state.Notes.Add("Het logboek van de Run Command-handler is van $($item.ComputerName) niet opgehaald: de VM gaf geen bruikbaar antwoord.")
+                }
+            }
+            $state.Phases['handlerlog'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
         }
 
         # 9c. A host that stays Available but sends no heartbeat after the restart, or that keeps a failed health check from before the
@@ -2762,11 +3023,17 @@ function Invoke-ProofAvd {
         }
         # A Run Command that was submitted and not yet removed (an error or a stop halfway) goes too.
         foreach ($item in @($hosts | Where-Object { $_.RunCommand -in @('submitted', 'delete-failed') })) {
-            $gone = Invoke-ProofAvdRest `
-                -Method delete -ResourceId "$($item.VmId)/runCommands/$script:RunCommandName" `
-                -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
-                -Attempts 2 -RetrySeconds $PollSeconds
-            $item.RunCommand = if ($gone.Success -or $gone.NotFound) { 'deleted' } else { 'delete-failed' }
+            $goneAll = $true
+            foreach ($leftoverName in @($script:RunCommandName, $script:RunCommandRetryName)) {
+                $gone = Invoke-ProofAvdRest `
+                    -Method delete -ResourceId "$($item.VmId)/runCommands/$leftoverName" `
+                    -ApiVersion $script:ComputeApiVersion -SubscriptionId $SubscriptionId `
+                    -Attempts 2 -RetrySeconds $PollSeconds
+                if (-not ($gone.Success -or $gone.NotFound)) {
+                    $goneAll = $false
+                }
+            }
+            $item.RunCommand = if ($goneAll) { 'deleted' } else { 'delete-failed' }
         }
         if (@($hosts | Where-Object { $_.RunCommand -eq 'delete-failed' }).Count -gt 0) {
             $state.Notes.Add('Het Run Command van een of meer VM''s is niet verwijderd; het gaat mee met het verwijderen van de groep, en het registratietoken is ingetrokken.')
@@ -2813,6 +3080,9 @@ Export-ModuleMember -Function @(
     'ConvertFrom-ProofAvdAppLockerEvents',
     'Add-ProofAvdTimeline',
     'Invoke-ProofAvdGuestCheck',
+    'ConvertTo-ProofAvdSafeText',
+    'Get-ProofAvdRunCommandDetail',
+    'ConvertFrom-ProofAvdHandlerLog',
     'Restart-ProofAvdVms',
     'Wait-ProofAvdCondition'
 )

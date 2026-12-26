@@ -1006,11 +1006,14 @@ function Format-ProofAvdLines {
         $null -ne (Get-ProofValue -InputObject $_ -Name 'FirstRestartSeconds') -or
         [string] (Get-ProofValue -InputObject $_ -Name 'FirstSeconds' -Default '-') -ne '-' -or
         [string] (Get-ProofValue -InputObject $_ -Name 'RegisterSeconds' -Default '-') -ne '-' -or
-        [string] (Get-ProofValue -InputObject $_ -Name 'EnforceState' -Default '-') -ne '-'
+        [string] (Get-ProofValue -InputObject $_ -Name 'EnforceState' -Default '-') -ne '-' -or
+        @(Get-ProofValue -InputObject $_ -Name 'ReadyDetails' -Default @()).Count -gt 0 -or
+        [int] (Get-ProofValue -InputObject $_ -Name 'ReadyAttempts' -Default 0) -gt 0 -or
+        @(Get-ProofValue -InputObject $_ -Name 'RegisterDetails' -Default @()).Count -gt 0
     })
     if ($orderHosts.Count -gt 0) {
         $lines.Add(
-            'De volgorde van de engine op een RISE-image: de eerste start afwachten, de VM herstarten en dan registreren. register-host.ps1 van het image wacht daarbij op het bewijs van de kanarie bij het opstarten ' +
+            'De volgorde van de engine op een RISE-image: de eerste start afwachten, de VM herstarten, wachten tot de VM een Run Command met een beschermde parameter weer uitvoert en dan registreren. register-host.ps1 van het image wacht daarbij op het bewijs van de kanarie bij het opstarten ' +
             '(de registratiepoort, vanaf 2026.12.6) en weigert zonder dat bewijs met exitcode 3. Per host (tijden in seconden):')
         $lines.Add('')
         foreach ($item in $orderHosts) {
@@ -1024,12 +1027,28 @@ function Format-ProofAvdLines {
             if ($null -ne $restartSeconds) {
                 $parts.Add("herstart $(Format-ProofSeconds -Seconds $restartSeconds) s")
             }
+            $readyAttempts = [int] (Get-ProofValue -InputObject $item -Name 'ReadyAttempts' -Default 0)
+            if ($readyAttempts -gt 0) {
+                $readySeconds = Get-ProofValue -InputObject $item -Name 'ReadySeconds'
+                $readyUptime = [string] (Get-ProofValue -InputObject $item -Name 'ReadyUptime' -Default '-')
+                $readyLang = [string] (Get-ProofValue -InputObject $item -Name 'ReadyLang' -Default '-')
+                $parts.Add(
+                    "Run Command met beschermde parameter na de herstart: antwoord na $(Format-ProofSeconds -Seconds $readySeconds) s in poging $readyAttempts" +
+                    $(if ($readyUptime -ne '-') { ", de VM draaide $readyUptime s" } else { '' }) +
+                    $(if ($readyLang -ne '-') { ", taalmodus $readyLang" } else { '' }))
+            }
+            foreach ($detail in @(Get-ProofValue -InputObject $item -Name 'ReadyDetails' -Default @())) {
+                $parts.Add("wachten op de VM, $detail")
+            }
             $registerSeconds = [string] (Get-ProofValue -InputObject $item -Name 'RegisterSeconds' -Default '-')
             if ($registerSeconds -ne '-') {
                 $gateKnown = [string] (Get-ProofValue -InputObject $item -Name 'RegisterGate' -Default '-')
                 $parts.Add(
                     "register-host.ps1 $registerSeconds s (exitcode $(Get-ProofValue -InputObject $item -Name 'RegisterExit' -Default '-'); " +
                     $(switch ($gateKnown) { 'yes' { 'het script van het image kent de registratiepoort' } 'no' { 'dit image kent de registratiepoort niet' } default { 'registratiepoort onbekend' } }) + ')')
+            }
+            foreach ($detail in @(Get-ProofValue -InputObject $item -Name 'RegisterDetails' -Default @())) {
+                $parts.Add("registratie, $detail")
             }
             $enforceState = [string] (Get-ProofValue -InputObject $item -Name 'EnforceState' -Default '-')
             if ($enforceState -ne '-') {
@@ -1042,6 +1061,24 @@ function Format-ProofAvdLines {
             $lines.Add("- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): $($parts -join '; ').")
         }
         $lines.Add('')
+    }
+    $handlerHosts = @($hosts | Where-Object { $null -ne (Get-ProofValue -InputObject $_ -Name 'HandlerLog') })
+    if ($handlerHosts.Count -gt 0) {
+        $lines.Add(
+            'Wat de Run Command-handler in de VM zelf opschreef nadat een Run Command zonder een enkel feit in de uitvoer eindigde (het script draaide dan niet): ' +
+            'de bestanden die de handler achterliet (f: grootte en pad), het begin van zijn stdout- en stderr-bestanden (o) en logregels die een naam van een van onze Run Commands of een foutwoord bevatten (l); gemaskeerd en gekort:')
+        $lines.Add('')
+        foreach ($item in $handlerHosts) {
+            $handler = Get-ProofValue -InputObject $item -Name 'HandlerLog'
+            $lines.Add("- $(Get-ProofValue -InputObject $item -Name 'ComputerName' -Default '-'): $(Get-ProofValue -InputObject $handler -Name 'Header' -Default '-').")
+            $lines.Add('')
+            $lines.Add('```text')
+            foreach ($row in @(Get-ProofValue -InputObject $handler -Name 'Rows' -Default @())) {
+                $lines.Add([string] $row)
+            }
+            $lines.Add('```')
+            $lines.Add('')
+        }
     }
     $measured = @($hosts | Where-Object {
         $null -ne (Get-ProofValue -InputObject $_ -Name 'Guest') -or
