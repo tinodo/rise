@@ -249,19 +249,25 @@ function New-ExperimentFakeText {
     return (@('EXPERIMENT begin appid-prestart', 'TIJD begin=2026-12-21T20:30:00Z', 'VOOR toestand=STOPPED starttype=DEMAND_START', 'SC start exit=0 uitvoer=SERVICE_NAME: appidsvc / STATE : 2 START_PENDING', 'WACHT bereikt=true seconden=3 toestand=RUNNING', 'TIJD einde=2026-12-21T20:30:04Z', 'RISE-EXPERIMENT {"ok":true,"name":"appid-prestart","startExit":0,"reached":true,"seconds":3,"before":"STOPPED","state":"RUNNING"}') -join "`n")
 }
 
-# De uitvoer van Read-StartEvidence.ps1 zoals de VM hem geeft, per deel (met een paar echte regels, zonder echte metingen).
+# De uitvoer van Read-StartEvidence.ps1 en Read-EnforcementEvidence.ps1 zoals de VM hem geeft, per deel (met een paar echte regels, zonder echte metingen).
 function New-StartEvidenceFakeText {
     param([string] $Part)
     $lines = switch ($Part) {
         'scm' { @('TIJD nu=2026-12-21T20:50:00Z', 'OPSTART tijd=2026-12-21T20:40:00Z', 'SCM tijd=2026-12-21T20:40:40Z id=7036 bron=dienst toestand=running', 'SCMTEL dienst:7036=1') }
         'applocker' { @('MAP C:\Windows\System32\AppLocker aantal=0') }
         'host' { @('CPU naam=Fake logisch=2 sockets=1') }
+        'enforcement' { @('TIJD nu=2026-12-21T20:50:00Z', 'OPSTART tijd=2026-12-21T20:40:00Z', 'STAAT state=blocked', 'STAAT blockedAfterSeconds=61', 'BESTAND naam=enforcement.json map=state grootte=300 tijd=2026-12-21T20:41:10Z') }
+        'canary-log' { @('KANARIELOG regels=1 getoond=1 weggelaten=0 (de nieuwste regels van de laatste 60)', 'L 2026-12-21T20:41:01Z canary n=1 blocked sb=61') }
+        'first-boot-log' { @('EERSTESTARTLOG regels=3 geen regel over AppLocker of het bewijs') }
         default { @('PRESTATIE gelezen: opstarttijden=1 degradaties=0 scm-timeouts=0 (de nieuwste, zonder venster)') }
     }
     $json = switch ($Part) {
         'scm' { '{"ok":true,"part":"scm","events":1,"limited":false}' }
         'applocker' { '{"ok":true,"part":"applocker","collections":0,"files":0,"limited":false}' }
         'host' { '{"ok":true,"part":"host","cpu":1,"names":0,"limited":false}' }
+        'enforcement' { '{"ok":true,"part":"enforcement","fields":2,"files":1,"items":0,"steps":0,"limited":false}' }
+        'canary-log' { '{"ok":true,"part":"canary-log","lines":1,"shown":1,"limited":false}' }
+        'first-boot-log' { '{"ok":true,"part":"first-boot-log","lines":3,"matched":0,"shown":0,"limited":false}' }
         default { '{"ok":true,"part":"boot","boot":1,"degradation":0,"timeouts":0,"limited":false}' }
     }
     return ((@("START begin $Part") + $lines + ('RISE-START ' + $json)) -join "`n")
@@ -524,9 +530,9 @@ function Invoke-VmFakeCommand {
                 }
                 return New-RunCommandAnswer -StdOut (New-ExperimentFakeText -Name $experimentName)
             }
-            if ($text -match '(?m)^# Read-StartEvidence\.ps1 - ') {
-                # De echte uitvoer van het script is getest in Test-BuildStartEvidenceScript.vm.ps1 en Test-BuildStartEvidence.ps1; hier antwoordt de nep-VM met tekst in dezelfde vorm.
-                $startPart = [regex]::Match($text, "(?m)^\`$RiseStartPart = '([a-z]+)'").Groups[1].Value
+            if ($text -match '(?m)^# Read-(Start|Enforcement)Evidence\.ps1 - ') {
+                # De echte uitvoer van de scripts is getest in Test-BuildStartEvidenceScript.vm.ps1, Test-BuildEnforcementScript.vm.ps1 en Test-BuildStartEvidence.ps1; hier antwoordt de nep-VM met tekst in dezelfde vorm.
+                $startPart = [regex]::Match($text, "(?m)^\`$RiseStartPart = '([a-z-]+)'").Groups[1].Value
                 $fake.StartEvidenceParts.Add($startPart)
                 $startOption = $options.StartEvidence
                 if ($startOption -is [string]) {
@@ -1455,7 +1461,7 @@ try {
         Assert-True ($all[$all.Count - 12] -match '(?m)^# Read-AcceptanceChunk\.ps1 - ') 'daarvoor het laatste stuk van de aanvalstest'
         Assert-Equal 0 $script:VmFake.CanaryRuns 'in de gehandhaafde ronde draait de kanarie niet: ze heeft FullLanguage nodig (de launcher)'
         Assert-Equal 0 @($all | Where-Object { $_ -match '(?m)^# Run-EnforcementCanary\.ps1 - ' }).Count 'er is geen kanarie en geen vroege ronde van de aanvalstest in de gehandhaafde ronde'
-        Assert-Equal 0 @($all | Where-Object { $_ -match '(?m)^# Read-StartEvidence\.ps1 - ' }).Count 'en ook geen evidentie van de start: die draait alleen in de auditronde'
+        Assert-Equal 0 @($all | Where-Object { $_ -match '(?m)^# Read-(Start|Enforcement)Evidence\.ps1 - ' }).Count 'en ook geen evidentie van de start (noch van de kanarie en het bewijs van de eerste start): die draait alleen in de auditronde'
         Assert-Equal 1 $script:VmFake.EndStateReads 'de eindstand is een keer gelezen'
         Assert-Equal 1 $script:VmFake.AcceptanceRuns 'de aanvalstest draaide een keer (Run-Acceptance.ps1, met -Apply)'
         Assert-True ($script:VmFake.AcceptanceChunkReads -ge 1) 'en het resultaat is in stukken gelezen'
@@ -1947,11 +1953,13 @@ try {
         Assert-True ($text.Contains("Welke laag deed wat (applicatiecontrole, alleen lezen, na de aanvalstest): 10 van 10 delen gelezen; zie de sectie 'Welke laag deed wat' hieronder.")) 'de regel van de test-VM wijst naar de sectie'
         Assert-Equal 'timeline,timeline,userdata,acceptance,state,events-exe,events-script,events-rules,wdac,defender,acceptance-log' ($script:VmFake.LayersParts -join ',') 'de momentopname na de kanarie, dan de tien delen na de aanvalstest, het logboek als laatste'
         Assert-Equal 1 $script:VmFake.CanaryRuns 'in de auditronde draait de kanarie een keer'
-        Assert-Equal 'scm,applocker,host,boot' ($script:VmFake.StartEvidenceParts -join ',') 'de evidentie van de start: vier delen, een Run Command per deel'
+        Assert-Equal 'scm,applocker,host,boot,enforcement,canary-log,first-boot-log' ($script:VmFake.StartEvidenceParts -join ',') 'de evidentie van de start: zeven delen, een Run Command per deel'
         Assert-True ($null -ne $result.Results[0].StartEvidence -and $result.Results[0].StartEvidence.Ok -and @($result.Results[0].Steps | Where-Object { $_.Name -eq 'opstart-evidentie' }).Count -eq 1) 'de evidentie staat bij de test-VM en is een eigen stap in de duur per stap'
         Assert-True ($text -match 'na-herstart [0-9.]+ min; opstart-evidentie [0-9.]+ min; image-controle [0-9.]+ min') 'de stap opstart-evidentie staat na de probe van na de herstart en voor de controle van het image'
-        Assert-True ($text.Contains("Opstart en AppLocker (evidentie, alleen lezen, na de herstart en de probe): 4 van 4 delen gelezen; zie de sectie 'Opstart en AppLocker' hieronder.")) 'de regel van de test-VM wijst naar de sectie'
+        Assert-True ($text.Contains("Opstart en AppLocker (evidentie, alleen lezen, na de herstart en de probe): 7 van 7 delen gelezen; zie de sectie 'Opstart en AppLocker' hieronder.")) 'de regel van de test-VM wijst naar de sectie'
         Assert-True ($text -match 'Opstartpatroon: vm-maken [0-9.]+ min \((snel|traag) t\.o\.v\. 1\.2 min\); eerste 8001 ' -and $text -match 'eerste geslaagde Run Command \(') 'het opstartpatroon staat bij de test-VM: vm-maken snel of traag, het eerste 8001 en de eerste Run Command'
+        Assert-True ($text.Contains('bootkanarie van het image: blocked, eerste blokkade +61 s na het opstarten') -and $result.PatternRows[1].Text.Contains('bootkanarie van het image: blocked, eerste blokkade +61 s na het opstarten')) 'en de uitkomst van de kanarie van het image zelf (enforcement.json), ook in de rij bovenaan de samenvatting'
+        Assert-True ((@($result.StartLines) -join "`n").Contains('##### De kanarie van het image bij het opstarten (state\enforcement.json') -and (@($result.StartLines) -join "`n").Contains('##### Logboek van de kanarie bij het opstarten') -and (@($result.StartLines) -join "`n").Contains('##### Eerste start: het AppLocker-bewijs (stap 4b)')) 'de sectie heeft de staat van de kanarie en de twee logboeken'
         Assert-True ((@($result.StartLines) -join "`n").Contains('##### Meldingen over AppIDSvc en het stuurprogramma appid') -and (@($result.StartLines) -join "`n").Contains('| 2026-12-21 20:40:40Z |')) 'de sectie Opstart en AppLocker is van deze test-VM, met de tabel van de meldingen'
         Assert-True (@($result.PatternRows).Count -eq 2 -and $result.PatternRows[0].Name -eq 'VM aanmaken' -and $result.PatternRows[1].Name -eq 'Opstartpatroon' -and $null -ne $result.Results[0].FirstCommand) 'de rijen voor de bovenkant van de samenvatting en de eerste Run Command die slaagde'
         Assert-Equal 0 @($result.Results[0].Warnings | Where-Object { $_ -match "Opstart en AppLocker" }).Count 'geen waarschuwing als alle delen gelezen zijn'
