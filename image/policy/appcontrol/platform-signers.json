@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "beschrijving": "Platformonderdelen die de toegestane lijst (eerste basisbeleid) op ondertekenaar moet toestaan: de Azure-agent, de AVD-agent en de boot loader, en de handlers van VM-extensies. Een regel telt pas mee als status met 'vastgesteld' begint en 'signer' is ingevuld. Elke regel met 'niet vastgesteld' levert geen regel op: de onderzoeksnotitie (i2, par. 3.3) kon de ondertekenaars niet lezen, want de werkplek heeft de agent niet. Proef 2 leest ze uit een test-VM; de eerste bouw draait daarom in auditmodus en een gehandhaafd beleid weigert zolang er een regel niet vastgesteld is. Een mens beslist wat vastgesteld is: geen tool zet de status. Het veld 'paths' (optioneel, per regel) noemt pad-regels (FilePath) voor onderdelen die niet op ondertekenaar kunnen, omdat ze ongetekend zijn en met elke versie van pad veranderen. Alleen paden onder %OSDRIVE%\\WindowsAzure\\ en %OSDRIVE%\\Packages\\Plugins\\ zijn toegestaan (Get-RiseAppControlPlatformPaths weigert de rest), en Build-Policy.ps1 controleert dat alleen beheerders erin kunnen schrijven.",
-  "invullen": "Zo stelt u een regel vast (proef 2). 1) Draai de auditbouw en haal de gebeurtenissen 3076, 3077 en 3089 uit het logboek Microsoft-Windows-CodeIntegrity/Operational van de test-VM als XML. 2) Draai image\\tools\\Get-AppControlAuditSigners.ps1 -Path <xml-bestand of map> -ExistingSigners <dit bestand>. De tool schrijft JSON naar de uitvoer en wijzigt dit bestand nooit. 3) Lees 'candidates' en 'unsigned' in het resultaat. Neem alleen een ondertekenaar op als u het bestand herkent als platformonderdeel; 'gemengd' en 'onbekend' vragen eerst een oordeel. 4) Kopieer het object 'signer' van de gekozen kandidaat in het veld 'signer' van de regel: name (naam van de CA onder het bladcertificaat), certRoot (type TBS en de TBS-hash van die CA), publisher (de CN van het bladcertificaat) en files. 'issuer' en 'ekus' zijn alleen informatie; de generator gebruikt ze niet. Bij een keten van meer dan drie certificaten is certRoot van de tool niet het CertRoot van ConfigCI (gemeten): controleer dat met Get-RiseCiFileInventory (README, Het resultaat lezen, punt 4). Een lege lijst files geeft een regel op uitgeversniveau (alles van die uitgever): het ontwerp kiest dat voor de agent, want de agent werkt zichzelf bij en nieuwe bestanden komen later. Gemeten op de runner: de programma's van de Azure Guest Agent zijn ondertekend door Microsoft Corporation (CA Microsoft Code Signing PCA 2024), die ook PowerShell 7 en andere Microsoft-software tekent; een regel op de hele uitgever staat dan veel meer toe dan de agent (README, Open punt 1). Een lijst met bestanden geeft FilePublisher-regels (uitgever en bestandsnaam). 5) Zet status op 'vastgesteld: ' en de bron (testrun en datum). 6) Draai de auditbouw opnieuw: de gebeurtenissen van dit onderdeel horen dan weg te zijn. Een bestand zonder handtekening staat in 'unsigned' van het resultaat: dat vraagt een hash-regel of hoort niet in het image.",
+  "beschrijving": "Platformonderdelen die de toegestane lijst (eerste basisbeleid) moet toestaan: de Azure-agent en zijn extensies, de AVD-agent en de boot loader. Een regel telt als opgelost met status 'vastgesteld' (en een 'signer' of 'paths') of status 'gedekt' (DefaultWindows staat het onderdeel al toe: geen regel). Een regel met 'niet vastgesteld' levert geen regel op, en een gehandhaafd beleid weigert zolang er een is. Een mens beslist wat vastgesteld is: geen tool zet de status. Het veld 'signer' geeft FilePublisher-regels (uitgever, bestandsnaam, minimumversie; nooit de hele uitgever: de generator weigert een ondertekenaar zonder bestanden). Het veld 'paths' (optioneel, per regel) noemt pad-regels (FilePath) voor onderdelen die ongetekend zijn en met elke versie van pad veranderen. Alleen paden onder %OSDRIVE%\\WindowsAzure\\ en %OSDRIVE%\\Packages\\Plugins\\ zijn toegestaan (Get-RiseAppControlPlatformPaths weigert de rest), en Build-Policy.ps1 controleert dat alleen beheerders erin kunnen schrijven (een gehandhaafde bouw faalt anders).",
+  "invullen": "Zo stelt u een regel vast (proef 2). 1) Draai de auditbouw en haal de gebeurtenissen 3076, 3077 en 3089 uit het logboek Microsoft-Windows-CodeIntegrity/Operational van de test-VM als XML. 2) Draai image\\tools\\Get-AppControlAuditSigners.ps1 -Path <xml-bestand of map> -ExistingSigners <dit bestand>. De tool schrijft JSON naar de uitvoer en wijzigt dit bestand nooit. 3) Lees 'candidates' en 'unsigned' in het resultaat. Neem alleen een ondertekenaar op als u het bestand herkent als platformonderdeel; 'gemengd' en 'onbekend' vragen eerst een oordeel. 4) Kopieer het object 'signer' van de gekozen kandidaat in het veld 'signer' van de regel: name (naam van de CA onder het bladcertificaat), certRoot (type TBS en de TBS-hash van die CA), publisher (de CN van het bladcertificaat) en files. 'issuer' en 'ekus' zijn alleen informatie; de generator gebruikt ze niet. Bij een keten van meer dan drie certificaten is certRoot van de tool niet het CertRoot van ConfigCI (gemeten): controleer dat met Get-RiseCiFileInventory (README, Het resultaat lezen, punt 4). Een vastgestelde ondertekenaar heeft altijd bestanden: de generator weigert een regel zonder, want die staat alles toe wat die CA en uitgever tekenen (Microsoft Code Signing PCA 2024 tekent ook PowerShell 7, PsExec en ProcDump; gemeten op de runner). De regel is FilePublisher: uitgever, bestandsnaam en minimumversie. Ongetekende bestanden die met elke versie van pad veranderen, krijgen een pad-regel (veld paths). Een onderdeel dat DefaultWindows al toestaat, krijgt status 'gedekt' en geen regel. 5) Zet status op 'vastgesteld: ' en de bron (testrun en datum). 6) Draai de auditbouw opnieuw: de gebeurtenissen van dit onderdeel horen dan weg te zijn. Een bestand zonder handtekening staat in 'unsigned' van het resultaat: dat vraagt een hash-regel of hoort niet in het image.",
   "entries": [
     {
       "id": "azure-guest-agent",
       "onderdeel": "Azure Windows Guest Agent (WindowsAzureGuestAgent, WaAppAgent) en SecAgent",
-      "status": "niet vastgesteld; proef 2 leest dit uit een test-VM",
-      "hint": "Staat onder C:\\WindowsAzure\\GuestAgent_* en werkt zichzelf bij (notitie i2, par. 3.3): bij elke versie komt er een nieuwe map. Gemeten in een auditronde (core, zes AVD-hosts): 31 ongetekende bestanden in een map GuestAgent_<versie> en een ongetekende WaSecAgentProv.exe in SecAgent; op de runner is de agent wel ondertekend. Een hash-regel veroudert met elke agent-update en een ondertekenaarsregel kan niet voor ongetekende bestanden. Daarom pad-regels (veld paths), de smalste die de mappen dekken. Een pad-regel is alleen veilig als alleen beheerders in die mappen kunnen schrijven: Build-Policy.ps1 stap 4b controleert dat voor elk pad hieronder (Test-RisePlatformPaths).",
+      "status": "vastgesteld: pad-regels, auditronde van core (zes AVD-hosts, run 51807036875): 31 ongetekende bestanden in GuestAgent_<versie> en WaSecAgentProv.exe in SecAgent; de rechten worden bij elke bouw gecontroleerd (stap 4b)",
+      "hint": "Staat onder C:\\WindowsAzure\\GuestAgent_* en werkt zichzelf bij (notitie i2, par. 3.3): bij elke versie komt er een nieuwe map. Op de AVD-hosts van core zijn de bestanden ongetekend (alle met userWriteable false in de gebeurtenis); op de runner is de agent wel door Microsoft ondertekend, en een pad-regel dekt beide. Een hash-regel veroudert met elke agent-update en een ondertekenaarsregel bestaat niet voor ongetekende bestanden. Daarom pad-regels (veld paths), de smalste die de mappen dekken: de agentmap met alles eronder (de agent heeft submappen en DLL's) en SecAgent alleen voor WaSecAgentProv.exe. Een pad-regel is alleen veilig als alleen beheerders in die mappen kunnen schrijven: Build-Policy.ps1 stap 4b controleert dat voor elk pad hieronder (Test-RisePlatformPaths). Niet gemeten op een gehandhaafde lijst: of de agent na zijn eigen update (een nieuwe map GuestAgent_<versie> met overgenomen rechten) blijft draaien.",
       "paths": [
         "%OSDRIVE%\\WindowsAzure\\GuestAgent_*\\*",
         "%OSDRIVE%\\WindowsAzure\\SecAgent\\WaSecAgentProv.exe"
@@ -16,40 +16,72 @@
     },
     {
       "id": "azure-extension-handlers",
-      "onderdeel": "Handlers van VM-extensies (AADLoginForWindows, Run Command, Custom Script Extension)",
-      "status": "niet vastgesteld; proef 2 leest dit uit een test-VM",
-      "hint": "Staan onder C:\\Packages\\Plugins\\<handler>\\<versie> (Learn, aangehaald in notitie i2). Gemeten in een auditronde (core): AADLoginForWindowsHandler.exe is ongetekend (pad-regel, veld paths); de bestanden van de Run Command-handler (RunCommandHandler.exe, RunCommandHandler.Common.dll, Utils.dll, ExtensionEventLogger.dll, Microsoft.Azure.Storage.Blob.dll, Microsoft.Azure.Storage.Common.dll, Newtonsoft.Json.dll, map Microsoft.CPlat.Core.RunCommandHandlerWindows\\<versie>\\bin) zijn ondertekend door twee CA's en horen op uitgever en bestandsnaam (FilePublisher), niet op pad en niet op de hele uitgever. Custom Script Extension: niet gemeten.",
+      "onderdeel": "Handlers van VM-extensies: Entra-extensie (AADLoginForWindows, pad) en Run Command (uitgever en bestandsnaam)",
+      "status": "vastgesteld: auditronde van core (run 51807036875): AADLoginForWindowsHandler.exe ongetekend (pad-regel), de bestanden van de Run Command-handler door Microsoft Code Signing PCA 2024 ondertekend (FilePublisher)",
+      "hint": "Staan onder C:\\Packages\\Plugins\\<handler>\\<versie> (Learn, aangehaald in notitie i2). De Entra-handler AADLoginForWindowsHandler.exe is ongetekend: een pad-regel met een jokerteken voor de versiemap (jokertekens midden in een pad werken op Windows 11 en Windows Server 2025; Learn). De Run Command-handler (map Microsoft.CPlat.Core.RunCommandHandlerWindows\\<versie>\\bin) is ondertekend: hier de bestanden die deze CA tekent (RunCommandHandler.exe, RunCommandHandler.Common.dll, Utils.dll en ExtensionEventLogger.dll, minimumversie 2.8.6.542), op uitgever en bestandsnaam en niet op pad of op de hele uitgever: Microsoft Code Signing PCA 2024 tekent ook PsExec en ProcDump. De bibliotheken van de handler hebben een andere CA: azure-extension-handlers-libraries. Zonder productName, zodat een andere productnaam in een nieuwe versie de regel niet breekt. [OPEN] Een nieuwe versie van de handler met extra bestanden wordt door een gehandhaafde lijst geblokkeerd (en Run Command, waarmee de pipeline de VM bestuurt, valt dan uit): een auditronde na elke handler-update meet het. Custom Script Extension en andere handlers: niet gemeten.",
       "paths": [
         "%OSDRIVE%\\Packages\\Plugins\\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\\*\\AADLoginForWindowsHandler.exe"
       ],
-      "signer": null
+      "signer": {
+        "name": "Microsoft Code Signing PCA 2024",
+        "publisher": "Microsoft Corporation",
+        "certRoot": {
+          "type": "TBS",
+          "value": "B52C1E712CF71D080614DDF95F8258BE0738C0722BD8A55F0AF4361BACEE35B6D73DCACB1B9DE10B5FD28508A3A50EAE"
+        },
+        "files": [
+          { "fileName": "ExtensionEventLogger.dll", "minimumFileVersion": "2.8.6.542" },
+          { "fileName": "RunCommandHandler.Common.dll", "minimumFileVersion": "2.8.6.542" },
+          { "fileName": "RunCommandHandler.exe", "minimumFileVersion": "2.8.6.542" },
+          { "fileName": "Utils.dll", "minimumFileVersion": "2.8.6.542" }
+        ]
+      }
+    },
+    {
+      "id": "azure-extension-handlers-libraries",
+      "onderdeel": "Bibliotheken van de Run Command-handler (tweede CA)",
+      "status": "vastgesteld: auditronde van core (run 51807036875): drie bestanden in Microsoft.CPlat.Core.RunCommandHandlerWindows\\2.0.23\\bin, ondertekend door Azure RSA Public Services Code Signing PCA (FilePublisher)",
+      "hint": "Microsoft.Azure.Storage.Blob.dll, Microsoft.Azure.Storage.Common.dll (minimumversie 11.0.1.0) en Newtonsoft.Json.dll (13.0.2.27524) van de Run Command-handler zijn ondertekend door een andere CA dan de handler zelf (Azure RSA Public Services Code Signing PCA, uitgever Azure Public Services RSA 3P Code Sign). Op bestandsnaam en minimumversie, niet op pad en niet op de hele uitgever. Newtonsoft.Json.dll staat ook ongetekend in de agentmap (pad-regel van azure-guest-agent): dat is een ander bestand. [OPEN] zie azure-extension-handlers over nieuwe bestanden bij een handler-update.",
+      "signer": {
+        "name": "Azure RSA Public Services Code Signing PCA",
+        "publisher": "Azure Public Services RSA 3P Code Sign",
+        "certRoot": {
+          "type": "TBS",
+          "value": "0FBADE92284C020F9C9A6277759CD1EA0A5E49D9483F5CB0415398B4EDD11E8512BF3688582E08251ACE77DDFB0C17AA"
+        },
+        "files": [
+          { "fileName": "Microsoft.Azure.Storage.Blob.dll", "minimumFileVersion": "11.0.1.0" },
+          { "fileName": "Microsoft.Azure.Storage.Common.dll", "minimumFileVersion": "11.0.1.0" },
+          { "fileName": "Newtonsoft.Json.dll", "minimumFileVersion": "13.0.2.27524" }
+        ]
+      }
     },
     {
       "id": "avd-agent",
       "onderdeel": "Remote Desktop Services Infrastructure Agent (RDAgent)",
-      "status": "niet vastgesteld; core levert dit aan uit het logboek van een geregistreerde audit-host",
-      "hint": "Een van de vier onderdelen die de installatie van de agent aanmaakt (Learn). Het MSI zelf staat sinds de stap vendor (Add-AvdVendor.ps1) op hash op de toegestane lijst; wat het installeert (C:\\Program Files\\Microsoft RDInfra\\RDAgent_<versie>\\) en wat de agent daarna zelf bijwerkt (C:\\DeployAgent\\, nieuwe versiemappen) is niet op een VM gezien. Uit het MSI gelezen (runner, 22 december 2026; zie image/build/vm/README.md): 347 bestanden met de ondertekenaar Microsoft Windows en 105 zonder handtekening. Core levert de ondertekenaars aan uit de gebeurtenissen 3076, 3077 en 3089 van een geregistreerde audit-host (image\\tools\\Get-AppControlAuditSigners.ps1 kent \\Program Files\\Microsoft RDInfra\\ en \\DeployAgent\\ al).",
+      "status": "gedekt: DefaultWindows; geen gebeurtenis 3076 voor C:\\Program Files\\Microsoft RDInfra in de auditronde van core (zes AVD-hosts, 49 gebeurtenissen 3076); NIET gemeten op een gehandhaafde lijst",
+      "hint": "Een van de vier onderdelen die de installatie van de agent aanmaakt (Learn). Volgens core zijn de bestanden onder C:\\Program Files\\Microsoft RDInfra door Windows ondertekend (PCA 2023, 2011 en 2026) en dus al door DefaultWindows toegestaan; er is geen regel nodig. [AFGELEID] uit de handtekeningen en uit het ontbreken van een gebeurtenis 3076. Het MSI zelf staat sinds de stap vendor (Add-AvdVendor.ps1) op hash op de toegestane lijst. Uit het MSI gelezen (runner, 22 december 2026; zie image/build/vm/README.md): 347 bestanden met de ondertekenaar Microsoft Windows en 105 zonder handtekening: of die 105 uitvoerbare bestanden zijn die ooit laden, is niet vastgesteld. NIET gemeten: een gehandhaafde lijst met een draaiende agent, en wat de agent bij een zelfupdate schrijft (C:\\Program Files\\Microsoft RDInfra\\RDAgent_<versie>\\, C:\\DeployAgent\\; Windows-ondertekend volgens core, niet gemeten op een gehandhaafde lijst).",
       "signer": null
     },
     {
       "id": "avd-boot-loader",
       "onderdeel": "Remote Desktop Agent Boot Loader (RDAgentBootLoader)",
-      "status": "niet vastgesteld; core levert dit aan uit het logboek van een geregistreerde audit-host",
-      "hint": "Het MSI staat sinds de stap vendor (Add-AvdVendor.ps1) in C:\\RISE\\vendor en op hash op de toegestane lijst; de boot loader zelf wordt pas bij de registratie geinstalleerd (besluit 6). Uit het MSI gelezen (runner, 22 december 2026): RDAgentBootLoader.exe met de ondertekenaar Microsoft Windows (PCA 2011). Op een VM niet gezien: core levert de ondertekenaar aan uit het logboek van een geregistreerde audit-host.",
+      "status": "gedekt: DefaultWindows; RDAgentBootLoader.exe is door Windows ondertekend (PCA 2011, uit het MSI gelezen); geen gebeurtenis 3076 in de auditronde van core; NIET gemeten op een gehandhaafde lijst",
+      "hint": "Het MSI staat sinds de stap vendor (Add-AvdVendor.ps1) in C:\\RISE\\vendor en op hash op de toegestane lijst; de boot loader zelf wordt pas bij de registratie geinstalleerd (besluit 6). Uit het MSI gelezen (runner, 22 december 2026): RDAgentBootLoader.exe met de ondertekenaar Microsoft Windows (PCA 2011). Geen regel nodig [AFGELEID]; niet gemeten op een gehandhaafde lijst.",
       "signer": null
     },
     {
       "id": "avd-sxs-network-stack",
       "onderdeel": "Remote Desktop Services SxS Network Stack",
-      "status": "niet vastgesteld; core levert dit aan uit het logboek van een geregistreerde audit-host",
-      "hint": "Een van de vier onderdelen van de agentinstallatie (Learn, notitie i2). Op een VM niet gezien; zie avd-agent.",
+      "status": "gedekt: DefaultWindows; geen gebeurtenis 3076 voor C:\\Program Files\\Microsoft RDInfra in de auditronde van core; NIET gemeten op een gehandhaafde lijst",
+      "hint": "Een van de vier onderdelen van de agentinstallatie (Learn, notitie i2). Zie avd-agent: volgens core door Windows ondertekend, geen regel nodig [AFGELEID].",
       "signer": null
     },
     {
       "id": "avd-geneva-agent",
       "onderdeel": "Remote Desktop Services Infrastructure Geneva Agent",
-      "status": "niet vastgesteld; core levert dit aan uit het logboek van een geregistreerde audit-host",
-      "hint": "Draait als geplande taak (GenevaTask) en werkt zichzelf bij (notitie i2, par. 3.3). Een proef met profiel en dichte firewall zag blokkades voor monagentcore en monagentmanager (Geneva); zie avd-agent voor wie de ondertekenaars aanlevert.",
+      "status": "gedekt: DefaultWindows, volgens het besluit voor alle avd-onderdelen; [OPEN] de Geneva-bewakingsagent is in de auditronde van core niet apart gezien (geen gebeurtenis 3076, maar niet vastgesteld dat GenevaTask in dat venster draaide); NIET gemeten op een gehandhaafde lijst",
+      "hint": "Draait als geplande taak (GenevaTask) en werkt zichzelf bij (notitie i2, par. 3.3). Een proef met profiel en dichte firewall zag blokkades voor monagentcore en monagentmanager (Geneva): dat waren firewallblokkades, geen App Control. Of de bestanden van de Geneva-agent door Windows zijn ondertekend, is niet gemeten; de volgende auditronde (met de taak actief) laat het in gebeurtenis 3076 zien. Zo nodig komt hier een ondertekenaar of een pad.",
       "signer": null
     }
   ]

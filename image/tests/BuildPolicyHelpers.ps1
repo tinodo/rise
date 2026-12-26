@@ -40,13 +40,24 @@ function Write-ResolvedPlatformSigners {
     [System.IO.File]::WriteAllText($Path, $json, [System.Text.Encoding]::ASCII)
 }
 
+# Het echte platform-signers.json met elk onderdeel op 'niet vastgesteld' (de toestand van voor de auditronde), met de paden erin: de tests van een weigering en van een waarschuwing gebruiken dat,
+# want het echte bestand heeft alles vastgesteld of gedekt.
+function Write-UnresolvedPlatformSigners {
+    param([Parameter(Mandatory)] [string] $Path)
+    $document = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json
+    foreach ($entry in $document.entries) { $entry.status = 'niet vastgesteld; test' }
+    [System.IO.File]::WriteAllText($Path, ($document | ConvertTo-Json -Depth 10), [System.Text.Encoding]::ASCII)
+}
+
 # Een build-VM in een tijdelijke map: de RISE-scripts en -modules (de echte, met de testbewaking van New-RuntimeLib),
 # de echte bronnen van image/policy, de beschrijving van rise-testapp, een nepshell en de configuratie.
-# -ConfigMode: audit of enforced; leeg laat de sectie appControl weg. -ResolveSigners vult platform-signers.json.
+# -ConfigMode: audit of enforced; leeg laat de sectie appControl weg. -ResolveSigners vult platform-signers.json met vastgestelde testondertekenaars; -RealSigners laat het echte bestand
+# (alles vastgesteld of gedekt) staan; zonder een van beide staat elk onderdeel op 'niet vastgesteld' (de toestand van voor de auditronde, voor de tests van een weigering en een waarschuwing).
 function New-BuildPolicyEnvironment {
     param(
         [string] $ConfigMode = 'audit',
         [switch] $ResolveSigners,
+        [switch] $RealSigners,
         [string] $Workspace,
         [string] $DenyBase,
         [string] $AllowList,
@@ -95,6 +106,7 @@ function New-BuildPolicyEnvironment {
     }
     [System.IO.File]::WriteAllText((Join-Path $build 'config.json'), $config, [System.Text.Encoding]::ASCII)
     if ($ResolveSigners) { Write-ResolvedPlatformSigners -Path (Join-Path $build 'policy\appcontrol\platform-signers.json') }
+    elseif (-not $RealSigners) { Write-UnresolvedPlatformSigners -Path (Join-Path $build 'policy\appcontrol\platform-signers.json') }
 
     return [pscustomobject]@{
         Workspace = $Workspace

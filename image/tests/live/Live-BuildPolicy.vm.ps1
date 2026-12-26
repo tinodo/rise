@@ -37,7 +37,7 @@ function Invoke-CiToolLive {
 
 Invoke-ImageTest -Name 'Live: Build-Shell.ps1 en Build-Policy.ps1 bouwen de boom met de echte compiler; hij laadt in auditmodus en apply-profile.ps1 leest hem' -Action {
     Assert-True (Test-RiseConfigCiAvailable) 'ConfigCI hoort op de runner te staan'
-    $environment = New-BuildPolicyEnvironment -ConfigMode 'audit'
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'audit' -RealSigners
     $deployed = New-Object System.Collections.Generic.List[string]
     $cleanupErrors = New-Object System.Collections.Generic.List[string]
     try {
@@ -106,6 +106,10 @@ Invoke-ImageTest -Name 'Live: Build-Shell.ps1 en Build-Policy.ps1 bouwen de boom
         Assert-True ($supplementalText -match '<Allow ID="[^"]+"[^>]*Hash=') 'de aanvulling heeft een hashregel voor testapp.exe (het is niet ondertekend)'
         $allowText = [System.IO.File]::ReadAllText((Join-Path $work 'base-allow.xml'))
         Assert-True ((@([regex]::Matches($allowText, '<Allow ID="[^"]+"[^>]*Hash=')).Count) -ge 10) 'de toegestane lijst heeft hashregels voor de RISE-scripts, de modules, probe.ps1 en de shell'
+        # De echte platformgegevens: drie pad-regels (FilePath, alleen gebruikersmodus) en de FilePublisher-regels van de Run Command-handler; de echte compiler en CiTool nemen ze hieronder aan.
+        Assert-Equal 3 @([regex]::Matches($allowText, '<Allow ID="ID_ALLOW_RISE_PATH_\d+"[^>]*FilePath="%OSDRIVE%\\(WindowsAzure|Packages\\Plugins)\\[^"]+"')).Count 'de toegestane lijst heeft drie pad-regels voor de platformonderdelen'
+        Assert-Equal 7 @([regex]::Matches($allowText, '<FileAttrib ID="ID_FILEATTRIB_RISE_\d+"[^>]*MinimumFileVersion=')).Count 'en zeven regels op bestandsnaam en minimumversie voor de Run Command-handler en zijn bibliotheken'
+        Assert-True ($result.Text -notmatch 'WAARSCHUWING: platformonderdelen zonder vastgestelde ondertekenaar') 'met de echte gegevens is geen platformonderdeel onopgelost'
 
         # Het manifest: de runtime leest de hash van de echte shell.
         $shellSha = (Get-FileHash -LiteralPath $environment.ShellExe -Algorithm SHA256).Hash.ToLowerInvariant()

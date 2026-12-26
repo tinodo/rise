@@ -293,23 +293,48 @@ try {
 
     Invoke-ImageTest -Name 'Een gehandhaafde toegestane lijst weigert zonder platformonderdelen of RISE-bestanden; de auditversie niet' -Action {
         $path = Join-Path $workspace 'allow-refused.xml'
-        Assert-Throws -Action { New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -RiseFileInventory $riseInventory } `
+        # Een bestand waarin elk onderdeel nog niet vastgesteld is (de toestand van voor de auditronde).
+        $unresolvedFile = Join-Path $workspace 'signers-unresolved.json'
+        $document = [System.IO.File]::ReadAllText((Join-Path $policyRoot 'platform-signers.json')) | ConvertFrom-Json
+        foreach ($entry in $document.entries) { $entry.status = 'niet vastgesteld; test' }
+        Set-Content -LiteralPath $unresolvedFile -Value ($document | ConvertTo-Json -Depth 10) -Encoding UTF8
+        Assert-Throws -Action { New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -RiseFileInventory $riseInventory -PlatformSignersPath $unresolvedFile } `
             -Pattern 'proef 2' -Message 'onopgeloste platformonderdelen'
         Assert-Throws -Action { New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -AllowUnresolvedPlatformSigners } `
             -Pattern 'RISE' -Message 'zonder RISE-bestanden'
         Assert-True (-not (Test-Path -LiteralPath $path)) 'een geweigerd beleid laat geen bestand achter'
-        $audit = New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -Audit
+        $audit = New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -Audit -PlatformSignersPath $unresolvedFile
         Assert-Equal 'audit' $audit.Mode 'een auditversie mag zonder'
-        Assert-True ($audit.PlatformSignersUnresolved.Count -ge 1) 'de onopgeloste onderdelen worden gemeld'
+        Assert-Equal 7 $audit.PlatformSignersUnresolved.Count 'de onopgeloste onderdelen worden gemeld'
+        Assert-Equal 0 $audit.PathRules 'een onderdeel dat niet vastgesteld is, geeft geen pad-regel'
+        # Met de echte gegevens is niets onopgelost: een gehandhaafde bouw slaagt.
+        $real = New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -RiseFileInventory $riseInventory
+        Assert-Equal 'enforced' $real.Mode 'met de vastgestelde platformonderdelen slaagt een gehandhaafde bouw'
+        Assert-Equal 0 $real.PlatformSignersUnresolved.Count 'niets onopgelost'
     }
 
-    Invoke-ImageTest -Name 'Platformonderdelen: placeholders blijven open en een vastgesteld onderdeel wordt een regel' -Action {
+    Invoke-ImageTest -Name 'Platformonderdelen: de echte gegevens (vastgesteld, gedekt) en een vastgesteld onderdeel wordt een regel; een ondertekenaar zonder bestanden en een gedekt onderdeel met een regel worden geweigerd' -Action {
         $signers = @(Get-RiseAppControlPlatformSigners)
-        Assert-True ($signers.Count -ge 4) 'het gegevensbestand noemt de platformonderdelen'
+        Assert-Equal 'azure-guest-agent,azure-extension-handlers,azure-extension-handlers-libraries,avd-agent,avd-boot-loader,avd-sxs-network-stack,avd-geneva-agent' (@($signers | ForEach-Object { $_.Id }) -join ',') 'de onderdelen van het gegevensbestand'
         foreach ($signer in $signers) {
-            Assert-True (-not $signer.IsResolved) "$($signer.Id) is niet vastgesteld"
-            Assert-True ($signer.Status -like 'niet vastgesteld*') "$($signer.Id) heeft de status niet vastgesteld"
+            Assert-True $signer.IsResolved "$($signer.Id) is opgelost"
+            if ($signer.Id -like 'avd-*') {
+                Assert-True ($signer.IsCovered -and $signer.Status -like 'gedekt*' -and $null -eq $signer.Signer -and @($signer.Paths).Count -eq 0) "$($signer.Id) is gedekt: DefaultWindows staat het al toe, dus geen regel"
+            }
+            else {
+                Assert-True ((-not $signer.IsCovered) -and $signer.Status -like 'vastgesteld*') "$($signer.Id) is vastgesteld"
+            }
+            if ($null -ne $signer.Signer) { Assert-True (@($signer.Signer.Files).Count -ge 1) "$($signer.Id): een ondertekenaar heeft bestanden (nooit de hele uitgever)" }
         }
+        $handlers = $signers | Where-Object { $_.Id -eq 'azure-extension-handlers' }
+        Assert-Equal 'Microsoft Code Signing PCA 2024' $handlers.Signer.Name 'de CA van de Run Command-handler'
+        Assert-Equal 'ExtensionEventLogger.dll,RunCommandHandler.Common.dll,RunCommandHandler.exe,Utils.dll' (@($handlers.Signer.Files | ForEach-Object { $_.FileName }) -join ',') 'de bestanden van de Run Command-handler'
+        Assert-True (@($handlers.Signer.Files | Where-Object { $_.MinimumFileVersion -ne '2.8.6.542' -or $_.ProductName -ne '' }).Count -eq 0) 'minimumversie 2.8.6.542 en geen productnaam'
+        $libraries = $signers | Where-Object { $_.Id -eq 'azure-extension-handlers-libraries' }
+        Assert-Equal 'Azure RSA Public Services Code Signing PCA' $libraries.Signer.Name 'de tweede CA'
+        Assert-Equal 'Microsoft.Azure.Storage.Blob.dll,Microsoft.Azure.Storage.Common.dll,Newtonsoft.Json.dll' (@($libraries.Signer.Files | ForEach-Object { $_.FileName }) -join ',') 'de bibliotheken van de handler'
+        Assert-Equal 3 @($signers | Where-Object { @($_.Paths).Count -gt 0 } | ForEach-Object { @($_.Paths) }).Count 'drie pad-regels'
+
         $json = @{
             schemaVersion = 1
             entries = @(
@@ -321,26 +346,24 @@ try {
                         files = @(@{ fileName = 'agent.exe'; minimumFileVersion = '2.0.0.0' })
                     }
                 }
-                @{
-                    id = 'test-uitgever'; onderdeel = 'Testuitgever'; status = 'vastgesteld: test'
-                    signer = @{ name = 'Test CA 2'; publisher = 'CN=Test Updater, O=Test, C=NL'; certRoot = @{ type = 'TBS'; value = ('9A' * 32) }; files = @() }
-                }
+                @{ id = 'test-gedekt'; onderdeel = 'Testonderdeel dat Windows al toestaat'; status = 'gedekt: test' }
             )
         } | ConvertTo-Json -Depth 8
         $signersPath = Join-Path $workspace 'signers-test.json'
         Set-Content -LiteralPath $signersPath -Value $json -Encoding UTF8
         $resolved = @(Get-RiseAppControlPlatformSigners -Path $signersPath)
-        Assert-Equal 2 @($resolved | Where-Object { $_.IsResolved }).Count 'beide onderdelen zijn vastgesteld'
+        Assert-Equal 2 @($resolved | Where-Object { $_.IsResolved }).Count 'beide onderdelen zijn opgelost'
 
         $path = Join-Path $workspace 'allow-signers.xml'
         $result = New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -PlatformSignersPath $signersPath -RiseFileInventory $riseInventory
-        Assert-Equal 'enforced' $result.Mode 'met alle onderdelen vastgesteld mag een gehandhaafde bouw'
+        Assert-Equal 'enforced' $result.Mode 'met alle onderdelen opgelost mag een gehandhaafde bouw'
+        Assert-Equal 'test-agent' ($result.PlatformSignersApplied -join ',') 'alleen het vastgestelde onderdeel krijgt een regel'
+        Assert-Equal 'test-gedekt' ($result.PlatformSignersCovered -join ',') 'het gedekte onderdeel staat apart'
         $doc = Get-PolicyDocument -Path $path
         $agent = @(Select-PolicyNodes -Doc $doc -XPath "//ci:Signer[@Name='Test CA']")
         Assert-Equal 1 $agent.Count 'de ondertekenaar van de agent staat in het beleid'
         Assert-Equal 1 @(Select-PolicyNodes -Doc $doc -XPath "//ci:Signer[@Name='Test CA']/ci:FileAttribRef").Count 'de agent heeft een regel op bestandsnaam'
-        Assert-Equal 0 @(Select-PolicyNodes -Doc $doc -XPath "//ci:Signer[@Name='Test CA 2']/ci:FileAttribRef").Count 'zonder bestanden is het een regel op uitgeversniveau'
-        Assert-Equal 2 @(Select-PolicyNodes -Doc $doc -XPath '//ci:CiSigners/ci:CiSigner').Count 'elke ondertekenaar van gebruikersmodus staat ook in CiSigners'
+        Assert-Equal 1 @(Select-PolicyNodes -Doc $doc -XPath '//ci:CiSigners/ci:CiSigner').Count 'elke ondertekenaar van gebruikersmodus staat ook in CiSigners'
         $hashes = @(Select-PolicyNodes -Doc $doc -XPath '//ci:FileRules/ci:Allow[@Hash]' | ForEach-Object { $_.GetAttribute('Hash') })
         Assert-True ($hashes -contains $riseHash.ToUpperInvariant()) 'het RISE-script staat op hash in het beleid'
 
@@ -350,6 +373,66 @@ try {
                 entries = @(@{ id = 'half'; status = 'vastgesteld: test'; signer = @{ name = 'X'; publisher = ''; certRoot = @{ type = 'TBS'; value = 'AB' }; files = @() } })
             } | ConvertTo-Json -Depth 8)
         Assert-Throws -Action { Get-RiseAppControlPlatformSigners -Path $incomplete } -Pattern 'onvolledig' -Message 'een onvolledige ondertekenaar'
+        # Een ondertekenaar zonder bestanden zou de hele uitgever toestaan (Microsoft Code Signing PCA 2024 tekent ook PsExec en ProcDump): geweigerd.
+        $whole = Join-Path $workspace 'signers-whole.json'
+        Set-Content -LiteralPath $whole -Encoding UTF8 -Value (@{
+                schemaVersion = 1
+                entries = @(@{ id = 'heel'; status = 'vastgesteld: test'; signer = @{ name = 'Test CA 2'; publisher = 'CN=Test Updater, O=Test, C=NL'; certRoot = @{ type = 'TBS'; value = ('9A' * 32) }; files = @() } })
+            } | ConvertTo-Json -Depth 8)
+        Assert-Throws -Action { Get-RiseAppControlPlatformSigners -Path $whole } -Pattern 'zonder files.*PsExec' -Message 'een ondertekenaar zonder bestanden'
+        $coveredWithRule = Join-Path $workspace 'signers-covered-rule.json'
+        Set-Content -LiteralPath $coveredWithRule -Encoding UTF8 -Value (@{
+                schemaVersion = 1
+                entries = @(@{ id = 'dubbel'; status = 'gedekt: test'; paths = @('%OSDRIVE%\WindowsAzure\GuestAgent_*\*') })
+            } | ConvertTo-Json -Depth 8)
+        Assert-Throws -Action { Get-RiseAppControlPlatformSigners -Path $coveredWithRule } -Pattern 'gedekt.*geen regel' -Message 'een gedekt onderdeel met een pad-regel'
+    }
+
+    Invoke-ImageTest -Name 'Pad-regels in de toegestane lijst: een Allow met FilePath per patroon voor gebruikersmodus, vaste volgorde en bytes, nooit optie 18, alleen onder WindowsAzure en Packages\Plugins' -Action {
+        $path = Join-Path $workspace 'allow-paths.xml'
+        $result = New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -RiseFileInventory $riseInventory
+        Assert-Equal 3 $result.PathRules 'drie pad-regels'
+        Assert-Equal 2 $result.SignerRules 'twee ondertekenaarsregels: de Run Command-handler en zijn bibliotheken'
+        Assert-Equal 'avd-agent,avd-boot-loader,avd-sxs-network-stack,avd-geneva-agent' ($result.PlatformSignersCovered -join ',') 'de gedekte onderdelen krijgen geen regel'
+        Assert-Equal '0,4,6,10,12,16,17,19,20' (Get-PolicyOptions -Path $path) 'de opties blijven die van bijlage C: optie 18 (Runtime FilePath Rule Protection uit) staat er nooit bij'
+        $doc = Get-PolicyDocument -Path $path
+        $rules = @(Select-PolicyNodes -Doc $doc -XPath '//ci:FileRules/ci:Allow[@FilePath]')
+        Assert-Equal '%OSDRIVE%\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\*\AADLoginForWindowsHandler.exe|%OSDRIVE%\WindowsAzure\GuestAgent_*\*|%OSDRIVE%\WindowsAzure\SecAgent\WaSecAgentProv.exe' (@($rules | ForEach-Object { $_.GetAttribute('FilePath') }) -join '|') 'de patronen, gesorteerd'
+        Assert-Equal 'ID_ALLOW_RISE_PATH_1,ID_ALLOW_RISE_PATH_2,ID_ALLOW_RISE_PATH_3' (@($rules | ForEach-Object { $_.GetAttribute('ID') }) -join ',') 'vaste id''s'
+        foreach ($rule in $rules) {
+            $id = $rule.GetAttribute('ID')
+            Assert-Equal 1 @(Select-PolicyNodes -Doc $doc -XPath ("//ci:SigningScenario[@Value='12']/ci:ProductSigners/ci:FileRulesRef/ci:FileRuleRef[@RuleID='" + $id + "']")).Count "$id staat in het scenario voor gebruikersmodus (12)"
+            Assert-Equal 0 @(Select-PolicyNodes -Doc $doc -XPath ("//ci:SigningScenario[@Value='131']//ci:FileRuleRef[@RuleID='" + $id + "']")).Count "$id staat niet in het scenario voor kernelmodus (131): FilePath geldt alleen voor gebruikersmodus"
+        }
+        foreach ($rule in $rules) { Assert-True ($rule.GetAttribute('FilePath') -cmatch '^%OSDRIVE%\\(WindowsAzure|Packages\\Plugins)\\') 'alleen onder WindowsAzure en Packages\Plugins' }
+        # De platformondertekenaars zijn FilePublisher-regels: elke heeft bestanden en geen enkele staat voor de hele uitgever.
+        $platformSigners = @(Select-PolicyNodes -Doc $doc -XPath "//ci:Signer[@Name='Microsoft Code Signing PCA 2024' or @Name='Azure RSA Public Services Code Signing PCA']")
+        Assert-Equal 2 $platformSigners.Count 'de twee CA''s van de Run Command-handler'
+        foreach ($signer in $platformSigners) {
+            Assert-True (@(Select-PolicyNodes -Doc $doc -XPath ("//ci:Signer[@ID='" + $signer.GetAttribute('ID') + "']/ci:FileAttribRef")).Count -ge 3) ($signer.GetAttribute('Name') + ': een regel op bestandsnaam per bestand')
+        }
+        $attributes = @(Select-PolicyNodes -Doc $doc -XPath '//ci:FileRules/ci:FileAttrib')
+        Assert-Equal 7 $attributes.Count 'zeven bestanden: vier van de handler en drie bibliotheken'
+        Assert-True (@($attributes | Where-Object { $_.GetAttribute('MinimumFileVersion') -eq '' -or $_.HasAttribute('ProductName') }).Count -eq 0) 'elke regel heeft een minimumversie en geen productnaam'
+        Assert-True (@(Select-PolicyNodes -Doc $doc -XPath '//ci:Signer/ci:CertPublisher' | Where-Object { $_.GetAttribute('Value') -in 'Microsoft Corporation', 'Azure Public Services RSA 3P Code Sign' }).Count -ge 2) 'de uitgever staat in elke platformregel'
+        # Dezelfde invoer geeft dezelfde bytes.
+        $again = Join-Path $workspace 'allow-paths-again.xml'
+        $null = New-RiseAppControlAllowPolicy -OutputPath $again -TemplatePath $defaultTemplate -RiseFileInventory $riseInventory
+        Assert-Equal (Get-FileSha256 -Path $path) (Get-FileSha256 -Path $again) 'dezelfde bytes'
+
+        # Een patroon buiten de toegestane mappen of te algemeen kan de generator niet bereiken: het bestand wordt geweigerd.
+        $bad = Join-Path $workspace 'signers-bad-path.json'
+        foreach ($pattern in '%OSDRIVE%\Windows\System32\*', '%OSDRIVE%\WindowsAzure\*', '%OSDRIVE%\Users\*\x.exe', '%OSDRIVE%\WindowsAzure\..\Users\x.exe') {
+            Set-Content -LiteralPath $bad -Encoding UTF8 -Value (@{ schemaVersion = 1; entries = @(@{ id = 'slecht'; status = 'vastgesteld: test'; paths = @($pattern) }) } | ConvertTo-Json -Depth 6)
+            Assert-Throws -Action { New-RiseAppControlAllowPolicy -OutputPath (Join-Path $workspace 'allow-bad.xml') -TemplatePath $defaultTemplate -RiseFileInventory $riseInventory -PlatformSignersPath $bad } -Pattern 'ongeldig pad' -Message "geweigerd: $pattern"
+        }
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $workspace 'allow-bad.xml'))) 'een geweigerd beleid laat geen bestand achter'
+        Assert-Throws -Action { & (Get-Module RiseAppControlPolicy) { Add-RiseCiPlatformPathRules -Doc (New-RiseCiSkeletonDocument -Kind Base) -Patterns @('%OSDRIVE%\Windows\*') } } -Pattern 'smal zijn' -Message 'ook de functie die de regels schrijft weigert een patroon buiten de mappen'
+        # Een pad-regel in een auditversie is dezelfde regel.
+        $audit = Join-Path $workspace 'allow-paths-audit.xml'
+        $auditResult = New-RiseAppControlAllowPolicy -OutputPath $audit -TemplatePath $defaultTemplate -Audit
+        Assert-Equal 3 $auditResult.PathRules 'ook in de auditversie'
+        Assert-Equal '0,3,4,6,10,12,16,17,19,20' (Get-PolicyOptions -Path $audit) 'de auditversie heeft optie 3 en nog steeds geen optie 18'
     }
 
     Invoke-ImageTest -Name 'Platformpaden: de pad-regels van platform-signers.json en de weigering van een patroon buiten WindowsAzure en Packages\Plugins, te algemeen, met een omweg of te veel jokertekens' -Action {
@@ -357,7 +440,7 @@ try {
         Assert-Equal '%OSDRIVE%\WindowsAzure\GuestAgent_*\*|%OSDRIVE%\WindowsAzure\SecAgent\WaSecAgentProv.exe|%OSDRIVE%\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\*\AADLoginForWindowsHandler.exe' (@($paths | ForEach-Object { $_.Pattern }) -join '|') 'de drie pad-regels van de auditronde'
         Assert-Equal 'azure-guest-agent,azure-guest-agent,azure-extension-handlers' (@($paths | ForEach-Object { $_.Id }) -join ',') 'bij het onderdeel waar ze bij horen'
         foreach ($path in $paths) {
-            Assert-True (-not $path.IsResolved) "$($path.Id): de status is nog niet vastgesteld, en de controle van de schrijfrechten telt dat niet"
+            Assert-True $path.IsResolved "$($path.Id): de status is vastgesteld"
             Assert-True ((Test-RiseAppControlPlatformPath -Pattern $path.Pattern).Valid) "$($path.Pattern) is geldig"
         }
         $cases = @(
@@ -743,7 +826,7 @@ try {
             'SKIP: cipolicy.xsd ontbreekt' | Out-Host
             return
         }
-        foreach ($file in 'allow-enforced.xml', 'allow-audit.xml', 'deny-enforced.xml', 'deny-audit.xml', 'pack-demo.xml') {
+        foreach ($file in 'allow-enforced.xml', 'allow-audit.xml', 'allow-paths.xml', 'allow-paths-audit.xml', 'deny-enforced.xml', 'deny-audit.xml', 'pack-demo.xml') {
             $messages = Get-SchemaMessages -PolicyPath (Join-Path $workspace $file)
             Assert-Equal 0 $messages.Count ("$file voldoet aan het schema: " + ($messages -join '; '))
         }

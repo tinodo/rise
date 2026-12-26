@@ -60,7 +60,10 @@ function New-PackageText {
 
 $moduleBytes = [IO.File]::ReadAllBytes((Join-Path $policyFolder 'RiseAppControlPolicy.psm1'))
 $blockBytes = [IO.File]::ReadAllBytes((Join-Path $policyFolder 'block-list.json'))
-$signersBytes = [IO.File]::ReadAllBytes((Join-Path $policyFolder 'platform-signers.json'))
+# Het echte platform-signers.json met elk onderdeel op 'niet vastgesteld': de toestand waarvoor de variant -AllowUnresolvedPlatformSigners heeft (het echte bestand heeft sinds de auditronde alles vastgesteld of gedekt).
+$signersDocument = ([Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes((Join-Path $policyFolder 'platform-signers.json'))) | ConvertFrom-Json)
+foreach ($signersEntry in $signersDocument.entries) { $signersEntry.status = 'niet vastgesteld; test' }
+$signersBytes = [Text.Encoding]::UTF8.GetBytes(($signersDocument | ConvertTo-Json -Depth 10))
 $blockCount = @(([Text.Encoding]::UTF8.GetString($blockBytes) | ConvertFrom-Json).entries).Count
 $signerCount = @(([Text.Encoding]::UTF8.GetString($signersBytes) | ConvertFrom-Json).entries).Count
 $defaultEntries = @(@{ Name = 'RiseAppControlPolicy.psm1'; Bytes = $moduleBytes }, @{ Name = 'block-list.json'; Bytes = $blockBytes })

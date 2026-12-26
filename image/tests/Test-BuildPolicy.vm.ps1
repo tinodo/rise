@@ -342,6 +342,23 @@ Invoke-ImageTest -Name 'Build-Policy stap 4b: de platformpaden uit platform-sign
     finally { Remove-Environment $environment }
 }
 
+Invoke-ImageTest -Name 'Build-Policy: met de echte platformgegevens (vastgesteld en gedekt) slaagt een gehandhaafde bouw en staan er pad-regels en FilePublisher-regels in de toegestane lijst' -Action {
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'enforced' -RealSigners
+    try {
+        $hooks = New-BuildPolicyHooks
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks -Apply
+        Assert-Equal 0 $result.Exit ('een gehandhaafde bouw met de echte gegevens: ' + $result.Text)
+        Assert-True ($result.Text -notmatch 'platformonderdelen zonder vastgestelde ondertekenaar') 'niets onopgelost'
+        Assert-Equal 3 $hooks.State.PlatformCalls.Count 'de controle van de schrijfrechten kreeg de drie pad-regels'
+        $allowText = [System.IO.File]::ReadAllText((Join-Path $environment.BuildRoot 'work\appcontrol\base-allow.xml'))
+        Assert-Equal 3 @([regex]::Matches($allowText, '<Allow ID="ID_ALLOW_RISE_PATH_\d+"[^>]*FilePath="')).Count 'drie pad-regels in de toegestane lijst'
+        Assert-True ($allowText -notmatch '(?i)Runtime FilePath Rule Protection') 'optie 18 staat er niet in'
+        Assert-Equal 2 @([regex]::Matches($allowText, 'Name="(Microsoft Code Signing PCA 2024|Azure RSA Public Services Code Signing PCA)"')).Count 'twee platformondertekenaars (FilePublisher)'
+        Assert-Equal 'enforced,enforced' ((@(Test-RiseAppControlPolicyMode -Path @((Join-Path $environment.BuildRoot 'work\appcontrol\base-allow.xml'), (Join-Path $environment.BuildRoot 'work\appcontrol\base-deny.xml')) -RequireEnforced) | ForEach-Object { $_.Mode }) -join ',') 'beide basisbeleiden gehandhaafd'
+    }
+    finally { Remove-Environment $environment }
+}
+
 Invoke-ImageTest -Name 'Build-Policy: de modus komt uit de parameter, anders uit de configuratie, anders is hij audit' -Action {
     $environment = New-BuildPolicyEnvironment -ConfigMode 'enforced'
     try {
