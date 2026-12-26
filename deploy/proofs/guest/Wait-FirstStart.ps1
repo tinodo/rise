@@ -3,6 +3,10 @@
 # (register-host.ps1 of the image refuses to register before the restart). This script is the first step: it waits until
 # the first start of the image is over and says how it ended. It changes nothing and needs no token.
 #
+# It is also the readiness check after that restart: the pipeline sends it once more, with a harmless protected parameter
+# (Ping), to see whether the VM answers again and whether a protected parameter arrives intact, the way the registration
+# token does. Then the first start is over already and the script ends at once (it waits one minute at most).
+#
 # Written to run in Constrained Language Mode, like Register-ViaImage.ps1: only cmdlets, operators, casts and property reads.
 # A test parses this file and fails on anything else, and runs it in a constrained session. The output is a list of facts
 # `rise.<name>=<value>`: the pipeline reads those lines and nothing else.
@@ -10,7 +14,9 @@ param(
     [string] $RiseRoot = 'C:\RISE',
 
     [ValidateRange(0, 60)]
-    [int] $FirstStartMinutes = 12
+    [int] $FirstStartMinutes = 12,
+
+    [string] $Ping = ''
 )
 
 Set-StrictMode -Version Latest
@@ -24,6 +30,11 @@ function Write-Fact {
 
 # The language mode that this Run Command got: FullLanguage, or ConstrainedLanguage under an enforced allow list.
 Write-Fact 'langmode' $ExecutionContext.SessionState.LanguageMode
+# Whether the protected parameter of the readiness check arrived intact: ok, other (a different value) or none (not sent).
+Write-Fact 'ping' $(if ($Ping -ceq 'probe') { 'ok' } elseif ($Ping) { 'other' } else { 'none' })
+if ($Ping -and $FirstStartMinutes -gt 1) {
+    $FirstStartMinutes = 1
+}
 
 $failed = $false
 try {
@@ -55,6 +66,17 @@ try {
     }
     Write-Fact 'firstboot' $firstBoot
 
+    # How long the VM has been up: after the restart of the pipeline this says how soon the Run Command was answered. Not fatal.
+    try {
+        $bootedAt = (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime
+        $uptime = [int] (New-TimeSpan -Start $bootedAt -End (Get-Date)).TotalSeconds
+        if ($uptime -ge 0 -and $uptime -lt 100000000) {
+            Write-Fact 'uptime' ([string] $uptime)
+        }
+    }
+    catch {
+        $null = $_
+    }
     if ($null -ne $first -and $firstBoot -ne 'timeout') {
         # How long the first start took, and how many parts of the policy still wait for a restart. A missing field is no problem.
         try {
