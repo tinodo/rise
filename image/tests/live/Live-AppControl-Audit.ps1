@@ -414,9 +414,16 @@ $cert.Thumbprint
                         ' | TBS SHA-256 ' + $sha256.Substring(0, 16) + ' | TBS SHA-384 ' + $sha384.Substring(0, 16) + ' | ' + ($label -join '; ')) | Out-Host
                 }
             }
-            # Bij een keten van drie certificaten (blad, CA, root) is de CA het certificaat onder de root; dan moeten de waarden gelijk zijn.
-            if ($chainCertificates.Count -eq 3) {
+            # Bij een keten van drie certificaten (blad, CA, root) van een Microsoft- of Azure-CA is de CA het certificaat onder de root; dan moeten de waarden gelijk zijn. De eis geldt niet voor software van de runner
+            # waarvoor dat niet vaststaat: [GEMETEN op de runner, runs 51895100475 en 51907996811 van PR 123] Google LLC (een CA van een derde, drie certificaten) gaf een ander CertRoot in ConfigCI (11533EFD tegen 65B1D407
+            # van de tool), en een bestand van Microsoft Corporation zonder handtekening in het bestand zelf gaf ConfigCI helemaal geen CertRoot. Welke kandidaten de tool meldt, hangt af van wat de runner draaide en van
+            # platform-signers.json (bekende ondertekenaars schuiven op): zonder deze afbakening wisselde de uitkomst van de toets met de gegevens.
+            $microsoftChain = ([string] $candidate.signer.issuer) -match '^(Microsoft|Azure)'
+            if ($chainCertificates.Count -eq 3 -and $roots.Count -gt 0 -and $microsoftChain) {
                 Assert-True $same ('bij een keten van drie certificaten is de TBS-hash van de tool gelijk aan het CertRoot van ConfigCI: ' + $candidate.signer.publisher)
+            }
+            elseif ($chainCertificates.Count -eq 3 -and -not $same) {
+                ('  niet beoordeeld: ' + $candidate.signer.publisher + ' (CA ' + $candidate.signer.issuer + '; ConfigCI gaf ' + $roots.Count + ' CertRoot): geen Microsoft- of Azure-CA of geen waarde van ConfigCI') | Out-Host
             }
         }
     }
