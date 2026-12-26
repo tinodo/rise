@@ -477,6 +477,16 @@ function Invoke-TestVmCycle {
             }
             foreach ($warning in @(Get-CanaryLadderWarning -Result ([pscustomobject] $result))) { $warnings.Add($warning) }
         }
+        # De foutinjectie met de fase after-restart (Experiment.Lib.ps1; alleen mode test met postBuild.experiment, alleen op deze test-VM; nu appid-meting): als LAATSTE stap, na de herstelladder en voor het oordeel. De
+        # meting stopt, herstart en laat de dienst Application Identity crashen en verandert sc failure: dat mag niets van de rest van de test veranderen, en ze duurt tot ongeveer 15 minuten. De stap gooit niet (wat
+        # mislukt, staat in het resultaat; is er te weinig tijd over, dan slaat ze zichzelf over) en de test van deze VM telt daarna nooit als geslaagd.
+        if ($experimentPhase -ceq 'after-restart') {
+            $result.Stage = $experimentStep
+            $result.Experiment = Invoke-TimedStep -Steps $steps -Name $experimentStep -Clock $clock -Action {
+                Invoke-AppIdExperiment -Session $session -Name $experimentName
+            }
+            foreach ($warning in @(Get-ExperimentWarning -Experiment $result.Experiment)) { $warnings.Add($warning) }
+        }
         $verdict = Get-TestVmVerdict -Mode $Mode -Probe $final.Probe -Acceptance $result.Acceptance -ImageVersion $ImageVersion -AppControl $appControlInfo
         foreach ($problem in @($verdict.Problems)) { $problems.Add($problem) }
         foreach ($warning in @($verdict.Warnings)) { $warnings.Add($warning) }

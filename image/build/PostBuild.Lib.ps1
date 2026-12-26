@@ -15,6 +15,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'CanaryLadder.Lib.ps1')
 . (Join-Path $PSScriptRoot 'StartEvidence.Lib.ps1')
 . (Join-Path $PSScriptRoot 'Experiment.Lib.ps1')
+. (Join-Path $PSScriptRoot 'AppIdMeasurement.Lib.ps1')
 
 # De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
 # de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.

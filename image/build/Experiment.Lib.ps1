@@ -8,6 +8,9 @@ Set-StrictMode -Version Latest
 #                    nooit en er is GEEN 8001 tijdens apply-profile.
 #   appid-disabled   na de geslaagde eerste start en voor de herstart: sc.exe config appidsvc start= disabled en sc.exe stop appidsvc. Verwacht: na de herstart handhaaft AppLocker niet; de zelfcontrole van de eerste start moet
 #                    dat melden en (zodra ze bestaat) herstellen of ready=false geven.
+#   appid-meting     als LAATSTE stap van de test (na de herstart, de probe, de aanvalstest en de eindstand): de meting van de eigenaar van de payload (runcommand\Run-AppIdMeasurement.ps1) van AppIDSvc midden in een examen:
+#                    stoppen, herstarten, sc failure en crash. Geen foutinjectie om iets na te bootsen maar een meting met vier vragen (AppLocker open bij een gestopte dienst, doorlopende handhaving na een herstart, de rechten
+#                    van een gewone gebruiker, de herstelacties); zie AppIdMeasurement.Lib.ps1.
 # Alleen mode test, alleen in een eigen configuratie, nooit bij een bouw of een controle (de preflight weigert de sleutel). De samenvatting zegt bovenaan 'EXPERIMENT: foutinjectie <naam>; de test telt nooit als
 # geslaagd' en de test van de VM slaagt nooit (Get-ExperimentProblem). De pipeline beoordeelt de uitkomst niet als bewijs: de sectie zegt wat de VM deed en wat de test daarna mat, naast de verwachting; wat niet gemeten is,
 # staat als NIET gemeten. Het script (runcommand\Run-AppIdExperiment.ps1) verandert alleen de dienst Application Identity en nooit het beleid.
@@ -21,15 +24,22 @@ $script:ExperimentLineLength = 300
 # image/config/rise-smoke-deny-<naam>.json en een script in runcommand; de rest van de pipeline (de preflight, de teststap, de samenvatting) leest alleen deze tabel, en Test-BuildExperiment.ps1 bewaakt dat de vier
 # bij elkaar passen. Een regel heeft:
 #   Script    het script in runcommand dat Run Command draait, met het voorvoegsel $RiseExperimentName; het schrijft 'EXPERIMENT begin <naam>' en als laatste regel RISE-EXPERIMENT {"ok":true,"name":"<naam>",...}
-#   Phase     prestart (direct nadat de VM-agent antwoordt, voor het veiligheidsnet en de extensie van de Entra-join) of after-first-start (na de geslaagde eerste start en de overlay, voor de herstart)
+#   Phase     prestart (direct nadat de VM-agent antwoordt, voor het veiligheidsnet en de extensie van de Entra-join), after-first-start (na de geslaagde eerste start en de overlay, voor de herstart) of after-restart (als
+#             LAATSTE stap van de test: na de herstart, de probe, de aanvalstest, de lagen, de eindstand en de herstelladder, voor het oordeel; voor een experiment dat de VM verandert of lang duurt)
 #   Step      de naam van de stap in het resultaat en in de duur per stap
 #   Fields    de velden van de resultaatregel naast ok en name: Type int (met Min), bool, word (een woord van sc.exe in hoofdletters) of token (een korte naam in kleine letters)
 #   Announce  de tweede helft van de regel in het log van de preflight ('De pipeline ...')
 #   What      wat de injectie deed, voor de regel 'Wat' van de sectie
 #   Expected  de verwachting naast de meting
-#   Effect    { param($Data) } geeft applied, already, partial of failed (zonder Effect: applied)
-#   Outcome   { param($Effect, $Data) } geeft de uitkomst in een zin (zonder Outcome: de velden van de resultaatregel)
-#   Compare   { param($Result, $Pattern) } geeft @{ Measured = <tekst>; Checks = @(match, contradict of unknown, ...) }: wat de test mat, naast de verwachting (zonder Compare: NIET vast te stellen)
+#   Effect    { param($Data, $Experiment) } geeft applied, already, partial of failed (zonder Effect: applied)
+#   Outcome   { param($Effect, $Data, $Experiment) } geeft de uitkomst in een zin (zonder Outcome: de velden van de resultaatregel)
+#   Compare   { param($Result, $Pattern) } geeft @{ Measured = <tekst>; Checks = @(match, contradict of unknown, ...) } en eventueel Verdict (een eigen oordeel): wat de test mat, naast de verwachting (zonder Compare: NIET vast te stellen)
+# Optioneel, voor een experiment dat zijn eigen uitvoering en sectie heeft (appid-meting):
+#   Run       { param($Session, $Name) } draait het experiment en geeft een object in de vorm van Invoke-AppIdExperiment (zonder Run: de Run Command met RISE-EXPERIMENT, twee pogingen)
+#   Section   { param($Result, $Experiment) } geeft de regels van de sectie na de uitkomst (zonder Section: de regels van de VM in een blok)
+#   Noun      het woord in de waarschuwing (standaard 'foutinjectie'); het kader bovenaan blijft 'EXPERIMENT: foutinjectie <naam>'
+#   Consequence  de zin achter de waarschuwing (standaard: wat de rest van de test meet, is NIET de beoogde toestand van een trage VM)
+#   Closing   de slotregel van de sectie (standaard: de verwijzing naar de secties over AppLocker)
 $script:ExperimentDefinitions = [ordered]@{
     'appid-prestart' = @{
         Script = 'Run-AppIdExperiment.ps1'
@@ -110,6 +120,22 @@ $script:ExperimentDefinitions = [ordered]@{
             return @{ Measured = "$($canary.Text); $probeText."; Checks = @($canary.Check) }
         }
     }
+    'appid-meting' = @{
+        Script = 'Run-AppIdMeasurement.ps1'
+        Phase = 'after-restart'
+        Step = 'experiment-meting'
+        Announce = 'draait als laatste stap op de test-VM (na de aanvalstest en de eindstand) de meting van de dienst Application Identity midden in een examen: stoppen, herstarten, sc failure en crash, ongeveer 12 tot 15 minuten (Run-AppIdMeasurement.ps1 van de eigenaar van de payload)'
+        What = 'als laatste stap van de test (na de herstart, de probe, de aanvalstest, de lagen, de eindstand en de herstelladder) draaide de pipeline met Run Command `runcommand\Run-AppIdMeasurement.ps1` van de eigenaar van de payload (zie image/payload/README.md, "AppLocker midden in een examen"): ze stopt de dienst Application Identity en start hem weer, stopt het proces (een crash), stelt de herstelacties in (`sc failure`) en stopt het proces nog een keer, en laat telkens een tijdelijke student elke 5 seconden een proces starten om te zien of AppLocker blokkeert. Het script raakt alleen de dienst appidsvc en nooit het beleid; de test-VM is daarna niet meer representatief en gaat weg. Wat het script meldt, is een meting op deze ene VM; wat het niet meldt, staat als NIET gemeten.'
+        Expected = 'Er is geen verwachting: dit is een meting. Het ontwerp van de bewaking hangt af van vier antwoorden: (1) staat AppLocker open zolang de dienst gestopt is, (2) loopt de handhaving door na een herstart of is er een venster zonder blokkade, (3) mag een gewone gebruiker de dienst stoppen of starten, (4) werken de herstelacties en herstelt de dienst zich na een crash.'
+        Noun = 'meting'
+        Consequence = 'de antwoorden op de vragen over AppIDSvc zijn NIET (volledig) gemeten'
+        Closing = 'De antwoorden hierboven zijn voor het ontwerp van de bewaking (image/payload/README.md). De test van deze VM slaagt nooit: de dienst is gestopt, herstart en gecrasht en de herstelacties zijn veranderd; de pipeline trekt hier geen conclusie over het image. De meting draaide als laatste: ze heeft de rest van de test niet beinvloed.'
+        Run = { param($Session, $Name) Invoke-AppIdMeasurement -Session $Session -Name $Name }
+        Effect = { param($Data, $Experiment) Get-AppIdMeasurementEffect -Data $Data -Experiment $Experiment }
+        Outcome = { param($Effect, $Data, $Experiment) Get-AppIdMeasurementOutcome -Effect $Effect -Data $Data -Experiment $Experiment }
+        Compare = { param($Result, $Pattern) Get-AppIdMeasurementCompare -Result $Result -Pattern $Pattern }
+        Section = { param($Result, $Experiment) Get-AppIdMeasurementSection -Result $Result -Experiment $Experiment }
+    }
 }
 
 # Het kader dat bovenaan de samenvatting en bij de test-VM staat.
@@ -174,15 +200,19 @@ function Test-ExperimentDefinition {
     foreach ($key in 'Script', 'Phase', 'Step', 'Announce', 'What', 'Expected') {
         if (-not $definition.ContainsKey($key) -or [string]::IsNullOrWhiteSpace([string] $definition[$key])) { $problems.Add("$Name mist $key") }
     }
-    if ($definition.ContainsKey('Phase') -and @('prestart', 'after-first-start') -cnotcontains [string] $definition.Phase) { $problems.Add("$Name heeft een onbekende fase ($($definition.Phase))") }
+    if ($definition.ContainsKey('Phase') -and @('prestart', 'after-first-start', 'after-restart') -cnotcontains [string] $definition.Phase) { $problems.Add("$Name heeft een onbekende fase ($($definition.Phase))") }
     foreach ($field in @((Get-ExperimentHook -Definition $definition -Name 'Fields') | Where-Object { $null -ne $_ })) {
         if ($field -isnot [hashtable] -or -not $field.ContainsKey('Name') -or -not $field.ContainsKey('Type') -or @('int', 'bool', 'word', 'token') -cnotcontains [string] $field.Type -or ([string] $field.Type -ceq 'int' -and -not $field.ContainsKey('Min'))) {
             $problems.Add("$Name heeft een veld dat niet klopt")
         }
     }
-    foreach ($hook in 'Effect', 'Outcome', 'Compare') {
+    foreach ($hook in 'Effect', 'Outcome', 'Compare', 'Run', 'Section') {
         $value = Get-ExperimentHook -Definition $definition -Name $hook
         if ($null -ne $value -and $value -isnot [scriptblock]) { $problems.Add("$Name heeft een $hook die geen scriptblok is") }
+    }
+    foreach ($text in 'Noun', 'Consequence', 'Closing') {
+        $value = Get-ExperimentHook -Definition $definition -Name $text
+        if ($null -ne $value -and ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value))) { $problems.Add("$Name heeft een $text die geen tekst is") }
     }
     return @($problems)
 }
@@ -312,6 +342,10 @@ function Invoke-AppIdExperiment {
         [string] $Name
     )
 
+    # Een experiment met een eigen uitvoering (de haak Run in de tabel, bijvoorbeeld appid-meting) draait zelf; de rest draait hieronder met de Run Command met RISE-EXPERIMENT.
+    $runHook = Get-ExperimentHook -Definition (Get-ExperimentDefinition -Name $Name) -Name 'Run'
+    if ($null -ne $runHook) { return (& $runHook $Session $Name) }
+
     $state = [pscustomobject]@{
         Name = $Name; Attempted = $true; Ok = $false; Skipped = $false; Detail = ''; Data = $null; Lines = @(); Truncated = $false
         StartedUtc = $null; FinishedUtc = $null; Seconds = 0
@@ -365,7 +399,7 @@ function Get-ExperimentEffect {
     if ($null -eq $definition) { return 'unknown' }
     $hook = Get-ExperimentHook -Definition $definition -Name 'Effect'
     if ($null -eq $hook) { return 'applied' }
-    return [string] (& $hook $Experiment.Data)
+    return [string] (& $hook $Experiment.Data $Experiment)
 }
 
 # De uitkomst van de injectie in een zin, met de afsluitcodes en de toestanden die het script las. Zegt niets over het gevolg voor AppLocker: dat staat in de secties van de kanarie en van de start.
@@ -385,7 +419,7 @@ function Get-ExperimentOutcomeText {
     $data = $Experiment.Data
     $effect = Get-ExperimentEffect -Experiment $Experiment
     $hook = Get-ExperimentHook -Definition $definition -Name 'Outcome'
-    if ($null -ne $hook) { return [string] (& $hook $effect $data) }
+    if ($null -ne $hook) { return [string] (& $hook $effect $data $Experiment) }
     $pairs = @(foreach ($field in @((Get-ExperimentHook -Definition $definition -Name 'Fields') | Where-Object { $null -ne $_ })) { "$($field.Name)=$(Get-OptionalProperty -InputObject $data -Name ([string] $field.Name) -Default '')" })
     return "uitgevoerd: $($pairs -join '; ')"
 }
@@ -401,7 +435,12 @@ function Get-ExperimentWarning {
     if ($null -eq $Experiment) { return @() }
     $effect = Get-ExperimentEffect -Experiment $Experiment
     if ($effect -eq 'applied') { return @() }
-    return @("De foutinjectie $($Experiment.Name) deed niet wat ze moest ($(Get-ExperimentOutcomeText -Experiment $Experiment)): wat de rest van de test meet, is NIET de beoogde toestand van een trage VM.")
+    $definition = Get-ExperimentDefinition -Name ([string] $Experiment.Name)
+    $noun = [string] (Get-ExperimentHook -Definition $definition -Name 'Noun')
+    if (-not $noun) { $noun = 'foutinjectie' }
+    $consequence = [string] (Get-ExperimentHook -Definition $definition -Name 'Consequence')
+    if (-not $consequence) { $consequence = 'wat de rest van de test meet, is NIET de beoogde toestand van een trage VM' }
+    return @("De $noun $($Experiment.Name) deed niet wat ze moest ($(Get-ExperimentOutcomeText -Experiment $Experiment)): $consequence.")
 }
 
 # Het probleem dat de test van de VM nooit laat slagen: de sleutel staat aan, ook als de VM de stap niet bereikte (Experiment is dan $null).
@@ -449,6 +488,7 @@ function Get-ExperimentComparison {
     elseif ($contradictions -gt 0) { $verdict = 'komt NIET overeen met de verwachting' }
     elseif ($matchCount -gt 0 -and $unknowns -eq 0) { $verdict = 'komt overeen met de verwachting (op deze ene VM: dat bewijst niets over de oorzaak in een echte trage VM)' }
     elseif ($matchCount -gt 0) { $verdict = 'komt overeen voor wat gemeten is; de rest is NIET vast te stellen' }
+    if ($compared -is [hashtable] -and $compared.ContainsKey('Verdict') -and [string] $compared['Verdict']) { $verdict = [string] $compared['Verdict'] }
     return @([string] $definition.Expected, "Gemeten: $($compared.Measured) Het oordeel: $verdict.")
 }
 
@@ -477,13 +517,19 @@ function Get-ExperimentSectionLine {
     if ($null -ne $definition) { $lines.Add('- Wat: ' + [string] $definition.What) }
     $lines.Add("- Wanneer: de Run Command begon om $(Format-LayersTime -Time $experiment.StartedUtc) en was klaar om $(Format-LayersTime -Time $experiment.FinishedUtc) (klok van de runner, UTC; $($experiment.Seconds) s); de tijden op de VM staan hieronder.")
     $lines.Add("- Uitkomst van de injectie: $(Get-ExperimentOutcomeText -Experiment $experiment).")
-    if ($experiment.Ok -and @($experiment.Lines).Count -gt 0) {
+    $sectionHook = Get-ExperimentHook -Definition $definition -Name 'Section'
+    if ($null -ne $sectionHook) {
+        foreach ($line in @(& $sectionHook $Result $experiment | Where-Object { $null -ne $_ })) { $lines.Add([string] $line) }
+    }
+    elseif ($experiment.Ok -and @($experiment.Lines).Count -gt 0) {
         $lines.Add('')
         foreach ($line in @(ConvertTo-DiagnoseBlockLine -Line @($experiment.Lines))) { $lines.Add($line) }
         $lines.Add('')
     }
     foreach ($line in @(Get-ExperimentComparison -Result $Result)) { $lines.Add("- $line") }
-    $lines.Add('- De gevolgen voor AppLocker staan in de secties "Welke laag deed wat", "Opstart en AppLocker" en, als de kanarie nooit blokkeerde, "Herstelladder van de kanarie". De test van deze VM slaagt nooit; de pipeline trekt hier geen conclusie over het image.')
+    $closing = [string] (Get-ExperimentHook -Definition $definition -Name 'Closing')
+    if (-not $closing) { $closing = 'De gevolgen voor AppLocker staan in de secties "Welke laag deed wat", "Opstart en AppLocker" en, als de kanarie nooit blokkeerde, "Herstelladder van de kanarie". De test van deze VM slaagt nooit; de pipeline trekt hier geen conclusie over het image.' }
+    $lines.Add("- $closing")
     $lines.Add('')
     return @($lines)
 }

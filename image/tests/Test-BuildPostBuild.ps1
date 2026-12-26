@@ -249,6 +249,23 @@ function New-ExperimentFakeText {
     return (@('EXPERIMENT begin appid-prestart', 'TIJD begin=2026-12-21T20:30:00Z', 'VOOR toestand=STOPPED starttype=DEMAND_START', 'SC start exit=0 uitvoer=SERVICE_NAME: appidsvc / STATE : 2 START_PENDING', 'WACHT bereikt=true seconden=3 toestand=RUNNING', 'TIJD einde=2026-12-21T20:30:04Z', 'RISE-EXPERIMENT {"ok":true,"name":"appid-prestart","startExit":0,"reached":true,"seconds":3,"before":"STOPPED","state":"RUNNING"}') -join "`n")
 }
 
+# De uitvoer van Run-AppIdMeasurement.ps1 zoals de VM hem geeft (de kopregel met de lengte en de SHA-256 van het resultaatbestand) en het resultaatbestand zelf (regels met ~NL~ ertussen): een kleine, geldige meting zonder
+# echte metingen. De echte uitvoer van het script is getest in Test-RuntimeAppIdMeasurement.vm.ps1 en Test-BuildAppIdMeasurement.ps1.
+function New-MeasurementFake {
+    $file = (@(
+            'INFO nu=2026-12-21T20:55:00Z stappen=query,baseline,stopped,restart,crash,failure,crash interval=5 taalmodus=FullLanguage launcher=ok',
+            'STAGE query (alleen lezen)',
+            'SC query exit=0 uitvoer=SERVICE_NAME: appidsvc / STATE : 4 RUNNING',
+            'SC qc exit=0 uitvoer=SERVICE_NAME: appidsvc / START_TYPE : 3 DEMAND_START',
+            'SC query-appid-driver exit=0 uitvoer=SERVICE_NAME: appid / STATE : 4 RUNNING',
+            'POGING 1 stap=baseline t=0 dienst=RUNNING pid=1234 uitkomst=geblokkeerd fout=create:1260',
+            'STAGE baseline pogingen=1 geblokkeerd=1 toegestaan=0 mislukt=0 uitkomst=blocked',
+            'EINDE dienst=RUNNING pid=1234 pogingen=1 sc-opdrachten=3 opruimen=ok') -join '~NL~')
+    $sha = Get-BytesSha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($file))
+    $head = 'RISE-APPID {"ok":true,"action":"appid-measure","stages":"query,baseline,stopped,restart,crash,failure,crash","attempts":1,"scCalls":3,"endState":"RUNNING","cleanup":true,"studentStop":false,"studentStart":false,"process":"alleen","baseline":"blocked","baselineAttempts":1,"stopExit":0,"stopReached":true,"stoppedAttempts":13,"stoppedBlocked":13,"stoppedAllowed":0,"stoppedFailed":0,"startExit":0,"startRunningAfter":2,"restartAttempts":49,"restartBlocked":49,"restartAllowed":0,"restartFailed":0,"restartFirstBlock":0,"restartLastAllowed":-1,"restartEnd":"geblokkeerd","c1Exit":0,"c1Kill":"killed","c1Recovered":5,"c1Blocked":1,"c1Allowed":18,"c1Manual":false,"failureSetExit":0,"failureFlagExit":0,"c2Exit":0,"c2Kill":"killed","c2Recovered":5,"c2Blocked":1,"c2Allowed":18,"c2Manual":false,"lines":' + @($file -split '~NL~').Count + ',"length":' + $file.Length + ',"sha256":"' + $sha + '","clipped":false}'
+    return [pscustomobject]@{ Output = ("Meting van appidsvc: query,baseline,stopped,restart,crash,failure,crash; 1 pogingen; de dienst is nu RUNNING`n" + $head); ResultText = $file }
+}
+
 # De uitvoer van Read-StartEvidence.ps1 en Read-EnforcementEvidence.ps1 zoals de VM hem geeft, per deel (met een paar echte regels, zonder echte metingen).
 function New-StartEvidenceFakeText {
     param([string] $Part)
@@ -304,6 +321,7 @@ function Set-FakeAz {
         Canary = $null
         StartEvidence = $null
         Experiment = $null
+        Measurement = $null
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
     Clear-AzDeploymentValidation
@@ -333,6 +351,10 @@ function Set-FakeAz {
         LayersParts = [System.Collections.Generic.List[string]]::new()
         StartEvidenceParts = [System.Collections.Generic.List[string]]::new()
         ExperimentRuns = [System.Collections.Generic.List[string]]::new()
+        MeasurementRuns = 0
+        MeasurementChunkReads = 0
+        MeasurementTimelineReads = 0
+        MeasurementCalls = [System.Collections.Generic.List[object]]::new()
         CanaryRuns = 0
         LadderParts = [System.Collections.Generic.List[string]]::new()
         ReplicationCalls = 0
@@ -480,6 +502,26 @@ function Invoke-VmFakeCommand {
                 $fake.AcceptanceRuns++
                 $prefix = "`$RiseAcceptanceScript = '$($fake.AcceptanceScript)'`n`$RiseAcceptanceResult = '$($fake.AcceptanceResult)'`n"
                 return New-RunCommandAnswer -StdOut (Invoke-VmScriptLocally -Text ($prefix + $text) -Folder $fake.Folder)
+            }
+            if ($text -match '(?m)^# Run-AppIdMeasurement\.ps1 - ') {
+                # De echte uitvoer van het script is getest in Test-RuntimeAppIdMeasurement.vm.ps1 en Test-BuildAppIdMeasurement.ps1; hier antwoordt de nep-VM met een kleine, geldige meting of met de optie Measurement.
+                $fake.MeasurementRuns++
+                $fake.MeasurementCalls.Add([pscustomobject]@{ Text = $text; Index = $fake.ScriptTexts.Count })
+                $measurementOption = $options.Measurement
+                if ($measurementOption -is [string]) {
+                    if ($measurementOption -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
+                    return New-RunCommandAnswer -StdOut $measurementOption
+                }
+                return New-RunCommandAnswer -StdOut (New-MeasurementFake).Output
+            }
+            if ($text -match '(?m)^# Read-AcceptanceChunk\.ps1 - ' -and $text -match 'pipeline-appid-measure\.txt') {
+                # Een stuk van het resultaatbestand van de meting (de pipeline noemt het pad van de VM in het voorvoegsel).
+                $fake.MeasurementChunkReads++
+                $measurementFile = (New-MeasurementFake).ResultText
+                $offset = [int] [regex]::Match($text, '(?m)^\$RiseAcceptanceOffset = (\d+)').Groups[1].Value
+                $size = [int] [regex]::Match($text, '(?m)^\$RiseAcceptanceSize = (\d+)').Groups[1].Value
+                $length = [Math]::Min($size, $measurementFile.Length - $offset)
+                return New-RunCommandAnswer -StdOut "RISE-ACCEPTANCE-CHUNK offset=$offset length=$length total=$($measurementFile.Length) data=[$($measurementFile.Substring($offset, $length))]"
             }
             if ($text -match '(?m)^# Read-AcceptanceChunk\.ps1 - ') {
                 $fake.AcceptanceChunkReads++
@@ -2188,6 +2230,62 @@ try {
         Assert-True ($script:VmFake.LadderParts.Count -gt 0) 'de herstelladder van de kanarie draait zoals altijd als de kanarie nooit blokkeerde (de injectie wordt nergens teruggedraaid)'
         Assert-Equal 1 $script:VmFake.Deleted 'de VM is verwijderd'
         Assert-NoSecrets -Text ($captured.Output + "`n" + $text + "`n" + $section) -Where 'het log en de samenvatting'
+    }
+
+    Invoke-ImageTest -Name 'Experiment appid-meting (alleen mode test): als LAATSTE stap van de test, na de herstelladder en voor het oordeel, de meting van de dienst Application Identity met haar sectie; de test slaagt nooit, het kader staat in het probleem, en een meting die mislukt is een waarschuwing met de reden' -Action {
+        $banner = 'EXPERIMENT: foutinjectie appid-meting; de test telt nooit als geslaagd'
+        $blocked = 'Kanarie: blokkade' + "`n" + 'RISE-CANARY {"ok":true,"action":"canary","enforced":true,"stop":"blocked","attempts":1,"failed":0,"first":42,"last":42,"blockedAt":42,"blockedApply":192,"minutes":12,"seconds":720,"cleanup":true,"lines":0,"length":0,"sha256":"' + ('ab' * 32) + '","clipped":false}'
+        $fixture = New-EvidenceFixture -Xml (New-EventsXml -Count 4) -Read 4 -Kept 4
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }); Evidence = $fixture; Canary = $blocked }
+        $context = New-HookContext -Name 'x3' -NoAppControl -PostBuild @{ experiment = 'appid-meting' }
+        $context | Add-Member -NotePropertyName Experiments -NotePropertyValue $true
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        $vm = $result.Results[0]
+        $text = $result.Lines -join "`n"
+        Assert-True (-not $result.Passed -and -not $vm.Passed) 'de test slaagt nooit met een meting, ook niet als al het andere slaagt'
+        Assert-Equal 1 @($vm.Problems).Count 'het enige probleem is het kader van de meting'
+        Assert-True ($vm.Problems[0].StartsWith("postBuild.experiment staat aan (appid-meting), dus de test telt niet mee: $banner. Uitkomst van de injectie: uitgevoerd in ")) "het probleem noemt het kader en de uitkomst`n$($vm.Problems[0])"
+        Assert-True ($result.FailureReason.Contains("postBuild.experiment staat aan (appid-meting)") -and $result.FailureReason.Contains($banner)) 'de reden bovenaan de samenvatting'
+        Assert-Equal 1 $script:VmFake.MeasurementRuns 'een Run Command voor de meting'
+        Assert-Equal 0 $script:VmFake.ExperimentRuns.Count 'en niet die van de foutinjecties'
+        Assert-True ($script:VmFake.MeasurementChunkReads -ge 1) 'het resultaatbestand is in stukken opgehaald'
+        Assert-True ($script:VmFake.LayersParts[$script:VmFake.LayersParts.Count - 1] -eq 'timeline') 'daarna is de tijdlijn gelezen (de gebeurtenissen 8001 van na de meting)'
+        $names = @($vm.Steps | ForEach-Object { $_.Name })
+        $beforeDelete = @($names | Where-Object { $_ -ne 'verwijderen' })
+        Assert-True ($beforeDelete[$beforeDelete.Count - 1] -eq 'experiment-meting' -and $names[$names.Count - 1] -eq 'verwijderen' -and $names.IndexOf('experiment-meting') -gt $names.IndexOf('eindstand') -and $names.IndexOf('eindstand') -gt $names.IndexOf('lagen')) "de stap is de laatste van de test (voor het verwijderen van de VM), na de eindstand ($($names -join ', '))"
+        $measurementIndex = $script:VmFake.MeasurementCalls[0].Index
+        $endStateIndex = -1
+        for ($i = 0; $i -lt $script:VmFake.ScriptTexts.Count; $i++) { if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Read-EndState\.ps1 - ') { $endStateIndex = $i } }
+        Assert-True ($endStateIndex -ge 0 -and $measurementIndex -gt $endStateIndex) 'op de VM draait de meting na de eindstand'
+        Assert-True ($script:VmFake.MeasurementCalls[0].Text.StartsWith("`$RiseAppIdStages = 'query,baseline,stopped,restart,crash,failure,crash'`n`$RiseAppIdMaxMinutes = 20`n# Run-AppIdMeasurement.ps1 - ")) 'met het voorvoegsel met de stappen en de tijdslimiet'
+        Assert-True ($null -ne $vm.Experiment -and $vm.Experiment.Ok -and $vm.Experiment.Name -eq 'appid-meting' -and $null -ne $vm.Experiment.Measurement -and $vm.ExperimentName -eq 'appid-meting' -and $vm.Acceptance.pass -eq $true) 'het resultaat van de VM: de meting, het bestand, en de aanvalstest ging gewoon door'
+        Assert-Equal 0 @($vm.Warnings | Where-Object { $_ -match 'deed niet wat ze moest' }).Count 'zonder waarschuwing als de meting deed wat ze moest'
+        Assert-True ($text.Contains("Foutinjectie (experiment): $banner; uitgevoerd in ") -and $text.Contains("zie de sectie 'Foutinjectie (experiment)' hieronder.")) 'de regel van de test-VM'
+        $section = @($result.ExperimentLines) -join "`n"
+        foreach ($needle in @("**$banner.**", '| Stap | Wat het script meldde |', '| stopped: staat AppLocker open zolang de dienst gestopt is? (vraag 1) | sc stop gaf afsluitcode 0; 13 pogingen: 13 geblokkeerd, 0 toegestaan, 0 mislukt; DICHT: ', '| query: de dienst en het stuurprogramma | de dienst appidsvc: RUNNING, starttype DEMAND_START; het stuurprogramma appid: RUNNING |', '| AppLocker 8001 (het beleid is toegepast) | NIET gelezen: ', '- Gemeten: (1) gestopte dienst: DICHT', 'De test van deze VM slaagt nooit')) {
+            Assert-True ($section.Contains($needle)) "in de sectie van de meting: $needle`n$section"
+        }
+        Assert-True ($text -match 'Duur per stap: .* eindstand [0-9.]+ min; experiment-meting [0-9.]+ min') 'de meting is een eigen stap in de duur per stap, na de eindstand'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM is verwijderd'
+        Assert-NoSecrets -Text ($captured.Output + "`n" + $text + "`n" + $section) -Where 'het log en de samenvatting'
+
+        # De Run Command van de meting mislukt (de agent antwoordt niet): een waarschuwing en een reden, een keer geprobeerd (de meting is niet herhaalbaar), en de test slaagt nog steeds niet.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }); Evidence = $fixture; Canary = $blocked; Measurement = 'ERROR' }
+        $context = New-HookContext -Name 'x3b' -NoAppControl -PostBuild @{ experiment = 'appid-meting' }
+        $context | Add-Member -NotePropertyName Experiments -NotePropertyValue $true
+        $broken = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value.Results[0]
+        Assert-True (-not $broken.Passed -and $null -ne $broken.Experiment -and -not $broken.Experiment.Ok -and $broken.Experiment.Detail -match 'de Run Command mislukte') 'een meting die mislukte: niet gelukt, met de reden'
+        Assert-True (@($broken.Warnings | Where-Object { $_ -match '^De meting appid-meting deed niet wat ze moest' -and $_ -match 'de antwoorden op de vragen over AppIDSvc zijn NIET \(volledig\) gemeten' }).Count -eq 1 -and ($broken.Problems -join ' ').Contains('Uitkomst van de injectie: niet gelukt: de Run Command mislukte')) 'een waarschuwing over de meting (niet over de foutinjectie) en een probleem met de reden'
+        Assert-True ($script:VmFake.MeasurementRuns -ge 1 -and $null -ne $broken.Acceptance -and $broken.Acceptance.pass -eq $true) 'de test ging door tot en met de aanvalstest'
+
+        # Zonder de sleutel (ook met Experiments) gebeurt er niets.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }); Evidence = $fixture; Canary = $blocked }
+        $plain = New-HookContext -Name 'x3c' -NoAppControl
+        $plain | Add-Member -NotePropertyName Experiments -NotePropertyValue $true
+        $none = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $plain }).Value
+        Assert-True ($none.Passed -and $script:VmFake.MeasurementRuns -eq 0 -and $null -eq $none.Results[0].Experiment) 'zonder de sleutel gebeurt er niets'
+        Assert-Equal 0 @($none.Results[0].Steps | Where-Object { $_.Name -like 'experiment-*' }).Count 'en er is geen stap'
     }
 
     Invoke-ImageTest -Name 'Audit: met de tool voor de ondertekenaars komen er alleen aantallen in de samenvatting en staat de lijst in de werkmap' -Action {

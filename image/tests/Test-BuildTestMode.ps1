@@ -595,9 +595,10 @@ try {
         Assert-True ($after.Summary -match '(?s)### Gehandhaafde variant \(experiment\)\s+#### Test-VM 1 \(gallery rise_exam_primary, regio westeurope\)') 'met de regels van de teststap'
     }
 
-    Invoke-ImageTest -Name 'Mode test met postBuild.experiment: alleen in de twee eigen configuraties (rise-smoke-deny-appid-prestart.json en -appid-disabled.json), mode build en check weigeren die configuraties vóór er iets gebeurt, en de samenvatting zegt bovenaan dat de test nooit als geslaagd telt en toont de sectie' -Action {
+    Invoke-ImageTest -Name 'Mode test met postBuild.experiment: alleen in de drie eigen configuraties (rise-smoke-deny-appid-prestart.json, -appid-disabled.json en -appid-meting.json), mode build en check weigeren die configuraties vóór er iets gebeurt, en de samenvatting zegt bovenaan dat de test nooit als geslaagd telt en toont de sectie' -Action {
         $prestartConfig = 'image/config/rise-smoke-deny-appid-prestart.json'
         $disabledConfig = 'image/config/rise-smoke-deny-appid-disabled.json'
+        $metingConfig = 'image/config/rise-smoke-deny-appid-meting.json'
         $banner = 'EXPERIMENT: foutinjectie appid-prestart; de test telt nooit als geslaagd'
         $plain = Invoke-ModeRun -Name 'e0'
         Assert-Equal '' $plain.Error "een gewone configuratie slaagt (fout: '$($plain.Error)')"
@@ -611,11 +612,14 @@ try {
         $okDisabled = Invoke-ModeRun -Name 'e1b' -Config $disabledConfig -PreflightOnly
         Assert-Equal '' $okDisabled.Error "mode test laat appid-disabled door (fout: '$($okDisabled.Error)')"
         Assert-True ($okDisabled.Output.Contains('postBuild.experiment staat aan: EXPERIMENT: foutinjectie appid-disabled; de test telt nooit als geslaagd. De pipeline zet op de test-VM na de geslaagde eerste start en voor de herstart de dienst Application Identity op disabled en stopt hem. Het beleid verandert niet.')) 'ook het log van appid-disabled'
-        foreach ($config in $prestartConfig, $disabledConfig) {
+        $okMeting = Invoke-ModeRun -Name 'e1c' -Config $metingConfig -PreflightOnly
+        Assert-Equal '' $okMeting.Error "mode test laat appid-meting door (fout: '$($okMeting.Error)')"
+        Assert-True ($okMeting.Output.Contains('postBuild.experiment staat aan: EXPERIMENT: foutinjectie appid-meting; de test telt nooit als geslaagd. De pipeline draait als laatste stap op de test-VM') -and $okMeting.Output.Contains('Run-AppIdMeasurement.ps1 van de eigenaar van de payload). Het beleid verandert niet.')) 'ook het log van appid-meting'
+        foreach ($config in $prestartConfig, $disabledConfig, $metingConfig) {
             foreach ($mode in 'build', 'check') {
                 $context = New-ModeContext -Name "e2$mode" -Mode $mode -Version '' -Config $config
                 $refused = Invoke-Capture -Action { Invoke-ImageBuildMain -Context $context -Mode $mode -PreflightOnly }
-                Assert-True ($refused.Error -match 'postBuild\.experiment staat aan \(appid-(prestart|disabled)\), maar dat is alleen voor mode test') "mode $mode weigert $config (fout: '$($refused.Error)')"
+                Assert-True ($refused.Error -match 'postBuild\.experiment staat aan \(appid-(prestart|disabled|meting)\), maar dat is alleen voor mode test') "mode $mode weigert $config (fout: '$($refused.Error)')"
                 Assert-True ($refused.Error -match 'bewijst niets over het image') "mode ${mode}: met de reden"
             }
         }
