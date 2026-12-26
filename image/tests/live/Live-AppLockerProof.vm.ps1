@@ -11,9 +11,10 @@ Assert-LiveEnvironment
 # Registry.pol en gpt.ini, sc.exe en gpupdate. Het beleid van RISE gaat in AUDITMODUS (AuditOnly; er wordt niets geweigerd) via dezelfde keten als apply-profile.ps1 (Set-RiseAppLockerPolicy -Apply) en wordt
 # aan het eind weer leeggemaakt. Handhaving (Enabled) komt hier nooit voor: de toets weigert dat voordat er iets gebeurt.
 #
-# Wat hij eist: elke lezer van de momentopname antwoordt op de runner (geen 'niet te lezen'), het beleid wordt gezet, het bewijs slaagt (applied of repaired-<stap>) binnen de begrensde tijd, het logboek heeft de
-# regels van het bewijs in ASCII, een controle zonder -Apply voor een toekomstig begin zegt applocker-not-applied, en na een herstart van de service komt de omzetting binnen 170 seconden. Wat hij alleen meldt
-# (METING): welke code het bewijs gaf, hoe lang het duurde en wat elke stap deed, of sc stop voor deze beschermde service werkte, en na hoeveel seconden de omzetting kwam na de herstart met de taak PolicyConverter.
+# Wat hij eist: elke lezer van de momentopname antwoordt op de runner (geen 'niet te lezen'), het beleid wordt gezet, het bewijs (de omgezette bestanden, geen melding 8001) slaagt (applied of repaired-<stap>) binnen de begrensde tijd, het logboek heeft de
+# regels van het bewijs in ASCII, een controle zonder -Apply voor een toekomstig begin zegt applocker-not-applied, en na een herstart van de service zijn de bestanden van de eerste omzetting nog steeds bewijs en ziet de kanarie ze
+# als nieuw tegen het moment van zetten. Wat hij alleen meldt (METING): welke code het bewijs gaf, hoe lang het duurde en wat elke stap deed, of sc stop voor deze beschermde service werkte, en of er na de herstart van de service
+# met de taak PolicyConverter een nieuwe omzetting kwam (GEMETEN, run 51873055290: bij een ongewijzigd beleid niet; de taak liep en AppLocker logde 8001, maar de bestanden bleven zoals ze waren).
 # Niet gemeten: een Azure-VM met het image (Windows 11), de duur van de stap op een koude schijf, en of de herstelladder daar dezelfde stap kiest.
 $imageRoot = Get-ImageRoot
 $libDirectory = Join-Path $imageRoot 'payload\scripts\lib'
@@ -53,6 +54,10 @@ try {
     $policyApplied = $true
     $set = Set-RiseAppLockerPolicy -Xml $xml -Apply
     Write-OutLine ('RESULT setMode=' + [string] $set.Mode)
+    # Zoals apply-profile.ps1: de vingerafdruk direct na het zetten; de wijzigingstijd van dit bestand is het moment van zetten (Get-RiseAppLockerSetSince).
+    $hashPath = Get-RisePath -Name AppLockerHashFile
+    New-Item -ItemType Directory -Path (Split-Path -Parent $hashPath) -Force | Out-Null
+    [System.IO.File]::WriteAllText($hashPath, (('a' * 64) + "`r`n"), [System.Text.Encoding]::ASCII)
 
     # 3. Het bewijs, met het logboek van de eerste start.
     Start-RiseLog -Name 'first-boot' -Fresh
@@ -76,10 +81,17 @@ try {
     $restart = Invoke-RiseAppLockerRepairStep -Step 'service-restart' -Apply
     Write-OutLine ('RESULT restartOk=' + $restart.Ok)
     Write-OutLine ('RESULT restartDetail=' + $restart.Detail)
-    $conversion = Wait-RiseAppLockerConversion -Since $restartAt -Seconds 170 -PollSeconds 2 -Providers (Get-RiseAppLockerProviders)
+    $conversion = Wait-RiseAppLockerConversion -Since $restartAt -Seconds 30 -PollSeconds 2 -Providers (Get-RiseAppLockerProviders)
     Write-OutLine ('RESULT restartConverted=' + $conversion.Converted)
     Write-OutLine ('RESULT restartVia=' + $conversion.Via)
+    Write-OutLine ('RESULT restartEvents8001=' + $conversion.Applied)
     if ($conversion.Converted) { Write-OutLine ('RESULT restartAfter=' + [Math]::Round(([datetime] $conversion.Time - $restartAt).TotalSeconds, 1).ToString([cultureinfo]::InvariantCulture)) }
+    # De bestanden van de eerste omzetting blijven bewijs, en de kanarie ziet ze als nieuw tegen het moment van zetten.
+    $still = Test-RiseAppLockerConverted -Since $since -Providers (Get-RiseAppLockerProviders)
+    Write-OutLine ('RESULT stillConverted=' + $still.Converted)
+    $artifacts = Test-RiseAppLockerArtifactsFresh
+    Write-OutLine ('RESULT artifactsState=' + $artifacts.State)
+    Write-OutLine ('RESULT artifactsDetail=' + $artifacts.Detail)
     foreach ($line in @(Get-RiseAppLockerSnapshot -Label 'na de herstart' -Since $restartAt -Providers $providers)) { Write-OutLine ('SNAP herstart: ' + $line) }
 }
 catch {
@@ -146,8 +158,12 @@ Invoke-ImageTest -Name 'Live: het bewijs van de omzetting van AppLocker met de e
         Assert-Equal 'applocker-not-applied' $facts['plainCode'] 'een controle zonder -Apply voor een begin in de toekomst: geen nieuwe omzetting'
 
         # De herstart van de service, met de taak PolicyConverter erachter.
+        # Een omzetting van een gelijk gebleven beleid schrijft de bestanden niet opnieuw: de herstart van de service met de taak PolicyConverter erachter liet de bestanden staan [GEMETEN op de runner, run 51873055290],
+        # dus een nieuwe omzetting na de herstart is hier geen eis en alleen een METING. Wel eisen we dat de bestanden van de eerste omzetting bewijs blijven (stillConverted) en dat de kanarie ze na de herstart als nieuw ziet
+        # tegen het moment van zetten (artifactsState).
         Assert-Equal 'True' $facts['restartOk'] ('de herstelstap service-restart: ' + $facts['restartDetail'])
-        Assert-Equal 'True' $facts['restartConverted'] 'na de herstart van de service komt de omzetting binnen 170 seconden'
+        Assert-Equal 'True' $facts['stillConverted'] 'na de herstart van de service zijn de bestanden van de eerste omzetting nog steeds bewijs (nieuwer dan het begin van stap 4)'
+        Assert-Equal 'fresh' $facts['artifactsState'] ('de kanarie ziet de bestanden als nieuw tegen het moment van zetten (state\applocker.sha256): ' + $facts['artifactsDetail'])
         Assert-Equal 'True' $facts['policyCleared'] 'het beleid is leeggemaakt'
     }
     finally {

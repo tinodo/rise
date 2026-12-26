@@ -237,11 +237,25 @@ Invoke-ImageTest -Name 'apply-profile: met -Apply worden de beleidsbestanden, Ap
         $log = [IO.File]::ReadAllText((Join-Path $environment.Root 'logs\apply-profile.log'))
         Assert-True ($log -cmatch '\A[\x20-\x7e\r\n]+\z') 'logboek in ASCII'
 
-        # Een tweede keer geeft hetzelfde.
+        # Een tweede keer geeft hetzelfde. De vingerafdruk van het AppLocker-beleid blijft dan staan met zijn oude wijzigingstijd (het moment waarop dit beleid voor het eerst is gezet); een andere vingerafdruk wordt wel vervangen.
         $firstMachine = [IO.File]::ReadAllBytes((Join-Path $environment.Gpo $machinePol))
         $firstNonAdmin = [IO.File]::ReadAllBytes((Join-Path $environment.GpoUsers $nonAdminPol))
+        $hashPath = Join-Path $environment.Root 'state\applocker.sha256'
+        $hashText = [IO.File]::ReadAllText($hashPath)
+        $firstSetTime = [datetime]::SpecifyKind([datetime] '2026-12-01T10:00:00', 'Utc')
+        [IO.File]::SetLastWriteTimeUtc($hashPath, $firstSetTime)
         $second = Invoke-Apply -Environment $environment -Apply
         Assert-Equal 0 $second.Exit 'een tweede keer toepassen gaat goed'
+        Assert-Equal $hashText ([IO.File]::ReadAllText($hashPath)) 'de vingerafdruk is dezelfde'
+        Assert-Equal $firstSetTime ([IO.File]::GetLastWriteTimeUtc($hashPath)) 'en het bestand is niet opnieuw geschreven: de wijzigingstijd blijft het moment van het eerste zetten'
+        Assert-True ([IO.File]::ReadAllText((Join-Path $environment.Root 'logs\apply-profile.log')) -match 'vingerafdruk van het AppLocker-beleid is ongewijzigd') 'het logboek zegt dat het bestand blijft zoals het was'
+        [IO.File]::WriteAllText($hashPath, (('0' * 64) + "`r`n"))
+        [IO.File]::SetLastWriteTimeUtc($hashPath, $firstSetTime)
+        $third = Invoke-Apply -Environment $environment -Apply
+        Assert-Equal 0 $third.Exit 'toepassen met een andere vingerafdruk in het bestand gaat goed'
+        Assert-Equal $hashText ([IO.File]::ReadAllText($hashPath)) 'een andere vingerafdruk wordt vervangen door die van het beleid'
+        Assert-True ([IO.File]::GetLastWriteTimeUtc($hashPath) -gt $firstSetTime.AddDays(1)) 'met een nieuwe wijzigingstijd'
+        $second = $third
         Assert-True ($second.Text -match 'applicatiecontrole: \w+ base-allow: none') 'de beleidsbestanden zijn al gelijk: geen kopie'
         Assert-Equal ([BitConverter]::ToString($firstMachine)) ([BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $environment.Gpo $machinePol)))) 'Registry.pol van de computer blijft gelijk'
         Assert-Equal ([BitConverter]::ToString($firstNonAdmin)) ([BitConverter]::ToString([IO.File]::ReadAllBytes((Join-Path $environment.GpoUsers $nonAdminPol)))) 'Registry.pol voor niet-beheerders blijft gelijk'
