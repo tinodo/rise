@@ -109,7 +109,8 @@ function Reset-Sim {
 # De herstelknop gaat af als het tijdstip voorbij is (alleen in de scenario's waarin ze afgaat): de auditkopie van elk geactiveerd beleid komt terug, de VM herstart en de agent antwoordt na 2 minuten weer. De scenario's
 # van de proef van de herstelknop (knop-proef, ButtonProof.Lib.ps1) activeren niets: proof (de auditkopie van de verbodsbasis wordt geladen), proof-allow (de verbodsbasis staat al gehandhaafd en de proef gebruikt de lijst),
 # proof-ci-fails (CiTool geeft een fout, de VM herstart toch), proof-dead (de VM komt niet meer terug), proof-no-fire (de knop gaat nooit af en de VM draait door), proof-no-restart (CiTool zet de herstelversie maar de
-# VM herstart niet en blijft antwoorden) en proof-ci-hangs (CiTool keert niet terug, het herstelbeleid is wel actief en de herstart van de eigen taak komt toch).
+# VM herstart niet en blijft antwoorden) en proof-ci-hangs (CiTool keert niet terug, het herstelbeleid is wel actief en de herstart van de eigen taak komt toch; met een afsluitcode in de opties legt Taakplanner die
+# code vast op het moment van de herstart, zoals op 2026.12.8).
 function Update-Sim {
     $sim = $script:Sim
     if ($sim.TaskRegistered -and -not $sim.TaskRan -and $sim.Scenario -in 'fired', 'fired-late', 'allow-lost', 'proof', 'proof-allow', 'proof-ci-fails', 'proof-dead', 'proof-no-restart', 'proof-ci-hangs' -and $script:Now -ge $sim.TaskFireUtc) {
@@ -220,9 +221,12 @@ function Get-SimControlAnswer {
                 $rows += ('GEBEURTENIS ' + (Format-SimTime $start.AddSeconds(3)) + ' id=200 actie=shutdown.exe code=- fout=- taak=herstart')
                 $rows += ('GEBEURTENIS ' + (Format-SimTime $start.AddSeconds(3)) + ' id=201 actie=shutdown.exe code=0 fout=- taak=herstart')
             }
+            # proof-ci-hangs met een afsluitcode in de opties: de herstart brak CiTool af en Taakplanner legde de code vast op het moment van de herstart (zoals op 2026.12.8: 0x8007050B, 120 seconden na het begin van de actie).
+            $killed = ($hangs -and $ci -ne '0')
+            if ($killed) { $rows += ('GEBEURTENIS ' + (Format-SimTime $start.AddSeconds(120)) + ' id=201 actie=CiTool.exe code=' + $ci + ' fout=- taak=herstel') }
             $started = 1 + $(if ($noRestart) { 0 } else { 1 })
-            $done = $(if ($hangs) { 0 } else { 1 }) + $(if ($noRestart) { 0 } else { 1 })
-            $exits = $(if ($hangs) { '' } else { $ci })
+            $done = $(if ($hangs -and -not $killed) { 0 } else { 1 }) + $(if ($noRestart) { 0 } else { 1 })
+            $exits = $(if ($hangs -and -not $killed) { '' } else { $ci })
             return ((@('GESCHIEDENIS van Taakplanner aan; ' + $rows.Count + ' gebeurtenissen van de taken RISE-Variant-Recovery en RISE-Variant-Restart; acties gestart ' + $started + ', klaar ' + $done + ', mislukt 0') + $rows + ('RISE-VCONTROL {"ok":true,"part":"history","enabled":"true","events":' + $rows.Count + ',"started":"' + (Format-SimTime $start) + '","actions":' + $started + ',"done":' + $done + ',"failed":0,"ciExits":"' + $exits + '","rebootExit":"' + $(if ($noRestart) { '' } else { '0' }) + '"}')) -join "`n")
         }
         'knob' {
@@ -232,7 +236,7 @@ function Get-SimControlAnswer {
             $fire = $sim.TaskFireUtc
             $allow = ($sim.BuildPolicies -eq 'allow')
             $before = $(if ($allow) { 'allow=2.0.0.0/a/True' } else { 'deny=1.0.0.0/a/True' })
-            $afterVersion = $(if ($sim.Scenario -eq 'proof-ci-fails') { $before } elseif ($allow) { 'allow=2.0.0.2/a/True' } else { 'deny=1.0.0.2/a/True' })
+            $afterVersion = $(if ($sim.Scenario -eq 'proof-ci-fails' -or -not $sim.TaskRan) { $before } elseif ($allow) { 'allow=2.0.0.2/a/True' } else { 'deny=1.0.0.2/a/True' })
             $hangs = ($sim.Scenario -eq 'proof-ci-hangs')
             $rows = @(
                 ('KNOB ' + (Format-SimTime $fire.AddSeconds(-30)) + ' WAARNEMER begin')
@@ -1219,7 +1223,7 @@ try {
         $hangOutcome = Get-ButtonProofOutcome -Effect 'applied' -Data $h -Experiment $hangs.Experiment
         Assert-True ($hangOutcome.Contains('de afsluitcode van CiTool is NIET gemeten (de geschiedenis van Taakplanner gaf er geen); volgens de waarnemer keerde CiTool NIET terug voor de herstart') -and $hangOutcome.Contains('de VM kwam terug')) "de uitkomst`n$hangOutcome"
         $hangCompare = Get-ButtonProofCompare -Result ([pscustomobject]@{ Experiment = $hangs.Experiment })
-        Assert-Equal 'match,contradict,match,match' (@($hangCompare.Checks) -join ',') 'CiTool keerde niet terug: die controle klopt niet, de rest wel'
+        Assert-Equal 'match,match,match,match' (@($hangCompare.Checks) -join ',') 'CiTool keerde niet terug maar de knop werkte (de herstelversie is actief, de herstart kwam en de VM kwam terug): de herstart wacht niet op CiTool, dus alle vier de controles komen overeen'
         Assert-True ($hangCompare.Verdict.StartsWith('de herstelknop werkte in deze proef: ze ging af') -and $hangCompare.Verdict.Contains('CiTool keerde in deze proef NIET terug: de herstart wacht daar niet meer op (een eigen taak)')) "het oordeel noemt dat CiTool niet terugkeerde`n$($hangCompare.Verdict)"
 
         $missing = Invoke-Proof -Scenario 'proof' -Option @{ KnobMissing = $true }
@@ -1231,6 +1235,37 @@ try {
         $unreadableSection = (@(Get-ButtonProofSection -Result ([pscustomobject]@{ Experiment = $unreadable.Experiment }) -Experiment $unreadable.Experiment) -join "`n")
         Assert-True ($unreadable.Experiment.Ok -and $unreadableSection.Contains('| De waarnemer (knob.log) | knob.log is NIET gelezen')) 'een deel dat niet antwoordt: NIET gelezen'
         Assert-True ($section -notmatch '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' -and $section -notmatch '\|\s*\|\s*\|') 'geen ID in de sectie en geen lege cel'
+    }
+
+    Invoke-ImageTest -Name 'De proef van de herstelknop, het oordeel: GESLAAGD als de herstelversie actief werd, Windows opnieuw is opgestart en de VM terugkwam (de afsluitcode van CiTool is informatie, ook 0x8007050B van de herstart die CiTool afbrak, zoals op 2026.12.8); DEELS als de herstelversie niet actief werd' -Action {
+        # Zoals gemeten op 2026.12.8 (run 51931185896): het herstelbeleid stond na 1 seconde actief, CiTool bleef draaien tot de herstart haar afbrak (Taakplanner legde 201 met 0x8007050B vast) en de VM kwam terug.
+        $killed = Invoke-Proof -Scenario 'proof-ci-hangs' -Option @{ CiExit = '2147943691' }
+        $k = $killed.Experiment.Data
+        Assert-True ($killed.Experiment.Ok -and ($k.CiExits -join ',') -eq '2147943691' -and $k.CiToolReturned -eq $false -and $k.Knob.CiToolReturned -eq $false -and $k.Restart -eq 'restarted' -and $k.Back -and $k.VersionAfter -eq '1.0.0.2' -and $null -ne $k.Knob.RecoveryUtc) 'de gemeten toestand: een code die geen 0 is, CiTool nog aan het werk bij de laatste peiling (de 201 met die code telt dan niet als terugkeren), de herstart kwam en het herstelbeleid is actief'
+        Assert-Equal 'applied' (Get-ButtonProofEffect -Data $k -Experiment $killed.Experiment) 'GESLAAGD ondanks de afsluitcode van CiTool'
+        $outcome = Get-ButtonProofOutcome -Effect 'applied' -Data $k -Experiment $killed.Experiment
+        Assert-True ($outcome.StartsWith('uitgevoerd in ') -and $outcome.Contains('CiTool gaf afsluitcode 2147943691 (0x8007050B)') -and $outcome.Contains('volgens de waarnemer keerde CiTool NIET terug voor de herstart') -and $outcome.Contains('alleen informatie, de knop werkte') -and $outcome.Contains('deze code is het gevolg van de herstart') -and $outcome.Contains('[AFGELEID uit de tijden]')) "de uitkomst noemt de code als informatie`n$outcome"
+        $compare = Get-ButtonProofCompare -Result ([pscustomobject]@{ Experiment = $killed.Experiment })
+        Assert-Equal 'match,match,match,match' (@($compare.Checks) -join ',') 'alle vier de controles komen overeen: de code is geen tegenspraak'
+        Assert-True ($compare.Verdict.StartsWith('de herstelknop werkte in deze proef: ze ging af, CiTool gaf afsluitcode 2147943691 (0x8007050B) (alleen informatie, zie de meting hierboven), de VM herstartte en kwam terug en de herstelversie is actief.')) "het oordeel: de knop werkte, de code is informatie`n$($compare.Verdict)"
+        $section = (@(Get-ButtonProofSection -Result ([pscustomobject]@{ Experiment = $killed.Experiment }) -Experiment $killed.Experiment) -join "`n")
+        Assert-True ($section.Contains('afsluitcode van CiTool: 2147943691 (0x8007050B)') -and $section.Contains('- Gemeten op 26 december 2026 (run 51931185896, versie 2026.12.8') -and $section.Contains('de afsluitcode van CiTool is informatie en geen reden voor DEELS') -and $section.Contains('- NIET gemeten: of de knop onder een gehandhaafd beleid werkt')) "de sectie noemt de code, wat op 2026.12.8 gemeten is en wat niet`n$section"
+
+        # De drie voorwaarden los (de herstelversie actief volgens knob.log of CiTool --list-policies, opnieuw opgestart, de VM terug); de afsluitcode van CiTool komt er niet in voor.
+        $seen = [pscustomobject]@{ RecoveryUtc = [datetime]::UtcNow }
+        $unseen = [pscustomobject]@{ RecoveryUtc = $null }
+        $make = { param([hashtable] $Change) $h = @{ VersionRecovery = '1.0.0.2'; VersionAfter = '1.0.0.0'; Restart = 'restarted'; Back = $true; Knob = $unseen; Fired = $true; CiExits = @('5') }; foreach ($key in $Change.Keys) { $h[$key] = $Change[$key] }; [pscustomobject] $h }
+        Assert-True (-not (Test-ButtonProofWorked -Data (& $make @{}))) 'de herstelversie is nergens actief gezien: niet gewerkt'
+        Assert-True (Test-ButtonProofWorked -Data (& $make @{ VersionAfter = '1.0.0.2' })) 'actief volgens CiTool --list-policies na de herstart'
+        Assert-True (Test-ButtonProofWorked -Data (& $make @{ Knob = $seen })) 'actief volgens knob.log (de waarnemer zag haar)'
+        Assert-True (-not (Test-ButtonProofWorked -Data (& $make @{ VersionAfter = '1.0.0.2'; Restart = 'no-restart'; Back = $false }))) 'geen herstart: niet gewerkt'
+        Assert-True (-not (Test-ButtonProofWorked -Data (& $make @{ Knob = $seen; Restart = 'unreachable'; Back = $false }))) 'de VM kwam niet terug: niet gewerkt'
+        Assert-True (-not (Test-ButtonProofWorked -Data (& $make @{ VersionRecovery = ''; VersionAfter = '' }))) 'zonder herstelversie valt er niets te vergelijken'
+        Assert-True (-not (Test-ButtonProofWorked -Data $null)) 'zonder feiten: niet gewerkt'
+        Assert-Equal 'partial' (Get-ButtonProofEffect -Data (& $make @{}) -Experiment $null) 'DEELS: afgegaan en de VM kwam terug, maar de herstelversie werd niet actief (CiTool gaf ook een fout)'
+        Assert-Equal 'applied' (Get-ButtonProofEffect -Data (& $make @{ Knob = $seen }) -Experiment $null) 'GESLAAGD met dezelfde fout van CiTool als de herstelversie actief werd'
+        Assert-Equal 'failed' (Get-ButtonProofEffect -Data (& $make @{ Knob = $seen; Back = $false; Restart = 'unreachable' }) -Experiment $null) 'MISLUKT: de VM kwam niet terug'
+        Assert-True ((Get-ButtonProofCiToolInfo -Data (& $make @{ VersionAfter = '1.0.0.2'; CiExits = @('0') })) -eq '' -and (Get-ButtonProofCiToolInfo -Data (& $make @{})) -eq '') 'de aantekening staat er alleen bij een code anders dan 0 van een knop die werkte'
     }
 
     Invoke-ImageTest -Name 'knob.log lezen: een regel van de waarnemer als gegevens, de feiten (CiTool terug of niet, wanneer de herstelversie actief werd, ten opzichte van het tijdstip van de knop) en een regel die geen regel van de waarnemer is' -Action {
