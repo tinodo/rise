@@ -445,6 +445,7 @@ function global:az {
                             'f 2048 RunCommandHandlerWindows\2.0.23\RunCommandExtension.log',
                             'f 0 RunCommandHandlerWindows\2.0.23\Downloads\rise-avd-agent\stderr',
                             'o stderr Cannot process command because of one or more missing mandatory parameters: RegistrationToken.',
+                            'p +212 s powershell.exe -ExecutionPolicy Unrestricted -File C:\Packages\Microsoft.CPlat.Core.RunCommandHandlerWindows\2.0.23\Downloads\rise-avd-agent\script0.ps1',
                             "l 2026-12-25T23:53:54 rise-avd-agent: failed for 00000000-0000-0000-0000-000000000778 by $('ops' + '@' + 'example.test')",
                             "l 2026-12-25T23:53:55 rise-avd-agent: decrypt failed for value $script:Token",
                             ('l a line that holds a character outside the allowed range: ' + [string] [char] 233),
@@ -2519,7 +2520,7 @@ Invoke-RiseTest -Name 'AVD: de VM moet na de herstart een Run Command met een be
         -Message 'een Run Command zonder een enkel feit zet de logboeken van de handler in de VM op de lijst, ook als de host erdoor komt'
     $text = (Format-ProofAvdLines -Avd $state) -join "`n"
     Assert-True -Condition ($text -match 'rp\d{6}-03: .*Run Command met beschermde parameter na de herstart: antwoord na \d+ s in poging 2, de VM draaide 58 s, taalmodus FullLanguage; wachten op de VM, poging 1: Failed: exitcode 1' -and
-        $text -match 'Wat de Run Command-handler in de VM zelf opschreef' -and $text -match '(?m)^f 2048 RunCommandHandlerWindows\\2\.0\.23\\RunCommandExtension\.log$' -and
+        $text -match 'Wat de Run Command-handler in de VM zelf opschreef' -and         $text -match '(?m)^f 2048 RunCommandHandlerWindows\\2\.0\.23\\RunCommandExtension\.log$' -and $text -match '(?m)^p \+212 s powershell\.exe -ExecutionPolicy Unrestricted -File C:\\Packages\\Microsoft\.CPlat' -and
         $text -match '(?m)^l 2026-12-25T23:53:54 rise-avd-agent: failed for <id> by <mail>$' -and $text -match '(?m)^l 2026-12-25T23:53:55 rise-avd-agent: decrypt failed for value <token>$' -and $text -notmatch 'outside the allowed range') `
         -Message 'de samenvatting toont het wachten per host en het logboek van de handler, gemaskeerd; een regel met een teken buiten ASCII telt niet'
     Assert-True -Condition ($text -notlike "*$script:Token*" -and $text -notmatch 'ops@example' -and $text -notmatch '00000000-0000-0000-0000-000000000777|00000000-0000-0000-0000-000000000778' -and $text -notmatch 'this is not a line of the allowed shape') `
@@ -2835,7 +2836,7 @@ Invoke-RiseTest -Name 'AVD: het gastscript dat het logboek van de Run Command-ha
                 $text = ((& $shell -NoProfile -ExecutionPolicy Bypass -File $harness 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
                 $rows = @($text -split "`r?`n" | Where-Object { $_ })
                 Assert-True -Condition ($rows[0] -eq 'RISE-HANDLER-LOG dirs=2' -and $rows[-1] -eq 'exit=0') -Message "$label/$mode de kopregel en de afsluitcode ($($rows[0]); $($rows[-1]))"
-                $bad = @($rows[1..($rows.Count - 2)] | Where-Object { $_ -notmatch '^[fol] [ -~]{1,170}$' })
+                $bad = @($rows[1..($rows.Count - 2)] | Where-Object { $_ -notmatch '^[folp] [ -~]{1,170}$' })
                 Assert-Equal 0 $bad.Count "$label/$mode elke regel heeft een vaste vorm van gewone tekens ($($bad -join ' | '))"
                 Assert-True -Condition (@($rows | Where-Object { $_ -match '^f [0-9]+ .*RunCommandExtension\.log$' }).Count -eq 1 -and @($rows | Where-Object { $_ -match '^f 107 .*Downloads.*stderr$' }).Count -eq 1 -and @($rows | Where-Object { $_ -match '^f 0 .*Downloads.*stdout$' }).Count -eq 1) -Message "$label/$mode de bestanden met grootte ($text)"
                 Assert-True -Condition (@($rows | Where-Object { $_ -match '^o stderr Cannot process command because of one or more missing mandatory parameters: RegistrationToken\. \| second line$' }).Count -eq 1) -Message "$label/$mode het begin van stderr ($text)"

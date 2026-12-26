@@ -945,9 +945,9 @@ function ConvertFrom-ProofAvdHandlerLog {
         [string] $Secret = ''
     )
 
-    # The lines of guest\Get-RunCommandLog.ps1: a header and lines of three kinds (f: a file that the Run Command handler left, o: the
-    # start of one of its stdout or stderr files, l: a line of its logs). Only a line of exactly one of these shapes counts, and
-    # each is masked once more here; at most 40 lines.
+    # The lines of guest\Get-RunCommandLog.ps1: a header and lines of four kinds (f: a file that the Run Command handler left, o: the
+    # start of one of its stdout or stderr files, p: a start of powershell.exe for a script file, l: a line of its logs). Only a line
+    # of exactly one of these shapes counts, and each is masked once more here; at most 40 lines.
     $header = ''
     $rows = [System.Collections.Generic.List[string]]::new()
     foreach ($line in @(([string] $Output) -split "`r?`n")) {
@@ -956,7 +956,7 @@ function ConvertFrom-ProofAvdHandlerLog {
             $header = "$($match.Groups['dirs'].Value) map(pen) van de Run Command-handler gevonden"
             continue
         }
-        $match = [regex]::Match($line, '^(?<kind>[fol]) (?<rest>[ -~]{1,170})\s*$')
+        $match = [regex]::Match($line, '^(?<kind>[folp]) (?<rest>[ -~]{1,170})\s*$')
         if ($match.Success -and $rows.Count -lt 40) {
             $text = ConvertTo-ProofAvdSafeText -Text $match.Groups['rest'].Value -Secret $Secret -MaxLength 170
             if ($text) {

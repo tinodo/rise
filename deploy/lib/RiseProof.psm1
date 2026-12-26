@@ -1066,7 +1066,7 @@ function Format-ProofAvdLines {
     if ($handlerHosts.Count -gt 0) {
         $lines.Add(
             'Wat de Run Command-handler in de VM zelf opschreef nadat een Run Command zonder een enkel feit in de uitvoer eindigde (het script draaide dan niet): ' +
-            'de bestanden die de handler achterliet (f: grootte en pad), het begin van zijn stdout- en stderr-bestanden (o) en logregels die een naam van een van onze Run Commands of een foutwoord bevatten (l); gemaskeerd en gekort:')
+            'de bestanden die de handler achterliet (f: grootte en pad), het begin van zijn stdout- en stderr-bestanden (o), de starts van powershell.exe voor een scriptbestand (p: seconden na het opstarten en het pad van het script, nooit de parameters) en logregels die een naam van een van onze Run Commands of een foutwoord bevatten (l); gemaskeerd en gekort:')
         $lines.Add('')
         foreach ($item in $handlerHosts) {
             $handler = Get-ProofValue -InputObject $item -Name 'HandlerLog'
