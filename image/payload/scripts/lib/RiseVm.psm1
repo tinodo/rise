@@ -1029,7 +1029,8 @@ $script:RiseBroadPrincipals = [ordered]@{
 # DeleteSubdirectoriesAndFiles, WriteExtendedAttributes, AppendData (maakt een map) en WriteData (maakt een bestand).
 $script:RiseWriteRightsMask = (0x10000000 -bor 0x40000000 -bor 0x80000 -bor 0x40000 -bor 0x10000 -bor 0x100 -bor 0x40 -bor 0x10 -bor 0x4 -bor 0x2)
 
-# De eigenaren die geen probleem zijn. De SID van TrustedInstaller wordt op de machine opgezocht.
+# De eigenaren die geen probleem zijn. De SID van TrustedInstaller wordt op de machine opgezocht (een keer per sessie: het opzoeken kost tientallen milliseconden).
+$script:RiseTrustedInstallerSid = $null
 function Get-RiseTrustedOwnerSids {
     [CmdletBinding()]
     param()
@@ -1037,8 +1038,11 @@ function Get-RiseTrustedOwnerSids {
     [void] $sids.Add('S-1-5-18')
     [void] $sids.Add('S-1-5-32-544')
     try {
-        $account = New-Object System.Security.Principal.NTAccount('NT SERVICE\TrustedInstaller')
-        [void] $sids.Add($account.Translate([System.Security.Principal.SecurityIdentifier]).Value)
+        if ($null -eq $script:RiseTrustedInstallerSid) {
+            $account = New-Object System.Security.Principal.NTAccount('NT SERVICE\TrustedInstaller')
+            $script:RiseTrustedInstallerSid = $account.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        }
+        [void] $sids.Add($script:RiseTrustedInstallerSid)
     }
     catch {
         Write-Verbose 'TrustedInstaller is niet op te zoeken'
@@ -1137,6 +1141,236 @@ function Test-RiseProtectedPath {
         $current = $parent
     }
     return [pscustomobject]@{ Ok = ($problems.Count -eq 0); Problems = [string[]] $problems.ToArray() }
+}
+
+#endregion
+
+#region Platformpaden: alleen beheerders mogen schrijven
+
+# Een pad-regel (FilePath) van de toegestane lijst vertrouwt elk bestand dat op dat pad staat. Ze is alleen veilig als een student er niets kan neerzetten of vervangen.
+# [BRON, Learn: 'Select the types of rules to create', 'More information about filepath rules'] App Control controleert bij het draaien dat de rechten op het pad schrijven alleen aan
+# beheerders geven. Een SID die niet in onderstaande lijst staat, ook die van een eigen beheerdersgroep, maakt het pad 'user-writeable' en de regel werkt dan niet (optie 18, 'Disabled:
+# Runtime FilePath Rule Protection', zet die controle uit en blijft uit). TrustedInstaller staat niet in de lijst.
+# [OPEN] of die controle ook de mappen boven het bestand leest en of ze de wortel van de schijf meeneemt. Test-RisePlatformPaths neemt daarom het strengste: elk bestand dat de regel
+# dekt, elke map waarin een bestand kan komen dat de regel dekt, en elke map erboven, behalve de wortel van de schijf (daar mag Authenticated Users standaard mappen maken, maar een
+# bestaande map niet vervangen).
+$script:RiseWdacAdminSids = @(
+    'S-1-3-0', 'S-1-5-18', 'S-1-5-19', 'S-1-5-20', 'S-1-5-32-544', 'S-1-5-32-549', 'S-1-5-32-550', 'S-1-5-32-551', 'S-1-5-32-577', 'S-1-5-32-559', 'S-1-5-32-568',
+    'S-1-15-2-1430448594-2639229838-973813799-439329657-1197984847-4069167804-1277922394',
+    'S-1-15-2-95739096-486727260-2033287795-3853587803-1685597119-444378811-2746676523'
+)
+
+# De SID's die App Control als beheerder kent (Learn). Alleen deze mogen schrijven op een pad waarvoor de lijst een pad-regel heeft.
+function Get-RiseWdacAdminSids {
+    [CmdletBinding()]
+    param()
+    return $script:RiseWdacAdminSids
+}
+
+# Het patroon van een pad-regel als twee reguliere expressies. Full past op een pad dat de regel dekt; Prefix past op elk begin van zo'n pad (de naam van een map, met een backslash erachter,
+# waarin een bestand kan komen dat de regel dekt). '*' is nul of meer tekens, ook backslashes (Learn: een jokerteken aan het eind dekt ook de submappen); '?' is een teken. Zonder
+# jokerteken dekt de regel een enkel bestand. Hoofdletters tellen niet.
+function ConvertTo-RiseWdacPathRegex {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Pattern)
+    $tokens = New-Object System.Collections.Generic.List[string]
+    foreach ($character in $Pattern.ToCharArray()) {
+        if ($character -eq '*') { [void] $tokens.Add('.*') }
+        elseif ($character -eq '?') { [void] $tokens.Add('.') }
+        else { [void] $tokens.Add([regex]::Escape([string] $character)) }
+    }
+    $prefix = ''
+    for ($index = $tokens.Count - 1; $index -ge 0; $index--) {
+        # Elk volgend teken is optioneel, en na een '*' mag alles volgen.
+        if ($tokens[$index] -ceq '.*') { $prefix = '.*' }
+        else { $prefix = '(?:' + $tokens[$index] + $prefix + ')?' }
+    }
+    $options = [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+    return [pscustomobject]@{
+        Full = (New-Object System.Text.RegularExpressions.Regex(('^' + ($tokens.ToArray() -join '') + '$'), $options))
+        Prefix = (New-Object System.Text.RegularExpressions.Regex(('^' + $prefix + '$'), $options))
+    }
+}
+
+# De mappen en bestanden direct onder een map: Ok, Directories (Path en Reparse) en Files (volledige paden). Dit is de standaardprovider van Test-RisePlatformPaths; een test geeft een eigen
+# provider mee.
+function Get-RiseDirectoryListing {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Path)
+    try {
+        $info = New-Object System.IO.DirectoryInfo($Path)
+        $directories = New-Object System.Collections.Generic.List[object]
+        foreach ($child in $info.GetDirectories()) {
+            [void] $directories.Add([pscustomobject]@{ Path = $child.FullName; Reparse = (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) })
+        }
+        $files = New-Object System.Collections.Generic.List[string]
+        foreach ($child in $info.GetFiles()) { [void] $files.Add($child.FullName) }
+        return [pscustomobject]@{ Ok = $true; Directories = @($directories.ToArray()); Files = [string[]] $files.ToArray(); Error = '' }
+    }
+    catch {
+        return [pscustomobject]@{ Ok = $false; Directories = @(); Files = [string[]] @(); Error = [string] $_.Exception.Message }
+    }
+}
+
+# De problemen van een bestand of map voor een pad-regel: writable (een niet-beheerder met schrijfrechten op dit pad), inherit-writable (een regel alleen voor wat eronder komt, dus voor
+# elke nieuwe map of elk nieuw bestand; zo erft een map die de agent bij een update aanmaakt dat recht) en owner (een eigenaar die geen beheerder is: die mag de rechten altijd wijzigen).
+# Weigerregels (Deny) tellen niet mee: het strengste.
+function Get-RiseWdacPathProblems {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Path, [AllowNull()] $Info, [Parameter(Mandatory)] [string[]] $TrustedOwner)
+    $problems = New-Object System.Collections.Generic.List[string]
+    $owner = ''
+    $rules = @()
+    if ($null -ne $Info) {
+        $ownerProperty = $Info.PSObject.Properties['Owner']
+        if ($null -ne $ownerProperty) { $owner = [string] $ownerProperty.Value }
+        $rulesProperty = $Info.PSObject.Properties['Rules']
+        if ($null -ne $rulesProperty) { $rules = @($rulesProperty.Value) }
+    }
+    if ($owner -cnotin $TrustedOwner) {
+        if (-not $owner) { $owner = 'unknown' }
+        [void] $problems.Add('owner:' + $owner + ':' + $Path)
+    }
+    foreach ($rule in $rules) {
+        $sid = [string] $rule.Sid
+        if ($script:RiseWdacAdminSids -contains $sid) { continue }
+        if (([int] $rule.Rights -band $script:RiseWriteRightsMask) -eq 0) { continue }
+        $name = $sid
+        if ($script:RiseBroadPrincipals.Contains($sid)) { $name = [string] $script:RiseBroadPrincipals[$sid] }
+        $kind = 'writable'
+        if ([bool] $rule.InheritOnly) { $kind = 'inherit-writable' }
+        [void] $problems.Add($kind + ':' + $name + ':' + $Path)
+    }
+    return , ([string[]] $problems.ToArray())
+}
+
+# Controleert per pad-regel (Id en Pattern, zoals Get-RiseAppControlPlatformPaths ze geeft) dat alleen beheerders kunnen schrijven waar een bestand kan staan dat de regel dekt. Alleen lezen.
+# Vanaf de wortel van de schijf gaat de functie alleen de mappen in die het begin van een pad zijn dat de regel dekt (de regel zelf bepaalt dat, dus ook mappen die er nog niet zijn
+# komen bij een update niet buiten beeld). Gecontroleerd worden de rechten en de eigenaar van elke zo'n map behalve de wortel, en van elk bestand dat de regel dekt. Een koppeling
+# (junction of symbolische koppeling) wordt niet gevolgd en geeft een waarschuwing. Een map die niet te lezen is, of meer dan -MaxFolders mappen, maakt het resultaat onvolledig.
+# Providers (een scriptblock met param($Path)): -SecurityProvider geeft wat Get-RisePathSecurity geeft (een object met Owner en Rules; een regel heeft Sid, Rights en InheritOnly), -ListingProvider wat
+# Get-RiseDirectoryListing geeft (een object met Ok, Directories en Files). -OsDrive vervangt %OSDRIVE% (standaard de systeemschijf). Het resultaat heeft Ok (geen schrijfrecht en volledig), Complete
+# en per pad-regel Entries met Id, Pattern, Folders, Files, Reparse, Complete, Violations en Warnings (korte codes met het pad erachter).
+function Test-RisePlatformPaths {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [object[]] $Paths,
+        [string] $OsDrive,
+        [scriptblock] $SecurityProvider,
+        [scriptblock] $ListingProvider,
+        [string[]] $TrustedOwner = @(),
+        [int] $MaxFolders = 800
+    )
+    if (-not $OsDrive) { $OsDrive = [string] $env:SystemDrive }
+    if (-not $OsDrive) { $OsDrive = 'C:' }
+    $OsDrive = $OsDrive.TrimEnd('\')
+    if ($null -eq $SecurityProvider) { $SecurityProvider = { param($Item) Get-RisePathSecurity -Path $Item } }
+    if ($null -eq $ListingProvider) { $ListingProvider = { param($Item) Get-RiseDirectoryListing -Path $Item } }
+    $trusted = New-Object System.Collections.Generic.List[string]
+    foreach ($sid in (Get-RiseTrustedOwnerSids)) { [void] $trusted.Add([string] $sid) }
+    foreach ($sid in $script:RiseWdacAdminSids) { [void] $trusted.Add($sid) }
+    foreach ($sid in @($TrustedOwner)) { [void] $trusted.Add([string] $sid) }
+    $trustedArray = [string[]] $trusted.ToArray()
+    $entries = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $Paths) {
+        $id = [string] (Get-RiseAnyProperty $item @('Id'))
+        $pattern = [string] (Get-RiseAnyProperty $item @('Pattern'))
+        $resolved = [regex]::Replace($pattern, '%OSDRIVE%', $OsDrive.Replace('$', '$$'), [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        $violations = New-Object System.Collections.Generic.List[string]
+        $warnings = New-Object System.Collections.Generic.List[string]
+        $folders = 0
+        $files = 0
+        $reparse = 0
+        $complete = $true
+        $root = [regex]::Match($resolved, '\A[A-Za-z]:\\').Value
+        if ([string]::IsNullOrEmpty($root)) {
+            [void] $violations.Add('pattern-not-rooted:' + $resolved)
+            $complete = $false
+        }
+        else {
+            $regex = ConvertTo-RiseWdacPathRegex -Pattern $resolved
+            $rootName = $root.TrimEnd('\')
+            $queue = New-Object System.Collections.Generic.Queue[string]
+            $queue.Enqueue($rootName + '\')
+            $visited = 0
+            while ($queue.Count -gt 0) {
+                $directory = $queue.Dequeue()
+                $visited++
+                if ($visited -gt $MaxFolders) {
+                    $complete = $false
+                    [void] $warnings.Add('clipped:' + $directory)
+                    break
+                }
+                if ($directory.TrimEnd('\') -ine $rootName) {
+                    $folders++
+                    $info = $null
+                    $readable = $true
+                    try { $info = & $SecurityProvider $directory }
+                    catch {
+                        $readable = $false
+                        $complete = $false
+                        [void] $warnings.Add('acl-unreadable:' + $directory)
+                    }
+                    if ($readable) {
+                        foreach ($problem in (Get-RiseWdacPathProblems -Path $directory -Info $info -TrustedOwner $trustedArray)) { [void] $violations.Add($problem) }
+                    }
+                }
+                $listing = & $ListingProvider $directory
+                if ($null -eq $listing -or -not [bool] $listing.Ok) {
+                    $complete = $false
+                    [void] $warnings.Add('listing-failed:' + $directory)
+                    continue
+                }
+                foreach ($child in @($listing.Directories)) {
+                    $childPath = [string] $child
+                    $isReparse = $false
+                    if ($child -isnot [string]) {
+                        $childPath = [string] $child.Path
+                        $isReparse = [bool] $child.Reparse
+                    }
+                    if (-not $regex.Prefix.IsMatch($childPath.TrimEnd('\') + '\')) { continue }
+                    if ($isReparse) {
+                        $reparse++
+                        [void] $warnings.Add('reparse:' + $childPath)
+                        continue
+                    }
+                    $queue.Enqueue($childPath)
+                }
+                foreach ($file in @($listing.Files)) {
+                    $filePath = [string] $file
+                    if (-not $regex.Full.IsMatch($filePath)) { continue }
+                    $files++
+                    $info = $null
+                    $readable = $true
+                    try { $info = & $SecurityProvider $filePath }
+                    catch {
+                        $readable = $false
+                        $complete = $false
+                        [void] $warnings.Add('acl-unreadable:' + $filePath)
+                    }
+                    if ($readable) {
+                        foreach ($problem in (Get-RiseWdacPathProblems -Path $filePath -Info $info -TrustedOwner $trustedArray)) { [void] $violations.Add($problem) }
+                    }
+                }
+            }
+            if ($files -eq 0 -and $complete) { [void] $warnings.Add('no-file:' + $resolved) }
+        }
+        [void] $entries.Add([pscustomobject]@{
+                Id = $id
+                Pattern = $pattern
+                Folders = $folders
+                Files = $files
+                Reparse = $reparse
+                Complete = $complete
+                Violations = [string[]] $violations.ToArray()
+                Warnings = [string[]] $warnings.ToArray()
+            })
+    }
+    $all = @($entries.ToArray())
+    $violationCount = 0
+    foreach ($entry in $all) { $violationCount += @($entry.Violations).Count }
+    $isComplete = (@($all | Where-Object { -not $_.Complete }).Count -eq 0)
+    return [pscustomobject]@{ Ok = ($violationCount -eq 0 -and $isComplete); Complete = $isComplete; Entries = $all }
 }
 
 #endregion

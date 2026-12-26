@@ -262,6 +262,86 @@ Invoke-ImageTest -Name 'Build-Policy: een gehandhaafde bouw heeft optie 3 nergen
     finally { Remove-Environment $environment }
 }
 
+Invoke-ImageTest -Name 'Build-Policy stap 4b: de platformpaden uit platform-signers.json worden gecontroleerd, ook in het plan; een schrijfrecht voor een niet-beheerder of een onvolledige controle stopt een gehandhaafde toegestane lijst en is een waarschuwing in een auditversie' -Action {
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'audit'
+    try {
+        $hooks = New-BuildPolicyHooks
+        $plan = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks
+        Assert-Equal 0 $plan.Exit ('het plan: ' + $plan.Text)
+        Assert-Equal 3 $hooks.State.PlatformCalls.Count 'de controle draait ook in het plan (alleen lezen) voor de drie pad-regels'
+        Assert-Equal 'azure-guest-agent|%OSDRIVE%\WindowsAzure\GuestAgent_*\*,azure-guest-agent|%OSDRIVE%\WindowsAzure\SecAgent\WaSecAgentProv.exe,azure-extension-handlers|%OSDRIVE%\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\*\AADLoginForWindowsHandler.exe' ($hooks.State.PlatformCalls -join ',') 'de echte patronen met het id van hun regel'
+        Assert-True ($plan.Text.Contains('- platformpad azure-guest-agent %OSDRIVE%\WindowsAzure\GuestAgent_*\*: 3 map(pen) en 2 bestand(en) gecontroleerd, 0 probleem/problemen')) ('de regel per pad: ' + $plan.Text)
+        Assert-True ($plan.Text -notmatch 'platform-path') 'geen fout'
+
+        # Een auditversie: een schrijfrecht is een waarschuwing en de bouw gaat door.
+        $dirty = New-BuildPolicyHooks
+        $dirty.State.PlatformViolations = @('writable:Users:C:\WindowsAzure\GuestAgent_2.7.1', 'inherit-writable:Authenticated Users:C:\WindowsAzure')
+        $audit = Invoke-BuildPolicyScript -Environment $environment -Hooks $dirty -Apply
+        Assert-Equal 0 $audit.Exit ('een auditbouw gaat door: ' + $audit.Text)
+        Assert-True ($audit.Text.Contains('    writable:Users:C:\WindowsAzure\GuestAgent_2.7.1')) 'het probleem staat in het logboek'
+        Assert-True ($audit.Text -match 'WAARSCHUWING: 2 schrijfrecht\(en\) voor niet-beheerders op platformpaden \(alleen toegestaan zolang de toegestane lijst in audit staat') ('de waarschuwing: ' + $audit.Text)
+        $incomplete = New-BuildPolicyHooks
+        $incomplete.State.PlatformIncomplete = $true
+        $unfinished = Invoke-BuildPolicyScript -Environment $environment -Hooks $incomplete
+        Assert-Equal 0 $unfinished.Exit ('ook een onvolledige controle is in audit een waarschuwing: ' + $unfinished.Text)
+        Assert-True ($unfinished.Text -match 'WAARSCHUWING: de controle van de platformpaden is onvolledig voor azure-guest-agent' -and $unfinished.Text.Contains(', ONVOLLEDIG')) 'de waarschuwing noemt de regel'
+    }
+    finally { Remove-Environment $environment }
+
+    # Een gehandhaafde toegestane lijst weigert, en laat niets achter.
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'enforced' -ResolveSigners
+    try {
+        $dirty = New-BuildPolicyHooks
+        $dirty.State.PlatformViolations = @('writable:Users:C:\WindowsAzure\GuestAgent_2.7.1')
+        $refused = Invoke-BuildPolicyScript -Environment $environment -Hooks $dirty -Apply
+        Assert-Equal 1 $refused.Exit 'een schrijfrecht stopt de gehandhaafde bouw'
+        Assert-True ($refused.Text -match 'FOUT: platform-path-writable: .*\(1\): azure-guest-agent: writable:Users:C:\\WindowsAzure\\GuestAgent_2\.7\.1\.') ('de reden en het eerste probleem: ' + $refused.Text)
+        Assert-True (-not (Test-Path -LiteralPath $environment.Policy)) 'er is niets geschreven'
+        $incomplete = New-BuildPolicyHooks
+        $incomplete.State.PlatformIncomplete = $true
+        $unfinished = Invoke-BuildPolicyScript -Environment $environment -Hooks $incomplete
+        Assert-Equal 1 $unfinished.Exit 'een onvolledige controle stopt ook het plan'
+        Assert-True ($unfinished.Text -match 'FOUT: platform-paths-incomplete: .* voor azure-guest-agent ') ('de reden: ' + $unfinished.Text)
+        $clean = Invoke-BuildPolicyScript -Environment $environment -Hooks (New-BuildPolicyHooks) -Apply
+        Assert-Equal 0 $clean.Exit ('zonder problemen slaagt de gehandhaafde bouw: ' + $clean.Text)
+    }
+    finally { Remove-Environment $environment }
+
+    # Alleen de toegestane lijst telt: met de verbodsbasis gehandhaafd en de lijst in audit blijft het een waarschuwing; met de lijst gehandhaafd en de verbodsbasis in audit niet.
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'audit' -DenyBase 'enforced' -ResolveSigners
+    try {
+        $dirty = New-BuildPolicyHooks
+        $dirty.State.PlatformViolations = @('writable:Users:C:\WindowsAzure\SecAgent')
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks $dirty
+        Assert-Equal 0 $result.Exit ('de lijst staat in audit: ' + $result.Text)
+    }
+    finally { Remove-Environment $environment }
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'audit' -AllowList 'enforced' -ResolveSigners
+    try {
+        $dirty = New-BuildPolicyHooks
+        $dirty.State.PlatformViolations = @('writable:Users:C:\WindowsAzure\SecAgent')
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks $dirty
+        Assert-Equal 1 $result.Exit ('de lijst is gehandhaafd: ' + $result.Text)
+        Assert-True ($result.Text -match 'FOUT: platform-path-writable') 'de reden'
+    }
+    finally { Remove-Environment $environment }
+
+    # Zonder pad-regels (een bestand zonder veld paths) is er niets te controleren, en de controle wordt niet eens aangeroepen.
+    $environment = New-BuildPolicyEnvironment -ConfigMode 'audit'
+    try {
+        $signersPath = Join-Path $environment.BuildRoot 'policy\appcontrol\platform-signers.json'
+        $document = [System.IO.File]::ReadAllText($signersPath) | ConvertFrom-Json
+        foreach ($entry in $document.entries) { if ($null -ne $entry.PSObject.Properties['paths']) { $entry.PSObject.Properties.Remove('paths') } }
+        [System.IO.File]::WriteAllText($signersPath, ($document | ConvertTo-Json -Depth 10), [System.Text.Encoding]::ASCII)
+        $hooks = New-BuildPolicyHooks
+        $result = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks
+        Assert-Equal 0 $result.Exit ('zonder paden: ' + $result.Text)
+        Assert-Equal 0 $hooks.State.PlatformCalls.Count 'de controle is niet aangeroepen'
+        Assert-True ($result.Text.Contains('- platformpaden: platform-signers.json heeft geen pad-regels')) 'de regel zegt het'
+    }
+    finally { Remove-Environment $environment }
+}
+
 Invoke-ImageTest -Name 'Build-Policy: de modus komt uit de parameter, anders uit de configuratie, anders is hij audit' -Action {
     $environment = New-BuildPolicyEnvironment -ConfigMode 'enforced'
     try {

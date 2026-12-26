@@ -9,16 +9,20 @@ $script:BuildPolicyImageRoot = Get-ImageRoot
 $script:BuildPolicyScript = Join-Path $script:BuildPolicyImageRoot 'build\vm\Build-Policy.ps1'
 $script:ApplyProfileScript = Join-Path $script:BuildPolicyImageRoot 'payload\scripts\apply-profile.ps1'
 
-# Het woord waarmee platform-signers.json een ondertekenaar als vastgesteld telt (zie RiseAppControlPolicy.psm1).
+# Het woord waarmee platform-signers.json een ondertekenaar als vastgesteld telt (zie RiseAppControlPolicy.psm1). De regels met paden houden hun paden (veld paths), zoals in het echte bestand.
 function Write-ResolvedPlatformSigners {
     param([Parameter(Mandatory)] [string] $Path)
     $word = 'vastgesteld'
     $ids = 'azure-guest-agent', 'azure-extension-handlers', 'avd-agent', 'avd-boot-loader', 'avd-sxs-network-stack', 'avd-geneva-agent'
+    $paths = @{
+        'azure-guest-agent' = @('%OSDRIVE%\WindowsAzure\GuestAgent_*\*', '%OSDRIVE%\WindowsAzure\SecAgent\WaSecAgentProv.exe')
+        'azure-extension-handlers' = @('%OSDRIVE%\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\*\AADLoginForWindowsHandler.exe')
+    }
     $entries = @()
     $index = 0
     foreach ($id in $ids) {
         $index++
-        $entries += [ordered]@{
+        $entry = [ordered]@{
             id = $id
             onderdeel = $id
             status = ($word + ': test')
@@ -29,6 +33,8 @@ function Write-ResolvedPlatformSigners {
                 files = @([ordered]@{ fileName = ('test' + $index + '.exe'); minimumFileVersion = '1.0.0.0' })
             }
         }
+        if ($paths.ContainsKey($id)) { $entry['paths'] = $paths[$id] }
+        $entries += $entry
     }
     $json = [ordered]@{ schemaVersion = 1; entries = $entries } | ConvertTo-Json -Depth 8
     [System.IO.File]::WriteAllText($Path, $json, [System.Text.Encoding]::ASCII)
@@ -114,10 +120,39 @@ function New-BuildPolicyHooks {
         LogCalls = (New-Object System.Collections.Generic.List[string])
         LogSize = 67108864
         FailLog = $false
+        # De controle van de schrijfrechten op de platformpaden (stap 4b): schoon, tenzij de test Violations of Incomplete zet.
+        PlatformCalls = (New-Object System.Collections.Generic.List[string])
+        PlatformViolations = @()
+        PlatformIncomplete = $false
     }
     $folderScanner = {
         $state.FolderScans++
         return $state.WritableFolders
+    }.GetNewClosure()
+    $platformChecker = {
+        param($Paths)
+        $entries = @()
+        $first = $true
+        foreach ($path in @($Paths)) {
+            [void] $state.PlatformCalls.Add([string] $path.Id + '|' + [string] $path.Pattern)
+            $violations = @()
+            if ($first) { $violations = @($state.PlatformViolations) }
+            $entries += [pscustomobject]@{
+                Id = [string] $path.Id
+                Pattern = [string] $path.Pattern
+                Folders = 3
+                Files = 2
+                Reparse = 0
+                Complete = (-not ($first -and $state.PlatformIncomplete))
+                Violations = [string[]] $violations
+                Warnings = [string[]] @()
+            }
+            $first = $false
+        }
+        $count = 0
+        foreach ($entry in $entries) { $count += @($entry.Violations).Count }
+        $isComplete = (@($entries | Where-Object { -not $_.Complete }).Count -eq 0)
+        return [pscustomobject]@{ Ok = ($count -eq 0 -and $isComplete); Complete = $isComplete; Entries = $entries }
     }.GetNewClosure()
     # Het zetten van de grootte van het logboek van Code Integrity (wevtutil): de nep geeft de teruggelezen grootte terug.
     $logResizer = {
@@ -154,7 +189,7 @@ function New-BuildPolicyHooks {
         }
         return (New-RiseCiInventory -Hashes $hashes)
     }.GetNewClosure()
-    return [pscustomobject]@{ State = $state; Compiler = $compiler; Scanner = $scanner; FolderScanner = $folderScanner; LogResizer = $logResizer }
+    return [pscustomobject]@{ State = $state; Compiler = $compiler; Scanner = $scanner; FolderScanner = $folderScanner; LogResizer = $logResizer; PlatformPathChecker = $platformChecker }
 }
 
 # Draait Build-Policy.ps1 met de omgeving en de haken. Geeft de afsluitcode en de uitvoer terug.
@@ -173,6 +208,11 @@ function Invoke-BuildPolicyScript {
         LibPath = $Environment.Lib
         AllowSkeleton = $true
     }
+    # De controle van de schrijfrechten op de platformpaden leest de echte map WindowsAzure van de machine; ook met de echte gereedschappen vervangt de test hem door de nep (de live toets Live-PlatformPaths meet ze echt).
+    $platformChecker = $null
+    if ($null -ne $Hooks -and $null -ne $Hooks.PSObject.Properties['PlatformPathChecker']) { $platformChecker = $Hooks.PlatformPathChecker }
+    if ($null -eq $platformChecker) { $platformChecker = (New-BuildPolicyHooks).PlatformPathChecker }
+    $arguments['PlatformPathChecker'] = $platformChecker
     if (-not $RealTools) {
         if ($null -eq $Hooks) { $Hooks = New-BuildPolicyHooks }
         $arguments['Compiler'] = $Hooks.Compiler

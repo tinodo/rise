@@ -168,8 +168,8 @@ Invoke-ImageTest -Name 'Live: de handtekening van de echte MSI''s is Valid als h
 }
 
 # De hele keten met de echte bestanden, zoals de bouw hem straks draait: Add-AvdVendor.ps1 haalt de MSI's op (in de scratchmap van een nagemaakte build-VM), Build-Policy.ps1 zet ze met de echte scan van ConfigCI
-# en de echte compiler op hash op de toegestane lijst en legt ze vast in manifest.json, en Test-RiseVendorMsi (register-host.ps1) controleert ze daartegen. De scan van het testpakket, van de map Windows en het zetten
-# van de grootte van het logboek zijn nep: Live-BuildPolicy.vm.ps1 meet die echt.
+# en de echte compiler op hash op de toegestane lijst en legt ze vast in manifest.json, en Test-RiseVendorMsi (register-host.ps1) controleert ze daartegen. De scan van het testpakket, van de map Windows, het zetten
+# van de grootte van het logboek en de controle van de platformpaden zijn nep: Live-BuildPolicy.vm.ps1 meet de eerste drie echt en Live-PlatformPaths.vm.ps1 de laatste.
 Invoke-ImageTest -Name 'Live: de echte MSI''s gaan door de bouw: Add-AvdVendor.ps1, Build-Policy.ps1 met de echte scan en compiler (hashregels en manifest.json) en Test-RiseVendorMsi leest ze daartegen' -Action {
     Import-Module (Join-Path $imageRoot 'payload\scripts\lib\RiseAppControl.psm1') -Force -DisableNameChecking
     Import-Module (Join-Path $imageRoot 'policy\appcontrol\RiseAppControlPolicy.psm1') -Force -DisableNameChecking
@@ -189,7 +189,7 @@ Invoke-ImageTest -Name 'Live: de echte MSI''s gaan door de bouw: Add-AvdVendor.p
             if ($Kind -eq 'pack') { return (New-RiseCiInventory -Hashes @([pscustomobject]@{ Name = 'testapp.exe Hash Sha256'; Hash = ('1' * 64); Source = 'testapp.exe' })) }
             return (Get-RiseCiFileInventory -Files $Files -Level Hash -IncludeScripts)
         }
-        $arguments = @{ Root = $environment.Root; BuildRoot = $environment.BuildRoot; ShellDirectory = $environment.Shell; LibPath = $environment.Lib; AllowSkeleton = $true; Apply = $true; Scanner = $scanner; FolderScanner = $hooks.FolderScanner; LogResizer = $hooks.LogResizer }
+        $arguments = @{ Root = $environment.Root; BuildRoot = $environment.BuildRoot; ShellDirectory = $environment.Shell; LibPath = $environment.Lib; AllowSkeleton = $true; Apply = $true; Scanner = $scanner; FolderScanner = $hooks.FolderScanner; LogResizer = $hooks.LogResizer; PlatformPathChecker = $hooks.PlatformPathChecker }
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
         $global:LASTEXITCODE = 0
         $policyOutput = @(& (Join-Path $imageRoot 'build\vm\Build-Policy.ps1') @arguments 2>&1 | ForEach-Object { [string] $_ })

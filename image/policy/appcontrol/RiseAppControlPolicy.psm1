@@ -629,6 +629,77 @@ function Get-RiseAppControlPlatformSigners {
     }
 }
 
+# De plekken waar de toegestane lijst een pad-regel (FilePath) mag hebben: alleen de mappen van de Azure-platformonderdelen. Een pad-regel vertrouwt elk bestand dat op dat pad
+# staat; buiten deze twee mappen is dat nooit nodig en meestal niet veilig.
+$script:PlatformPathPrefixes = @('%OSDRIVE%\WindowsAzure\', '%OSDRIVE%\Packages\Plugins\')
+
+function Test-RiseAppControlPlatformPath {
+    <#
+    .SYNOPSIS
+    Controleert het patroon van een pad-regel voor een platformonderdeel. Geeft Valid en Reasons (korte codes).
+    .DESCRIPTION
+    Het patroon begint met %OSDRIVE%\WindowsAzure\ of %OSDRIVE%\Packages\Plugins\ en gebruikt daarna alleen letters, cijfers, punt, min, underscore, backslash en de jokertekens
+    * en ?. Het eerste deel na die map heeft minstens vijf vaste tekens (dus geen X\* voor alles onder WindowsAzure), er is geen leeg deel, geen . of .. en hoogstens drie
+    jokertekens. Jokertekens midden in een pad werken alleen op Windows 11 en Windows Server 2025 (Learn, 'Select the types of rules to create').
+    #>
+    [CmdletBinding()]
+    param([AllowNull()] [string] $Pattern)
+    if ([string]::IsNullOrEmpty($Pattern)) { return [pscustomobject]@{ Valid = $false; Reasons = [string[]] @('empty') } }
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if ($Pattern.Length -gt 200) { [void] $reasons.Add('too-long') }
+    $prefix = $null
+    foreach ($candidate in $script:PlatformPathPrefixes) {
+        if ($Pattern.StartsWith($candidate, [StringComparison]::OrdinalIgnoreCase)) { $prefix = $candidate; break }
+    }
+    if ($null -eq $prefix) {
+        [void] $reasons.Add('outside-allowed-folders')
+        return [pscustomobject]@{ Valid = $false; Reasons = [string[]] $reasons.ToArray() }
+    }
+    $rest = $Pattern.Substring($prefix.Length)
+    if ($rest -cnotmatch '\A[A-Za-z0-9_.*?\\-]+\z') { [void] $reasons.Add('characters') }
+    $segments = @($rest.Split('\'))
+    if (@($segments | Where-Object { $_ -ceq '' -or $_ -ceq '.' -or $_ -ceq '..' }).Count -gt 0) { [void] $reasons.Add('segments') }
+    if ((([string] $segments[0]) -replace '[*?]', '').Length -lt 5) { [void] $reasons.Add('first-segment-too-general') }
+    if ([regex]::Matches($rest, '[*?]').Count -gt 3) { [void] $reasons.Add('too-many-wildcards') }
+    return [pscustomobject]@{ Valid = ($reasons.Count -eq 0); Reasons = [string[]] $reasons.ToArray() }
+}
+
+function Get-RiseAppControlPlatformPaths {
+    <#
+    .SYNOPSIS
+    Leest de pad-regels (veld paths) uit platform-signers.json: een object per patroon met het id van de regel. Een ongeldig of dubbel patroon is een fout.
+    .DESCRIPTION
+    Dit is de lijst die Build-Policy.ps1 (stap 4b) en de Run Command-meting van de schrijfrechten controleren. De status telt hier niet: een pad dat nog niet 'vastgesteld' is, wordt
+    toch gecontroleerd. IsResolved zegt of de status met 'vastgesteld' begint.
+    #>
+    [CmdletBinding()]
+    param([string] $Path)
+    if ([string]::IsNullOrEmpty($Path)) { $Path = Join-Path $script:ModuleDirectory 'platform-signers.json' }
+    $data = Read-RiseJsonFile -Path $Path
+    if ([int] (Get-RiseOptionalProperty $data 'schemaVersion' 0) -ne 1) { throw 'platform-signers.json: onbekende schemaVersion.' }
+    $seen = @{}
+    foreach ($entry in @(Get-RiseOptionalProperty $data 'entries' @())) {
+        $id = [string] (Get-RiseOptionalProperty $entry 'id' '')
+        if ([string]::IsNullOrWhiteSpace($id)) { throw 'platform-signers.json: een regel zonder id.' }
+        $status = [string] (Get-RiseOptionalProperty $entry 'status' '')
+        foreach ($pattern in @(Get-RiseOptionalProperty $entry 'paths' @())) {
+            $text = [string] $pattern
+            $check = Test-RiseAppControlPlatformPath -Pattern $text
+            if (-not $check.Valid) { throw ("platform-signers.json: $id heeft een ongeldig pad '$text' (" + ($check.Reasons -join ', ') + ').') }
+            if ($seen.ContainsKey($text.ToLowerInvariant())) { throw "platform-signers.json: het pad '$text' staat dubbel." }
+            $seen[$text.ToLowerInvariant()] = $true
+            if ($seen.Count -gt 10) { throw 'platform-signers.json: meer dan 10 paden; een pad-regel vertrouwt alles op dat pad, dus de lijst blijft klein.' }
+            [pscustomobject]@{
+                Id = $id
+                Component = [string] (Get-RiseOptionalProperty $entry 'onderdeel' '')
+                Status = $status
+                IsResolved = $status.StartsWith('vastgesteld', [StringComparison]::OrdinalIgnoreCase)
+                Pattern = $text
+            }
+        }
+    }
+}
+
 #endregion
 
 #region Inventaris: de regels voor bestanden
@@ -1629,6 +1700,8 @@ Export-ModuleMember -Function @(
     'Get-RiseCiTemplatePath',
     'Get-RiseAppControlBlockList',
     'Get-RiseAppControlPlatformSigners',
+    'Test-RiseAppControlPlatformPath',
+    'Get-RiseAppControlPlatformPaths',
     'New-RiseCiInventory',
     'Merge-RiseCiInventory',
     'ConvertFrom-RiseCiScanXml',

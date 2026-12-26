@@ -352,6 +352,60 @@ try {
         Assert-Throws -Action { Get-RiseAppControlPlatformSigners -Path $incomplete } -Pattern 'onvolledig' -Message 'een onvolledige ondertekenaar'
     }
 
+    Invoke-ImageTest -Name 'Platformpaden: de pad-regels van platform-signers.json en de weigering van een patroon buiten WindowsAzure en Packages\Plugins, te algemeen, met een omweg of te veel jokertekens' -Action {
+        $paths = @(Get-RiseAppControlPlatformPaths)
+        Assert-Equal '%OSDRIVE%\WindowsAzure\GuestAgent_*\*|%OSDRIVE%\WindowsAzure\SecAgent\WaSecAgentProv.exe|%OSDRIVE%\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\*\AADLoginForWindowsHandler.exe' (@($paths | ForEach-Object { $_.Pattern }) -join '|') 'de drie pad-regels van de auditronde'
+        Assert-Equal 'azure-guest-agent,azure-guest-agent,azure-extension-handlers' (@($paths | ForEach-Object { $_.Id }) -join ',') 'bij het onderdeel waar ze bij horen'
+        foreach ($path in $paths) {
+            Assert-True (-not $path.IsResolved) "$($path.Id): de status is nog niet vastgesteld, en de controle van de schrijfrechten telt dat niet"
+            Assert-True ((Test-RiseAppControlPlatformPath -Pattern $path.Pattern).Valid) "$($path.Pattern) is geldig"
+        }
+        $cases = @(
+            @('%OSDRIVE%\WindowsAzure\*', 'first-segment-too-general'),
+            @('%OSDRIVE%\WindowsAzure\Sec*', 'first-segment-too-general'),
+            @('%OSDRIVE%\WindowsAzure\*\WaSecAgentProv.exe', 'first-segment-too-general'),
+            @('%OSDRIVE%\Windows\System32\*', 'outside-allowed-folders'),
+            @('%OSDRIVE%\Packages\*', 'outside-allowed-folders'),
+            @('C:\WindowsAzure\GuestAgent_*\*', 'outside-allowed-folders'),
+            @('%OSDRIVE%\WindowsAzure\..\Users\Public\*', 'segments'),
+            @('%OSDRIVE%\WindowsAzure\GuestAgent_*\..\..\x', 'segments'),
+            @('%OSDRIVE%\WindowsAzure\GuestAgent_*\\x.exe', 'segments'),
+            @('%OSDRIVE%\WindowsAzure\GuestAgent_*\', 'segments'),
+            @('%OSDRIVE%\WindowsAzure\GuestAgent_*\*\*\*\*', 'too-many-wildcards'),
+            @('%OSDRIVE%\WindowsAzure\Guest Agent_*\*', 'characters'),
+            @('%OSDRIVE%\WindowsAzure\GuestAgent_*\%TEMP%\x.exe', 'characters'),
+            @('%OSDRIVE%\WindowsAzure\GuestAgent_*\x.exe:stream', 'characters'),
+            @('%OSDRIVE%\WindowsAzure\', 'characters'),
+            @('', 'empty')
+        )
+        foreach ($case in $cases) {
+            $check = Test-RiseAppControlPlatformPath -Pattern $case[0]
+            Assert-True (-not $check.Valid) "geweigerd: '$($case[0])'"
+            Assert-True ($check.Reasons -contains $case[1]) "'$($case[0])' geeft $($case[1]) (kreeg $($check.Reasons -join ','))"
+        }
+        Assert-True ((Test-RiseAppControlPlatformPath -Pattern ('%OSDRIVE%\WindowsAzure\GuestAgent_' + ('x' * 200))).Reasons -contains 'too-long') 'een te lang patroon'
+        Assert-True ((Test-RiseAppControlPlatformPath -Pattern '%osdrive%\windowsazure\GuestAgent_*\*').Valid) 'hoofdletters tellen niet'
+
+        $file = Join-Path $workspace 'paths-test.json'
+        $write = { param($Entries, $Version = 1) Set-Content -LiteralPath $file -Encoding UTF8 -Value (@{ schemaVersion = $Version; entries = $Entries } | ConvertTo-Json -Depth 6) }
+        & $write @(@{ id = 'a'; status = 'vastgesteld: test'; paths = @('%OSDRIVE%\WindowsAzure\GuestAgent_*\*') }, @{ id = 'b'; status = 'niet vastgesteld'; paths = @('%OSDRIVE%\Packages\Plugins\Test.Handler\*\h.exe') }, @{ id = 'c'; status = 'niet vastgesteld'; signer = $null })
+        $read = @(Get-RiseAppControlPlatformPaths -Path $file)
+        Assert-Equal 'a,b' (@($read | ForEach-Object { $_.Id }) -join ',') 'een regel zonder paths geeft niets'
+        Assert-True ($read[0].IsResolved -and -not $read[1].IsResolved) 'IsResolved volgt de status'
+        & $write @(@{ id = 'a'; status = 'x'; paths = @('%OSDRIVE%\WindowsAzure\GuestAgent_*\*') }, @{ id = 'b'; status = 'x'; paths = @('%OSDRIVE%\WINDOWSAZURE\guestagent_*\*') })
+        Assert-Throws -Action { Get-RiseAppControlPlatformPaths -Path $file } -Pattern 'dubbel' -Message 'hetzelfde patroon twee keer (hoofdletters tellen niet)'
+        & $write @(@{ id = 'a'; status = 'x'; paths = @('%OSDRIVE%\WindowsAzure\*') })
+        Assert-Throws -Action { Get-RiseAppControlPlatformPaths -Path $file } -Pattern 'ongeldig pad.*first-segment-too-general' -Message 'een te algemeen patroon in het bestand'
+        & $write @(1..11 | ForEach-Object { @{ id = "p$_"; status = 'x'; paths = @("%OSDRIVE%\WindowsAzure\Agent$_\x.exe") } })
+        Assert-Throws -Action { Get-RiseAppControlPlatformPaths -Path $file } -Pattern 'meer dan 10' -Message 'meer dan 10 paden'
+        & $write @(@{ id = 'a'; status = 'x'; paths = @('%OSDRIVE%\WindowsAzure\GuestAgent_*\*') }) 2
+        Assert-Throws -Action { Get-RiseAppControlPlatformPaths -Path $file } -Pattern 'schemaVersion' -Message 'een onbekende schemaVersion'
+        & $write @(@{ status = 'x'; paths = @('%OSDRIVE%\WindowsAzure\GuestAgent_*\*') })
+        Assert-Throws -Action { Get-RiseAppControlPlatformPaths -Path $file } -Pattern 'zonder id' -Message 'een regel zonder id'
+        & $write @(@{ id = 'a'; status = 'x' })
+        Assert-Equal 0 @(Get-RiseAppControlPlatformPaths -Path $file).Count 'zonder paden is de lijst leeg (er is dan niets te controleren)'
+    }
+
     Invoke-ImageTest -Name 'Verbodslijst: bron, geen versiegrens, niet cmd, powershell, pwsh of de compilers csc, vbc en jsc, en de bekende omzeilprogramma''s' -Action {
         $list = Get-RiseAppControlBlockList
         Assert-True ($list.SourceUrl -like 'https://learn.microsoft.com/*applications-that-can-bypass-appcontrol') 'de bron is de pagina van Learn'
