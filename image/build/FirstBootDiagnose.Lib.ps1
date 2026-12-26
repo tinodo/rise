@@ -49,6 +49,16 @@ $script:ExperimentPollSeconds = 20
 $script:DiagnoseMaxLinesPerPart = 60
 $script:DiagnoseMaxLineLength = 230
 $script:DiagnoseMaxFailures = 2
+# De logboeken die de diagnose na de delen op volle breedte leest (LogPages.Lib.ps1, Read-LogPage.ps1), in deze volgorde: het bestand, het filter (applocker: alleen de regels over AppLocker en het bewijs van de omzetting, all: elke
+# regel), wat in de kop staat, hoeveel regels van het eind (het venster) en hoeveel pagina's hoogstens (elke pagina is een Run Command van ongeveer een halve minuut; de pagina's lopen van het eind naar het begin). De delen 5 tot en
+# met 7 tonen de laatste 40 regels van de nieuwste logboeken ingekort tot wat in een Run Command past (ongeveer 70 tekens als het logboek veel regels heeft); deze lezing kort niet in.
+$script:DiagnoseLogs = @(
+    @{ File = 'first-boot.log'; Filter = 'applocker'; Label = 'first-boot.log, de regels over AppLocker en stap 4b'; Tail = 500; MaxPages = 10 }
+    @{ File = 'first-boot.log'; Filter = 'all'; Label = 'first-boot.log, de laatste regels'; Tail = 150; MaxPages = 4 }
+    @{ File = 'boot-canary.log'; Filter = 'all'; Label = 'boot-canary.log, de laatste regels'; Tail = 150; MaxPages = 4 }
+)
+# De logboeken lezen alleen met nog zoveel minuten over in de run: er moet daarna nog tijd zijn voor de experimenten of het verwijderen.
+$script:DiagnoseLogMinimumMinutes = 7
 
 # Een regel van de VM voor de samenvatting: ASCII, geen backticks (het codeblok blijft heel), geen ID's, geen SID's, geen profielmappen van
 # gebruikers, geen e-mailadressen en geen namen van de beheerdersaccounts van de pipeline. De VM maskeert zelf ook; dit is de tweede laag.
@@ -722,6 +732,7 @@ function Invoke-FirstBootDiagnosis {
         ProbeLines = @()
         Parts = @()
         PartsSeconds = 0
+        Logs = @()
         ExperimentGate = ''
         Experiments = @()
         Reading = @()
@@ -781,6 +792,10 @@ function Invoke-FirstBootDiagnosis {
         $result.Parts = @($parts)
         $result.PartsSeconds = [int] ((& $clock) - $partsStarted).TotalSeconds
         $answered = @($parts | Where-Object { $_.Ok -and $_.Reason -ne 'overgeslagen' }).Count -gt 0
+        # De logboeken van de eerste start en van de kanarie op volle breedte, voordat een experiment de VM verandert.
+        if ($answered) {
+            $result.Logs = @(Read-DiagnoseLog -Session $Session)
+        }
 
         # De poort voor de experimenten.
         if (-not $Experiments) {
@@ -850,6 +865,35 @@ function Invoke-FirstBootDiagnosis {
     }
     $result.Seconds = [int] ((& $clock) - $started).TotalSeconds
     return [pscustomobject]$result
+}
+
+# De logboeken van $script:DiagnoseLogs op volle breedte, een na een, met Read-VmLogPages. Geeft per logboek een object (Ok, Rows, ...) en gooit nooit; te weinig tijd of een bewaker die opgaf geeft een object met de reden.
+function Read-DiagnoseLog {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    $reads = [System.Collections.Generic.List[object]]::new()
+    foreach ($spec in @($script:DiagnoseLogs)) {
+        $label = [string] $spec.File
+        try {
+            $left = Get-DiagnoseRemainingMinute -Session $Session
+            if ($null -ne $left -and $left -lt $script:DiagnoseLogMinimumMinutes) {
+                $reads.Add((New-LogPageResult -File $label -Filter ([string] $spec.Filter) -Label $spec.Label -Attempted $false -Skipped $true `
+                            -Detail "niet gelezen: er zijn nog maar $([int] [math]::Floor([math]::Max(0.0, [double] $left))) minuten over en de logboeken hebben er minstens $($script:DiagnoseLogMinimumMinutes) nodig"))
+                continue
+            }
+            $read = Read-VmLogPages -Session $Session -File $label -Filter ([string] $spec.Filter) -Tail ([int] $spec.Tail) -MaxPages ([int] $spec.MaxPages) -Label ([string] $spec.Label)
+            Write-SafeLine "  diagnose logboek $($spec.Label): $(if ($read.Ok -and $read.Read) { "$(@($read.Rows).Count) regels gelezen in $($read.Pages) aanroep(en)" } else { 'niet gelezen' }) ($($read.Seconds) s)"
+            $reads.Add($read)
+        }
+        catch {
+            $reads.Add((New-LogPageResult -File $label -Filter ([string] $spec.Filter) -Label $spec.Label -Detail "het lezen brak af: $(Get-ShortText -Text (ConvertTo-SafeText -Text $_.Exception.Message) -MaxLength 300)"))
+        }
+    }
+    return @($reads)
 }
 
 # --- De samenvatting ---
@@ -1014,7 +1058,7 @@ function ConvertTo-DiagnoseSummaryLine {
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add("#### Test-VM $Index (gallery $Gallery, regio $Region)")
     $lines.Add('')
-    $lines.Add("De test-VM kwam niet klaar in stap $($Diagnose.Stage). De pipeline las de VM voordat die werd verwijderd. Alles is ruw en afgekapt; ID's, namen van gebruikers en e-mailadressen zijn gemaskeerd.")
+    $lines.Add("De test-VM kwam niet klaar in stap $($Diagnose.Stage). De pipeline las de VM voordat die werd verwijderd. De delen van A zijn ruw en ingekort tot wat in een Run Command past; de logboeken van de eerste start en de kanarie staan daarna op volle breedte (A2). ID's, namen van gebruikers en e-mailadressen zijn gemaskeerd.")
     if ($Diagnose.Failure) {
         $lines.Add('')
         $lines.Add("Fout: $($Diagnose.Failure)")
@@ -1031,6 +1075,15 @@ function ConvertTo-DiagnoseSummaryLine {
     $lines.Add('')
     foreach ($part in @($Diagnose.Parts)) {
         foreach ($line in @(ConvertTo-DiagnosePartLine -Part $part)) { $lines.Add($line) }
+    }
+    # De logboeken op volle breedte (LogPages.Lib.ps1): de regels van de eerste start en van de kanarie zoals het logboek ze heeft, in een codeblok en niet ingekort tot wat in een deel van de VM past.
+    $logs = @(Get-OptionalProperty -InputObject $Diagnose -Name 'Logs' -Default @())
+    if ($logs.Count -gt 0) {
+        $lines.Add('**A2. Logboeken op volle breedte** (first-boot.log en boot-canary.log, een Run Command per pagina, van het eind naar het begin, elke regel hoogstens 1200 tekens; de delen hierboven tonen dezelfde logboeken ingekort tot wat in een deel past):')
+        $lines.Add('')
+        foreach ($log in $logs) {
+            foreach ($line in @(Get-LogPageSectionLine -Result $log -Title ([string] $log.Label) -Heading '#####')) { $lines.Add($line) }
+        }
     }
     $lines.Add("Experimenten: $($Diagnose.ExperimentGate)")
     $lines.Add('')

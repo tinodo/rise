@@ -22,8 +22,6 @@ function New-StartPartText {
             'applocker' { '{"ok":true,"part":"applocker","collections":3,"files":3,"limited":false}' }
             'host' { '{"ok":true,"part":"host","cpu":1,"names":3,"limited":false}' }
             'enforcement' { '{"ok":true,"part":"enforcement","fields":10,"files":2,"items":2,"steps":3,"limited":false}' }
-            'canary-log' { '{"ok":true,"part":"canary-log","lines":6,"shown":6,"limited":false}' }
-            'first-boot-log' { '{"ok":true,"part":"first-boot-log","lines":40,"matched":4,"shown":4,"limited":false}' }
             default { '{"ok":true,"part":"boot","boot":2,"degradation":1,"timeouts":1,"limited":false}' }
         }
     }
@@ -92,20 +90,28 @@ $enforcementLines = @(
     'EERSTESTAP naam=join status=success code=joined tijd=2026-12-25T09:35:30Z'
     'EERSTESTAP naam=apply-profile status=success code=applied tijd=2026-12-25T09:37:20Z'
     'EERSTESTAP naam=applocker-proof status=success code=repaired-converter-task tijd=2026-12-25T09:37:28Z')
-$canaryLogLines = @(
-    'KANARIELOG regels=6 getoond=6 weggelaten=0 (de nieuwste regels van de laatste 60)'
-    'L 2026-12-25T09:45:47Z kanarie: elke 20 seconden cmd.exe /c exit 42 als de student'
-    'L 2026-12-25T09:46:20Z canary n=1 allowed sb=80 sa=500 svc=Running s=ok r=42 t=80 allowed Running'
-    'L 2026-12-25T09:49:50Z [WARN] geen blokkade na 4 minuten; de herstelladder: converter-task, service-restart, gpupdate'
-    'L 2026-12-25T09:51:00Z herstelstap service-restart: ok (sc stop 0; gestopt ja; sc start 0; dienst Running; taak ok)'
-    'L 2026-12-25T09:51:54Z canary n=26 blocked sb=414 sa=800 svc=Running s=1260 r=- t=414 blocked Running'
-    'L 2026-12-25T09:52:09Z uitkomst: blocked 414 seconden na het opstarten; hersteld door service-restart')
-$firstBootLogLines = @(
-    'EERSTESTARTLOG regels=40 kandidaten=4 getoond=4 weggelaten=0 (de conclusies en de stappen eerst)'
-    'L 2026-12-25T09:35:00Z eerste start, poging 1'
-    'L 2026-12-25T09:37:21Z applocker: bewijs van de omzetting sinds 2026-12-25T09:36:30Z'
-    'L 2026-12-25T09:37:27Z applocker: stap converter-task: ok (aanzetten ok; starten ok)'
-    'L 2026-12-25T09:37:28Z applocker: bewijs geleverd: repaired-converter-task na 7 seconden (omgezet via 8001 +6 s)')
+$canaryLogRows = @(
+    'L 0 2026-12-25T09:45:47Z kanarie: elke 20 seconden cmd.exe /c exit 42 als de student'
+    'L 1 2026-12-25T09:46:20Z canary n=1 allowed sb=80 sa=500 svc=Running s=ok r=42 t=80 allowed Running'
+    'L 2 2026-12-25T09:49:50Z [WARN] geen blokkade na 4 minuten; de herstelladder: converter-task, service-restart, gpupdate'
+    'L 3 2026-12-25T09:51:00Z herstelstap service-restart: ok (sc stop 0; gestopt ja; sc start 0; dienst Running; taak ok)'
+    'L 4 2026-12-25T09:51:54Z canary n=26 blocked sb=414 sa=800 svc=Running s=1260 r=- t=414 blocked Running'
+    'L 5 2026-12-25T09:52:09Z uitkomst: blocked 414 seconden na het opstarten; hersteld door service-restart')
+$firstBootLogRows = @(
+    'L 0 2026-12-25T09:35:00Z eerste start, poging 1'
+    'L 1 2026-12-25T09:37:21Z applocker: bewijs van de omzetting sinds 2026-12-25T09:36:30Z'
+    'L 2 2026-12-25T09:37:27Z applocker: stap converter-task: ok (aanzetten ok; starten ok)'
+    'L 3 2026-12-25T09:37:28Z applocker: bewijs geleverd: repaired-converter-task na 7 seconden (omgezet via 8001 +6 s)')
+
+# De uitvoer van een pagina van Read-LogPage.ps1 zoals de VM hem geeft (alles in een pagina): de markering, de meldingen, de regels en de resultaatregel.
+function New-LogPageAnswer {
+    param([string] $Name, [string[]] $Rows = @(), [int] $Total = -1, [string] $Filter = 'all', [string[]] $Notes = @(), [bool] $Read = $true)
+    $count = @($Rows).Count
+    if ($Total -lt 0) { $Total = $count }
+    $readWord = $(if ($Read) { 'true' } else { 'false' })
+    $json = '{"ok":true,"file":"' + $Name + '","filter":"' + $Filter + '","read":' + $readWord + ',"total":' + $Total + ',"selected":' + $count + ',"floor":0,"from":0,"to":' + $count + ',"count":' + $count + ',"more":false,"cut":0}'
+    return ((@('LOGPAGE begin ' + $Name) + @($Notes | ForEach-Object { 'LOGPAGE ' + $_ }) + @($Rows) + ('RISE-LOGPAGE ' + $json)) -join "`n")
+}
 
 function New-AllStartParts {
     return @{
@@ -114,8 +120,8 @@ function New-AllStartParts {
         'host' = New-StartPartText -Part 'host' -Lines $hostLines
         'boot' = New-StartPartText -Part 'boot' -Lines $bootLines
         'enforcement' = New-StartPartText -Part 'enforcement' -Lines $enforcementLines
-        'canary-log' = New-StartPartText -Part 'canary-log' -Lines $canaryLogLines
-        'first-boot-log' = New-StartPartText -Part 'first-boot-log' -Lines $firstBootLogLines
+        'canary-log' = New-LogPageAnswer -Name 'boot-canary.log' -Rows $canaryLogRows
+        'first-boot-log' = New-LogPageAnswer -Name 'first-boot.log' -Filter 'applocker' -Total 40 -Rows $firstBootLogRows
     }
 }
 
@@ -130,6 +136,10 @@ function Invoke-AzVmRunCommand {
     param([string] $ResourceGroup, [string] $VmName, [string] $ScriptText, [string] $WorkDirectory, [string] $Description = '', [int] $TimeoutSeconds = 0)
     $script:FakeCalls.Add([pscustomobject]@{ Text = $ScriptText; Description = $Description; Timeout = $TimeoutSeconds })
     $part = [regex]::Match($ScriptText, "(?m)^\`$RiseStartPart = '([a-z-]+)'").Groups[1].Value
+    # De logboeken van de sectie gaan via Read-LogPage.ps1: het bestand staat in het voorvoegsel $RiseLogFile.
+    $logFile = [regex]::Match($ScriptText, "(?m)^\`$RiseLogFile = '([A-Za-z0-9._-]+)'").Groups[1].Value
+    if ($logFile -eq 'boot-canary.log') { $part = 'canary-log' }
+    elseif ($logFile -eq 'first-boot.log') { $part = 'first-boot-log' }
     if ($part) {
         if ($script:SkipFrom -gt 0 -and $script:FakeCalls.Count -ge $script:SkipFrom) {
             return New-Reply -StdOut '' -Success $false -Skipped $true -Detail 'agent onbereikbaar sinds 2026-12-25T09:50:00Z'
@@ -155,7 +165,7 @@ function New-Session {
 }
 
 Invoke-ImageTest -Name 'Uitvoer van een deel: de resultaatregel per deel, de regels ingekort en gemaskeerd, een afgekapt begin is te zien en een ongeldige resultaatregel telt niet' -Action {
-    foreach ($part in 'scm', 'applocker', 'host', 'boot', 'enforcement', 'canary-log', 'first-boot-log') {
+    foreach ($part in 'scm', 'applocker', 'host', 'boot', 'enforcement') {
         $parsed = ConvertFrom-StartEvidenceOutput -Text (New-StartPartText -Part $part -Lines @("REGEL zonder belang van $part")) -Part $part
         Assert-True ($parsed.Valid -and -not $parsed.Truncated -and $parsed.Lines.Count -eq 1) "een geldig deel: $part"
         Assert-True (-not (Test-StartEvidenceData -Data $parsed.Data -Part 'iets-anders')) "het deel moet het gevraagde deel zijn: $part"
@@ -178,8 +188,7 @@ Invoke-ImageTest -Name 'Uitvoer van een deel: de resultaatregel per deel, de reg
             @{ Name = 'limited ontbreekt'; Part = 'applocker'; Text = (New-StartPartText -Part 'applocker' -Json '{"ok":true,"part":"applocker","collections":1,"files":1}') },
             @{ Name = 'teller ontbreekt'; Part = 'applocker'; Text = (New-StartPartText -Part 'applocker' -Json '{"ok":true,"part":"applocker","files":1,"limited":false}') },
             @{ Name = 'teller van de staat ontbreekt'; Part = 'enforcement'; Text = (New-StartPartText -Part 'enforcement' -Json '{"ok":true,"part":"enforcement","fields":1,"files":1,"items":0,"limited":false}') },
-            @{ Name = 'teller van het kanarielogboek ontbreekt'; Part = 'canary-log'; Text = (New-StartPartText -Part 'canary-log' -Json '{"ok":true,"part":"canary-log","lines":3,"limited":false}') },
-            @{ Name = 'teller van het logboek van de eerste start ontbreekt'; Part = 'first-boot-log'; Text = (New-StartPartText -Part 'first-boot-log' -Json '{"ok":true,"part":"first-boot-log","lines":3,"shown":1,"limited":false}') },
+            @{ Name = 'de logboeken zijn geen deel van Read-StartEvidence.ps1 of Read-EnforcementEvidence.ps1'; Part = 'canary-log'; Text = (New-StartPartText -Part 'canary-log' -Json '{"ok":true,"part":"canary-log","lines":3,"shown":3,"limited":false}') },
             @{ Name = 'onbekend deel'; Part = 'iets'; Text = (New-StartPartText -Part 'iets' -Json '{"ok":true,"part":"iets","limited":false}') })) {
         Assert-True (-not (ConvertFrom-StartEvidenceOutput -Text $case.Text -Part $case.Part).Valid) "ongeldig: $($case.Name)"
     }
@@ -204,8 +213,8 @@ Invoke-ImageTest -Name 'De scripttekst voor Run Command: het voorvoegsel met het
     }
     Assert-Equal ((& $tokenize $raw) -join "`n") ((& $tokenize $stripped) -join "`n") 'dezelfde tokens als het bestand'
 
-    # De drie delen van de kanarie en van het bewijs van de eerste start komen van een eigen script.
-    foreach ($part in 'enforcement', 'canary-log', 'first-boot-log') {
+    # Alleen het deel enforcement komt van het script van de kanarie; de logboeken (canary-log en first-boot-log) lezen Read-LogPage.ps1 (LogPages.Lib.ps1, zie Test-BuildLogPages.ps1).
+    foreach ($part in 'enforcement') {
         Assert-Equal 'Read-EnforcementEvidence.ps1' (Get-StartEvidenceScriptName -Part $part) "het script van het deel $part"
         $enforcementText = Get-StartEvidenceScriptText -Part $part
         Assert-True ($enforcementText -match "(?s)\A\`$RiseStartPart = '$part'\n\`$RiseStartSince = ''\n# Read-EnforcementEvidence\.ps1 - ") "het voorvoegsel en het script van het deel $part"
@@ -254,9 +263,10 @@ Invoke-ImageTest -Name 'Alle delen lezen: zeven delen in volgorde; zodra de bewa
     $evidence = Invoke-StartEvidenceRead -Session (New-Session)
     Assert-True ($evidence.Ok -and -not $evidence.Skipped -and @($evidence.Parts).Count -eq 7) 'alle zeven gelezen'
     Assert-Equal 'scm,applocker,host,boot,enforcement,canary-log,first-boot-log' (@($evidence.Parts | ForEach-Object { $_.Part }) -join ',') 'in deze volgorde'
-    Assert-Equal 7 $script:FakeCalls.Count 'een Run Command per deel'
-    Assert-Equal 3 @($script:FakeCalls | Where-Object { $_.Text -match '(?m)^# Read-EnforcementEvidence\.ps1 - ' }).Count 'drie delen met het script van de kanarie'
+    Assert-Equal 7 $script:FakeCalls.Count 'een Run Command per deel (de logboeken: een pagina)'
+    Assert-Equal 1 @($script:FakeCalls | Where-Object { $_.Text -match '(?m)^# Read-EnforcementEvidence\.ps1 - ' }).Count 'een deel met het script van de kanarie'
     Assert-Equal 4 @($script:FakeCalls | Where-Object { $_.Text -match '(?m)^# Read-StartEvidence\.ps1 - ' }).Count 'vier delen met het script van de start'
+    Assert-Equal 2 @($script:FakeCalls | Where-Object { $_.Text -match '(?m)^# Read-LogPage\.ps1 - ' }).Count 'twee delen met het script van de logboeken'
     Assert-Equal '7 van 7 delen gelezen' (Get-StartEvidenceStatusText -Evidence $evidence) 'de status'
     Assert-Equal 0 @(Get-StartEvidenceWarning -Evidence $evidence).Count 'geen waarschuwing'
 
@@ -569,36 +579,38 @@ Invoke-ImageTest -Name 'Het opstartpatroon: de uitkomst van de kanarie van het i
     Assert-Equal '' (Get-StartImageCanaryText -Evidence (New-EvidenceFrom -Parts $unread)) 'zonder het deel niets'
 }
 
-Invoke-ImageTest -Name 'De sectie Opstart en AppLocker: het logboek van de kanarie en het AppLocker-bewijs uit first-boot.log als tabellen met de seconden na het opstarten en na het begin van de eerste-start-taak' -Action {
+Invoke-ImageTest -Name 'De sectie Opstart en AppLocker: het logboek van de kanarie en het AppLocker-bewijs uit first-boot.log op volle breedte in een codeblok (geen tabel), met het nummer, de tijd en de seconden na het opstarten en na het begin van de eerste-start-taak en apply-profile klaar' -Action {
     $result = New-PatternResult
     $result.StartEvidence = New-EvidenceFrom -Parts (New-AllStartParts)
     $text = @(Get-StartEvidenceSectionLine -Result $result) -join "`n"
     foreach ($needle in @(
-            '##### Logboek van de kanarie bij het opstarten (logs\boot-canary.log, de laatste regels)',
-            '- regels=6 getoond=6 weggelaten=0 (de nieuwste regels van de laatste 60).',
-            '| Tijd (UTC) | Na opstarten | Regel |',
-            '| 2026-12-25 09:45:47Z | +47 s | kanarie: elke 20 seconden cmd.exe /c exit 42 als de student |',
-            '| 2026-12-25 09:49:50Z | +290 s | [WARN] geen blokkade na 4 minuten; de herstelladder: converter-task, service-restart, gpupdate |',
-            '| 2026-12-25 09:51:00Z | +360 s | herstelstap service-restart: ok (sc stop 0; gestopt ja; sc start 0; dienst Running; taak ok) |',
-            '| 2026-12-25 09:51:54Z | +414 s | canary n=26 blocked sb=414 sa=800 svc=Running s=1260 r=- t=414 blocked Running |',
-            '##### Eerste start: het AppLocker-bewijs (stap 4b) in logs\first-boot.log',
-            '- regels=40 kandidaten=4 getoond=4 weggelaten=0 (de conclusies en de stappen eerst).',
-            '| Tijd (UTC) | Na begin eerste-start-taak | Na apply-profile klaar | Regel |',
-            '| 2026-12-25 09:37:27Z | +147 s | +7 s | applocker: stap converter-task: ok (aanzetten ok; starten ok) |',
-            '| 2026-12-25 09:37:28Z | +148 s | +8 s | applocker: bewijs geleverd: repaired-converter-task na 7 seconden (omgezet via 8001 +6 s) |')) {
+            '##### Logboek van de kanarie bij het opstarten (logs\boot-canary.log, de laatste regels, op volle breedte)',
+            '- boot-canary.log, de laatste regels: 6 regels in het logboek; hieronder 6 regels op volle breedte (regel 0 tot en met 5 van 6), gelezen in 1 aanroep(en)',
+            '0 2026-12-25 09:45:47Z [opstart +47 s] kanarie: elke 20 seconden cmd.exe /c exit 42 als de student',
+            '2 2026-12-25 09:49:50Z [opstart +290 s] [WARN] geen blokkade na 4 minuten; de herstelladder: converter-task, service-restart, gpupdate',
+            '3 2026-12-25 09:51:00Z [opstart +360 s] herstelstap service-restart: ok (sc stop 0; gestopt ja; sc start 0; dienst Running; taak ok)',
+            '4 2026-12-25 09:51:54Z [opstart +414 s] canary n=26 blocked sb=414 sa=800 svc=Running s=1260 r=- t=414 blocked Running',
+            '##### Eerste start: het AppLocker-bewijs (stap 4b) in logs\first-boot.log, op volle breedte',
+            '- first-boot.log, de regels over AppLocker en stap 4b: 40 regels in het logboek; na het filter op AppLocker en het bewijs van de omzetting',
+            '4 regels; hieronder 4 regels op volle breedte (regel 0 tot en met 3 van 4)',
+            '2 2026-12-25 09:37:27Z [eerste-start-taak +147 s; apply-profile klaar +7 s] applocker: stap converter-task: ok (aanzetten ok; starten ok)',
+            '3 2026-12-25 09:37:28Z [eerste-start-taak +148 s; apply-profile klaar +8 s] applocker: bewijs geleverd: repaired-converter-task na 7 seconden (omgezet via 8001 +6 s)')) {
         Assert-True ($text.Contains($needle)) "in de logboeken: $needle`n$text"
     }
+    Assert-True ($text -notmatch '\| Tijd \(UTC\) \| Na opstarten \| Regel \|' -and $text -notmatch '\| Tijd \(UTC\) \| Na begin eerste-start-taak \| Na apply-profile klaar \| Regel \|') 'de logboeken zijn geen tabel meer'
+    Assert-True ($text -match '(?s)##### Logboek van de kanarie bij het opstarten.*```text\r?\n0 2026-12-25 09:45:47Z.*```.*##### Eerste start: het AppLocker-bewijs.*```text\r?\n0 2026-12-25 09:35:00Z') 'elk logboek staat in een codeblok'
     $order = @('Meldingen over AppIDSvc', 'AppLocker op schijf en in het register', 'De kanarie van het image bij het opstarten', 'Logboek van de kanarie bij het opstarten', 'Eerste start: het AppLocker-bewijs', 'Host-vingerafdruk', 'Opstartprestatie van Windows') | ForEach-Object { $text.IndexOf($_) }
     Assert-True (@($order | Where-Object { $_ -lt 0 }).Count -eq 0 -and (($order | Sort-Object) -join ',') -eq ($order -join ',')) "de secties staan in deze volgorde: de meldingen, AppLocker op schijf, de staat van de kanarie, het logboek van de kanarie, het bewijs van de eerste start, de host, de opstartprestatie ($($order -join ','))"
 
-    # Een logboek met meer dan 60 regels toont er hoogstens 60 en zegt hoeveel er niet staan.
-    $many = @('KANARIELOG regels=80 getoond=70 weggelaten=10 (de nieuwste regels van de laatste 60)') + @(1..70 | ForEach-Object { 'L 2026-12-25T09:50:{0:D2}Z canary n={1} allowed' -f ($_ % 60), $_ })
+    # Een lange regel staat er helemaal in (ruim boven de 200 tekens van de tabelcel van eerder), ook met een | erin.
+    $longText = 'applocker: stap converter-task: ok; Srp\Gp: geen waarden; SrpV2: Exe 1 5 12 | Registry.pol (machine): 2048 B; gpt.ini (machine): versie 5, 2 extensies; ' + ('rest van de regel ' * 25) + 'EINDE-VAN-DE-REGEL'
     $answers = New-AllStartParts
-    $answers['canary-log'] = New-StartPartText -Part 'canary-log' -Lines $many -Json '{"ok":true,"part":"canary-log","lines":80,"shown":70,"limited":false}'
-    $big = New-PatternResult
-    $big.StartEvidence = New-EvidenceFrom -Parts $answers
-    $bigText = @(Get-StartEvidenceSectionLine -Result $big) -join "`n"
-    Assert-True ($bigText.Contains('| ... | | nog 10 regels niet getoond |')) 'meer dan 60 regels: er staat hoeveel er niet getoond zijn'
+    $answers['first-boot-log'] = New-LogPageAnswer -Name 'first-boot.log' -Filter 'applocker' -Total 40 -Rows @(('L 7 2026-12-25T09:37:27Z ' + $longText))
+    $wide = New-PatternResult
+    $wide.StartEvidence = New-EvidenceFrom -Parts $answers
+    $wideText = @(Get-StartEvidenceSectionLine -Result $wide) -join "`n"
+    $wideLine = @($wideText -split "`n" | Where-Object { $_.Contains('EINDE-VAN-DE-REGEL') })
+    Assert-True ($wideLine.Count -eq 1 -and $wideLine[0].Length -gt 500 -and $wideLine[0].Contains($longText) -and -not $wideLine[0].EndsWith('...')) "een lange regel staat er helemaal in, met de | en zonder inkorten ($(@($wideLine | ForEach-Object { $_.Length }) -join ','))"
 }
 
 Invoke-ImageTest -Name 'De sectie Opstart en AppLocker: een ander formaat van enforcement.json en first-boot.log (een nieuw veld, een geneste waarde, een andere tekst van het bewijs, geen ladder) breekt niets: elk veld en elke regel staat er' -Action {
@@ -622,10 +634,9 @@ Invoke-ImageTest -Name 'De sectie Opstart en AppLocker: een ander formaat van en
         'STAAT tags=a,b'
         'LIJST freshness 1 file=Exe.AppLocker ageSeconds=12 verdict=fresh'
         'BESTAND naam=enforcement.json map=state grootte=700 tijd=2026-12-25T09:46:10Z') -Json '{"ok":true,"part":"enforcement","fields":11,"files":1,"items":1,"steps":0,"limited":false}'
-    $answers['first-boot-log'] = New-StartPartText -Part 'first-boot-log' -Lines @(
-        'EERSTESTARTLOG regels=12 kandidaten=2 getoond=2 weggelaten=0 (de conclusies en de stappen eerst)'
-        'L 2026-12-25T09:37:25Z applocker: bewijs: bestanden vers (Exe.AppLocker +4 s na het begin van stap 4)'
-        'L - een regel zonder tijd over AppLocker') -Json '{"ok":true,"part":"first-boot-log","lines":12,"matched":2,"shown":2,"limited":false}'
+    $answers['first-boot-log'] = New-LogPageAnswer -Name 'first-boot.log' -Filter 'applocker' -Total 12 -Rows @(
+        'L 0 2026-12-25T09:37:25Z applocker: bewijs: bestanden vers (Exe.AppLocker +4 s na het begin van stap 4)'
+        'L 1 - een regel zonder tijd over AppLocker')
     $result = New-PatternResult
     $result.StartEvidence = New-EvidenceFrom -Parts $answers
     Assert-True ($result.StartEvidence.Ok) 'alle delen zijn geldig'
@@ -642,8 +653,8 @@ Invoke-ImageTest -Name 'De sectie Opstart en AppLocker: een ander formaat van en
             '**freshness** (1 elementen):',
             '| Nr | file | ageSeconds | verdict |',
             '| 1 | Exe.AppLocker | 12 | fresh |',
-            '| 2026-12-25 09:37:25Z | +145 s | +5 s | applocker: bewijs: bestanden vers (Exe.AppLocker +4 s na het begin van stap 4) |',
-            '| onbekend | - | - | een regel zonder tijd over AppLocker |')) {
+            '0 2026-12-25 09:37:25Z [eerste-start-taak +145 s; apply-profile klaar +5 s] applocker: bewijs: bestanden vers (Exe.AppLocker +4 s na het begin van stap 4)',
+            '1 - een regel zonder tijd over AppLocker')) {
         Assert-True ($text.Contains($needle)) "in het andere formaat: $needle`n$text"
     }
     Assert-True (-not $text.Contains('hersteld na de stap')) 'zonder herstelstap staat er geen herstelstap'
@@ -660,16 +671,18 @@ Invoke-ImageTest -Name 'De sectie Opstart en AppLocker: een ander formaat van en
 Invoke-ImageTest -Name 'De sectie Opstart en AppLocker: de kanarie of het logboek dat er niet is (een image zonder kanarie bij het opstarten) staat als NIET gelezen met de reden, ook zonder geslaagde eerste start' -Action {
     $answers = New-AllStartParts
     $answers['enforcement'] = New-StartPartText -Part 'enforcement' -Lines @('TIJD nu=2026-12-25T10:00:00Z', 'OPSTART tijd=2026-12-25T09:45:00Z', 'EERSTESTART niet gelezen (first-boot.json bestaat niet)', 'STAAT niet gelezen (het bestand bestaat niet)', 'BESTAND naam=enforcement.json map=state niet gelezen (het bestand bestaat niet)') -Json '{"ok":true,"part":"enforcement","fields":0,"files":0,"items":0,"steps":0,"limited":false}'
-    $answers['canary-log'] = New-StartPartText -Part 'canary-log' -Lines @('KANARIELOG niet gelezen (het bestand bestaat niet)') -Json '{"ok":true,"part":"canary-log","lines":0,"shown":0,"limited":false}'
-    $answers['first-boot-log'] = New-StartPartText -Part 'first-boot-log' -Lines @('EERSTESTARTLOG regels=9 geen regel over AppLocker of het bewijs') -Json '{"ok":true,"part":"first-boot-log","lines":9,"matched":0,"shown":0,"limited":false}'
+    $answers['canary-log'] = New-LogPageAnswer -Name 'boot-canary.log' -Total 0 -Read $false -Notes @('niet gelezen (het bestand bestaat niet)')
+    $answers['first-boot-log'] = New-LogPageAnswer -Name 'first-boot.log' -Filter 'applocker' -Total 9 -Notes @('geen regel (het logboek is leeg of geen regel past bij het filter)')
     $result = New-PatternResult
     $result.StartEvidence = New-EvidenceFrom -Parts $answers
     $text = @(Get-StartEvidenceSectionLine -Result $result) -join "`n"
     foreach ($needle in @(
             '- NIET gelezen: state\enforcement.json: het bestand bestaat niet.',
             '| enforcement.json | state | - | NIET gelezen: het bestand bestaat niet | - | - | - |',
-            '- NIET gelezen: het bestand bestaat niet. Een image zonder de kanarie bij het opstarten (of een eerste start die nog niet liep) heeft dit logboek niet.',
-            '- regels=9 geen regel over AppLocker of het bewijs.')) {
+            '- NIET gelezen (boot-canary.log, de laatste regels): het bestand bestaat niet. Een image zonder dit logboek (of een eerste start die nog niet liep) heeft het niet.',
+            '- first-boot.log, de regels over AppLocker en stap 4b: 9 regels in het logboek; na het filter op AppLocker en het bewijs van de omzetting',
+            '0 regels; hieronder 0 regels op volle breedte (geen regels)',
+            '- geen regel (het logboek is leeg of geen regel past bij het filter).')) {
         Assert-True ($text.Contains($needle)) "zonder kanarie: $needle`n$text"
     }
     Assert-Equal 0 @(Get-StartEvidenceWarning -Evidence $result.StartEvidence).Count 'een bestand dat er niet is, is geen mislukt deel: er is geen waarschuwing'
@@ -708,18 +721,17 @@ Invoke-ImageTest -Name 'De sectie Opstart en AppLocker: een deel dat niet geleze
     Assert-Equal 'onbekend ID' (Get-StartScmMeaning -Id '1') 'een onbekend ID'
 }
 
-Invoke-ImageTest -Name 'De sectie Opstart en AppLocker: wat een e-mailadres, een GUID of een profielmap lijkt in de staat of de logboeken van de kanarie is gemaskeerd en een | in een regel breekt de tabel niet' -Action {
+Invoke-ImageTest -Name 'De sectie Opstart en AppLocker: wat een e-mailadres, een GUID of een profielmap lijkt in de staat of de logboeken van de kanarie is gemaskeerd en een | in een regel van een logboek blijft staan (codeblok, geen tabel)' -Action {
     $answers = New-AllStartParts
     $dirty = 'STAAT diagnose=' + $usersRoot + 'jan.jansen\x ' + $mail + ' | 00000000-0000-0000-0000-000000000803'
     $answers['enforcement'] = New-StartPartText -Part 'enforcement' -Lines @($dirty, 'LIJST ladder 1 step=x ok=true after=1 detail=' + $mail) -Json '{"ok":true,"part":"enforcement","fields":1,"files":0,"items":1,"steps":0,"limited":false}'
-    $answers['canary-log'] = New-StartPartText -Part 'canary-log' -Lines @(('L 2026-12-25T09:46:00Z regel met een pijp | en ' + $mail + ' en ' + $usersRoot + 'jan.jansen\y')) -Json '{"ok":true,"part":"canary-log","lines":1,"shown":1,"limited":false}'
+    $answers['canary-log'] = New-LogPageAnswer -Name 'boot-canary.log' -Rows @(('L 0 2026-12-25T09:46:00Z regel met een pijp | en ' + $mail + ' en ' + $usersRoot + 'jan.jansen\y'))
     $result = New-PatternResult
     $result.StartEvidence = New-EvidenceFrom -Parts $answers
     $text = @(Get-StartEvidenceSectionLine -Result $result) -join "`n"
     Assert-True ($text -notmatch 'jan\.jansen' -and $text -notmatch 'example\.com' -and $text -notmatch '00000000-0000-0000-0000-000000000803') "niets lekt in de sectie`n$text"
     Assert-True ($text.Contains('<upn>') -and $text.Contains('<id>')) 'de maskers staan erin'
-    $row = @($text -split "`n" | Where-Object { $_.StartsWith('| 2026-12-25 09:46:00Z |') })
-    Assert-True ($row.Count -eq 1 -and ($row[0] -split '\|').Count -eq 5) "een | in de regel van het logboek is een / geworden: het is een rij van drie cellen`n$($row -join "`n")"
+    Assert-True ($text.Contains('0 2026-12-25 09:46:00Z [opstart +60 s] regel met een pijp | en <upn> en ' + $usersRoot + '<user>\y')) "een | in de regel van het logboek blijft staan en de rest is gemaskeerd (het is een codeblok, geen tabel)`n$text"
 }
 
 Write-TestSummary

@@ -124,6 +124,21 @@ function New-DiagnoseAnswer {
     return ((@($lines) + ('RISE-DIAGNOSE {"ok":true,"part":' + $Number + ',"empty":' + $emptyText + $extra + '}')) -join "`n")
 }
 
+# De uitvoer van Read-LogPage.ps1 zoals de VM hem geeft (een pagina, alles gelezen): de regels over AppLocker uit first-boot.log (met een regel van meer dan 600 tekens: die moet er helemaal in staan), de laatste regels
+# van first-boot.log en een kanarielogboek dat er niet is (de bootkanarie is er alleen in een image met die taak).
+$script:LongAppLockerText = 'applocker: stap converter-task: ok; omgezette bestanden: Exe.AppLocker 123 B +12 s; Srp\Gp: geen waarden; RuleCount 0; SrpV2: Exe 1 5 12; Registry.pol (machine): 2048 B, gewijzigd +1 s, 12 regels; gpt.ini (machine): versie 5, 2 extensies; ' + ('rest van de regel ' * 20) + 'EINDE-VAN-DE-LANGE-REGEL'
+function New-LogPageAnswer {
+    param([string] $File, [string] $Filter)
+    $json = { param($name, $filter, $read, $total, $selected) 'RISE-LOGPAGE {"ok":true,"file":"' + $name + '","filter":"' + $filter + '","read":' + $read + ',"total":' + $total + ',"selected":' + $selected + ',"floor":0,"from":0,"to":' + $selected + ',"count":' + $selected + ',"more":false,"cut":0}' }
+    if ($File -eq 'boot-canary.log') {
+        return ((@('LOGPAGE begin boot-canary.log', 'LOGPAGE niet gelezen (het bestand bestaat niet)') + (& $json 'boot-canary.log' 'all' 'false' 0 0)) -join "`n")
+    }
+    if ($Filter -eq 'applocker') {
+        return ((@('LOGPAGE begin first-boot.log', 'L 0 2026-12-24T08:11:00Z eerste start, poging 1', ('L 1 2026-12-24T08:12:00Z ' + $script:LongAppLockerText), 'L 2 2026-12-24T08:12:30Z applocker: bewijs mislukt: applocker-conversion-failed na 90 seconden') + (& $json 'first-boot.log' 'applocker' 'true' 40 3)) -join "`n")
+    }
+    return ((@('LOGPAGE begin first-boot.log', 'L 38 2026-12-24T08:13:00Z stap applocker-proof: failed (applocker-conversion-failed)', 'L 39 2026-12-24T08:13:01Z eerste start mislukt') + (& $json 'first-boot.log' 'all' 'true' 40 2)) -join "`n")
+}
+
 function Set-FakeAz {
     param([hashtable] $Option = @{})
 
@@ -157,6 +172,7 @@ function Set-FakeAz {
         StateAfterOverlayLine = ''
         FirstProbeRebootPending = $false
         ProbeAfterOverlay = ''
+        FailLogPages = $false
     }
     foreach ($key in $Option.Keys) { $defaults[$key] = $Option[$key] }
     Clear-AzDeploymentValidation
@@ -185,6 +201,7 @@ function Set-FakeAz {
         RestartedAfterOverlay = $false
         AcceptanceRuns = 0
         AcceptanceAfterOverlay = 0
+        LogPageRequests = [System.Collections.Generic.List[string]]::new()
     }
     Set-AzSafeRunner -Runner {
         param($Arguments)
@@ -322,6 +339,14 @@ function Invoke-FakeCommand {
             if ($text -match '(?m)^# (Run-EnforcementCanary|Read-BootTimeline)\.ps1 - ') {
                 # De kanarie en de tijden hebben in dit script geen eigen antwoord: ze noemen first-boot.json maar zijn geen meting van de staat (de echte uitvoer staat in Test-BuildCanary.vm.ps1 en Test-BuildBootTimeline.vm.ps1).
                 return New-RunCommandAnswer -StdOut ''
+            }
+            if ($text -match '(?m)^# Read-LogPage\.ps1 - ') {
+                # De logboeken op volle breedte (de echte uitvoer van het script staat in Test-BuildLogPageScript.vm.ps1 en Test-BuildLogPages.ps1).
+                $logFile = [regex]::Match($text, "(?m)^\`$RiseLogFile = '([A-Za-z0-9._-]*)'").Groups[1].Value
+                $logFilter = [regex]::Match($text, "(?m)^\`$RiseLogFilter = '([a-z]+)'").Groups[1].Value
+                $fake.LogPageRequests.Add("$logFile/$logFilter")
+                if ($o.FailLogPages) { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
+                return New-RunCommandAnswer -StdOut (New-LogPageAnswer -File $logFile -Filter $logFilter)
             }
             if ($text -match 'first-boot\.json') {
                 if ($fake.ManualStarted) { $fake.StatePollsAfterManual++ } elseif ($fake.Restarted) { $fake.StatePollsAfterRestart++ }
@@ -491,12 +516,39 @@ try {
         Assert-True ($section -match 'Redenen van de probe, de volledige lijst \(1\): first-boot-incomplete') 'de volledige redenenlijst'
         Assert-True ($section -match 'Checks van de probe: 4 waar, 1 onwaar: firstBootCompleted') 'de checks die onwaar waren'
         Assert-True ($section -match '\*\*A\. Lezen, zonder wijziging\*\*') 'A staat erin'
+        Assert-Equal 'first-boot.log/applocker,first-boot.log/all,boot-canary.log/all' ($script:Fake.LogPageRequests -join ',') 'de logboeken worden op volle breedte gelezen: eerst de regels over AppLocker, dan de laatste regels van first-boot.log en dan de kanarie'
+        Assert-Equal 3 @($cycle.Diagnose.Logs).Count 'drie lezingen in het resultaat'
+        Assert-True ($section -match '\*\*A2\. Logboeken op volle breedte\*\*' -and $section -match '##### first-boot\.log, de regels over AppLocker en stap 4b' -and $section -match '##### first-boot\.log, de laatste regels' -and $section -match '##### boot-canary\.log, de laatste regels') 'A2 heeft een kop per logboek'
+        $longLine = @($section -split "`n" | Where-Object { $_.Contains('EINDE-VAN-DE-LANGE-REGEL') })
+        Assert-True ($longLine.Count -eq 1 -and $longLine[0].Length -gt 600 -and $longLine[0] -notmatch '^\| ' -and -not $longLine[0].EndsWith('...')) "de regel over AppLocker staat er helemaal in (ruim boven 240 tekens), niet afgekapt en geen tabelrij ($(@($longLine | ForEach-Object { $_.Length }) -join ','))"
+        Assert-True ($section.Contains('Srp\Gp: geen waarden; RuleCount 0; SrpV2: Exe 1 5 12; Registry.pol (machine): 2048 B, gewijzigd +1 s, 12 regels; gpt.ini (machine): versie 5, 2 extensies') -and $section.Contains('applocker-conversion-failed na 90 seconden')) 'de stappen, Srp\Gp, SrpV2, Registry.pol en gpt.ini staan in de volle tekst'
+        Assert-True ($section -match '(?s)```text\s+0 2026-12-24 08:11:00Z eerste start, poging 1\s+1 2026-12-24 08:12:00Z applocker: stap converter-task') 'de regels staan in een codeblok met nummer en tijd'
+        Assert-True ($section -match 'NIET gelezen \(boot-canary\.log, de laatste regels\): het bestand bestaat niet') 'een kanarielogboek dat er niet is staat als NIET gelezen met de reden'
         Assert-True ($section -match 'Deel 3, het plan van first-boot\.ps1 \(zonder -Apply\) als SYSTEM \(gelezen, \d+ s\):\s+```text\s+PLAN afsluitcode: 0') 'het plan, als codeblok'
         Assert-True ($section -match 'Deel 7, het derde logboek.*NIET GELEZEN') 'en wat niet gelezen is'
         Assert-True ($section -match 'Experimenten: Geen experimenten: ze draaien alleen in mode test') 'de poort voor de experimenten'
         Assert-True ($section -notmatch 'experiment op de test-VM, die daarna wordt verwijderd') 'er is geen experiment gedaan'
         Assert-True (-not (Test-TextContainsGuid -Text ($section + $text + $captured.Output))) 'geen ID''s'
         Assert-True ($section -cmatch '\A[\x20-\x7e\r\n]+\z') 'alleen ASCII'
+    }
+
+    Invoke-ImageTest -Name 'De logboeken op volle breedte: een VM die op de pagina''s niet antwoordt laat de rest van de diagnose staan en staat als NIET gelezen met de reden; zonder antwoord op de delen worden ze niet eens geprobeerd' -Action {
+        Set-FakeAz -Option @{ FailLogPages = $true }
+        $context = New-HookContext -Name 'd1b'
+        $result = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        $cycle = $result.Results[0]
+        Assert-True ($cycle.Diagnose.Ran -and @($cycle.Diagnose.Parts).Count -eq 11 -and @($cycle.Diagnose.Parts | Where-Object { $_.Ok -and $_.Reason -ne 'overgeslagen' }).Count -gt 0) 'de delen zijn gelezen'
+        Assert-True (@($cycle.Diagnose.Logs).Count -ge 1 -and @($cycle.Diagnose.Logs | Where-Object { $_.Ok }).Count -eq 0) 'geen logboek is gelezen'
+        $section = $result.DiagnoseLines -join "`n"
+        Assert-True ($section -match 'NIET gelezen \(first-boot\.log, de regels over AppLocker en stap 4b\): ') 'de reden staat in de sectie'
+        Assert-Equal 1 $script:Fake.Deleted 'de VM is verwijderd'
+
+        Set-FakeAz -Option @{ FailDiagnoseParts = $true }
+        $context = New-HookContext -Name 'd1c'
+        $none = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-Equal 0 $script:Fake.LogPageRequests.Count 'zonder antwoord op de delen zijn de logboeken niet geprobeerd'
+        Assert-Equal 0 @($none.Results[0].Diagnose.Logs).Count 'en niet in het resultaat'
+        Assert-True (($none.DiagnoseLines -join "`n") -notmatch 'A2\. Logboeken op volle breedte') 'ook niet in de sectie'
     }
 
     Invoke-ImageTest -Name 'Een geslaagde eerste start slaat alles over: geen diagnose, een korte regel' -Action {

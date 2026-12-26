@@ -14,6 +14,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'AppControlVariant.Lib.ps1')
 . (Join-Path $PSScriptRoot 'CanaryLadder.Lib.ps1')
 . (Join-Path $PSScriptRoot 'StartEvidence.Lib.ps1')
+. (Join-Path $PSScriptRoot 'LogPages.Lib.ps1')
 . (Join-Path $PSScriptRoot 'Experiment.Lib.ps1')
 . (Join-Path $PSScriptRoot 'AppIdMeasurement.Lib.ps1')
 . (Join-Path $PSScriptRoot 'ButtonProof.Lib.ps1')
