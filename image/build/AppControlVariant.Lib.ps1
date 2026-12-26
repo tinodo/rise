@@ -37,6 +37,8 @@ $script:VariantAgentPollSeconds = 30
 $script:VariantAfterRestartSeconds = 45
 $script:VariantControlTimeoutSeconds = 300
 $script:VariantMaxLostSeconds = 600
+# Antwoordt de VM-agent zoveel seconden na de herstart nog niet, dan leest de pipeline een keer wat Azure zonder agent over de VM zegt (BootEvidence.Lib.ps1); aan het einde van de cyclus volgt de tweede lezing.
+$script:VariantBootEvidenceSeconds = 600
 $script:VariantPackageChunkChars = 20000
 
 # De waarschuwing die in de samenvatting en in het probleem van de test staat; zegt welk beleid is gehandhaafd (deny, allow of both).
@@ -737,9 +739,15 @@ function Wait-VariantAgentBack {
     & $Session.Sleep $script:VariantAfterRestartSeconds
     $last = $null
     $polls = 0
+    $bootRead = $false
     while ($true) {
         $polls++
         $status = Get-AzVmAgentStatusText -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName
+        # Een agent die na de herstart nog niet antwoordt: lees een keer wat Azure zonder agent zegt (de instance view, de seriele log en of er een screenshot is), zodat ook zonder post-mortem te zien is of de VM opstartte.
+        if (-not $bootRead -and $status -ne 'Ready' -and ((& $clock) - $started).TotalSeconds -ge $script:VariantBootEvidenceSeconds) {
+            $bootRead = $true
+            [void] (Read-VmBootEvidence -ResourceGroup ([string] $Session.ResourceGroup) -VmName ([string] $Session.VmName) -Reason "de VM-agent antwoordt $([int] ($script:VariantBootEvidenceSeconds / 60)) minuten nadat de pipeline begon te wachten nog niet (status: $status)" -Force -Clock $clock)
+        }
         if ($status -eq 'Ready') {
             $read = Get-VariantState -Session $Session
             $last = $read

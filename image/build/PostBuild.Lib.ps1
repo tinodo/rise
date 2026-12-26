@@ -17,6 +17,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'Experiment.Lib.ps1')
 . (Join-Path $PSScriptRoot 'AppIdMeasurement.Lib.ps1')
 . (Join-Path $PSScriptRoot 'ButtonProof.Lib.ps1')
+. (Join-Path $PSScriptRoot 'BootEvidence.Lib.ps1')
 
 # De teststap na de build (besluit 15 van het ontwerp). Voor elke gallery in postBuild.galleries maakt de pipeline een test-VM van
 # de nieuwe imageversie, draait de probe en de aanvalstest met Run Command en schrijft de uitkomst in de samenvatting.
@@ -2337,6 +2338,11 @@ function Format-TestVmLine {
         if ($overlayRan) {
             $lines.Add("  - Overlay van de payload (experiment D): $($script:OverlayBanner). De test van deze versie blijft MISLUKT, ook als de overlay slaagde.")
         }
+    }
+    # Wat Azure zonder VM-agent over deze VM zei (BootEvidence.Lib.ps1): de laatste lezing in een regel, met een verwijzing naar de sectie.
+    $bootReadings = @(Get-OptionalProperty -InputObject $Result -Name 'BootEvidence' -Default @())
+    if ($bootReadings.Count -gt 0) {
+        $lines.Add("  - Opstartbewijs zonder agent ($($bootReadings.Count) lezing$(if ($bootReadings.Count -ne 1) { 'en' }), alleen lezen): $(Get-BootEvidenceSummary -Evidence $bootReadings[$bootReadings.Count - 1].Evidence); zie de sectie 'Opstartbewijs zonder agent' hieronder.")
     }
     $lines.Add("  - Test-VM verwijderd: $(if ($Result.Deleted) { 'ja' } else { 'nee, de opruimstap van de run doet dat' })")
     return @($lines)

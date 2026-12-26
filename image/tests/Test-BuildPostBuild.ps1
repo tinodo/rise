@@ -443,9 +443,23 @@ function Invoke-VmFakeCommand {
             return $null
         }
         'vm get-instance-view' {
+            # Het opstartbewijs (BootEvidence.Lib.ps1) leest de hele instance view: dat telt niet mee voor het wachten op de agent.
+            if ((Get-OptionValue -Arguments $Arguments -Name '--query') -eq 'instanceView') {
+                $ready = -not $options.AgentNeverReady -and $fake.AgentPolls -gt $options.AgentReadyAfter
+                return New-Answer -Json ([ordered]@{
+                        vmAgent = [ordered]@{ vmAgentVersion = '2.7.41491.1175'; statuses = @([ordered]@{ code = 'ProvisioningState/succeeded'; level = 'Info'; displayStatus = $(if ($ready) { 'Ready' } else { 'Not Ready' }); message = 'VM Agent is unresponsive.'; time = '2026-12-21T20:20:00+00:00' }) }
+                        extensions = @([ordered]@{ name = 'AADLoginForWindows'; statuses = @([ordered]@{ code = 'ProvisioningState/succeeded'; level = 'Info'; displayStatus = 'Provisioning succeeded' }) })
+                        statuses = @([ordered]@{ code = 'ProvisioningState/succeeded'; level = 'Info'; displayStatus = 'Provisioning succeeded' }, [ordered]@{ code = 'PowerState/running'; level = 'Info'; displayStatus = 'VM running' })
+                    } | ConvertTo-Json -Depth 6 -Compress)
+            }
             $fake.AgentPolls++
             $ready = -not $options.AgentNeverReady -and $fake.AgentPolls -gt $options.AgentReadyAfter
             return New-Answer -Json $(if ($ready) { 'Ready' } else { 'Not Ready' })
+        }
+        'vm boot-diagnostics' {
+            # De seriele log (een JSON-tekenreeks) en de leesadressen van de beheerde boot diagnostics, zonder adressen: geen screenshot om op te vragen.
+            if (@($Arguments) -contains 'get-boot-log-uris') { return New-Answer -Json '{"consoleScreenshotBlobUri":null,"serialConsoleLogBlobUri":null}' }
+            return New-Answer -Json '"Computer is booting, SAC started and initialized.\r\nSAC>"'
         }
         'vm restart' {
             $fake.Restarts++
@@ -2337,6 +2351,13 @@ try {
         Assert-Equal 0 @($script:VmFake.ScriptTexts).Count 'er draait geen script op een VM zonder agent'
         Assert-Equal 1 $script:VmFake.Deleted 'de VM is toch verwijderd'
         Assert-Equal 1 @($context.TestVmSink).Count 'de VM telt mee'
+        # Het opstartbewijs van Azure zonder agent (BootEvidence.Lib.ps1): een lezing voor de VM verdwijnt, met de sectie voor de samenvatting.
+        Assert-Equal 1 @($captured.Value.Results[0].BootEvidence).Count 'een lezing van wat Azure zonder agent zegt'
+        $bootText = $captured.Value.BootLines -join "`n"
+        Assert-True ($bootText.StartsWith('#### Test-VM 1') -and $bootText.Contains('reden: de test van deze VM stopte in stap vm-agent: De VM-agent van de test-VM was na 20 minuten niet Ready') -and $bootText.Contains('| VM-agent | Not Ready; gemeld om 2026-12-21T20:20:00Z; versie 2.7.41491.1175; bericht: VM Agent is unresponsive.') -and $bootText.Contains('| Seriele log | aanwezig: ')) "de sectie van het opstartbewijs`n$bootText"
+        Assert-True ((Get-CallIndex 'vm boot-diagnostics') -lt (Get-CallIndex 'vm delete')) 'de VM wordt pas verwijderd nadat Azure is gelezen'
+        Assert-True (($captured.Value.Lines -join "`n").Contains("  - Opstartbewijs zonder agent (1 lezing, alleen lezen): VM: VM running; VM-agent: Not Ready; seriele log: 2 regels, SAC-start 1x; screenshot: niet te zeggen (Azure gaf geen leesadres); zie de sectie 'Opstartbewijs zonder agent' hieronder.")) 'de regel bij de VM verwijst naar de sectie'
+        Assert-Equal 0 @($script:VmFake.ScriptTexts).Count 'het lezen gebruikte geen Run Command'
 
         Set-FakeAz -Options @{ FailDeployment = 'Vm' }
         $context = New-HookContext -Name 's9b'
@@ -2346,6 +2367,7 @@ try {
         Assert-Equal 1 @($context.TestVmSink).Count 'de VM telt mee, ook al is de uitrol mislukt'
         Assert-True ((Get-CallIndex 'vm delete') -gt (Get-CallIndex 'deployment group create')) 'er wordt toch een verwijdering geprobeerd'
         Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'vm get-instance-view' }).Count 'verder niets'
+        Assert-Equal 0 @($captured.Value.BootLines).Count 'een uitrol die mislukt: er is geen VM om te lezen, dus geen opstartbewijs'
         Assert-NoSecrets -Text ($captured.Output + "`n" + ($captured.Value.Lines -join "`n")) -Where 'het log en de samenvatting, ook al noemde Azure het wachtwoord en een ID in de foutmelding'
         Assert-True ($captured.Output.Contains('InvalidTemplateDeployment') -and -not $captured.Output.Contains('adminPassword') -and -not $captured.Output.Contains('CorrelationId')) 'het log toont de foutcode en niet de tekst van Azure, met wachtwoord en ID'
 

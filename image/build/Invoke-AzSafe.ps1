@@ -19,6 +19,8 @@ $script:AzSafeSecrets = [System.Collections.Generic.List[string]]::new()
 # van een Marketplace-image lezen (vm image show), de bouw-VM stilleggen en generaliseren (vm deallocate, vm generalize),
 # Run Command met een inline script (vm run-command create, show en delete) en de extensies op de bouw-VM lezen en verwijderen
 # (vm extension list en delete). Een VM maken, starten of wijzigen en een extensie zetten kan niet: dat gaat alleen via een uitrol.
+# De teststap leest van een VM die niet meer antwoordt de seriele log en de leesadressen van de beheerde boot diagnostics (vm boot-diagnostics get-boot-log en get-boot-log-uris, BootEvidence.Lib.ps1);
+# boot diagnostics aan- of uitzetten (enable en disable) staat er niet op.
 $script:AllowedAzCommands = @(
     '^group (create|delete|exists|list|show|wait)$',
     '^deployment group (create|show|validate)$',
@@ -29,6 +31,7 @@ $script:AllowedAzCommands = @(
     '^monitor activity-log list$',
     '^lock list$',
     '^vm (get-instance-view|restart|delete|list|deallocate|generalize)$',
+    '^vm boot-diagnostics (get-boot-log|get-boot-log-uris)$',
     '^vm image show$',
     '^vm run-command (invoke|create|show|delete)$',
     '^vm extension (list|delete)$'

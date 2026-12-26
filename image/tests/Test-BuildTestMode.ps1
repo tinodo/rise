@@ -128,7 +128,7 @@ function Invoke-PostBuildTests {
         $Context.TestVmSink.Add(@{ Size = 'Standard_D4s_v5'; Minutes = [double] 30; NetworkMinutes = [double] 30; Region = 'westeurope'; Gallery = 'rise_exam_primary' })
         $script:Fake.Vms.Add("vm-risetest-$i")
     }
-    return [pscustomobject]@{ Passed = [bool] $hook.Passed; FailureReason = $(if ($hook.ContainsKey('FailureReason')) { [string] $hook.FailureReason } else { '' }); TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = $(if ($hook.ContainsKey('Results')) { @($hook.Results) } else { @() }); DiagnoseLines = @($hook.DiagnoseLines); SafetyNetLines = $(if ($hook.ContainsKey('SafetyNetLines')) { @($hook.SafetyNetLines) } else { @() }); OverlayLines = $(if ($hook.ContainsKey('OverlayLines')) { @($hook.OverlayLines) } else { @() }); VariantLines = $(if ($hook.ContainsKey('VariantLines')) { @($hook.VariantLines) } else { @() }); ExperimentLines = $(if ($hook.ContainsKey('ExperimentLines')) { @($hook.ExperimentLines) } else { @() }) }
+    return [pscustomobject]@{ Passed = [bool] $hook.Passed; FailureReason = $(if ($hook.ContainsKey('FailureReason')) { [string] $hook.FailureReason } else { '' }); TestVms = @($Context.TestVmSink); Lines = @($hook.Lines); Results = $(if ($hook.ContainsKey('Results')) { @($hook.Results) } else { @() }); DiagnoseLines = @($hook.DiagnoseLines); SafetyNetLines = $(if ($hook.ContainsKey('SafetyNetLines')) { @($hook.SafetyNetLines) } else { @() }); OverlayLines = $(if ($hook.ContainsKey('OverlayLines')) { @($hook.OverlayLines) } else { @() }); VariantLines = $(if ($hook.ContainsKey('VariantLines')) { @($hook.VariantLines) } else { @() }); ExperimentLines = $(if ($hook.ContainsKey('ExperimentLines')) { @($hook.ExperimentLines) } else { @() }); BootLines = $(if ($hook.ContainsKey('BootLines')) { @($hook.BootLines) } else { @() }) }
 }
 
 function Invoke-Capture {
@@ -461,6 +461,34 @@ try {
         Assert-True ($run.Summary -match '### Veiligheidsnet \(alleen test-VM\)') 'de sectie staat in de samenvatting van de run'
         Assert-True ($run.Output -match 'Veiligheidsnet \(alleen test-VM\): aan \(postBuild\.safetyNetMinutes = 12\)') 'het log van de controle noemt het net'
         Assert-True ($run.Output -match 'tot 22 minuten na het plaatsen van het net') 'en hoe lang de pipeline een onbereikbare VM verdraagt (N plus 10)'
+    }
+
+    Invoke-ImageTest -Name 'Samenvatting: de sectie Opstartbewijs zonder agent staat bij mode build en mode test alleen als de teststap regels geeft, na de diagnose en voor het veiligheidsnet' -Action {
+        $boot = @('#### Test-VM 1 (gallery g, regio r)', '', '**Lezing 1** (2026-12-26T10:00:00Z; reden: de VM-agent antwoordt niet)', '', '| Wat | Wat Azure meldt |', '|---|---|', '| VM | inrichting: Provisioning succeeded; power: VM running |')
+        $net = @('#### Test-VM 1 (gallery g, regio r)', '', '- net')
+        $facts = [ordered]@{
+            Config = 'rise-test.json'; ImageVersion = '2026.12.2'; Location = 'westeurope'; BuildMethod = 'vm'; NetworkMode = 'eigen'; BuildVmSize = 'Standard_D4ds_v5'; BuildStarted = $true
+            RunState = 'Succeeded'; RunSubState = ''; DurationMinutes = 60.0; BuildNetworkMinutes = 60.0; BuildSteps = @(); BuildNotes = @(); StepResults = @(); SourceExactVersion = '26200.1'
+            Versions = @(); Staging = $null; Activity = $null; Locks = @(); Validations = @(); TestVms = @(); TestLines = @('- Test-VM 1: MISLUKT'); DiagnoseLines = @('- diagnose'); Warnings = @(); Error = ''
+        }
+        Assert-True (((New-BuildSummaryLine -Facts $facts) -join "`n") -notmatch 'Opstartbewijs') 'mode build zonder regels: geen sectie'
+        $facts['BootLines'] = $boot
+        $facts['SafetyNetLines'] = $net
+        $with = (New-BuildSummaryLine -Facts $facts) -join "`n"
+        Assert-True ($with -match '### Opstartbewijs zonder agent \(boot diagnostics, alleen lezen\)\s+#### Test-VM 1 \(gallery g, regio r\)\s+\*\*Lezing 1\*\*') 'mode build met regels: de sectie'
+        Assert-True ($with.IndexOf('### Diagnose eerste start') -lt $with.IndexOf('### Opstartbewijs zonder agent') -and $with.IndexOf('### Opstartbewijs zonder agent') -lt $with.IndexOf('### Veiligheidsnet (alleen test-VM)') -and $with.IndexOf('### Veiligheidsnet (alleen test-VM)') -lt $with.IndexOf('### Telling voor het gedeelde budget')) 'bouw: na de diagnose, voor het veiligheidsnet en voor de telling'
+        $mode = [ordered]@{ Config = 'c.json'; Version = '2026.12.1'; Readings = @(); TestVms = @(); TestLines = @('- t'); DiagnoseLines = @('- d'); Warnings = @(); Activity = $null; DurationMinutes = 1.0; Error = '' }
+        Assert-True (((New-TestModeSummaryLine -Facts $mode) -join "`n") -notmatch 'Opstartbewijs') 'mode test zonder regels (ook een oudere haak): niets'
+        $mode['BootLines'] = $boot
+        $mode['SafetyNetMinutes'] = 12
+        $mode['SafetyNetLines'] = $net
+        $modeText = (New-TestModeSummaryLine -Facts $mode) -join "`n"
+        Assert-True ($modeText -match '### Opstartbewijs zonder agent \(boot diagnostics, alleen lezen\)\s+#### Test-VM 1') 'mode test met regels: de sectie'
+        Assert-True ($modeText.IndexOf('### Diagnose eerste start') -lt $modeText.IndexOf('### Opstartbewijs zonder agent') -and $modeText.IndexOf('### Opstartbewijs zonder agent') -lt $modeText.IndexOf('### Veiligheidsnet (alleen test-VM)') -and $modeText.IndexOf('### Veiligheidsnet (alleen test-VM)') -lt $modeText.IndexOf('### Telling voor het gedeelde budget')) 'test: na de diagnose, voor het veiligheidsnet en voor de telling'
+
+        # Een hele run van mode test: de regels van de teststap komen in de samenvatting.
+        $run = Invoke-ModeRun -Name 'n1b' -Option @{ Hook = @{ Passed = $false; Lines = @('- Test-VM 1 (gallery rise_exam_primary, regio westeurope): MISLUKT'); DiagnoseLines = @('- diagnose'); BootLines = $boot; Vms = 1 } }
+        Assert-True ($run.Summary -match '### Opstartbewijs zonder agent \(boot diagnostics, alleen lezen\)\s+#### Test-VM 1 \(gallery g, regio r\)') 'de sectie staat in de samenvatting van de run'
     }
 
     Invoke-ImageTest -Name 'Mode test met postBuild.payloadOverlay: de teststap krijgt de bestanden van het manifest en de commit, een gewone configuratie krijgt niets, en de samenvatting noemt de overlay' -Action {

@@ -428,6 +428,11 @@ Invoke-ImageTest -Name 'Bicep: de bouw-VM is Gen2 zonder Trusted Launch, zonder 
     Assert-True ($text -match "securityType: 'TrustedLaunch'" -eq $false) 'de bouw-VM kent geen securityType'
     $testVm = (Get-Content -LiteralPath (Join-Path $bicepDirectory 'test-vm.bicep') | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
     Assert-True ($testVm -match "securityType: 'TrustedLaunch'" -and $testVm -match 'secureBootEnabled: true' -and $testVm -match 'vTpmEnabled: true') 'de test-VM blijft een Trusted Launch-VM met Secure Boot en vTPM'
+    # De beheerde boot diagnostics (zonder opslagaccount van ons): het opstartbewijs van de teststap (BootEvidence.Lib.ps1) leest ze van een VM die niet meer antwoordt.
+    foreach ($name in 'build-vm', 'test-vm') {
+        $code = (Get-Content -LiteralPath (Join-Path $bicepDirectory "$name.bicep") | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+        Assert-True ($code -match 'diagnosticsProfile:\s*\{\s*bootDiagnostics:\s*\{\s*enabled:\s*true\s*\}\s*\}') "$name.bicep zet de beheerde boot diagnostics aan, zonder opslagaccount"
+    }
 }
 
 Invoke-ImageTest -Name 'Bicep: de bouwmethode vm heeft geen opslagonderdeel van ons (account, blob, SAS, bestandsshare, private endpoint)' -Action {

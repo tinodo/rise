@@ -422,7 +422,7 @@ Invoke-ImageTest -Name 'Rolacties: alleen uit een weigering, zonder dubbelen' -A
     Assert-True ($actions -contains 'Microsoft.Network/virtualNetworks/read') 'actie gevonden'
 }
 
-Invoke-ImageTest -Name 'Bouwmethode vm: Run Command, extensies, vastleggen en de versie in een gallery staan op de lijst; een VM maken of wijzigen blijft geweigerd' -Action {
+Invoke-ImageTest -Name 'Bouwmethode vm: Run Command, extensies, vastleggen en de versie in een gallery staan op de lijst, en de teststap leest de seriele log en de leesadressen van boot diagnostics; een VM maken of wijzigen en boot diagnostics aan- of uitzetten blijft geweigerd' -Action {
     Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @('{}') }
     $allowed = @(
         @('vm', 'run-command', 'create', '--resource-group', 'rg-x', '--vm-name', 'vm-x', '--name', 'rise-step-001', '--script', '@x.ps1', '--async-execution', 'true', '--no-wait'),
@@ -433,6 +433,8 @@ Invoke-ImageTest -Name 'Bouwmethode vm: Run Command, extensies, vastleggen en de
         @('vm', 'deallocate', '--resource-group', 'rg-x', '--name', 'vm-x'),
         @('vm', 'generalize', '--resource-group', 'rg-x', '--name', 'vm-x'),
         @('vm', 'image', 'show', '--location', 'westeurope', '--urn', 'a:b:c:latest'),
+        @('vm', 'boot-diagnostics', 'get-boot-log', '--resource-group', 'rg-x', '--name', 'vm-x'),
+        @('vm', 'boot-diagnostics', 'get-boot-log-uris', '--resource-group', 'rg-x', '--name', 'vm-x', '--expire', '10'),
         @('sig', 'image-version', 'create', '--resource-group', 'rg-x', '--gallery-name', 'g', '--virtual-machine', '/x'))
     foreach ($words in $allowed) {
         [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet)
@@ -446,6 +448,7 @@ Invoke-ImageTest -Name 'Bouwmethode vm: Run Command, extensies, vastleggen en de
             @('vm', 'run-command', 'list', '--vm-name', 'x'), @('vm', 'run-command', 'update', '--name', 'x'), @('vm', 'run-command', 'wait', '--name', 'x'),
             @('vm', 'identity', 'assign', '--name', 'x'), @('vm', 'identity', 'remove', '--name', 'x'),
             @('vm', 'image', 'list', '--all'), @('vm', 'image', 'accept-terms', '--urn', 'x'),
+            @('vm', 'boot-diagnostics', 'enable', '--name', 'x'), @('vm', 'boot-diagnostics', 'disable', '--name', 'x'), @('vm', 'boot-diagnostics', '--name', 'get-boot-log'),
             @('vm', '--name', 'run-command', 'create'), @('vm', 'run-command', '--name', 'create'),
             @('sig', 'image-version', 'delete', '--gallery-name', 'g'), @('sig', 'image-definition', 'create', '--gallery-name', 'g'), @('sig', 'create', '--gallery-name', 'g'),
             @('disk', 'create', '--name', 'x'), @('snapshot', 'create', '--name', 'x'), @('storage', 'account', 'create', '--name', 'x'),
