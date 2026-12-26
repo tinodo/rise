@@ -162,7 +162,9 @@ Invoke-ImageTest -Name 'Live: het bewijs van de omzetting van AppLocker met de e
         # dus een nieuwe omzetting na de herstart is hier geen eis en alleen een METING. Wel eisen we dat de bestanden van de eerste omzetting bewijs blijven (stillConverted) en dat de kanarie ze na de herstart als nieuw ziet
         # tegen het moment van zetten (artifactsState).
         Assert-Equal 'True' $facts['restartOk'] ('de herstelstap service-restart: ' + $facts['restartDetail'])
-        Assert-True ($facts['restartDetail'] -match '\Aherstart uitgevoerd: pid [0-9]+ -> [0-9]+; sc stop 0; sc start 0; taak ok; gpupdate 0') ('de herstart gaf een ander proces (proces-id voor en na) en de stap deed daarna de taak en gpupdate: ' + $facts['restartDetail'])
+        # Het detail is niet vast: op de runner startte AppIDSvc na sc stop soms binnen 1,4 seconden zelf opnieuw (7036: stopped +0,3 s, running +1,4 s; run 51914535666), dan volgen Stop-Service -Force en sc start 1056.
+        # Wat altijd klopt: een ander proces-id voor en na, en daarna de taak en gpupdate.
+        Assert-True ($facts['restartDetail'] -match '\Aherstart uitgevoerd: pid ([0-9]+) -> ([0-9]+); ' -and $Matches[1] -ne $Matches[2] -and $facts['restartDetail'].Contains('; taak ok; gpupdate 0')) ('de herstart gaf een ander proces (proces-id voor en na) en de stap deed daarna de taak en gpupdate: ' + $facts['restartDetail'])
         Assert-Equal 'True' $facts['stillConverted'] 'na de herstart van de service zijn de bestanden van de eerste omzetting nog steeds bewijs (nieuwer dan het begin van stap 4)'
         Assert-Equal 'fresh' $facts['artifactsState'] ('de kanarie ziet de bestanden als nieuw tegen het moment van zetten (state\applocker.sha256): ' + $facts['artifactsDetail'])
         Assert-Equal 'True' $facts['policyCleared'] 'het beleid is leeggemaakt'
