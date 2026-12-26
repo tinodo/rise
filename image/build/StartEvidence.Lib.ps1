@@ -7,23 +7,32 @@ Set-StrictMode -Version Latest
 #   1. Het patroon per VM (Get-StartPattern, geen Run Command: het komt uit wat de test al weet): hoe lang vm-maken duurde en of dat snel of traag was ten opzichte van de referentie (de grens StartFastCreateSeconds is een
 #      leeshulp tussen de twee groepen van eerdere runs, geen meting van een oorzaak), hoe lang de VM-agent erover deed, de eerste Run Command die slaagde en wanneer (seconden na het begin van de uitrol), en uit de
 #      tijdlijn van de VM (BootTimeline.Lib.ps1, Get-LayersStartFact) het eerste 8001 na het begin van de eerste-start-taak en het aantal 8001 tijdens apply-profile, plus de uitkomst van de kanarie.
-#   2. De evidentie van de VM (Invoke-StartEvidenceRead, runcommand\Read-StartEvidence.ps1, vier delen, een Run Command per deel, alleen lezen, in de auditronde na de herstart en de probe en voor de controle van het
-#      image; ze vertraagt de kanarie niet en laat de test nooit mislukken):
+#   2. De evidentie van de VM (Invoke-StartEvidenceRead, runcommand\Read-StartEvidence.ps1 en runcommand\Read-EnforcementEvidence.ps1, zeven delen, een Run Command per deel, alleen lezen, in de auditronde na de herstart en
+#      de probe en voor de controle van het image; ze vertraagt de kanarie niet en laat de test nooit mislukken):
 #        scm        de meldingen 7036, 7040, 7000, 7009, 7011, 7023, 7024, 7031 en 7034 van de dienstenbeheerder over de dienst Application Identity en het stuurprogramma appid, met hun tijd en de seconden na het opstarten van
 #                   Windows, na het begin van de eerste-start-taak en na apply-profile;
-#        applocker  alleen metadata: de bestanden in C:\Windows\System32\AppLocker (naam, grootte, LastWriteTime), per collectie onder SrpV2 de EnforcementMode en het aantal regels, de dienstsleutel van AppIDSvc
-#                   (Start) en de uitvoer van sc qprotection en sc qtriggerinfo;
+#        applocker  alleen metadata: de bestanden in C:\Windows\System32\AppLocker (naam, grootte, LastWriteTime, met de seconden na het opstarten en of de tijd voor, tijdens of na apply-profile ligt), per collectie onder
+#                   SrpV2 de EnforcementMode en het aantal regels, de dienstsleutel van AppIDSvc (Start) en de uitvoer van sc qprotection en sc qtriggerinfo;
 #        host       de vingerafdruk van de host: de processor, het aantal logische processors en van Guest\Parameters alleen de NAMEN van de waarden (geen waarden: die bevatten de naam van de host en ID's);
 #        boot       de opstartprestatie van Windows: de gebeurtenissen 100 (BootTime, MainPathBootTime, BootPostBootTime) en de degradaties 101 tot en met 110 en de start-timeouts 7000, 7009 en 7011 van de eerste en
-#                   de tweede opstart.
+#                   de tweede opstart;
+#        enforcement      de staat van de kanarie van het image bij het opstarten (state\enforcement.json: elk veld, ook de ladder met de herstelstappen), de metadata van enforcement.json, boot-canary.log en first-boot.log en de
+#                         stappen van first-boot.json (ook applocker-proof);
+#        canary-log       de laatste regels van logs\boot-canary.log, met de seconden na het opstarten;
+#        first-boot-log   de regels van logs\first-boot.log over AppLocker en stap 4b (het bewijs van de omzetting en de stappen van de herstelladder), met de seconden na het begin van de eerste-start-taak en na apply-profile.
+#      De delen enforcement, canary-log en first-boot-log komen van Read-EnforcementEvidence.ps1, dat geen vaste velden of regels kent: elk veld en elke regel die er is, staat er ook, zodat een ander formaat van
+#      enforcement.json of first-boot.log (een nieuw veld, een andere tekst van het bewijs) niets breekt.
 # Een deel dat niet te lezen is, staat als NIET gemeten in de sectie en als waarschuwing bij de VM. Zodra de bewaker van de VM opgeeft (de agent antwoordt niet), worden de overige delen overgeslagen.
 
 $script:StartEvidenceScriptName = 'Read-StartEvidence.ps1'
-$script:StartEvidenceParts = @('scm', 'applocker', 'host', 'boot')
+$script:EnforcementEvidenceScriptName = 'Read-EnforcementEvidence.ps1'
+$script:StartEvidenceParts = @('scm', 'applocker', 'host', 'boot', 'enforcement', 'canary-log', 'first-boot-log')
+# De delen die Read-EnforcementEvidence.ps1 leest; de andere delen komen van Read-StartEvidence.ps1.
+$script:EnforcementEvidenceParts = @('enforcement', 'canary-log', 'first-boot-log')
 $script:StartEvidenceAttempts = 2
 $script:StartEvidenceRetrySeconds = 10
 $script:StartEvidenceTimeoutSeconds = 300
-# De evidentie begint alleen als er in de stap nog zoveel minuten over zijn: vier Run Commands van elk ongeveer een halve minuut, en daarna moeten de controle van het image, de aanvalstest en de eindstand nog kunnen.
+# De evidentie begint alleen als er in de stap nog zoveel minuten over zijn: zeven Run Commands van elk ongeveer een halve minuut, en daarna moeten de controle van het image, de aanvalstest en de eindstand nog kunnen.
 $script:StartEvidenceMinimumMinutes = 25
 $script:StartEvidenceLineLength = 260
 $script:StartEvidenceLongLineLength = 700
@@ -55,6 +64,9 @@ function Test-StartEvidenceData {
     elseif ($Part -ceq 'applocker') { $names = @('files', 'collections') }
     elseif ($Part -ceq 'host') { $names = @('cpu', 'names') }
     elseif ($Part -ceq 'boot') { $names = @('boot', 'degradation', 'timeouts') }
+    elseif ($Part -ceq 'enforcement') { $names = @('fields', 'items', 'files', 'steps') }
+    elseif ($Part -ceq 'canary-log') { $names = @('lines', 'shown') }
+    elseif ($Part -ceq 'first-boot-log') { $names = @('lines', 'matched', 'shown') }
     else { return $false }
     foreach ($name in $names) {
         if (-not (Test-LayersInteger -Value (Get-OptionalProperty -InputObject $Data -Name $name -Default $null) -Minimum 0)) { return $false }
@@ -86,7 +98,7 @@ function ConvertFrom-StartEvidenceOutput {
             $begin = $true
         }
         elseif ($line.Trim()) {
-            $lineMax = $(if ($line -match '^GASTPARAMETERS ') { $script:StartEvidenceLongLineLength } else { $script:StartEvidenceLineLength })
+            $lineMax = $(if ($line -match '^(GASTPARAMETERS|LIJST) ') { $script:StartEvidenceLongLineLength } else { $script:StartEvidenceLineLength })
             $body.Add((ConvertTo-DiagnoseLine -Text $line -MaxLength $lineMax))
         }
     }
@@ -94,7 +106,19 @@ function ConvertFrom-StartEvidenceOutput {
     return [pscustomobject]@{ Valid = $valid; Data = $(if ($valid) { $data } else { $null }); Lines = @($body); Truncated = (-not $begin) }
 }
 
-# De scripttekst van een deel voor Run Command: Read-StartEvidence.ps1 zonder de commentaarregels (zie Get-LayersScriptText) met het voorvoegsel $RiseStartPart en $RiseStartSince. Zonder Since leest het script het hele
+# Het script voor een deel: de drie delen van de kanarie en van het bewijs van de eerste start komen van Read-EnforcementEvidence.ps1, de andere van Read-StartEvidence.ps1.
+function Get-StartEvidenceScriptName {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Part
+    )
+
+    if ($script:EnforcementEvidenceParts -ccontains $Part) { return $script:EnforcementEvidenceScriptName }
+    return $script:StartEvidenceScriptName
+}
+
+# De scripttekst van een deel voor Run Command: het script van het deel zonder de commentaarregels (zie Get-LayersScriptText) met het voorvoegsel $RiseStartPart en $RiseStartSince. Zonder Since leest het script het hele
 # logboek (de nieuwste meldingen): gebeurtenissen vroeg in een opstart kunnen een tijd hebben die voor LastBootUpTime ligt, en een venster zou ze weglaten.
 function Get-StartEvidenceScriptText {
     [CmdletBinding()]
@@ -108,7 +132,7 @@ function Get-StartEvidenceScriptText {
 
     $sinceText = $(if ($Since -is [datetime]) { Format-UtcStamp -Time $Since } else { '' })
     $prefix = "`$RiseStartPart = '$Part'`n`$RiseStartSince = '$sinceText'`n"
-    return ($prefix + (Get-LayersScriptText -Name $script:StartEvidenceScriptName))
+    return ($prefix + (Get-LayersScriptText -Name (Get-StartEvidenceScriptName -Part $Part)))
 }
 
 # Een deel van de VM lezen met Run Command. Geeft altijd een object; Ok zegt of de VM antwoordde met een geldige resultaatregel en Detail waarom niet. Skipped is waar als de bewaker van de VM opgaf (de agent antwoordt niet):
@@ -420,6 +444,7 @@ function Get-StartPattern {
         CanaryKind = $canaryKind
         CanaryText = $canaryText
         CanaryExpected = ([string] (Get-OptionalProperty -InputObject $Result -Name 'AppControlMode' -Default 'audit') -ne 'enforced')
+        ImageCanary = (Get-StartImageCanaryText -Evidence (Get-OptionalProperty -InputObject $Result -Name 'StartEvidence'))
     }
 }
 
@@ -451,8 +476,9 @@ function Get-StartCanaryWord {
     return 'NIET gemeten'
 }
 
-# Het patroon als een regel: 'vm-maken X min; eerste 8001 +Y s na start eerste-start-taak; 8001 tijdens apply-profile: n', gevolgd door wat erbij hoort (de wachttijd op de VM-agent, de eerste Run Command die slaagde
-# en de kanarie). Wat niet vast te stellen is, staat als NIET gemeten of NIET vast te stellen, met de reden.
+# Het patroon als een regel: 'vm-maken X min; eerste 8001 +Y s na start eerste-start-taak; 8001 tijdens apply-profile: n', gevolgd door wat erbij hoort (de wachttijd op de VM-agent, de eerste Run Command die slaagde,
+# de kanarie van de pipeline en, als de evidentie van de VM er is, de uitkomst van de kanarie van het image zelf bij het opstarten: de staat, de eerste blokkade en de herstelstap). Wat niet vast te stellen is, staat als
+# NIET gemeten of NIET vast te stellen, met de reden.
 function Get-StartPatternText {
     [CmdletBinding()]
     param(
@@ -476,6 +502,7 @@ function Get-StartPatternText {
     }
     else { $parts.Add('eerste geslaagde Run Command NIET gemeten') }
     $parts.Add("kanarie: $(Get-StartCanaryWord -Pattern $Pattern)")
+    if ($Pattern.ImageCanary) { $parts.Add("bootkanarie van het image: $($Pattern.ImageCanary)") }
     return ($parts -join '; ')
 }
 
@@ -519,18 +546,452 @@ function Get-StartEvidenceSectionLine {
     $evidence = Get-OptionalProperty -InputObject $Result -Name 'StartEvidence'
     if ($null -eq $evidence) { return @() }
     $pattern = Get-StartPattern -Result $Result
+    $reference = Get-StartEvidenceReference -Evidence $evidence
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add("#### Test-VM $($Result.Index) (gallery $($Result.Gallery), regio $($Result.Region))")
     $lines.Add('')
-    $lines.Add('- Alleen gelezen op de VM (runcommand\Read-StartEvidence.ps1: een Run Command per deel, na de herstart en de probe, voor de controle van het image) en op dezelfde VM als de kanarie en de aanvalstest. De pipeline beoordeelt hier niets en stelt geen oorzaak vast: dit is bewijs voor de vraag waarom AppLocker op sommige test-VM''s niet handhaaft en op andere wel. De werkhypothese van de eigenaar (een trage of koude schijf of host laat AppIDSvc het beleid niet oppikken) is NIET gemeten.')
+    $lines.Add('- Alleen gelezen op de VM (runcommand\Read-StartEvidence.ps1 en runcommand\Read-EnforcementEvidence.ps1: een Run Command per deel, na de herstart en de probe, voor de controle van het image) en op dezelfde VM als de kanarie en de aanvalstest. De pipeline beoordeelt hier niets en stelt geen oorzaak vast: dit is bewijs voor de vraag waarom AppLocker op sommige test-VM''s niet handhaaft en op andere wel. De werkhypothese van de eigenaar (een trage of koude schijf of host laat AppIDSvc het beleid niet oppikken) is NIET gemeten.')
     $lines.Add("- Het patroon van deze VM: $(Get-StartPatternText -Pattern $pattern)$(if ($pattern.FactSource) { " (de 8001 uit de momentopname $($pattern.FactSource))" } else { '' }).")
     $lines.Add("- $(Get-StartEvidenceStatusText -Evidence $evidence).$(if ($evidence.Detail -and -not $evidence.Skipped) { " $($evidence.Detail)" } else { '' })")
     $lines.Add('')
 
     foreach ($line in @(Get-StartEvidenceScmSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'scm'))) { $lines.Add($line) }
-    foreach ($line in @(Get-StartEvidenceBlockSection -Title 'AppLocker op schijf en in het register (alleen metadata)' -Part (Get-StartEvidencePart -Evidence $evidence -Name 'applocker' ) -Skip @('TIJD '))) { $lines.Add($line) }
+    foreach ($line in @(Get-StartEvidenceAppLockerSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'applocker') -Reference $reference)) { $lines.Add($line) }
+    foreach ($line in @(Get-StartEvidenceEnforcementSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'enforcement') -Reference $reference)) { $lines.Add($line) }
+    foreach ($line in @(Get-StartEvidenceLogSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'canary-log') -Reference $reference -Kind 'canary')) { $lines.Add($line) }
+    foreach ($line in @(Get-StartEvidenceLogSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'first-boot-log') -Reference $reference -Kind 'first-boot')) { $lines.Add($line) }
     foreach ($line in @(Get-StartEvidenceHostSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'host') -Pattern $pattern)) { $lines.Add($line) }
     foreach ($line in @(Get-StartEvidenceBlockSection -Title 'Opstartprestatie van Windows (eerste en tweede opstart)' -Part (Get-StartEvidencePart -Evidence $evidence -Name 'boot') -Skip @('TIJD ', 'OPSTART ', 'EERSTESTART '))) { $lines.Add($line) }
+    return @($lines)
+}
+
+# --- De referentietijden, de bestanden van AppLocker en de kanarie bij het opstarten ---
+
+# De referentietijden voor de tabellen: de start van Windows en de eerste start (begon, stap voor apply-profile klaar, apply-profile klaar, klaar), uit het eerste deel dat ze las (scm, boot of enforcement: ze hebben alle drie
+# dezelfde regels TIJD, OPSTART en EERSTESTART). Het resultaat heeft de vorm van ConvertFrom-StartEvidenceScm; zonder een deel met de start van Windows is het het eerste deel dat is gelezen, anders een leeg object.
+function Get-StartEvidenceReference {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Evidence
+    )
+
+    $firstRead = $null
+    foreach ($name in 'scm', 'boot', 'enforcement') {
+        $reference = ConvertFrom-StartEvidenceScm -Part (Get-StartEvidencePart -Evidence $Evidence -Name $name)
+        if (-not $reference.Read) { continue }
+        if ($reference.Boot -is [datetime]) { return $reference }
+        if ($null -eq $firstRead) { $firstRead = $reference }
+    }
+    if ($null -ne $firstRead) { return $firstRead }
+    return (ConvertFrom-StartEvidenceScm -Part $null)
+}
+
+# De sleutel=waarde-paren van een regel met sleutels in hoofd- en kleine letters (de velden van enforcement.json zijn camelCase), tot de eerste spatie per waarde.
+function ConvertFrom-StartEvidencePairs {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Text
+    )
+
+    $fields = [ordered]@{}
+    foreach ($match in [regex]::Matches([string] $Text, '(?:^|\s)(?<k>[A-Za-z][A-Za-z0-9._-]*)=(?<v>\S*)')) {
+        $key = $match.Groups['k'].Value
+        if (-not $fields.Contains($key)) { $fields[$key] = $match.Groups['v'].Value }
+    }
+    return $fields
+}
+
+# Waar een tijd ligt ten opzichte van apply-profile in de eerste start: voor (de eerste start of het vastleggen van het image: de tijd is van voor het begin van de eerste-start-taak, of van voor apply-profile), tijdens
+# of na apply-profile. Zonder de tijd van apply-profile uit first-boot.json is het niet vast te stellen.
+function Get-StartApplyPhase {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Time,
+
+        [AllowNull()]
+        [object] $Reference
+    )
+
+    if ($Time -isnot [datetime]) { return 'onbekend' }
+    if ($null -eq $Reference -or $Reference.Apply -isnot [datetime]) { return 'NIET vast te stellen (de tijd van apply-profile is niet gelezen)' }
+    $moment = $Time.ToUniversalTime()
+    $applyEnd = $Reference.Apply.ToUniversalTime()
+    $applyBegin = $applyEnd
+    if ($Reference.Previous -is [datetime]) { $applyBegin = $Reference.Previous.ToUniversalTime() }
+    if ($moment -lt $applyBegin) {
+        if ($Reference.Started -is [datetime] -and $moment -lt $Reference.Started.ToUniversalTime()) { return 'voor de eerste start' }
+        return 'voor apply-profile'
+    }
+    if ($moment -le $applyEnd) { return 'tijdens apply-profile' }
+    return 'na apply-profile'
+}
+
+# De drie cellen met de seconden van een tijd na het opstarten, na het begin van de eerste-start-taak en na apply-profile klaar ('-' zonder de referentie).
+function Get-StartOffsetCell {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Time,
+
+        [AllowNull()]
+        [object] $Reference
+    )
+
+    if ($null -eq $Reference) { return '- | - | -' }
+    return "$(Format-StartOffset -Time $Time -Reference $Reference.Boot) | $(Format-StartOffset -Time $Time -Reference $Reference.Started) | $(Format-StartOffset -Time $Time -Reference $Reference.Apply)"
+}
+
+# Een deel dat niet te lezen was, als een regel met de reden (voor een sectie).
+function Get-StartEvidenceUnreadLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Part
+    )
+
+    $detail = $(if ($null -eq $Part) { 'het deel is niet gelezen' } else { [string] (Get-OptionalProperty -InputObject $Part -Name 'Detail' -Default 'het deel is niet gelezen') })
+    return "- NIET gelezen: $detail."
+}
+
+# De bestanden in C:\Windows\System32\AppLocker (alleen metadata) als tabel met de seconden na het opstarten, na het begin van de eerste-start-taak en na apply-profile klaar en of de tijd voor, tijdens of na
+# apply-profile ligt, gevolgd door de overige regels van het deel (de collecties, de dienstsleutel, sc qprotection en sc qtriggerinfo) als blok.
+function Get-StartEvidenceAppLockerSection {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Part,
+
+        [AllowNull()]
+        [object] $Reference
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('##### AppLocker op schijf en in het register (alleen metadata)')
+    $lines.Add('')
+    if ($null -eq $Part -or (Get-OptionalProperty -InputObject $Part -Name 'Ok' -Default $false) -ne $true) {
+        $lines.Add((Get-StartEvidenceUnreadLine -Part $Part))
+        $lines.Add('')
+        return @($lines)
+    }
+    $files = [System.Collections.Generic.List[object]]::new()
+    foreach ($line in @($Part.Lines)) {
+        $text = [string] $line
+        if (-not $text.StartsWith('BESTAND naam=', [StringComparison]::Ordinal)) { continue }
+        $fields = ConvertFrom-StartEvidencePairs -Text $text
+        $files.Add([pscustomobject]@{ Name = [string] $fields['naam']; Size = [string] $fields['grootte']; Time = (ConvertTo-LayersUtc -Text ([string] $fields['tijd'])) })
+    }
+    if ($files.Count -gt 0) {
+        $lines.Add('| Bestand | Grootte (bytes) | LastWriteTime (UTC) | Na opstarten | Na begin eerste-start-taak | Na apply-profile klaar | Voor of na apply-profile |')
+        $lines.Add('|---|---|---|---|---|---|---|')
+        foreach ($file in @($files)) {
+            $lines.Add("| $(ConvertTo-RoundCell $file.Name 50) | $(ConvertTo-RoundCell $file.Size 12) | $(Format-LayersTime -Time $file.Time) | $(Get-StartOffsetCell -Time $file.Time -Reference $Reference) | $(Get-StartApplyPhase -Time $file.Time -Reference $Reference) |")
+        }
+        $lines.Add('')
+        $lines.Add('- De bestanden .AppLocker zijn volgens de payload (stap 4b van de eerste start, image/payload/README.md) de omgezette regels van het beleid; hun LastWriteTime zegt wanneer het beleid voor het laatst is omgezet. Een tijd na het opstarten (een positief aantal seconden) is van na deze opstart, bijvoorbeeld van een herstelstap van de kanarie; een tijd voor de eerste start is van het vastleggen van het image. De tijden van apply-profile komen uit first-boot.json.')
+        $lines.Add('')
+    }
+    $body = @(@($Part.Lines) | Where-Object { $text = [string] $_; -not ($text.StartsWith('TIJD ', [StringComparison]::Ordinal) -or $text.StartsWith('BESTAND naam=', [StringComparison]::Ordinal)) })
+    if ($body.Count -eq 0) { $body = @('(geen regels)') }
+    foreach ($line in @(ConvertTo-DiagnoseBlockLine -Line $body)) { $lines.Add($line) }
+    if ((Get-OptionalProperty -InputObject $Part.Data -Name 'limited' -Default $false) -eq $true) {
+        $lines.Add('')
+        $lines.Add('- De uitvoer van dit deel was te lang voor een Run Command: het script heeft regels weggelaten (zie de regel START uitvoer begrensd).')
+    }
+    $lines.Add('')
+    return @($lines)
+}
+
+# Het deel enforcement als object: elk veld van de staat (STAAT naam=waarde), de lijsten van objecten (LIJST naam nummer sleutel=waarde ..., de ladder), de metadata van de bestanden, de stappen van first-boot.json en wat
+# niet te lezen was. Read is onwaar als het deel niet gelezen is. De velden en de sleutels van de lijsten staan er zoals de VM ze meldt: het script kent geen vaste velden.
+function ConvertFrom-StartEvidenceEnforcement {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Part
+    )
+
+    $state = [pscustomobject]@{
+        Read = $false
+        Fields = [System.Collections.Generic.List[object]]::new()
+        Lists = [ordered]@{}
+        Files = [System.Collections.Generic.List[object]]::new()
+        Steps = [System.Collections.Generic.List[object]]::new()
+        Notes = [System.Collections.Generic.List[string]]::new()
+        Unread = [System.Collections.Generic.List[string]]::new()
+    }
+    if ($null -eq $Part -or (Get-OptionalProperty -InputObject $Part -Name 'Ok' -Default $false) -ne $true) { return $state }
+    $state.Read = $true
+    foreach ($line in @($Part.Lines)) {
+        $text = [string] $line
+        if ($text.StartsWith('STAAT ', [StringComparison]::Ordinal)) {
+            $match = [regex]::Match($text, '^STAAT (?<k>[^=\s]+)=(?<v>.*)$')
+            if ($match.Success) { $state.Fields.Add([pscustomobject]@{ Name = $match.Groups['k'].Value; Value = $match.Groups['v'].Value.Trim() }) }
+            elseif ($text -match '^STAAT niet gelezen \((?<r>.*)\)$') { $state.Unread.Add("state\enforcement.json: $($Matches['r'])") }
+            else { $state.Notes.Add($text.Substring(6).Trim()) }
+        }
+        elseif ($text.StartsWith('LIJST ', [StringComparison]::Ordinal)) {
+            $match = [regex]::Match($text, '^LIJST (?<n>\S+) (?<i>[0-9]+) (?<rest>.*)$')
+            if (-not $match.Success) { $state.Notes.Add($text.Substring(6).Trim()); continue }
+            $listName = $match.Groups['n'].Value
+            if (-not $state.Lists.Contains($listName)) { $state.Lists[$listName] = [System.Collections.Generic.List[object]]::new() }
+            $state.Lists[$listName].Add((ConvertFrom-StartEvidencePairs -Text $match.Groups['rest'].Value))
+        }
+        elseif ($text.StartsWith('BESTAND ', [StringComparison]::Ordinal)) {
+            $fields = ConvertFrom-StartEvidencePairs -Text $text
+            $reason = ''
+            if ($text -match 'niet gelezen \((?<r>.*)\)$') { $reason = $Matches['r'] }
+            $state.Files.Add([pscustomobject]@{ Name = [string] $fields['naam']; Dir = [string] $fields['map']; Size = [string] $fields['grootte']; Time = (ConvertTo-LayersUtc -Text ([string] $fields['tijd'])); Reason = $reason })
+        }
+        elseif ($text.StartsWith('EERSTESTAP ', [StringComparison]::Ordinal)) {
+            if ($text -match '^EERSTESTAP nog ') { $state.Notes.Add($text.Substring(11).Trim()); continue }
+            $fields = ConvertFrom-StartEvidencePairs -Text $text
+            $state.Steps.Add([pscustomobject]@{ Name = [string] $fields['naam']; Status = [string] $fields['status']; Code = [string] $fields['code']; Time = (ConvertTo-LayersUtc -Text ([string] $fields['tijd'])) })
+        }
+    }
+    return $state
+}
+
+# De waarde van een veld van de staat als tekst, of $null als het veld er niet is.
+function Get-StartEvidenceStateField {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $State,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    $found = @(@($State.Fields) | Where-Object { $_.Name -ceq $Name } | Select-Object -First 1)
+    if ($found.Count -eq 0) { return $null }
+    return [string] $found[0].Value
+}
+
+# Geldt de staat van de kanarie voor de huidige opstart van Windows? $true als bootTime in de staat op 5 seconden gelijk is aan de start van Windows, $false als niet, $null als een van beide tijden ontbreekt.
+function Get-StartEvidenceStateCurrent {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $State,
+
+        [AllowNull()]
+        [object] $Reference
+    )
+
+    $boot = ConvertTo-LayersUtc -Text ([string] (Get-StartEvidenceStateField -State $State -Name 'bootTime'))
+    if ($boot -isnot [datetime] -or $null -eq $Reference -or $Reference.Boot -isnot [datetime]) { return $null }
+    $difference = [math]::Abs(($boot.ToUniversalTime() - $Reference.Boot.ToUniversalTime()).TotalSeconds)
+    return ($difference -le 5)
+}
+
+# Een zin over wat de kanarie zegt, uit de velden die er zijn: de staat, de eerste blokkade in seconden na het opstarten en de herstelstap. Een veld dat er niet is, staat er niet.
+function Get-StartEvidenceStateSummary {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $State,
+
+        [AllowNull()]
+        [object] $Reference
+    )
+
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $name = Get-StartEvidenceStateField -State $State -Name 'state'
+    $blocked = Get-StartEvidenceStateField -State $State -Name 'blockedAfterSeconds'
+    $repaired = Get-StartEvidenceStateField -State $State -Name 'repairedBy'
+    $attempts = Get-StartEvidenceStateField -State $State -Name 'attempts'
+    $ladder = $(if ($State.Lists.Contains('ladder')) { @($State.Lists['ladder']).Count } else { 0 })
+    if ($null -ne $name) { $parts.Add("de staat is $(ConvertTo-RoundCell $name 30)") }
+    if ($null -ne $attempts -and $attempts -match '^[0-9]+$') { $parts.Add("$attempts pogingen") }
+    if ($null -ne $blocked -and $blocked -match '^-?[0-9]+$') { $parts.Add("de eerste blokkade kwam $blocked s na het opstarten van Windows") }
+    elseif ($null -ne $name -and $name -ceq 'never') { $parts.Add('er kwam geen blokkade') }
+    if ($null -ne $repaired -and $repaired -cne 'null' -and $repaired -cne '(leeg)') { $parts.Add("hersteld na de stap $(ConvertTo-RoundCell $repaired 40)") }
+    elseif ($null -ne $blocked -and $blocked -match '^-?[0-9]+$' -and $ladder -eq 0) { $parts.Add('zonder herstelstap') }
+    $current = Get-StartEvidenceStateCurrent -State $State -Reference $Reference
+    if ($current -eq $true) { $parts.Add('de staat geldt voor de huidige opstart (bootTime is gelijk aan de start van Windows, op 5 seconden)') }
+    elseif ($current -eq $false) {
+        $parts.Add("de staat geldt NIET voor de huidige opstart (bootTime $(Format-LayersTime -Time (ConvertTo-LayersUtc -Text ([string] (Get-StartEvidenceStateField -State $State -Name 'bootTime')))), Windows startte op $(Format-LayersTime -Time $Reference.Boot))")
+    }
+    if ($parts.Count -eq 0) { return '' }
+    return ($parts -join '; ')
+}
+
+# Wat de kanarie van het image zelf zegt, kort voor de regel van het opstartpatroon: de staat, de eerste blokkade en de herstelstap; leeg zonder staat (een image zonder kanarie bij het opstarten, of een deel dat niet gelezen is).
+function Get-StartImageCanaryText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Evidence
+    )
+
+    if ($null -eq $Evidence) { return '' }
+    $state = ConvertFrom-StartEvidenceEnforcement -Part (Get-StartEvidencePart -Evidence $Evidence -Name 'enforcement')
+    if (-not $state.Read) { return '' }
+    $name = Get-StartEvidenceStateField -State $state -Name 'state'
+    if ($null -eq $name) { return '' }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $parts.Add((ConvertTo-RoundCell $name 30))
+    $blocked = Get-StartEvidenceStateField -State $state -Name 'blockedAfterSeconds'
+    $repaired = Get-StartEvidenceStateField -State $state -Name 'repairedBy'
+    if ($null -ne $blocked -and $blocked -match '^-?[0-9]+$') { $parts.Add("eerste blokkade $(if ($blocked -notmatch '^-') { '+' })$blocked s na het opstarten") }
+    elseif ($name -ceq 'never') { $parts.Add('nooit geblokkeerd') }
+    if ($null -ne $repaired -and $repaired -cne 'null' -and $repaired -cne '(leeg)') { $parts.Add("hersteld na stap $(ConvertTo-RoundCell $repaired 40)") }
+    if ((Get-StartEvidenceStateCurrent -State $state -Reference (Get-StartEvidenceReference -Evidence $Evidence)) -eq $false) { $parts.Add('NIET van deze opstart') }
+    return ($parts -join ', ')
+}
+
+# De sectie met de staat van de kanarie van het image (state\enforcement.json): elk veld in een tabel, de lijsten (de ladder met de herstelstappen), de metadata van de bestanden en de stappen van first-boot.json met de
+# seconden na het opstarten, na het begin van de eerste-start-taak en na apply-profile klaar. De velden komen zoals de VM ze meldt: een ander formaat van het bestand (een nieuw veld) breekt niets.
+function Get-StartEvidenceEnforcementSection {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Part,
+
+        [AllowNull()]
+        [object] $Reference
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('##### De kanarie van het image bij het opstarten (state\enforcement.json, het bewijs van de eerste start en de bestanden; alleen lezen)')
+    $lines.Add('')
+    $state = ConvertFrom-StartEvidenceEnforcement -Part $Part
+    if (-not $state.Read) {
+        $lines.Add((Get-StartEvidenceUnreadLine -Part $Part))
+        $lines.Add('')
+        return @($lines)
+    }
+    $lines.Add('- De staat is geschreven door de taak RISE Boot Canary van het image (eerst running, dan blocked, never of error): elk veld van het bestand staat hieronder, ook een veld dat de pipeline niet kent. De ladder zijn de herstelstappen die de kanarie deed; after is het aantal seconden sinds het begin van de pogingen van de kanarie (niet sinds het opstarten).')
+    foreach ($item in @($state.Unread)) { $lines.Add("- NIET gelezen: $(ConvertTo-RoundCell $item 160).") }
+    $summary = Get-StartEvidenceStateSummary -State $state -Reference $Reference
+    if ($summary) { $lines.Add("- Samengevat: $summary.") }
+    $lines.Add('')
+    if ($state.Fields.Count -gt 0) {
+        $lines.Add('| Veld | Waarde | Na opstarten |')
+        $lines.Add('|---|---|---|')
+        foreach ($field in @($state.Fields)) {
+            $moment = ConvertTo-LayersUtc -Text $field.Value
+            $offset = $(if ($moment -is [datetime] -and $null -ne $Reference) { Format-StartOffset -Time $moment -Reference $Reference.Boot } else { '-' })
+            $lines.Add("| $(ConvertTo-RoundCell $field.Name 50) | $(ConvertTo-RoundCell $field.Value 170) | $offset |")
+        }
+        $lines.Add('')
+    }
+    foreach ($listName in @($state.Lists.Keys)) {
+        $rows = @($state.Lists[$listName])
+        $keys = [System.Collections.Generic.List[string]]::new()
+        foreach ($row in $rows) { foreach ($key in @($row.Keys)) { if (-not $keys.Contains([string] $key)) { $keys.Add([string] $key) } } }
+        $lines.Add("**$(ConvertTo-RoundCell $listName 40)** ($($rows.Count) elementen):")
+        $lines.Add('')
+        $lines.Add('| Nr | ' + (($keys | ForEach-Object { ConvertTo-RoundCell $_ 30 }) -join ' | ') + ' |')
+        $lines.Add('|---|' + (($keys | ForEach-Object { '---' }) -join '|') + '|')
+        $number = 0
+        foreach ($row in $rows) {
+            $number++
+            $cells = @($keys | ForEach-Object { $value = $(if ($row.Contains($_)) { [string] $row[$_] } else { '' }); ConvertTo-RoundCell $value 170 })
+            $lines.Add("| $number | $($cells -join ' | ') |")
+        }
+        $lines.Add('')
+    }
+    if ($state.Files.Count -gt 0) {
+        $lines.Add('| Bestand | Map | Grootte (bytes) | LastWriteTime (UTC) | Na opstarten | Na begin eerste-start-taak | Na apply-profile klaar |')
+        $lines.Add('|---|---|---|---|---|---|---|')
+        foreach ($file in @($state.Files)) {
+            if ($file.Reason) { $lines.Add("| $(ConvertTo-RoundCell $file.Name 40) | $(ConvertTo-RoundCell $file.Dir 12) | - | NIET gelezen: $(ConvertTo-RoundCell $file.Reason 80) | - | - | - |"); continue }
+            $lines.Add("| $(ConvertTo-RoundCell $file.Name 40) | $(ConvertTo-RoundCell $file.Dir 12) | $(ConvertTo-RoundCell $file.Size 12) | $(Format-LayersTime -Time $file.Time) | $(Get-StartOffsetCell -Time $file.Time -Reference $Reference) |")
+        }
+        $lines.Add('')
+    }
+    if ($state.Steps.Count -gt 0) {
+        $lines.Add('De stappen van de eerste start (first-boot.json; de stap applocker-proof is het bewijs van de omzetting, stap 4b):')
+        $lines.Add('')
+        $lines.Add('| Stap | Status | Code | Tijd (UTC) | Na begin eerste-start-taak | Na apply-profile klaar |')
+        $lines.Add('|---|---|---|---|---|---|')
+        foreach ($step in @($state.Steps)) {
+            $started = $(if ($null -ne $Reference) { Format-StartOffset -Time $step.Time -Reference $Reference.Started } else { '-' })
+            $applied = $(if ($null -ne $Reference) { Format-StartOffset -Time $step.Time -Reference $Reference.Apply } else { '-' })
+            $lines.Add("| $(ConvertTo-RoundCell $step.Name 40) | $(ConvertTo-RoundCell $step.Status 30) | $(ConvertTo-RoundCell $step.Code 50) | $(Format-LayersTime -Time $step.Time) | $started | $applied |")
+        }
+        $lines.Add('')
+    }
+    foreach ($note in @($state.Notes)) { $lines.Add("- $(ConvertTo-RoundCell $note 200)") }
+    if (@($state.Notes).Count -gt 0) { $lines.Add('') }
+    if ((Get-OptionalProperty -InputObject $Part.Data -Name 'limited' -Default $false) -eq $true) {
+        $lines.Add('- De uitvoer van dit deel was te lang voor een Run Command: het script heeft regels weggelaten (zie de regel START uitvoer begrensd).')
+        $lines.Add('')
+    }
+    return @($lines)
+}
+
+# De regels van een logboek (boot-canary.log of first-boot.log) als tabel: de tijd, de seconden na het opstarten (de kanarie) of na het begin van de eerste-start-taak en na apply-profile klaar (de eerste start) en de
+# regel zelf. De kop van het deel (hoeveel regels er waren, hoeveel er staan en hoeveel er wegvielen) staat erboven; de regels staan zoals het logboek ze heeft, gemaskeerd en ingekort.
+function Get-StartEvidenceLogSection {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Part,
+
+        [AllowNull()]
+        [object] $Reference,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('canary', 'first-boot')]
+        [string] $Kind
+    )
+
+    $canary = ($Kind -ceq 'canary')
+    $title = $(if ($canary) { 'Logboek van de kanarie bij het opstarten (logs\boot-canary.log, de laatste regels)' } else { 'Eerste start: het AppLocker-bewijs (stap 4b) in logs\first-boot.log' })
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add("##### $title")
+    $lines.Add('')
+    if ($null -eq $Part -or (Get-OptionalProperty -InputObject $Part -Name 'Ok' -Default $false) -ne $true) {
+        $lines.Add((Get-StartEvidenceUnreadLine -Part $Part))
+        $lines.Add('')
+        return @($lines)
+    }
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $notes = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in @($Part.Lines)) {
+        $text = [string] $line
+        if ($text -match '^L (?<t>\S+) (?<x>.*)$') {
+            $rows.Add([pscustomobject]@{ Time = (ConvertTo-LayersUtc -Text $Matches['t']); Text = $Matches['x'] })
+        }
+        elseif ($text -match '^(KANARIELOG|EERSTESTARTLOG) (?<n>.*)$') { $notes.Add($Matches['n']) }
+    }
+    foreach ($note in @($notes)) {
+        $unread = [regex]::Match($note, '^niet gelezen \((?<r>.*)\)$')
+        if ($unread.Success) {
+            $lines.Add("- NIET gelezen: $(ConvertTo-RoundCell $unread.Groups['r'].Value 120). Een image zonder de kanarie bij het opstarten (of een eerste start die nog niet liep) heeft dit logboek niet.")
+        }
+        else { $lines.Add("- $(ConvertTo-RoundCell $note 220).") }
+    }
+    if ($rows.Count -gt 0) {
+        $lines.Add('')
+        if ($canary) {
+            $lines.Add('| Tijd (UTC) | Na opstarten | Regel |')
+            $lines.Add('|---|---|---|')
+        }
+        else {
+            $lines.Add('| Tijd (UTC) | Na begin eerste-start-taak | Na apply-profile klaar | Regel |')
+            $lines.Add('|---|---|---|---|')
+        }
+        $shown = 0
+        foreach ($row in @($rows)) {
+            if ($shown -ge $script:StartEvidenceMaxRows) { break }
+            $shown++
+            $cell = ConvertTo-RoundCell $row.Text 200
+            if ($canary) { $lines.Add("| $(Format-LayersTime -Time $row.Time) | $(if ($null -ne $Reference) { Format-StartOffset -Time $row.Time -Reference $Reference.Boot } else { '-' }) | $cell |") }
+            else { $lines.Add("| $(Format-LayersTime -Time $row.Time) | $(if ($null -ne $Reference) { Format-StartOffset -Time $row.Time -Reference $Reference.Started } else { '-' }) | $(if ($null -ne $Reference) { Format-StartOffset -Time $row.Time -Reference $Reference.Apply } else { '-' }) | $cell |") }
+        }
+        if ($rows.Count -gt $shown) { $lines.Add("| ... | | $(if ($canary) { '' } else { '| ' })nog $($rows.Count - $shown) regels niet getoond |") }
+    }
+    if ((Get-OptionalProperty -InputObject $Part.Data -Name 'limited' -Default $false) -eq $true) {
+        $lines.Add('')
+        $lines.Add('- De uitvoer van dit deel was te lang voor een Run Command: het script heeft regels weggelaten (zie de regel START uitvoer begrensd).')
+    }
+    $lines.Add('')
     return @($lines)
 }
 
