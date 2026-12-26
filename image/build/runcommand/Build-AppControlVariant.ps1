@@ -8,14 +8,22 @@
 #      $RiseVariantPolicies zegt welke: deny (de verbodsbasis), allow (de toegestane lijst) of both. De toegestane lijst wordt gebouwd met de RISE-bestanden die op deze VM staan (C:\RISE\bin, probe.ps1
 #      en de shell, op hash) en met -AllowUnresolvedPlatformSigners: de ondertekenaars van de platformonderdelen zijn nog niet vastgesteld en de proef is juist om te zien wat een gehandhaafde lijst
 #      blokkeert. Een beleid dat al gehandhaafd is, wordt overgeslagen (skipped);
-#   c. registreert de HERSTELKNOP: een eenmalige taak RISE-Variant-Recovery als SYSTEM over $RiseVariantMinutes minuten (op de klok van de VM) met een native actie CiTool.exe --update-policy
-#      <herstelvariant> per beleid en daarna shutdown.exe /r. Geen script, dus geen probleem met Constrained Language Mode, en beide programma's zijn door Windows ondertekend. De herstelvariant
-#      heeft een hogere versie dan de gehandhaafde: CiTool werkt dus een beleid bij en de herstart laadt de auditkopie. Voor het registreren zet het script de geschiedenis van Taakplanner aan (het
-#      logboek Microsoft-Windows-TaskScheduler/Operational): Windows legt dan zelf van elke actie vast wanneer ze begon en met welke afsluitcode ze eindigde (Control-AppControlVariant.ps1, deel history),
-#      zonder dat de taak een actie meer heeft dan CiTool en shutdown. Lukt dat aanzetten niet, dan staat het in de uitvoer ('history' false) en gaat de bouw gewoon door.
+#   c. registreert de HERSTELKNOP: DRIE eenmalige taken als SYSTEM, alle op hetzelfde tijdstip over $RiseVariantMinutes minuten (op de klok van de VM). De herstart wacht niet op CiTool, want in de proef van
+#      26 december 2026 keerde CiTool.exe --update-policy in een taak met meerdere acties niet terug (Taakplanner brak de taak na de tijdslimiet van 10 minuten af en actie 2, de herstart, begon nooit;
+#      Taakplanner voert de acties van een taak na elkaar uit: Microsoft Learn, Task Actions, 2025-04-15):
+#        RISE-Variant-Recovery  alleen de native acties CiTool.exe --update-policy <herstelvariant>, een per beleid;
+#        RISE-Variant-Restart   shutdown.exe /r /f /t $RiseVariantRestartSeconds (30 tot en met 600, standaard 120): de herstart is gepland op het tijdstip van de knop plus die vertraging, los van CiTool;
+#        RISE-Variant-Observer  alleen als $RiseVariantObserve niet 0 is: 30 seconden voor het tijdstip van de knop een PowerShell-opdracht (-EncodedCommand, alleen cmdlets: ze werkt ook in Constrained
+#                               Language Mode) die elke 10 seconden in knob.log (onder de map van de variant) schrijft of CiTool.exe nog draait en welke versie van de beleidsregels van RISE CiTool --list-policies meldt,
+#                               zodat te zien is wanneer de herstelversie actief werd. Een meetinstrument: de knop werkt zonder, en mislukt het plaatsen ervan, dan gaat de bouw door.
+#      De herstelvariant heeft een hogere versie dan de gehandhaafde: CiTool werkt dus een beleid bij en de herstart laadt de auditkopie. Een herstart zonder dat CiTool het beleid terugzette is beter dan geen
+#      herstart: de pipeline meldt dat dan als 'herstart zonder herstelbeleid'. Voor het registreren zet het script de geschiedenis van Taakplanner aan (het logboek Microsoft-Windows-TaskScheduler/Operational):
+#      Windows legt dan zelf van elke actie vast wanneer ze begon en met welke afsluitcode ze eindigde (Control-AppControlVariant.ps1, deel history). Lukt dat aanzetten niet, dan staat het in de uitvoer
+#      ('history' false) en gaat de bouw gewoon door.
 # Het script activeert niets: dat doet Control-AppControlVariant.ps1 (deel activate), nadat de pipeline de herstelknop heeft gezien. De pipeline zet voor dit script $RiseVariantChunks,
-# $RiseVariantLength en $RiseVariantSha256 (het pakket), $RiseVariantPolicies en $RiseVariantMinutes (3 tot en met 90; de variant gebruikt er minstens 20, de proef van de herstelknop 4). De tests zetten ook $RiseVariantRoot, $RiseVariantAllowSkeleton,
-# $RiseVariantTaskName en $RiseVariantProviders (nepbronnen). De uitvoer is een regel VARIANT <tekst> per stap en de laatste regel
+# $RiseVariantLength en $RiseVariantSha256 (het pakket), $RiseVariantPolicies en $RiseVariantMinutes (3 tot en met 90; de variant gebruikt er minstens 20, de proef van de herstelknop 4), en
+# $RiseVariantRestartSeconds en $RiseVariantObserve. De tests zetten ook $RiseVariantRoot, $RiseVariantAllowSkeleton, $RiseVariantTaskName, $RiseVariantRestartTaskName, $RiseVariantObserverTaskName
+# en $RiseVariantProviders (nepbronnen). De uitvoer is een regel VARIANT <tekst> per stap en de laatste regel
 # RISE-VARIANT {"ok":true,"action":"build","policies":"deny,allow","minutes":60,...,"deny":{"activeVersion":"1.0.0.0","enforcedVersion":"1.0.0.1","recoveryVersion":"1.0.0.2","cip":"{ID}.cip",...},
 # "allow":{...}} of RISE-VARIANT {"ok":false,"reason":"..."}.
 # Het script gebruikt .NET-typen (SHA-256, gzip) en weigert daarom in Constrained Language Mode (reason language-mode).
@@ -44,6 +52,53 @@ function ConvertTo-Safe {
 function Format-Utc {
     param([datetime] $Time)
     return $Time.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# De tekst van de waarnemer van de herstelknop: een PowerShell-opdracht met alleen cmdlets (dus ook in Constrained Language Mode) en zonder enkel aanhalingsteken, zodat ze hieronder in tekst met enkele
+# aanhalingstekens past. Ze schrijft elke 10 seconden een regel in het logboek: of CiTool.exe nog draait en wat CiTool --list-policies meldt voor de beleidsregels van RISE (versie, a = audit of g = gehandhaafd,
+# en of het geladen is), met de duur van die aanroep. Een aanroep die niet terugkeert, laat het logboek stilvallen: ook dat is dan te zien. Ze verandert niets aan de VM.
+function Get-ObserverScript {
+    param([string] $Log, [int] $Seconds, [string] $CiTool, [int] $PollSeconds = 10)
+    $lines = @(
+        '$ErrorActionPreference = "SilentlyContinue"'
+        ('$log = "' + $Log + '"')
+        ('$end = (Get-Date).AddSeconds(' + $Seconds + ')')
+        ('$exe = "' + $CiTool + '"')
+        'function Write-Knob { param([string] $Text) Add-Content -LiteralPath $log -Value ((Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss") + "Z " + $Text) }'
+        'Write-Knob "WAARNEMER begin"'
+        'while ((Get-Date) -lt $end) {'
+        '$started = Get-Date'
+        '$n = @(Get-Process -Name "CiTool").Count'
+        '$text = " lijst=NIET-gelezen"'
+        'try {'
+        '$raw = @("" | & $exe --list-policies -json 2>&1 | ForEach-Object { [string] $_ })'
+        '$joined = $raw -join "`n"'
+        '$brace = $joined.IndexOf("{")'
+        'if ($brace -ge 0) {'
+        '$data = $joined.Substring($brace) | ConvertFrom-Json'
+        '$list = @($data | Select-Object -ExpandProperty Policies -ErrorAction SilentlyContinue)'
+        'if ($list.Count -eq 0) { $list = @($data) }'
+        '$text = ""'
+        'foreach ($p in $list) {'
+        '$name = [string] $p.FriendlyName'
+        '$role = ""'
+        'if ($name -like "RISE-AppControl-Deny*") { $role = "deny" }'
+        'if ($name -like "RISE-AppControl-Allow*") { $role = "allow" }'
+        'if ($role -eq "") { continue }'
+        '$audit = "g"'
+        'foreach ($o in @($p.PolicyOptions)) { if (([string] $o).Trim() -ieq "Enabled:Audit Mode") { $audit = "a" } }'
+        '$text = $text + " " + $role + "=" + [string] $p.VersionString + "/" + $audit + "/" + [string] $p.IsEnforced'
+        '}'
+        'if ($text -eq "") { $text = " geen-beleid-van-RISE" }'
+        '}'
+        '} catch { $text = " lijst=fout" }'
+        '$seconds = [int] ((Get-Date) - $started).TotalSeconds'
+        'Write-Knob ("POLL citool=" + $n + $text + " lijst-duur=" + $seconds + "s")'
+        ('Start-Sleep -Seconds ' + $PollSeconds)
+        '}'
+        'Write-Knob "WAARNEMER einde"'
+    )
+    return ($lines -join "`n")
 }
 
 # De standaardbronnen; de tests vervangen ze met $RiseVariantProviders.
@@ -143,6 +198,14 @@ try {
     $staging = Join-Path $root 'chunks'
     $taskName = 'RISE-Variant-Recovery'
     if (Test-Path variable:RiseVariantTaskName) { $taskName = [string] $RiseVariantTaskName }
+    $restartName = 'RISE-Variant-Restart'
+    if (Test-Path variable:RiseVariantRestartTaskName) { $restartName = [string] $RiseVariantRestartTaskName }
+    $observerName = 'RISE-Variant-Observer'
+    if (Test-Path variable:RiseVariantObserverTaskName) { $observerName = [string] $RiseVariantObserverTaskName }
+    $restartSeconds = 120
+    if (Test-Path variable:RiseVariantRestartSeconds) { $restartSeconds = [int] $RiseVariantRestartSeconds }
+    $observe = $true
+    if (Test-Path variable:RiseVariantObserve) { $observe = ([int] $RiseVariantObserve -ne 0) }
     $count = [int] $RiseVariantChunks
     $expectedLength = [int] $RiseVariantLength
     $expectedSha = [string] $RiseVariantSha256
@@ -150,6 +213,8 @@ try {
     $policies = 'deny'
     if (Test-Path variable:RiseVariantPolicies) { $policies = [string] $RiseVariantPolicies }
     if ($count -lt 1 -or $count -gt 99 -or $expectedSha -notmatch '^[0-9a-f]{64}$' -or $minutes -lt 3 -or $minutes -gt 90 -or $taskName -notmatch '^[A-Za-z0-9-]{3,40}$') { throw 'param' }
+    if ($restartSeconds -lt 30 -or $restartSeconds -gt 600 -or $restartName -notmatch '^[A-Za-z0-9-]{3,40}$' -or $observerName -notmatch '^[A-Za-z0-9-]{3,40}$') { throw 'param' }
+    if (@($taskName, $restartName, $observerName | Select-Object -Unique).Count -ne 3) { throw 'param' }
     if (@('deny', 'allow', 'both') -cnotcontains $policies) { throw 'param' }
     $wantDeny = ($policies -ceq 'deny' -or $policies -ceq 'both')
     $wantAllow = ($policies -ceq 'allow' -or $policies -ceq 'both')
@@ -289,7 +354,7 @@ try {
         $out += ('VARIANT gecompileerd ' + $role.Role + ': gehandhaafd ' + (Get-Item -LiteralPath $role.EnforcedCip).Length + ' bytes sha256 ' + $role.EnforcedSha.Substring(0, 12) + ', herstel ' + (Get-Item -LiteralPath $role.RecoveryCip).Length + ' bytes sha256 ' + $role.RecoverySha.Substring(0, 12))
     }
 
-    # c. De herstelknop: de taak met een native actie per beleid (CiTool met de herstelvariant) en daarna shutdown.
+    # c. De herstelknop: de taak met een native actie per beleid (CiTool met de herstelvariant), een eigen taak voor de herstart (los van CiTool) en de waarnemer die knob.log schrijft.
     $now = Get-Date
     $read = Get-Data -Name 'Now'
     if ($read -is [datetime]) { $now = $read }
@@ -298,8 +363,8 @@ try {
     $shutdown = Join-Path $env:SystemRoot 'System32\shutdown.exe'
     $actions = @()
     foreach ($role in $roles) { $actions += @{ Exe = $ciTool; Args = ('--update-policy "' + $role.RecoveryCip + '"') } }
-    $actions += @{ Exe = $shutdown; Args = '/r /f /t 10 /c "RISE herstelknop"' }
-    # De geschiedenis van Taakplanner aan voor de taak er is, zodat ook het registreren en de eerste uitvoering erin staan. Mislukt het aanzetten, dan gaat de bouw door: de knop werkt ook zonder, de pipeline meldt dan dat de geschiedenis NIET aan stond.
+    $restartActions = @(@{ Exe = $shutdown; Args = ('/r /f /t ' + $restartSeconds + ' /c "RISE herstelknop"') })
+    # De geschiedenis van Taakplanner aan voor de taken er zijn, zodat ook het registreren en de eerste uitvoering erin staan. Mislukt het aanzetten, dan gaat de bouw door: de knop werkt ook zonder, de pipeline meldt dan dat de geschiedenis NIET aan stond.
     $historyOn = $false
     $historyDetail = ''
     try {
@@ -313,11 +378,37 @@ try {
         Get-Data -Name 'RegisterTask' -Arguments @($taskName, $when, @($actions), 10)
     }
     catch { Stop-Step 'task' (ConvertTo-Safe $_.Exception.Message) }
+    try {
+        Get-Data -Name 'RegisterTask' -Arguments @($restartName, $when, @($restartActions), 10)
+    }
+    catch { Stop-Step 'task' ('de taak voor de herstart: ' + (ConvertTo-Safe $_.Exception.Message)) }
     $info = Get-Data -Name 'TaskInfo' -Arguments @($taskName)
     if (-not $info.Found) { Stop-Step 'task-missing' 'de taak is er na het registreren niet' }
+    $restartInfo = Get-Data -Name 'TaskInfo' -Arguments @($restartName)
+    if (-not $restartInfo.Found) { Stop-Step 'task-missing' 'de taak voor de herstart is er na het registreren niet' }
+    # De waarnemer is een instrument: mislukt het plaatsen, dan gaat de bouw door en zegt de resultaatregel observer false.
+    $observerOn = $false
+    $observerDetail = ''
+    $knobLog = Join-Path $root 'knob.log'
+    $observeSeconds = 30 + $restartSeconds + 90
+    if ($observe) {
+        try {
+            if ($knobLog -match '["`$]' -or $ciTool -match '["`$]') { throw 'het pad van knob.log of CiTool heeft tekens die de waarnemer niet aankan' }
+            $encoded = [System.Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes((Get-ObserverScript -Log $knobLog -Seconds $observeSeconds -CiTool $ciTool)))
+            $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $observerActions = @(@{ Exe = $powerShell; Args = ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + $encoded) })
+            Get-Data -Name 'RegisterTask' -Arguments @($observerName, $when.AddSeconds(-30), @($observerActions), [int] [Math]::Ceiling(($observeSeconds + 60) / 60.0))
+            $observerInfo = Get-Data -Name 'TaskInfo' -Arguments @($observerName)
+            if (-not $observerInfo.Found) { throw 'de taak is er na het registreren niet' }
+            $observerOn = $true
+        }
+        catch { $observerDetail = ConvertTo-Safe $_.Exception.Message 80 }
+    }
     $boot = $null
     try { $boot = Get-Data -Name 'BootTime' } catch { $boot = $null }
-    $out += ('VARIANT herstelknop ' + $taskName + ': ' + $minutes + ' minuten na ' + $now.ToString('HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture) + ' op de klok van de VM (UTC ' + (Format-Utc $when) + '), acties: CiTool --update-policy met de herstelvariant van ' + (@($roles | ForEach-Object { $_.Role }) -join ' en ') + ' en shutdown /r')
+    $out += ('VARIANT herstelknop ' + $taskName + ': ' + $minutes + ' minuten na ' + $now.ToString('HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture) + ' op de klok van de VM (UTC ' + (Format-Utc $when) + '), acties: CiTool --update-policy met de herstelvariant van ' + (@($roles | ForEach-Object { $_.Role }) -join ' en '))
+    $out += ('VARIANT herstart ' + $restartName + ': op hetzelfde tijdstip, los van CiTool: shutdown /r /f /t ' + $restartSeconds + ' (de herstart is dus gepland ' + $restartSeconds + ' seconden na het tijdstip van de knop)')
+    $out += ('VARIANT waarnemer ' + $observerName + ': ' + $(if ($observerOn) { '30 seconden voor het tijdstip van de knop, schrijft elke 10 seconden in knob.log: of CiTool draait en welke versie CiTool --list-policies meldt' } elseif ($observe) { 'NIET geplaatst (' + $observerDetail + ')' } else { 'niet gevraagd' }))
     $json = New-Object System.Collections.Generic.List[string]
     foreach ($role in $roles) {
         $one = '"' + $role.Role + '":{"activeVersion":"' + $role.ActiveVersion.ToString() + '","enforcedVersion":"' + $role.EnforcedVersion.ToString() + '","recoveryVersion":"' + $role.RecoveryVersion.ToString() + '","cip":"' + $role.Cip + '","enforcedSha":"' + $role.EnforcedSha + '","recoverySha":"' + $role.RecoverySha + '","rules":' + $role.Rules
@@ -326,7 +417,7 @@ try {
     }
     $builtNames = @($roles | ForEach-Object { $_.Role })
     $builtPolicies = $(if ($builtNames.Count -eq 2) { 'both' } else { [string] $builtNames[0] })
-    $final = 'RISE-VARIANT {"ok":true,"action":"build","policies":"' + $builtPolicies + '","skipped":"' + ($skipped -join ',') + '","minutes":' + $minutes + ',"nowUtc":"' + (Format-Utc $now) + '","fireUtc":"' + (Format-Utc $when) + '","bootUtc":"' + $(if ($boot -is [datetime]) { Format-Utc $boot } else { '' }) + '","task":"' + $taskName + '","history":"' + $(if ($historyOn) { 'true' } else { 'false' }) + '",' + ($json -join ',') + '}'
+    $final = 'RISE-VARIANT {"ok":true,"action":"build","policies":"' + $builtPolicies + '","skipped":"' + ($skipped -join ',') + '","minutes":' + $minutes + ',"nowUtc":"' + (Format-Utc $now) + '","fireUtc":"' + (Format-Utc $when) + '","bootUtc":"' + $(if ($boot -is [datetime]) { Format-Utc $boot } else { '' }) + '","task":"' + $taskName + '","restartTask":"' + $restartName + '","restartSeconds":' + $restartSeconds + ',"observer":"' + $(if ($observerOn) { 'true' } else { 'false' }) + '","history":"' + $(if ($historyOn) { 'true' } else { 'false' }) + '",' + ($json -join ',') + '}'
 }
 catch {
     $reason = 'error'

@@ -3,16 +3,20 @@ Set-StrictMode -Version Latest
 # De PROEF van de herstelknop (postBuild.experiment = knop-proef, een regel in de tabel van Experiment.Lib.ps1): werkt de herstelknop van de gehandhaafde variant (AppControlVariant.Lib.ps1) zelf?
 # Aanleiding: run 51865733619 (variant 'beide' op 2026.12.6): de gehandhaafde toegestane lijst brak de VM-agent en de herstelknop herstelde hem niet binnen het venster van 70 minuten; wat de taak deed (of ze afging,
 # of CiTool slaagde, of de VM herstartte) was niet te lezen, want de VM bleef onbereikbaar. De proef draait de knop ZONDER gehandhaafd beleid, zodat de VM terugkomt en alles te lezen is.
+# Uitkomst van de eerste proef (run 51895326151, 26 december 2026, de knop als een taak met twee acties): CiTool.exe --update-policy keerde in de taak niet terug, Taakplanner brak de taak na de tijdslimiet van 10 minuten af,
+# de tweede actie (de herstart) begon nooit en de VM antwoordde gewoon door; het herstelbeleid was wel actief. Sindsdien is de herstart een eigen taak, los van CiTool, en meet een waarnemer wat CiTool doet.
 #
 # Wat de pipeline doet, als LAATSTE stap van de test (fase after-restart; de VM wordt herstart door de knop zelf, dus alles wat de test meet is dan al gelezen):
 #   1. de staat van de beleidsregels lezen (Get-VariantState) en een ONSCHULDIG, al aanwezig auditbeleid kiezen: de verbodsbasis als die in audit staat, anders de toegestane lijst. De proef maakt daar een auditkopie
 #      met een hogere versie van, precies zoals de variant dat voor het herstel doet; er wordt niets gehandhaafd en de gehandhaafde variant die het bouwscript ook maakt, wordt nooit geactiveerd;
-#   2. de bouwstap van de variant draaien (Build-AppControlVariant.ps1, dezelfde taak en dezelfde acties als in een gehandhaafde ronde: CiTool.exe --update-policy met de herstelkopie, dan shutdown /r) met een
-#      korte tijd ($script:ButtonProofMinutes minuten); het script zet ook de geschiedenis van Taakplanner aan (het logboek Microsoft-Windows-TaskScheduler/Operational), waarin Windows zelf van elke actie vastlegt
-#      wanneer ze begon en met welke afsluitcode ze eindigde. De taak zelf schrijft dus niets en heeft geen extra acties: wat hier bewezen wordt, is de taak zoals ze in een gehandhaafde ronde draait;
-#   3. wachten tot de knop afging en de VM terugkwam (Wait-VariantAgentBack: de agent antwoordt weer en de opstarttijd van Windows is veranderd), met de bewaker van de VM (Set-VmGuardVariant) zodat die niet opgeeft;
-#   4. lezen: de taak (Get-VariantTask), de geschiedenis van Taakplanner (Get-VariantHistory) en de staat van de beleidsregels (CiTool --list-policies): afgegaan ja of nee, de afsluitcodes van CiTool en van de
-#      herstart, of de VM terugkwam en welke versie van het beleid na het herstel actief is.
+#   2. de bouwstap van de variant draaien (Build-AppControlVariant.ps1, dezelfde taken en dezelfde acties als in een gehandhaafde ronde: RISE-Variant-Recovery met CiTool.exe --update-policy naar de herstelkopie,
+#      RISE-Variant-Restart met shutdown /r /f /t 120 los van CiTool, en de waarnemer RISE-Variant-Observer die knob.log schrijft) met een korte tijd ($script:ButtonProofMinutes minuten); het script zet ook de geschiedenis van
+#      Taakplanner aan (het logboek Microsoft-Windows-TaskScheduler/Operational), waarin Windows zelf van elke actie vastlegt wanneer ze begon en met welke afsluitcode ze eindigde. De taken van de knop zelf hebben geen
+#      extra acties en schrijven niets: wat hier bewezen wordt, zijn de taken zoals ze in een gehandhaafde ronde draaien;
+#   3. wachten tot de knop afging en de VM terugkwam (Wait-VariantAgentBack: de agent antwoordt weer en de opstarttijd van Windows is veranderd; antwoordt de VM wel maar is Windows niet opnieuw opgestart, dan is de
+#      reden no-restart: 'er kwam geen herstart', een eigen uitkomst naast 'de agent antwoordt niet'), met de bewaker van de VM (Set-VmGuardVariant) zodat die niet opgeeft;
+#   4. lezen: de taken (Get-VariantTask), de geschiedenis van Taakplanner (Get-VariantHistory), knob.log van de waarnemer (Get-VariantKnobLog) en de staat van de beleidsregels (CiTool --list-policies): afgegaan ja of nee,
+#      de afsluitcodes van CiTool en van de herstart, of CiTool terugkeerde, of er een herstart kwam, of de VM terugkwam en welke versie van het beleid na het herstel actief is (en wanneer ze actief werd).
 # De pipeline oordeelt niet over een gehandhaafd beleid: de proef zegt wat de knop deed zonder beleid dat haar acties kon blokkeren. Of CiTool.exe of shutdown.exe onder een gehandhaafde lijst draaien, is NIET gemeten
 # (daarvoor is een gehandhaafde dummy-lijst nodig; dat is een volgende stap). De test van de VM slaagt nooit (Get-ExperimentProblem). Alleen mode test, alleen op de wegwerp test-VM.
 
@@ -81,6 +85,29 @@ function Get-ButtonProofFacts {
     $taskOk = ($null -ne $task -and (Get-OptionalProperty -InputObject $task -Name 'Ok' -Default $false) -eq $true)
     $taskRan = $(if ($taskOk) { Get-OptionalProperty -InputObject $task -Name 'Ran' -Default $null } else { $null })
 
+    # Wat Taakplanner van CiTool vastlegde: wanneer de actie begon en eindigde, en of Taakplanner de taak stopte (gebeurtenis 329) omdat CiTool niet terugkeerde.
+    $events = $(if ($historyOk) { @(Get-OptionalProperty -InputObject $history -Name 'Events' -Default @()) } else { @() })
+    $ciStart = @($events | Where-Object { $_.Id -eq 200 -and $_.Action -like 'citool*' } | Select-Object -First 1)
+    $ciEnd = @($events | Where-Object { $_.Id -eq 201 -and $_.Action -like 'citool*' } | Select-Object -First 1)
+    $stopped = @($events | Where-Object { $_.Id -eq 329 -and $_.Task -ne 'herstart' })
+    $ciStartUtc = $(if ($ciStart.Count -gt 0) { $ciStart[0].Time } else { $null })
+    $ciEndUtc = $(if ($ciEnd.Count -gt 0) { $ciEnd[0].Time } else { $null })
+
+    # Wat de waarnemer zag (knob.log); de tijden zijn die van de klok van de VM, dus het tijdstip van de knop komt uit de resultaatregel van de bouwstap.
+    $knob = Get-OptionalProperty -InputObject $State -Name 'Knob' -Default $null
+    $fireVm = ConvertTo-LayersUtc -Text (ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $State.Build -Name 'Json' -Default $null) -Name 'fireUtc' -Default ''))
+    $knobFacts = Get-VariantKnobFacts -Knob $knob -Role $(if ($role -eq 'allow') { 'allow' } else { 'deny' }) -RecoveryVersion $recoveryVersion -FireVm $fireVm
+    $ciReturned = $null
+    if ($stopped.Count -gt 0) { $ciReturned = $false }
+    elseif ($ciEnd.Count -gt 0) { $ciReturned = $true }
+    elseif ($null -ne $knobFacts.CiToolReturned) { $ciReturned = [bool] $knobFacts.CiToolReturned }
+
+    # Of er een herstart kwam: de VM antwoordt met een nieuwe opstarttijd (restarted), antwoordt maar is niet opnieuw opgestart (no-restart), antwoordt niet (unreachable) of is niet te beoordelen (unknown).
+    $restart = 'unknown'
+    if ($back) { $restart = 'restarted' }
+    elseif (-not ($back -or $reachable)) { $restart = 'unreachable' }
+    elseif ($afterRead -and -not $advanced) { $restart = 'no-restart' }
+
     $evidence = [System.Collections.Generic.List[string]]::new()
     $fired = $null
     if ($historyEnabled -eq $true -and $historyCount -gt 0 -and ($actionsStarted -gt 0 -or $historyStarted -is [datetime])) {
@@ -120,6 +147,15 @@ function Get-ButtonProofFacts {
         BackSeconds = $(if ($null -ne $wait) { [int] (Get-OptionalProperty -InputObject $wait -Name 'Seconds' -Default 0) } else { 0 })
         WaitReason = $(if ($null -ne $wait) { [string] (Get-OptionalProperty -InputObject $wait -Name 'Reason' -Default '') } else { '' })
         Reachable = ($back -or $reachable)
+        Restart = $restart
+        RestartTaskRan = $(if ($taskOk) { Get-OptionalProperty -InputObject $task -Name 'RestartRan' -Default $null } else { $null })
+        CiToolStartUtc = $ciStartUtc
+        CiToolEndUtc = $ciEndUtc
+        CiToolSeconds = $(if ($ciStartUtc -is [datetime] -and $ciEndUtc -is [datetime]) { [int] [math]::Round(($ciEndUtc - $ciStartUtc).TotalSeconds) } else { $null })
+        CiToolStopped = ($stopped.Count -gt 0)
+        CiToolReturned = $ciReturned
+        Knob = $knobFacts
+        ObserverPlaced = (Get-OptionalProperty -InputObject $State -Name 'ObserverOnAtBuild' -Default $null)
         Fired = $fired
         FiredEvidence = ($evidence -join '; ')
         HistoryEnabled = $historyEnabled
@@ -155,8 +191,8 @@ function Invoke-ButtonProof {
         Name = $Name; Attempted = $true; Ok = $false; Skipped = $false; Detail = ''; Data = $null; Lines = @(); Truncated = $false
         StartedUtc = $null; FinishedUtc = $null; Seconds = 0
         Phase = 'start'; Role = ''; Minutes = $script:ButtonProofMinutes; Reachable = $false
-        Build = $null; Before = $null; Wait = $null; Task = $null; History = $null
-        PlacedUtc = $null; FireUtc = $null; GraceUntilUtc = $null; BackUtc = $null; HistoryOnAtBuild = $null; BootEvidence = $null
+        Build = $null; Before = $null; Wait = $null; Task = $null; History = $null; Knob = $null
+        PlacedUtc = $null; FireUtc = $null; GraceUntilUtc = $null; BackUtc = $null; HistoryOnAtBuild = $null; ObserverOnAtBuild = $null; BootEvidence = $null
     }
     $guard = $null
     try {
@@ -217,6 +253,8 @@ function Invoke-ButtonProof {
         $state.PlacedUtc = $placed
         $historyFlag = [string] (Get-OptionalProperty -InputObject $build.Json -Name 'history' -Default '')
         $state.HistoryOnAtBuild = $(if ($historyFlag -eq 'true') { $true } elseif ($historyFlag -eq 'false') { $false } else { $null })
+        $observerFlag = [string] (Get-OptionalProperty -InputObject $build.Json -Name 'observer' -Default '')
+        $state.ObserverOnAtBuild = $(if ($observerFlag -eq 'true') { $true } elseif ($observerFlag -eq 'false') { $false } else { $null })
         $nowVm = ConvertTo-LayersUtc -Text (ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $build.Json -Name 'nowUtc' -Default ''))
         $fireVm = ConvertTo-LayersUtc -Text (ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $build.Json -Name 'fireUtc' -Default ''))
         $state.FireUtc = $(if ($null -ne $nowVm -and $null -ne $fireVm) { $placed.AddSeconds(($fireVm - $nowVm).TotalSeconds) } else { $placed.AddMinutes($script:ButtonProofMinutes) })
@@ -248,6 +286,7 @@ function Invoke-ButtonProof {
             $state.Phase = 'lezen'
             $state.Task = Get-VariantTask -Session $Session
             $state.History = Get-VariantHistory -Session $Session
+            $state.Knob = Get-VariantKnobLog -Session $Session
         }
         $state.Phase = 'klaar'
         $state.Data = Get-ButtonProofFacts -State $state
@@ -299,6 +338,25 @@ function Get-ButtonProofEffect {
     return 'partial'
 }
 
+# Wat de proef over CiTool weet, in een zin: de afsluitcode uit de geschiedenis van Taakplanner (en of Taakplanner de taak stopte omdat CiTool niet terugkeerde) en wat de waarnemer zag (knob.log).
+function Get-ButtonProofCiToolText {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Data
+    )
+
+    $exits = @(Get-OptionalProperty -InputObject $Data -Name 'CiExits' -Default @())
+    $stopped = ((Get-OptionalProperty -InputObject $Data -Name 'CiToolStopped' -Default $false) -eq $true)
+    $seconds = Get-OptionalProperty -InputObject $Data -Name 'CiToolSeconds' -Default $null
+    $returned = Get-OptionalProperty -InputObject $Data -Name 'CiToolReturned' -Default $null
+    $text = $(if ($exits.Count -gt 0) { "CiTool gaf afsluitcode $($exits -join ' en ')" } else { 'de afsluitcode van CiTool is NIET gemeten (de geschiedenis van Taakplanner gaf er geen)' })
+    if ($stopped) { $text += "; Taakplanner stopte de taak (gebeurtenis 329) omdat CiTool niet terugkeerde$(if ($null -ne $seconds) { " (de actie duurde $seconds s)" })" }
+    elseif ($returned -eq $false) { $text += '; volgens de waarnemer keerde CiTool NIET terug voor de herstart' }
+    elseif ($returned -eq $true -and $exits.Count -eq 0) { $text += '; volgens de waarnemer keerde CiTool wel zelf terug' }
+    return $text
+}
+
 # Wat de proef las in een zin. De haak Outcome van de tabel.
 function Get-ButtonProofOutcome {
     [CmdletBinding()]
@@ -317,12 +375,12 @@ function Get-ButtonProofOutcome {
     $roleName = [string] (Get-OptionalProperty -InputObject $Data -Name 'RoleName' -Default 'het beleid')
     $fired = Get-OptionalProperty -InputObject $Data -Name 'Fired' -Default $null
     $firedText = $(if ($fired -eq $true) { "de knop ging af ($(Get-OptionalProperty -InputObject $Data -Name 'FiredEvidence' -Default ''))" } elseif ($fired -eq $false) { "de knop ging NIET af ($(Get-OptionalProperty -InputObject $Data -Name 'FiredEvidence' -Default ''))" } else { 'of de knop afging is niet te zeggen (de VM was niet te lezen)' })
-    $exits = @(Get-OptionalProperty -InputObject $Data -Name 'CiExits' -Default @())
-    $ciText = $(if ($exits.Count -gt 0) { "CiTool gaf afsluitcode $($exits -join ' en ')" } else { 'de afsluitcode van CiTool is NIET gemeten (de geschiedenis van Taakplanner gaf er geen)' })
-    $backText = $(if ((Get-OptionalProperty -InputObject $Data -Name 'Back' -Default $false) -eq $true) { "de VM kwam terug (de agent antwoordde weer na $(Format-Minute -Seconds ([double] (Get-OptionalProperty -InputObject $Data -Name 'BackSeconds' -Default 0))) minuten wachten)" } else { "de VM kwam NIET terug binnen het venster ($(Get-OptionalProperty -InputObject $Data -Name 'WaitReason' -Default 'onbekend'))" })
+    $ciText = Get-ButtonProofCiToolText -Data $Data
+    $restart = [string] (Get-OptionalProperty -InputObject $Data -Name 'Restart' -Default '')
+    $backText = $(if ((Get-OptionalProperty -InputObject $Data -Name 'Back' -Default $false) -eq $true) { "de VM kwam terug (de agent antwoordde weer na $(Format-Minute -Seconds ([double] (Get-OptionalProperty -InputObject $Data -Name 'BackSeconds' -Default 0))) minuten wachten; Windows is opnieuw opgestart)" } elseif ($restart -eq 'no-restart') { "er kwam GEEN herstart: de VM antwoordde wel (de agent was Ready) maar Windows is niet opnieuw opgestart (opgestart om $(Format-LayersTime -Time (Get-OptionalProperty -InputObject $Data -Name 'BootAfter' -Default $null)), voor de proef om $(Format-LayersTime -Time (Get-OptionalProperty -InputObject $Data -Name 'BootBefore' -Default $null)))" } else { "de VM kwam NIET terug binnen het venster ($(Get-OptionalProperty -InputObject $Data -Name 'WaitReason' -Default 'onbekend'))" })
     $version = [string] (Get-OptionalProperty -InputObject $Data -Name 'VersionAfter' -Default '')
     $recovery = [string] (Get-OptionalProperty -InputObject $Data -Name 'VersionRecovery' -Default '')
-    $versionText = $(if ($version) { "na het herstel is versie $version van $roleName actief (de herstelkopie heeft versie ${recovery}: $(if ($version -eq $recovery) { 'gelijk' } else { 'NIET gelijk' }))" } else { "de actieve versie van $roleName na het herstel is NIET gemeten" })
+    $versionText = $(if ($version) { "na het herstel is versie $version van $roleName actief (de herstelkopie heeft versie ${recovery}: $(if ($version -eq $recovery) { 'gelijk' } elseif ($restart -eq 'restarted') { 'NIET gelijk: een herstart zonder dat het herstelbeleid actief werd' } else { 'NIET gelijk' }))" } else { "de actieve versie van $roleName na het herstel is NIET gemeten" })
     switch ($Effect) {
         'applied' { return "uitgevoerd in $seconds s: $firedText; $ciText; $backText; $versionText" }
         'partial' { return "DEELS: $firedText; $ciText; $backText; $versionText" }
@@ -349,23 +407,27 @@ function Get-ButtonProofCompare {
     $fired = Get-OptionalProperty -InputObject $data -Name 'Fired' -Default $null
     $exits = @(Get-OptionalProperty -InputObject $data -Name 'CiExits' -Default @())
     $back = ((Get-OptionalProperty -InputObject $data -Name 'Back' -Default $false) -eq $true)
+    $restart = [string] (Get-OptionalProperty -InputObject $data -Name 'Restart' -Default '')
+    $ciReturned = Get-OptionalProperty -InputObject $data -Name 'CiToolReturned' -Default $null
+    $ciStopped = ((Get-OptionalProperty -InputObject $data -Name 'CiToolStopped' -Default $false) -eq $true)
     $version = [string] (Get-OptionalProperty -InputObject $data -Name 'VersionAfter' -Default '')
     $recovery = [string] (Get-OptionalProperty -InputObject $data -Name 'VersionRecovery' -Default '')
     $checks = [System.Collections.Generic.List[string]]::new()
     $parts = [System.Collections.Generic.List[string]]::new()
     $checks.Add($(if ($fired -eq $true) { 'match' } elseif ($fired -eq $false) { 'contradict' } else { 'unknown' }))
     $parts.Add($(if ($fired -eq $true) { 'de knop ging af' } elseif ($fired -eq $false) { 'de knop ging NIET af' } else { 'of de knop afging is niet te zeggen' }))
-    $checks.Add($(if ($exits.Count -eq 0) { 'unknown' } elseif (Test-ButtonProofCiToolOk -Data $data) { 'match' } else { 'contradict' }))
-    $parts.Add($(if ($exits.Count -eq 0) { 'de afsluitcode van CiTool is NIET gemeten' } else { "CiTool gaf afsluitcode $($exits -join ' en ')" }))
+    $checks.Add($(if ($exits.Count -gt 0) { if (Test-ButtonProofCiToolOk -Data $data) { 'match' } else { 'contradict' } } elseif ($ciReturned -eq $false) { 'contradict' } else { 'unknown' }))
+    $parts.Add((Get-ButtonProofCiToolText -Data $data))
     $checks.Add($(if ($back) { 'match' } else { 'contradict' }))
-    $parts.Add($(if ($back) { 'de VM kwam terug' } else { 'de VM kwam NIET terug' }))
+    $parts.Add($(if ($back) { 'de VM herstartte en kwam terug' } elseif ($restart -eq 'no-restart') { 'er kwam GEEN herstart (de VM antwoordde wel)' } else { 'de VM kwam NIET terug' }))
     $checks.Add($(if (-not $version -or -not $recovery) { 'unknown' } elseif ($version -eq $recovery) { 'match' } else { 'contradict' }))
     $parts.Add($(if (-not $version) { 'de actieve versie na het herstel is NIET gemeten' } elseif ($version -eq $recovery) { "de herstelversie $recovery is actief" } else { "versie $version is actief, niet de herstelversie $recovery" }))
     $ciPart = $(if ($exits.Count -gt 0) { "CiTool gaf afsluitcode $($exits -join ' en ')" } else { 'de afsluitcode van CiTool is NIET gemeten (de herstelversie is wel actief, dus CiTool werkte het beleid bij)' })
+    $ciNote = $(if ($ciStopped -or $ciReturned -eq $false) { ' CiTool keerde in deze proef NIET terug: de herstart wacht daar niet meer op (een eigen taak), maar waarom CiTool in een taak niet terugkeert, is niet vastgesteld.' } else { '' })
     $verdict = switch (Get-ButtonProofEffect -Data $data -Experiment $experiment) {
-        'applied' { "de herstelknop werkte in deze proef: ze ging af, $ciPart, de VM herstartte en kwam terug en de herstelversie is actief. Dat is zonder gehandhaafd beleid gemeten: of de knop ook werkt als een gehandhaafd beleid haar acties kan blokkeren, is NIET gemeten" }
-        'partial' { 'de herstelknop werkte in deze proef maar DEELS (zie hierboven welke controle niet klopte); zonder gehandhaafd beleid, dus een gehandhaafd beleid verklaart dit niet' }
-        default { 'de herstelknop werkte in deze proef NIET (ze ging niet af of de VM kwam niet terug); dit is zonder gehandhaafd beleid gemeten, dus de knop zelf werkt niet zoals bedoeld' }
+        'applied' { "de herstelknop werkte in deze proef: ze ging af, $ciPart, de VM herstartte en kwam terug en de herstelversie is actief. Dat is zonder gehandhaafd beleid gemeten: of de knop ook werkt als een gehandhaafd beleid haar acties kan blokkeren, is NIET gemeten.$ciNote" }
+        'partial' { "de herstelknop werkte in deze proef maar DEELS (zie hierboven welke controle niet klopte)$(if ($back -and $version -and $recovery -and $version -ne $recovery) { ': de VM herstartte maar het herstelbeleid is niet actief geworden' }); zonder gehandhaafd beleid, dus een gehandhaafd beleid verklaart dit niet.$ciNote" }
+        default { "de herstelknop werkte in deze proef NIET ($(if ($restart -eq 'no-restart') { 'er kwam GEEN herstart: de VM antwoordde wel maar Windows is niet opnieuw opgestart' } else { 'ze ging niet af of de VM kwam niet terug' })); dit is zonder gehandhaafd beleid gemeten, dus de knop zelf werkt niet zoals bedoeld.$ciNote" }
     }
     return @{ Measured = "$($parts -join '; ')."; Checks = @($checks); Verdict = $verdict }
 }
@@ -384,31 +446,40 @@ function Get-ButtonProofSection {
     if ($null -eq $Experiment -or (Get-OptionalProperty -InputObject $Experiment -Name 'Ok' -Default $false) -ne $true) { return @() }
     $data = $Experiment.Data
     if ($null -eq $data) { return @() }
-    $cell = { param([string] $Text) (ConvertTo-DiagnoseLine -Text $Text -MaxLength 700).Replace('|', '/') }
+    $cell = { param([string] $Text, [int] $Max = 700) (ConvertTo-DiagnoseLine -Text $Text -MaxLength $Max).Replace('|', '/') }
     $audit = { param($Value) if ($Value -eq $true) { 'audit' } elseif ($Value -eq $false) { 'gehandhaafd' } else { 'onbekend' } }
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add('')
     $lines.Add('| Stap | Wat de proef deed of las |')
     $lines.Add('|---|---|')
-    $add = { param([string] $Step, [string] $Text) $lines.Add("| $(& $cell $Step) | $(& $cell $Text) |") }
+    $add = { param([string] $Step, [string] $Text, [int] $Max = 700) $lines.Add("| $(& $cell $Step) | $(& $cell $Text $Max) |") }
 
     $historyFlag = $Experiment.HistoryOnAtBuild
-    & $add 'Plaatsing' "de bouwstap maakte op de VM een herstelkopie van $($data.RoleName) (versie $($data.VersionBefore), auditkopie met versie $($data.VersionRecovery)) en plaatste de eenmalige taak RISE-Variant-Recovery (SYSTEM) om $(Format-LayersTime -Time $Experiment.FireUtc) ($($data.Minutes) minuten na het plaatsen om $(Format-LayersTime -Time $Experiment.PlacedUtc); klok van de runner); acties: CiTool.exe --update-policy met de herstelkopie en shutdown /r (dezelfde taak als in een gehandhaafde ronde, geen extra acties); de geschiedenis van Taakplanner stond bij het plaatsen $(if ($historyFlag -eq $true) { 'aan' } elseif ($historyFlag -eq $false) { 'NIET aan (het aanzetten mislukte)' } else { 'NIET te zeggen' })"
+    $observerFlag = Get-OptionalProperty -InputObject $Experiment -Name 'ObserverOnAtBuild' -Default $null
+    $buildJson = Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $Experiment -Name 'Build' -Default $null) -Name 'Json' -Default $null
+    $fireVm = ConvertTo-LayersUtc -Text (ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $buildJson -Name 'fireUtc' -Default ''))
+    & $add 'Plaatsing' "de bouwstap maakte op de VM een herstelkopie van $($data.RoleName) (versie $($data.VersionBefore), auditkopie met versie $($data.VersionRecovery)) en plaatste twee eenmalige taken (SYSTEM) om $(Format-LayersTime -Time $Experiment.FireUtc) ($($data.Minutes) minuten na het plaatsen om $(Format-LayersTime -Time $Experiment.PlacedUtc); klok van de runner): RISE-Variant-Recovery (CiTool.exe --update-policy met de herstelkopie) en RISE-Variant-Restart (shutdown /r /f /t $($script:VariantRestartSeconds): de herstart is gepland $($script:VariantRestartSeconds) seconden later en wacht niet op CiTool); dezelfde taken als in een gehandhaafde ronde, zonder gehandhaafd beleid" 900
+    & $add 'Instrumenten' "de waarnemer RISE-Variant-Observer (30 seconden voor het tijdstip van de knop, schrijft elke 10 seconden in knob.log) stond bij het plaatsen $(if ($observerFlag -eq $true) { 'aan' } elseif ($observerFlag -eq $false) { 'NIET aan (het plaatsen mislukte)' } else { 'NIET te zeggen' }); de geschiedenis van Taakplanner stond bij het plaatsen $(if ($historyFlag -eq $true) { 'aan' } elseif ($historyFlag -eq $false) { 'NIET aan (het aanzetten mislukte)' } else { 'NIET te zeggen' })"
     & $add 'Staat voor' "$($data.RoleName): versie $($data.VersionBefore), $(& $audit $data.AuditBefore), geladen $($data.ActiveBefore); Windows opgestart om $(Format-LayersTime -Time $data.BootBefore)"
     $firedText = $(if ($data.Fired -eq $true) { 'JA' } elseif ($data.Fired -eq $false) { 'nee' } else { 'niet te zeggen' })
     & $add 'Afgegaan' "$firedText$(if ($data.FiredEvidence) { ": $($data.FiredEvidence)" } else { '' })"
     $history = $Experiment.History
     & $add 'Acties volgens Taakplanner' "$(Get-VariantHistoryText -History $history)$(if ($data.CiExits.Count -gt 0) { "; afsluitcode van CiTool: $((@($data.CiExits | ForEach-Object { Format-VariantResultCode -Code $_ })) -join ' en ')" } else { '' })$(if ($data.RebootExit) { "; afsluitcode van shutdown: $(Format-VariantResultCode -Code $data.RebootExit)" } else { '' })"
-    & $add 'De VM terug' $(if ($data.Back) { "ja: de agent antwoordde weer $(Format-Minute -Seconds ([double] $data.BackSeconds)) minuten nadat de pipeline begon te wachten; Windows opgestart om $(Format-LayersTime -Time $data.BootAfter) (voor de proef om $(Format-LayersTime -Time $data.BootBefore))$(if ($data.Language) { "; taalmodus van Run Command: $($data.Language)" })" } else { "NEE: de agent antwoordde niet meer binnen het venster (tot $(Format-LayersTime -Time $Experiment.GraceUntilUtc); reden: $($data.WaitReason)); wat daarna te lezen was, is niet gelezen; wat Azure zonder de agent over de VM zegt, staat in de sectie 'Opstartbewijs zonder agent'" })
+    $restartTaskText = $(if ($data.RestartTaskRan -eq $true) { 'de taak RISE-Variant-Restart ging af' } elseif ($data.RestartTaskRan -eq $false) { 'de taak RISE-Variant-Restart is niet afgegaan' } else { 'of de taak RISE-Variant-Restart afging, is niet te zeggen' })
+    & $add 'Herstart' $(if ($data.Restart -eq 'restarted') { "JA: Windows is opnieuw opgestart (opgestart om $(Format-LayersTime -Time $data.BootAfter), voor de proef om $(Format-LayersTime -Time $data.BootBefore)); $restartTaskText" } elseif ($data.Restart -eq 'no-restart') { "NEE: er kwam GEEN herstart: de VM antwoordt wel (de agent is Ready) maar Windows is niet opnieuw opgestart (opgestart om $(Format-LayersTime -Time $data.BootAfter), voor de proef om $(Format-LayersTime -Time $data.BootBefore)); $restartTaskText; dit is iets anders dan een agent die niet antwoordt" } elseif ($data.Restart -eq 'unreachable') { "niet te zeggen: de agent antwoordde niet meer binnen het venster, dus de opstarttijd van Windows is niet gelezen (dit is iets anders dan geen herstart: de VM kan zijn herstart en niet zijn teruggekomen)" } else { 'niet te zeggen: de opstarttijd van Windows na de knop is niet gelezen' })
+    & $add 'De VM terug' $(if ($data.Back) { "ja: de agent antwoordde weer $(Format-Minute -Seconds ([double] $data.BackSeconds)) minuten nadat de pipeline begon te wachten; Windows opgestart om $(Format-LayersTime -Time $data.BootAfter) (voor de proef om $(Format-LayersTime -Time $data.BootBefore))$(if ($data.Language) { "; taalmodus van Run Command: $($data.Language)" })" } elseif ($data.Restart -eq 'no-restart') { "NEE: er kwam GEEN herstart, dus de VM hoefde niet terug te komen: de agent antwoordde wel (zie de regel Herstart; reden van het wachten: $($data.WaitReason))" } else { "NEE: de agent antwoordde niet meer binnen het venster (tot $(Format-LayersTime -Time $Experiment.GraceUntilUtc); reden: $($data.WaitReason)); wat daarna te lezen was, is niet gelezen; wat Azure zonder de agent over de VM zegt, staat in de sectie 'Opstartbewijs zonder agent'" })
     & $add 'Staat na' $(if ($data.VersionAfter) { "$($data.RoleName): versie $($data.VersionAfter), $(& $audit $data.AuditAfter), geladen $($data.ActiveAfter); verwacht de herstelversie $($data.VersionRecovery): $(if ($data.VersionAfter -eq $data.VersionRecovery) { 'ja' } else { 'NEE' })" } else { 'NIET gemeten: de staat van de beleidsregels na het herstel is niet gelezen' })
+    & $add 'De waarnemer (knob.log)' ((Get-VariantKnobText -Knob $Experiment.Knob -Facts $data.Knob -FireVm $fireVm) -join '; ') 1500
     $lines.Add('')
     if ($null -ne $history -and @($history.Lines).Count -gt 0) {
-        $lines.Add('De regels van de geschiedenis van Taakplanner (Microsoft-Windows-TaskScheduler/Operational; 100 en 129: de taak begon, 200: een actie begon, 201: een actie was klaar met haar afsluitcode, 203: een actie kon niet starten):')
+        $lines.Add('De regels van de geschiedenis van Taakplanner (Microsoft-Windows-TaskScheduler/Operational; 100 en 129: de taak begon, 200: een actie begon, 201: een actie was klaar met haar afsluitcode, 203: een actie kon niet starten, 329: de taak is gestopt; taak=herstel is RISE-Variant-Recovery, taak=herstart is RISE-Variant-Restart):')
         $lines.Add('')
         foreach ($line in @(ConvertTo-DiagnoseBlockLine -Line @($history.Lines | Select-Object -First 30))) { $lines.Add($line) }
         $lines.Add('')
     }
-    $lines.Add('- NIET gemeten: of de knop onder een gehandhaafd beleid werkt (deze proef draait zonder gehandhaafd beleid; of CiTool.exe of shutdown.exe onder een gehandhaafde toegestane lijst starten, vraagt een gehandhaafde dummy-lijst), en of de VM ook terugkomt als een gehandhaafd beleid de VM-agent heeft gebroken. De naam van de taak in de gegevens van Taakplanner (\RISE-Variant-Recovery) en de namen van de velden (ActionName, ResultCode) zijn afgeleid uit documentatie van derden, niet op deze VM gemeten.')
+    foreach ($line in @(Get-VariantKnobBlockLine -Knob $Experiment.Knob)) { $lines.Add($line) }
+    $lines.Add('- Gemeten op 26 december 2026 (run 51895326151, de proef met de oude taak van twee acties): CiTool.exe --update-policy keerde niet uit zichzelf terug, Taakplanner brak de taak na de tijdslimiet van 10 minuten af (gebeurtenis 201 met code 2147943691 op precies 10 minuten na het begin van de actie, daarna 102 en 329, laatste uitkomst 267014), de tweede actie (shutdown) begon nooit en er kwam geen herstart; het herstelbeleid (versie 1.0.0.2) was na afloop wel actief. Waarom CiTool niet terugkeert, is niet gemeten; de hypothese (NIET gemeten) is dat CiTool in een taak zonder console op invoer wacht, zoals de repository aanneemt waar ze CiTool met een lege invoer aanroept. Sinds die proef is de herstart een eigen taak, los van CiTool; de proef hierboven laat zien of dat werkt.')
+    $lines.Add('- NIET gemeten: of de knop onder een gehandhaafd beleid werkt (deze proef draait zonder gehandhaafd beleid; of CiTool.exe, shutdown.exe of powershell.exe onder een gehandhaafde toegestane lijst starten, vraagt een gehandhaafde dummy-lijst), en of de VM ook terugkomt als een gehandhaafd beleid de VM-agent heeft gebroken. De naam van de taak in de gegevens van Taakplanner (\RISE-Variant-Recovery) en de namen van de velden (ActionName, ResultCode) en de betekenis van gebeurtenis 329 zijn afgeleid uit documentatie van derden, niet op deze VM gemeten; foutcode 2147943691 (0x8007050B) is volgens Microsoft Learn (System Error Codes 1000-1299, 2025-07-16) ERROR_DRIVER_PROCESS_TERMINATED (1291) en de pipeline weet niet waarom Taakplanner die code geeft voor een gestopt proces.')
     $lines.Add('')
     return @($lines)
 }
