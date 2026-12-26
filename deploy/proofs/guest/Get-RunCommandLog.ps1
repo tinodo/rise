@@ -6,16 +6,20 @@
 #
 # Written to run in Constrained Language Mode: only cmdlets, operators, casts and property reads. Every line it prints is cut
 # to a short ASCII text; the pipeline masks it again and shows nothing of another form.
+#
+# The output of a managed Run Command is cut to its last 4 KB, so the lines that matter most come last: the files, the start of the
+# stdout and stderr files, the lines of the logs, and at the end the starts of powershell.exe, oldest first (script name and the
+# options in front of it, never the parameters).
 param(
     [string] $LogRoot = 'C:\WindowsAzure\Logs\Plugins',
 
     [string] $PackageRoot = 'C:\Packages\Plugins',
 
     [ValidateRange(1, 20)]
-    [int] $MaxLogLines = 12,
+    [int] $MaxLogLines = 10,
 
-    [ValidateRange(1, 20)]
-    [int] $MaxStartLines = 6
+    [ValidateRange(1, 30)]
+    [int] $MaxStartLines = 16
 )
 
 Set-StrictMode -Version Latest
@@ -41,7 +45,7 @@ $logFiles = @()
 $outputFiles = @()
 foreach ($directory in $directories) {
     $files = @(Get-ChildItem -LiteralPath $directory.FullName -Recurse -File -ErrorAction SilentlyContinue | Sort-Object -Property LastWriteTime -Descending)
-    foreach ($file in @($files | Select-Object -First 8)) {
+    foreach ($file in @($files | Select-Object -First 4)) {
         $relative = $file.FullName -replace '^.*Microsoft\.CPlat\.Core\.', ''
         Write-Output ('f ' + [string] $file.Length + ' ' + (Format-Text $relative 80))
     }
@@ -54,32 +58,6 @@ foreach ($file in @($outputFiles | Select-Object -First 4)) {
     Write-Output ('o ' + (Format-Text $file.Name 12) + ' ' + (Format-Text ($first -join ' | ') 110))
 }
 
-# Did the handler start powershell.exe at all? The classic log of Windows PowerShell has an event 400 for every start of the engine, with
-# the command line of the host application: only what comes before the first .ps1 is printed (the part after it can hold parameters,
-# and a registration token is one). The time is in seconds after the start of Windows.
-$bootedAt = $null
-try {
-    $bootedAt = (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime
-}
-catch {
-    $null = $_
-}
-$starts = @(Get-WinEvent -FilterHashtable @{ LogName = 'Windows PowerShell'; Id = 400 } -MaxEvents 60 -ErrorAction SilentlyContinue)
-$shown = 0
-foreach ($start in $starts) {
-    if ($shown -ge $MaxStartLines) {
-        break
-    }
-    if ([string] $start.Message -match 'HostApplication=(?<host>[^\r\n]*?\.ps1)') {
-        $since = ''
-        if ($null -ne $bootedAt) {
-            $since = '+' + [string] [int] (New-TimeSpan -Start $bootedAt -End $start.TimeCreated).TotalSeconds + ' s '
-        }
-        Write-Output ('p ' + $since + (Format-Text $Matches['host'] 130))
-        $shown++
-    }
-}
-
 $wanted = @()
 foreach ($file in $logFiles) {
     $tail = @(Get-Content -LiteralPath $file.FullName -Tail 400 -ErrorAction SilentlyContinue)
@@ -87,5 +65,43 @@ foreach ($file in $logFiles) {
 }
 foreach ($line in @($wanted | Select-Object -Last $MaxLogLines)) {
     Write-Output ('l ' + (Format-Text $line 120))
+}
+
+# Did the handler start powershell.exe at all, and when? The classic log of Windows PowerShell has an event 400 for every start of the
+# engine, with the command line of the host application: only what comes before the first .ps1 is used (the part after it can hold
+# parameters, and a registration token is one). The time is in seconds after the start of Windows.
+$bootedAt = $null
+try {
+    $bootedAt = (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime
+}
+catch {
+    $null = $_
+}
+$starts = @(Get-WinEvent -FilterHashtable @{ LogName = 'Windows PowerShell'; Id = 400 } -MaxEvents 600 -ErrorAction SilentlyContinue)
+$found = @()
+foreach ($start in $starts) {
+    if ($found.Count -ge $MaxStartLines) {
+        break
+    }
+    if ([string] $start.Message -match 'HostApplication=(?<host>[^\r\n]*?\.ps1)') {
+        $hostText = [string] $Matches['host']
+        $leaf = $hostText -replace '^.*[\\/]', ''
+        # The measuring Run Command of the pipeline starts a small script of its own every few seconds: those starts are no news.
+        if ($leaf -match '^rise-tiny\.ps1') {
+            continue
+        }
+        $options = ($hostText -replace '^.*?powershell\.exe', '') -replace '\s+\S*\.ps1$', ''
+        $since = ''
+        if ($null -ne $bootedAt) {
+            $since = '+' + [string] [int] (New-TimeSpan -Start $bootedAt -End $start.TimeCreated).TotalSeconds + ' s '
+        }
+        $found += ('p ' + $since + (Format-Text $leaf 48) + ' ' + (Format-Text $options 50))
+    }
+}
+# The events come newest first; the summary reads them oldest first.
+if ($found.Count -gt 0) {
+    foreach ($index in ($found.Count - 1)..0) {
+        Write-Output $found[$index]
+    }
 }
 exit 0

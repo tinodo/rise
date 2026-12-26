@@ -1,8 +1,9 @@
 # Runs inside a RISE image VM, as SYSTEM, through a managed Run Command of proof P-16 (input agent_install image).
 # It does what the engine will do on a hardened image: wait until the first start of the image is over, then let the
 # script of the image, C:\RISE\bin\register-host.ps1, install the AVD agent and the boot loader with the registration
-# token. The image does not carry the two installers yet (C:\RISE\vendor is empty), so this script fetches them from
-# Microsoft, checks the signature and hands them to register-host.ps1 with -AgentMsi and -BootLoaderMsi.
+# token. An image from 2026.12.7 on carries the two installers in C:\RISE\vendor and register-host.ps1 uses those; an image
+# without them (C:\RISE\vendor is empty) gets the installers from this script: it fetches them from Microsoft, checks the
+# signature and hands them to register-host.ps1 with -AgentMsi and -BootLoaderMsi.
 #
 # Written to run in Constrained Language Mode: an enforced App Control policy runs a script that it does not allow
 # in that mode. So only cmdlets, operators and property reads: no method calls, no type literals, no Add-Type, no
@@ -22,9 +23,10 @@ param(
     [int] $FirstStartMinutes = 12,
 
     # How long register-host.ps1 may wait for the boot canary to prove that AppLocker refused a student in this boot (the
-    # registration gate of the image). About 600 seconds is enough for a VM that runs the whole repair ladder of the canary.
+    # registration gate of the image). The pipeline waited for that proof before it sent this script (Wait-AppLockerProof.ps1),
+    # so this is only what is left for a canary that is still busy.
     [ValidateRange(0, 3600)]
-    [int] $EnforcementWaitSeconds = 600,
+    [int] $EnforcementWaitSeconds = 180,
 
     # The pipeline never changes this. The tests of the script turn the measurement aid off, because auditpol changes
     # the audit policy of the machine that runs the test.
@@ -104,13 +106,23 @@ try {
         throw 'RegisterHostMissing'
     }
 
-    $null = New-Item -ItemType Directory -Force -Path $WorkDirectory
+    # An image from 2026.12.7 on carries the two installers in C:\RISE\vendor, and register-host.ps1 finds them there and checks
+    # their hash, signature and publisher itself. Only an image without them needs the installers from Microsoft.
+    $vendorDirectory = Join-Path $RiseRoot 'vendor'
+    $vendorAgent = @(Get-ChildItem -LiteralPath $vendorDirectory -Filter 'Microsoft.RDInfra.RDAgent.Installer-x64*.msi' -File -ErrorAction SilentlyContinue)
+    $vendorBootLoader = @(Get-ChildItem -LiteralPath $vendorDirectory -Filter 'Microsoft.RDInfra.RDAgentBootLoader.Installer-x64*.msi' -File -ErrorAction SilentlyContinue)
+    $fromVendor = ($vendorAgent.Count -eq 1 -and $vendorBootLoader.Count -eq 1)
+    Write-Fact 'vendor' $(if ($fromVendor) { 'yes' } else { 'no' })
+
     $installers = @(
         @{ Name = 'agent'; LinkId = '2310011' },
         @{ Name = 'bootloader'; LinkId = '2311028' }
     )
     $paths = @{}
-    foreach ($installer in $installers) {
+    if (-not $fromVendor) {
+        $null = New-Item -ItemType Directory -Force -Path $WorkDirectory
+    }
+    foreach ($installer in $(if ($fromVendor) { @() } else { $installers })) {
         $path = Join-Path $WorkDirectory ($installer.Name + '.msi')
         $downloaded = $false
         for ($attempt = 1; $attempt -le 5 -and -not $downloaded; $attempt++) {
@@ -140,7 +152,11 @@ try {
     # code 3 without it) is newer than image 2026.12.5: only a script that has the parameter gets it.
     $gateSupported = Select-String -LiteralPath $registerScript -Pattern 'EnforcementWaitSeconds' -Quiet
     Write-Fact 'regate' $(if ($gateSupported) { 'yes' } else { 'no' })
-    $registerArguments = @{ RegistrationToken = $RegistrationToken; AgentMsi = $paths['agent']; BootLoaderMsi = $paths['bootloader'] }
+    $registerArguments = @{ RegistrationToken = $RegistrationToken }
+    if (-not $fromVendor) {
+        $registerArguments['AgentMsi'] = $paths['agent']
+        $registerArguments['BootLoaderMsi'] = $paths['bootloader']
+    }
     if ($gateSupported) {
         $registerArguments['EnforcementWaitSeconds'] = $EnforcementWaitSeconds
     }

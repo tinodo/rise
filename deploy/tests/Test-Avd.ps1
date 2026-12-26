@@ -66,10 +66,11 @@ function Reset-AvdFake {
             FirstStartHangs = @()
             GateRefuses = @()
             NoGate = @()
-            ReadyFailsFirst = @()
-            ReadyNever = @()
+            SettleFailsFirst = @()
+            SettleNever = @()
             RegisterFailsFirst = @()
             RegisterFailsAlways = @()
+            RegisterRefusals = @{}
             HandlerLogOutput = $null
             RecoverAfterVm = @()
             EventsFail = @()
@@ -107,9 +108,9 @@ function Get-AvdFakeVm {
             ListingsAtRestart = [System.Collections.Generic.List[int]]::new()
             FirstPolls = 0
             FirstScript = ''
-            ReadyPuts = 0
-            ReadyPolls = 0
-            ReadyPing = ''
+            SettlePuts = 0
+            SettlePolls = 0
+            SettleParameters = $null
             AgentPuts = 0
             HandlerPolls = 0
             ServiceFixed = $false
@@ -445,7 +446,7 @@ function global:az {
                             'f 2048 RunCommandHandlerWindows\2.0.23\RunCommandExtension.log',
                             'f 0 RunCommandHandlerWindows\2.0.23\Downloads\rise-avd-agent\stderr',
                             'o stderr Cannot process command because of one or more missing mandatory parameters: RegistrationToken.',
-                            'p +212 s powershell.exe -ExecutionPolicy Unrestricted -File C:\Packages\Microsoft.CPlat.Core.RunCommandHandlerWindows\2.0.23\Downloads\rise-avd-agent\script0.ps1',
+                            'p +212 s Script_rise-avd-agent_0.ps1 -ExecutionPolicy Unrestricted -File',
                             "l 2026-12-25T23:53:54 rise-avd-agent: failed for 00000000-0000-0000-0000-000000000778 by $('ops' + '@' + 'example.test')",
                             "l 2026-12-25T23:53:55 rise-avd-agent: decrypt failed for value $script:Token",
                             ('l a line that holds a character outside the allowed range: ' + [string] [char] 233),
@@ -608,9 +609,10 @@ function global:az {
                 }
                 return
             }
-            if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-(?<which>first|ready)(?<attempt>[0-9]*)$') {
+            if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-(?<which>first|settle)(?<attempt>[0-9]*)$') {
                 $vm = $Matches['vm']
                 $which = $Matches['which']
+                $attemptText = $Matches['attempt']
                 $item = Get-AvdFakeVm -Name $vm
                 $item.VmId = $Matches['vmid']
                 if ($method -eq 'put') {
@@ -620,10 +622,9 @@ function global:az {
                         $item.FirstPolls = 0
                     }
                     else {
-                        $item.ReadyPuts++
-                        $item.ReadyPolls = 0
-                        $ping = @(@($body.properties.protectedParameters) | Where-Object { $null -ne $_ -and $_.name -eq 'Ping' })[0]
-                        $item.ReadyPing = $(if ($null -ne $ping) { [string] $ping.value } else { '' })
+                        $item.SettlePuts++
+                        $item.SettlePolls = 0
+                        $item.SettleParameters = $body.properties.parameters
                     }
                     & $send @{ properties = @{ provisioningState = 'Succeeded' } }
                     return
@@ -632,27 +633,36 @@ function global:az {
                     $fake.Events.Add("${which}-delete:$vm")
                     return
                 }
-                if ($which -eq 'ready') {
-                    $item.ReadyPolls++
-                    if ($item.ReadyPolls -lt 2) {
+                if ($which -eq 'settle') {
+                    $item.SettlePolls++
+                    if ($item.SettlePolls -lt 2) {
                         & $send @{ properties = @{ instanceView = @{ executionState = 'Running' } } }
                         return
                     }
-                    $failing = ($vm -in @($fake.Scenario.ReadyFailsFirst) -and $item.ReadyPuts -le 1) -or ($vm -in @($fake.Scenario.ReadyNever))
+                    $failing = ($vm -in @($fake.Scenario.SettleFailsFirst) -and $item.SettlePuts -le 1) -or ($vm -in @($fake.Scenario.SettleNever))
                     if ($failing) {
-                        # The Run Command of the handler fails before the script runs: no output at all, an error on the error stream.
-                        $errorText = "Cannot process command because of one or more missing mandatory parameters: Ping. Id 00000000-0000-0000-0000-000000000777 for " +
-                            ('ops' + '@' + 'example.test') + " $script:Token`n at " + ('C:\Us' + 'ers\someone\script0.ps1')
+                        # The handler starts the script with -File and PowerShell refuses: no output at all, an error on the error stream.
+                        $errorText = "Script_rise-avd-settle${attemptText}_0.ps1 : Cannot dot-source this command because it was defined in a different language mode " +
+                            "(id 00000000-0000-0000-0000-000000000777, " + ('ops' + '@' + 'example.test') + ", $script:Token) at " + ('C:\Us' + 'ers\someone\script0.ps1')
                         & $send @{ properties = @{ instanceView = @{
                             executionState = 'Failed'; exitCode = 1; output = ''; error = $errorText
-                            executionMessage = 'Script execution failed'; startTime = '2026-12-25T23:53:40Z'; endTime = '2026-12-25T23:53:52Z'
+                            executionMessage = 'RunCommand script execution completed'; startTime = '2026-12-25T23:53:40Z'; endTime = '2026-12-25T23:53:41Z'
                         } } }
                         return
                     }
-                    $ping = $(if ($item.ReadyPing -ceq 'probe') { 'ok' } elseif ($item.ReadyPing) { 'other' } else { 'none' })
+                    $proofFacts = if ($vm -in @($fake.Scenario.NoGate)) {
+                        "rise.gate=no`nrise.proof=skipped`nrise.proofwait=1`nrise.proofat=75`n"
+                    }
+                    elseif ($vm -in @($fake.Scenario.GateRefuses)) {
+                        "rise.gate=yes`nrise.proof=pending`nrise.proofwait=600`nrise.proofat=672`nrise.proofstate=running`nrise.tlsamples=30`nrise.tlchanges=1`nrise.tla=72-F-ok---R`n"
+                    }
+                    else {
+                        "rise.gate=yes`nrise.proof=proven`nrise.proofwait=214`nrise.proofat=285`nrise.proofstate=blocked`nrise.proofafter=49`nrise.proofrepair=service-restart`n" +
+                        "rise.tlsamples=22`nrise.tlchanges=3`nrise.tla=71-F-ok---R`nrise.tlb=128-C-dot-ok-R`nrise.tlc=236-F-ok---R`n"
+                    }
                     & $send @{ properties = @{ instanceView = @{
                         executionState = 'Succeeded'; exitCode = 0
-                        output = "rise.langmode=FullLanguage`nrise.ping=$ping`nrise.firstboot=success`nrise.uptime=58`nrise.firstseconds=74`nrise.firstpending=2`nrise.result=ok`n"
+                        output = "rise.langmode=FullLanguage`nrise.uptime=71`n$proofFacts" + "rise.result=ok`n"
                     } } }
                     return
                 }
@@ -664,21 +674,21 @@ function global:az {
                 if ($vm -in @($fake.Scenario.FirstStartFails)) {
                     & $send @{ properties = @{ instanceView = @{
                         executionState = 'Failed'; exitCode = 1
-                        output = "rise.langmode=FullLanguage`nrise.ping=none`nrise.firstboot=failed`nrise.firstseconds=95`nrise.firstpending=2`nrise.error=FirstStartNotDone`n"
+                        output = "rise.langmode=FullLanguage`nrise.firstboot=failed`nrise.firstseconds=95`nrise.firstpending=2`nrise.error=FirstStartNotDone`n"
                     } } }
                     return
                 }
                 & $send @{ properties = @{ instanceView = @{
                     executionState = 'Succeeded'; exitCode = 0
-                    output = "rise.langmode=FullLanguage`nrise.ping=none`nrise.firstboot=success`nrise.uptime=240`nrise.firstseconds=74`nrise.firstpending=2`nrise.result=ok`n"
+                    output = "rise.langmode=FullLanguage`nrise.firstboot=success`nrise.uptime=240`nrise.firstseconds=74`nrise.firstpending=2`nrise.result=ok`n"
                 } } }
                 return
             }
-            if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-agent(?<retry>-b)?$') {
+            if ($path -match '^(?<vmid>.+/virtualMachines/(?<vm>[^/]+))/runCommands/rise-avd-agent(?<retry>-[b-f])?$') {
                 $vm = $Matches['vm']
                 $item = Get-AvdFakeVm -Name $vm
                 $item.VmId = $Matches['vmid']
-                $isRetry = [bool] $Matches['retry']
+                $attemptIndex = $(if ($Matches['retry']) { [int] [char] $Matches['retry'].Substring(1, 1) - 96 } else { 1 })
                 if ($method -eq 'put') {
                     $fake.Events.Add("rc-put:$vm")
                     Write-Host 'FAKE runcommand-put'
@@ -698,10 +708,11 @@ function global:az {
                     & $send @{ properties = @{ instanceView = @{ executionState = 'Running' } } }
                     return
                 }
-                if ($vm -in @($fake.Scenario.RegisterFailsAlways) -or ($vm -in @($fake.Scenario.RegisterFailsFirst) -and -not $isRetry)) {
-                    # The Run Command of the handler fails before the script runs: no fact at all, and a message on the error stream
-                    # that holds the token and a mail address (the proof must mask both).
-                    $errorText = "A parameter cannot be found that matches parameter name RegistrationToken. Value $script:Token for " + ('ops' + '@' + 'example.test')
+                if ($vm -in @($fake.Scenario.RegisterFailsAlways) -or ($vm -in @($fake.Scenario.RegisterFailsFirst) -and $attemptIndex -le 1) -or
+                    ($fake.Scenario.RegisterRefusals.ContainsKey($vm) -and $attemptIndex -le $fake.Scenario.RegisterRefusals[$vm])) {
+                    # The handler starts the script with -File and PowerShell refuses it: no fact at all, and a message on the error
+                    # stream that holds the token and a mail address (the proof must mask both).
+                    $errorText = "Script_rise-avd-agent_0.ps1 : Cannot dot-source this command because it was defined in a different language mode. Value $script:Token for " + ('ops' + '@' + 'example.test')
                     & $send @{ properties = @{ instanceView = @{
                         executionState = 'Failed'; exitCode = 1; output = ''; error = $errorText
                         executionMessage = 'Script execution failed'; startTime = '2026-12-25T23:53:40Z'; endTime = '2026-12-25T23:54:02Z'
@@ -2339,21 +2350,23 @@ Invoke-RiseTest -Name 'AVD: met -AgentInstall image gaat het token naar het scri
     Assert-True -Condition $state.Passed -Message "de keten slaagt met het script van het image ($($state.Verdict))"
     Assert-Equal 'image' $state.AgentInstall 'de uitkomst zegt hoe de agent is geinstalleerd'
     Assert-Sequence -Commands @($fake.Events) -ExpectedInOrder @(
-        'ext-put:', 'first-put:', 'first-delete:', 'restart:', 'ready-put:', 'ready-delete:', 'rc-put:', 'rc-delete:', 'token-delete', 'session-list', 'restart:', 'check-put:'
-    ) -Message 'de volgorde van de engine: extensie, de eerste start afwachten, herstarten, wachten tot de VM een Run Command met een beschermde parameter uitvoert, dan pas de registratie; de herstart van de proef komt daarna'
+        'ext-put:', 'first-put:', 'first-delete:', 'restart:', 'settle-put:', 'settle-delete:', 'rc-put:', 'rc-delete:', 'token-delete', 'session-list', 'restart:', 'check-put:'
+    ) -Message 'de volgorde van de engine: extensie, de eerste start afwachten, herstarten, wachten op het bewijs van de kanarie, dan pas de registratie; de herstart van de proef komt daarna'
     Assert-Equal 4 @($fake.Events | Where-Object { $_ -like 'restart:*' }).Count 'elke VM wordt twee keer herstart: na de eerste start en na de registratie'
-    Assert-True -Condition ($state.Phases.Contains('eerste-start') -and $state.Phases.Contains('gereed')) -Message 'de eerste start en de herstart, en het wachten op de VM, hebben een eigen fase'
-    $readyBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-ready1' -and $_.Method -eq 'put' })
-    Assert-Equal 2 $readyBodies.Count 'een Run Command voor het wachten op de VM per host, onder een eigen naam'
-    foreach ($bodyItem in $readyBodies) {
+    Assert-True -Condition ($state.Phases.Contains('eerste-start') -and $state.Phases.Contains('kanarie')) -Message 'de eerste start en de herstart, en het wachten op de kanarie, hebben een eigen fase'
+    $settleBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-settle1' -and $_.Method -eq 'put' })
+    Assert-Equal 2 $settleBodies.Count 'een Run Command voor het wachten op de kanarie per host, onder een eigen naam'
+    foreach ($bodyItem in $settleBodies) {
         $json = $bodyItem.Json | ConvertFrom-Json
-        Assert-True -Condition ($json.properties.protectedParameters[0].name -eq 'Ping' -and $json.properties.protectedParameters[0].value -eq 'probe' -and
-            $bodyItem.Json -notlike "*$script:Token*" -and $json.properties.source.script -notmatch 'RegistrationToken|msiexec|Start-Process') `
-            -Message 'dat Run Command draagt een onschuldige beschermde parameter, zoals de registratie het token draagt, en niet het token'
+        Assert-True -Condition ($null -eq $json.properties.PSObject.Properties['protectedParameters'] -and $json.properties.parameters[0].name -eq 'WaitSeconds' -and $json.properties.parameters[0].value -eq '600' -and
+            $json.properties.timeoutInSeconds -eq 780 -and $bodyItem.Json -notlike "*$script:Token*" -and $json.properties.source.script -match 'enforcement\.json' -and $json.properties.source.script -notmatch 'RegistrationToken|msiexec|Start-Process') `
+            -Message 'dat Run Command heeft geen token en geen beschermde parameter, wacht hoogstens 600 seconden op het bewijs en mag 780 seconden lopen'
     }
     foreach ($item in $state.Hosts) {
-        Assert-True -Condition ($item.ReadyAttempts -eq 1 -and $null -ne $item.ReadySeconds -and $item.ReadyUptime -eq '58' -and $item.ReadyLang -eq 'FullLanguage' -and $item.ReadyDetails.Count -eq 0 -and $item.RegisterAttempts -eq 1) `
-            -Message "$($item.VmName): de VM antwoordde na de herstart in een poging, de registratie had een poging"
+        Assert-True -Condition ($item.SettleAttempts -eq 1 -and $item.SettleDone -and $item.SettleUptime -eq '71' -and $item.SettleLang -eq 'FullLanguage' -and $item.SettleProof -eq 'proven' -and $item.SettleSeconds -eq '214' -and
+            $item.SettleProofAt -eq '285' -and $item.SettleState -eq 'blocked' -and $item.SettleAfter -eq '49' -and $item.SettleRepair -eq 'service-restart' -and $item.SettleDetails.Count -eq 0 -and
+            $item.SettleTimeline.Count -eq 3 -and $item.SettleTimeline[1] -eq '128-C-dot-ok-R' -and $item.SettleSamples -eq '22' -and $item.SettleChanges -eq '3' -and $item.RegisterAttempts -eq 1) `
+            -Message "$($item.VmName): de VM wachtte na de herstart in een poging op de kanarie, met een tijdlijn, en de registratie had een poging"
     }
     $firstBodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-first' -and $_.Method -eq 'put' })
     Assert-Equal 2 $firstBodies.Count 'een run command voor de eerste start per host'
@@ -2390,8 +2403,8 @@ Invoke-RiseTest -Name 'AVD: met -AgentInstall image gaat het token naar het scri
     $markdown = (Format-ProofAvdLines -Avd $state) -join "`n"
     Assert-True -Condition ($markdown -match 'geinstalleerd door C:\\RISE\\bin\\register-host\.ps1 van het image') -Message 'de samenvatting zegt dat het image de agent installeerde'
     Assert-True -Condition ($markdown -match 'De volgorde van de engine op een RISE-image' -and
-        $markdown -match 'rp\d{6}-03: eerste start 74 s \(2 onderdeel/onderdelen van het beleid wachten op een herstart\); herstart \d+ s; Run Command met beschermde parameter na de herstart: antwoord na \d+ s in poging 1, de VM draaide 58 s, taalmodus FullLanguage; register-host\.ps1 118 s \(exitcode 0; het script van het image kent de registratiepoort\); kanarie: blocked na 52 s\.') `
-        -Message 'de samenvatting toont per host de eerste start, de herstart, de registratie en het bewijs van de kanarie'
+        $markdown -match 'rp\d{6}-03: eerste start 74 s \(2 onderdeel/onderdelen van het beleid wachten op een herstart\); herstart \d+ s; wachten op de kanarie, poging 1: het Run Command begon toen de VM 71 s draaide, taalmodus FullLanguage; bewijs van de kanarie na 214 s \(de VM draaide 285 s\); kanarie: blocked na 49 s, hersteld door service-restart; tijdlijn tijdens het wachten \(22 metingen, 3 veranderingen\): 71 F ok - R; 128 C dot ok R; 236 F ok - R; register-host\.ps1 118 s \(exitcode 0; het script van het image kent de registratiepoort\); kanarie: blocked na 52 s\.') `
+        -Message 'de samenvatting toont per host de eerste start, de herstart, het wachten op de kanarie met zijn tijdlijn, de registratie en het bewijs van de kanarie'
     Assert-True -Condition ($markdown -match 'Taalmodus van PowerShell in het Run Command van de registratie: ConstrainedLanguage \(1x\), FullLanguage \(1x\)\.') -Message 'de samenvatting toont de taalmodus per soort, met aantallen'
     $language03 = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0].Language
     $language04 = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-04' })[0].Language
@@ -2453,7 +2466,7 @@ Invoke-RiseTest -Name 'AVD: een host waarvan de eerste start mislukt of niet kla
 Invoke-RiseTest -Name 'AVD: zonder image blijft de volgorde zoals ze was: geen eerste start apart en geen extra herstart' -Action {
     $run = Invoke-AvdFakeRun -Hosts 3 -AgentInstall script
     $fake = $global:AVD_FAKE
-    Assert-True -Condition ($run.State.Passed -and @($fake.Events | Where-Object { $_ -like 'first-*' -or $_ -like 'ready-*' }).Count -eq 0 -and -not $run.State.Phases.Contains('eerste-start') -and
+    Assert-True -Condition ($run.State.Passed -and @($fake.Events | Where-Object { $_ -like 'first-*' -or $_ -like 'settle-*' }).Count -eq 0 -and -not $run.State.Phases.Contains('eerste-start') -and
         @($fake.Events | Where-Object { $_ -like 'restart:*' }).Count -eq 3) `
         -Message 'met het eigen script van de proef is er geen eerste start om af te wachten, geen wachten op de VM en een herstart per host'
     Assert-True -Condition (((Format-ProofAvdLines -Avd $run.State) -join "`n") -notmatch 'De volgorde van de engine op een RISE-image') -Message 'en de samenvatting heeft dat deel niet'
@@ -2479,6 +2492,11 @@ Invoke-RiseTest -Name 'AVD: de tekst van een Run Command dat niet slaagt wordt k
     }
     $detail = Get-ProofAvdRunCommandDetail -View $view -Secret $secret
     Assert-Equal 'exitcode 1; liep 22 s; melding: Script execution failed for <mail>; foutstroom: Cannot process command: <token>; uitvoer leeg' $detail 'exitcode, duur, melding, foutstroom en een lege uitvoer, gemaskeerd'
+    $restartDone = [datetime]::Parse('2026-12-25T23:52:00Z', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal)
+    Assert-Equal 'exitcode 1; begon 100 s na het einde van de herstart; liep 22 s; melding: Script execution failed for <mail>; foutstroom: Cannot process command: <token>; uitvoer leeg' (Get-ProofAvdRunCommandDetail -View $view -Secret $secret -RestartDoneUtc $restartDone) 'met het einde van de herstart zegt het ook hoe lang daarna het script begon'
+    Assert-Equal $detail (Get-ProofAvdRunCommandDetail -View $view -Secret $secret -RestartDoneUtc ([datetime]::Parse('2024-01-01T00:00:00Z', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal))) 'een einde van de herstart dat niet bij dit Run Command kan horen, geeft geen tijd'
+    Assert-Equal '2026-12-25T23:53:40' (Get-ProofAvdRunCommandStart -View $view).ToString('yyyy-MM-ddTHH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture) 'de starttijd van het script komt uit het uitvoeringsbeeld'
+    Assert-True -Condition ($null -eq (Get-ProofAvdRunCommandStart -View ([pscustomobject]@{ executionState = 'Running' })) -and $null -eq (Get-ProofAvdRunCommandStart -View $null)) -Message 'zonder starttijd is er geen tijd'
     $quiet = Get-ProofAvdRunCommandDetail -View ([pscustomobject]@{ executionState = 'Failed'; exitCode = -1; output = "rise.langmode=FullLanguage`n" })
     Assert-Equal 'exitcode -1; foutstroom leeg' $quiet 'een uitvoer met een feit wordt niet herhaald'
     Assert-Equal 'geen uitvoeringsgegevens van het Run Command' (Get-ProofAvdRunCommandDetail -View $null) 'zonder gegevens zegt het dat'
@@ -2503,65 +2521,72 @@ Invoke-RiseTest -Name 'AVD: de tekst van een Run Command dat niet slaagt wordt k
     Assert-True -Condition ((ConvertFrom-ProofAvdHandlerLog -Output 'niets bruikbaars').Header -eq '' -and @((ConvertFrom-ProofAvdHandlerLog -Output $null).Rows).Count -eq 0) -Message 'zonder kopregel is er geen logboek'
 }
 
-Invoke-RiseTest -Name 'AVD: de VM moet na de herstart een Run Command met een beschermde parameter uitvoeren voor de registratie; wat er mislukt blijft zichtbaar en gemaskeerd' -Action {
-    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ ReadyFailsFirst = @('riseproof-03') }
+Invoke-RiseTest -Name 'AVD: na de herstart wacht de proef op de kanarie met een Run Command zonder token; een start die niet lukt, wordt opnieuw geprobeerd en blijft zichtbaar en gemaskeerd' -Action {
+    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ SettleFailsFirst = @('riseproof-03') }
     $fake = $global:AVD_FAKE
     $state = $run.State
     $slow = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
-    Assert-True -Condition ($state.Passed -and $slow.Drained -and $slow.ReadyAttempts -eq 2 -and $slow.ReadyDetails.Count -eq 1) `
-        -Message "een VM die pas bij de tweede poging antwoordt, doorloopt de keten ($($state.Verdict); pogingen $($slow.ReadyAttempts))"
-    $detail = [string] $slow.ReadyDetails[0]
-    $expectedDetail = 'poging 1: Failed: exitcode 1; liep 12 s; melding: Script execution failed; foutstroom: Cannot process command because of one or more missing mandatory parameters: Ping. Id <id> for <mail> <token> at ' + ('C:\Us' + 'ers\<user>\script0.ps1') + '; uitvoer leeg'
-    Assert-True -Condition ($detail -like $expectedDetail) `
-        -Message "de reden van de eerste poging staat bij de host, zonder token, mailadres, id of gebruikersnaam ($detail)"
-    Assert-Equal 2 @($fake.Events | Where-Object { $_ -eq 'ready-put:riseproof-03' }).Count 'de tweede poging gaat onder een eigen naam (rise-avd-ready2)'
-    Assert-Equal 1 @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-ready2' -and $_.Method -eq 'put' }).Count 'alleen voor de host die de eerste poging miste'
+    Assert-True -Condition ($state.Passed -and $slow.Drained -and $slow.SettleDone -and $slow.SettleAttempts -eq 2 -and $slow.SettleDetails.Count -eq 1) `
+        -Message "een VM waarvan de eerste poging niet start, wacht bij de tweede op de kanarie en doorloopt de keten ($($state.Verdict); pogingen $($slow.SettleAttempts))"
+    $detail = [string] $slow.SettleDetails[0]
+    $expectedDetail = 'poging 1: Failed: exitcode 1; liep 1 s; melding: RunCommand script execution completed; foutstroom: Script_rise-avd-settle1_0.ps1 : Cannot dot-source this command because it was defined in a different language mode (id <id>, <mail>, <token>) at ' + ('C:\Us' + 'ers\<user>\script0.ps1') + '; uitvoer leeg'
+    Assert-Equal $expectedDetail $detail 'de reden van de eerste poging staat bij de host, zonder token, mailadres, id of gebruikersnaam'
+    Assert-Equal 2 @($fake.Events | Where-Object { $_ -eq 'settle-put:riseproof-03' }).Count 'de tweede poging gaat onder een eigen naam (rise-avd-settle2)'
+    Assert-Equal 1 @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-settle2' -and $_.Method -eq 'put' }).Count 'alleen voor de host die de eerste poging miste'
     Assert-True -Condition ($slow.HandlerLogWanted -and $null -ne $slow.HandlerLog -and @($fake.Events | Where-Object { $_ -like 'handler-put:*' }).Count -eq 1 -and $state.Phases.Contains('handlerlog')) `
         -Message 'een Run Command zonder een enkel feit zet de logboeken van de handler in de VM op de lijst, ook als de host erdoor komt'
     $text = (Format-ProofAvdLines -Avd $state) -join "`n"
-    Assert-True -Condition ($text -match 'rp\d{6}-03: .*Run Command met beschermde parameter na de herstart: antwoord na \d+ s in poging 2, de VM draaide 58 s, taalmodus FullLanguage; wachten op de VM, poging 1: Failed: exitcode 1' -and
-        $text -match 'Wat de Run Command-handler in de VM zelf opschreef' -and         $text -match '(?m)^f 2048 RunCommandHandlerWindows\\2\.0\.23\\RunCommandExtension\.log$' -and $text -match '(?m)^p \+212 s powershell\.exe -ExecutionPolicy Unrestricted -File C:\\Packages\\Microsoft\.CPlat' -and
+    Assert-True -Condition ($text -match 'rp\d{6}-03: .*wachten op de kanarie, poging 2: het Run Command begon toen de VM 71 s draaide, taalmodus FullLanguage; bewijs van de kanarie na 214 s .*; wachten op de kanarie, poging 1: Failed: exitcode 1' -and
+        $text -match 'Wat de Run Command-handler in de VM zelf opschreef' -and $text -match '(?m)^f 2048 RunCommandHandlerWindows\\2\.0\.23\\RunCommandExtension\.log$' -and $text -match '(?m)^p \+212 s Script_rise-avd-agent_0\.ps1 -ExecutionPolicy Unrestricted -File$' -and
         $text -match '(?m)^l 2026-12-25T23:53:54 rise-avd-agent: failed for <id> by <mail>$' -and $text -match '(?m)^l 2026-12-25T23:53:55 rise-avd-agent: decrypt failed for value <token>$' -and $text -notmatch 'outside the allowed range') `
         -Message 'de samenvatting toont het wachten per host en het logboek van de handler, gemaskeerd; een regel met een teken buiten ASCII telt niet'
     Assert-True -Condition ($text -notlike "*$script:Token*" -and $text -notmatch 'ops@example' -and $text -notmatch '00000000-0000-0000-0000-000000000777|00000000-0000-0000-0000-000000000778' -and $text -notmatch 'this is not a line of the allowed shape') `
         -Message 'geen token, mailadres of id in de samenvatting, en geen regel van een andere vorm'
     Assert-True -Condition ((ConvertTo-Json -InputObject $state -Depth 8) -notlike "*$script:Token*") -Message 'het token staat ook niet in de uitkomst'
 
-    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ ReadyNever = @('riseproof-04') }
+    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ SettleNever = @('riseproof-04') }
     $fake = $global:AVD_FAKE
     $state = $run.State
     $silent = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-04' })[0]
-    Assert-True -Condition (-not $state.Passed -and $silent.Stage -eq 'failed' -and $silent.Failure -eq 'na de eerste herstart: de VM draait geen Run Command met een beschermde parameter (4 poging(en))' -and $silent.ReadyDetails.Count -eq 4) `
-        -Message "een VM die niet antwoordt, valt uit na vier pogingen met een reden ($($silent.Failure))"
+    Assert-True -Condition (-not $state.Passed -and $silent.Stage -eq 'failed' -and $silent.Failure -eq 'na de eerste herstart: de VM draait geen Run Command (8 poging(en))' -and $silent.SettleDetails.Count -eq 8) `
+        -Message "een VM die geen Run Command start, valt uit na acht pogingen met een reden ($($silent.Failure))"
     Assert-Equal 0 @($fake.Events | Where-Object { $_ -eq 'rc-put:riseproof-04' }).Count 'zo''n host krijgt het registratietoken niet'
     Assert-Equal 2 @($state.Hosts | Where-Object { $_.Drained }).Count 'de andere hosts doorliepen de keten'
     Assert-True -Condition ($state.Verdict -like '2 van de 3 session hosts*' -and $state.TokenRevoked) -Message 'het oordeel telt de hosts die slaagden en het token is ingetrokken'
+
+    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ GateRefuses = @('riseproof-03'); NoGate = @('riseproof-04') }
+    $text = (Format-ProofAvdLines -Avd $run.State) -join "`n"
+    Assert-True -Condition ($text -match 'rp\d{6}-03: .*geen bewijs van de kanarie binnen de tijd \(pending\); kanarie: running; tijdlijn tijdens het wachten \(30 metingen, 1 veranderingen\): 72 F ok - R' -and
+        $text -match 'rp\d{6}-04: .*dit image kent de registratiepoort niet: geen bewijs om op te wachten') `
+        -Message 'zonder bewijs of zonder registratiepoort zegt de samenvatting het per host'
 }
 
-Invoke-RiseTest -Name 'AVD: een registratie die zonder enkel feit eindigt wordt een keer opnieuw geprobeerd; slaagt het dan niet, dan valt de host uit met wat er bekend is' -Action {
-    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ RegisterFailsFirst = @('riseproof-03') }
+Invoke-RiseTest -Name 'AVD: een registratie die zonder enkel feit eindigt wordt opnieuw geprobeerd, tot zes keer; slaagt het dan niet, dan valt de host uit met wat er bekend is' -Action {
+    $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ RegisterRefusals = @{ 'riseproof-03' = 2 } }
     $fake = $global:AVD_FAKE
     $state = $run.State
     $retried = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
-    Assert-True -Condition ($state.Passed -and $retried.Drained -and $retried.RegisterAttempts -eq 2 -and $retried.RegisterDetails.Count -eq 1) `
-        -Message "een eerste poging zonder antwoord van het script en een tweede die slaagt: de host doorloopt de keten ($($state.Verdict))"
-    Assert-True -Condition ([string] $retried.RegisterDetails[0] -eq 'poging 1: Failed; exitcode 1; liep 22 s; melding: Script execution failed; foutstroom: A parameter cannot be found that matches parameter name RegistrationToken. Value <token> for <mail>; uitvoer leeg') `
+    Assert-True -Condition ($state.Passed -and $retried.Drained -and $retried.RegisterAttempts -eq 3 -and $retried.RegisterDetails.Count -eq 2) `
+        -Message "twee pogingen zonder antwoord van het script en een derde die slaagt: de host doorloopt de keten ($($state.Verdict))"
+    Assert-True -Condition ([string] $retried.RegisterDetails[0] -eq 'poging 1: Failed; exitcode 1; liep 22 s; melding: Script execution failed; foutstroom: Script_rise-avd-agent_0.ps1 : Cannot dot-source this command because it was defined in a different language mode. Value <token> for <mail>; uitvoer leeg') `
         -Message "wat het Run Command over zichzelf zei, staat bij de host, gemaskeerd ($($retried.RegisterDetails[0]))"
-    Assert-Equal 2 @($fake.Events | Where-Object { $_ -eq 'rc-put:riseproof-03' }).Count 'twee pogingen voor die host'
+    Assert-Equal 3 @($fake.Events | Where-Object { $_ -eq 'rc-put:riseproof-03' }).Count 'drie pogingen voor die host'
     Assert-Equal 1 @($fake.Events | Where-Object { $_ -eq 'rc-put:riseproof-02' }).Count 'en een voor de andere hosts'
     Assert-Equal 1 @($fake.Bodies | Where-Object { $_.Path -like '*/riseproof-03/runCommands/rise-avd-agent-b' -and $_.Method -eq 'put' }).Count 'de tweede poging heeft een andere naam'
-    Assert-True -Condition (@($state.Notes | Where-Object { $_ -like 'Bij rp*-03 gaf de eerste poging van de registratie geen antwoord van het script; de tweede poging slaagde.' }).Count -eq 1) -Message 'er is een melding'
+    Assert-Equal 1 @($fake.Bodies | Where-Object { $_.Path -like '*/riseproof-03/runCommands/rise-avd-agent-c' -and $_.Method -eq 'put' }).Count 'en de derde ook'
+    Assert-True -Condition (@($state.Notes | Where-Object { $_ -eq "Bij $($retried.ComputerName) gaf de registratie 2 keer geen antwoord van het script; poging 3 slaagde." }).Count -eq 1) -Message 'er is een melding'
     Assert-True -Condition ($retried.HandlerLogWanted -and $null -ne $retried.HandlerLog) -Message 'en het logboek van de handler is gelezen'
-    Assert-Equal 4 @($fake.Events | Where-Object { $_ -like 'rc-delete:*' }).Count 'elk Run Command met het token is verwijderd, ook dat van de eerste poging (drie hosts en een extra poging)'
+    Assert-Equal 5 @($fake.Events | Where-Object { $_ -like 'rc-delete:*' }).Count 'elk Run Command met het token is verwijderd, ook die van de eerste pogingen (drie hosts en twee extra pogingen)'
     $text = (Format-ProofAvdLines -Avd $state) -join "`n"
-    Assert-True -Condition ($text -match 'rp\d{6}-03: .*registratie, poging 1: Failed; exitcode 1; liep 22 s' -and $text -notlike "*$script:Token*" -and $text -notmatch 'ops@example') -Message 'de samenvatting toont het en maskeert het'
+    Assert-True -Condition ($text -match 'rp\d{6}-03: .*registratie, poging 1: Failed; exitcode 1; liep 22 s.*registratie, poging 2: Failed; exitcode 1; liep 22 s' -and $text -notlike "*$script:Token*" -and $text -notmatch 'ops@example') -Message 'de samenvatting toont het en maskeert het'
 
     $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ RegisterFailsAlways = @('riseproof-03') }
     $state = $run.State
     $fake = $global:AVD_FAKE
     $failed = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0]
-    Assert-True -Condition (-not $state.Passed -and $failed.Stage -eq 'failed' -and $failed.Failure -eq 'agent: Failed (2 pogingen)' -and $failed.RegisterDetails.Count -eq 2 -and $failed.RegisterAttempts -eq 2) `
-        -Message "twee pogingen zonder antwoord: de host valt uit met het aantal pogingen ($($failed.Failure))"
+    Assert-True -Condition (-not $state.Passed -and $failed.Stage -eq 'failed' -and $failed.Failure -eq 'agent: Failed (6 pogingen)' -and $failed.RegisterDetails.Count -eq 6 -and $failed.RegisterAttempts -eq 6) `
+        -Message "zes pogingen zonder antwoord: de host valt uit met het aantal pogingen ($($failed.Failure))"
+    Assert-Equal 6 @($fake.Events | Where-Object { $_ -eq 'rc-put:riseproof-03' }).Count 'en meer dan zes pogingen zijn er niet'
     Assert-Equal 2 @($state.Hosts | Where-Object { $_.Drained }).Count 'de andere hosts doorliepen de keten'
     Assert-True -Condition ($null -ne $failed.HandlerLog -and @($fake.Events | Where-Object { $_ -eq 'handler-put:riseproof-03' }).Count -eq 1) -Message 'de diagnose leest het logboek van de handler'
     Assert-True -Condition ($state.Verdict -like '2 van de 3 session hosts*' -and $state.TokenRevoked) -Message 'het oordeel telt de hosts die slaagden en het token is ingetrokken'
@@ -2678,10 +2703,10 @@ Invoke-RiseTest -Name 'AVD: het gastscript voor de eerste start gebruikt alleen 
         $bare = & $run $root 1
         Assert-True -Condition ($bare -match '(?m)^rise\.firstboot=success' -and $bare -notmatch '(?m)^rise\.firstseconds=' -and $bare -match '(?m)^rise\.result=ok' -and $bare -match '(?m)^exit=0') `
             -Message "zonder tijden in het bestand ontbreekt alleen de duur ($bare)"
-        Assert-True -Condition ($bare -match '(?m)^rise\.ping=none' -and $bare -match '(?m)^rise\.uptime=\d+$') -Message "zonder beschermde parameter meldt het ping=none, en de VM meldt hoe lang hij draait ($bare)"
+        Assert-True -Condition ($bare -match '(?m)^rise\.uptime=\d+$') -Message "de VM meldt hoe lang hij draait ($bare)"
 
-        # The readiness check after the restart: the harmless protected parameter, started the way that the Run Command handler does it
-        # (-File with the parameters on the command line), in Windows PowerShell 5.1 and in pwsh.
+        # Started the way that the Run Command handler does it (-File with the parameters on the command line), in Windows PowerShell 5.1
+        # and in pwsh.
         $shells = @($pwsh)
         $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         if (Test-Path -LiteralPath $windowsPowerShell) {
@@ -2689,11 +2714,107 @@ Invoke-RiseTest -Name 'AVD: het gastscript voor de eerste start gebruikt alleen 
         }
         foreach ($shell in $shells) {
             $label = Split-Path -Leaf (Split-Path -Parent $shell)
-            $direct = ((& $shell -NoProfile -NonInteractive -ExecutionPolicy Unrestricted -File $path -RiseRoot $root -Ping probe 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
-            Assert-True -Condition ($direct -match '(?m)^rise\.langmode=FullLanguage' -and $direct -match '(?m)^rise\.ping=ok' -and $direct -match '(?m)^rise\.uptime=\d+' -and $direct -match '(?m)^rise\.result=ok' -and $LASTEXITCODE -eq 0) `
-                -Message "$label -File met de beschermde parameter Ping: het kwam heel aan en het script slaagde ($direct)"
-            $other = ((& $shell -NoProfile -NonInteractive -ExecutionPolicy Unrestricted -File $path -RiseRoot $root -Ping iets 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
-            Assert-True -Condition ($other -match '(?m)^rise\.ping=other') -Message "$label een andere waarde wordt als other gemeld ($other)"
+            $direct = ((& $shell -NoProfile -NonInteractive -ExecutionPolicy Unrestricted -File $path -RiseRoot $root -FirstStartMinutes 1 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
+            Assert-True -Condition ($direct -match '(?m)^rise\.langmode=FullLanguage' -and $direct -match '(?m)^rise\.uptime=\d+' -and $direct -match '(?m)^rise\.result=ok' -and $LASTEXITCODE -eq 0) `
+                -Message "$label -File met de parameters op de opdrachtregel: het script slaagde ($direct)"
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Invoke-RiseTest -Name 'AVD: het gastscript dat op de kanarie wacht, gebruikt alleen wat Constrained Language Mode toestaat, telt alleen het bewijs voor deze opstart en meldt een tijdlijn' -Action {
+    $path = Join-Path $script:ProofDirectory 'guest\Wait-AppLockerProof.ps1'
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput([System.IO.File]::ReadAllText($path), [ref] $null, [ref] $parseErrors)
+    Assert-Equal 0 @($parseErrors).Count 'het script is geldig PowerShell'
+    Assert-Equal 0 @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }, $true)).Count 'geen methodeaanroepen'
+    Assert-Equal 0 @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.MemberExpressionAst] -and $node.Static }, $true)).Count 'geen statische leden'
+    Assert-Equal 0 @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.TypeExpressionAst] }, $true)).Count 'geen typeliteralen buiten een cast'
+    Assert-Equal 0 @($ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and
+        $node.GetCommandName() -in @('Add-Type', 'New-Object', 'Invoke-Expression', 'Invoke-Command')
+    }, $true)).Count 'geen Add-Type, New-Object of Invoke-Expression'
+    Assert-True -Condition ([System.IO.File]::ReadAllText($path) -notmatch '[^\x00-\x7F]') -Message 'alleen ASCII, zoals de scripts van het image'
+
+    $pwsh = (Get-Process -Id $PID).Path
+    $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $root = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-proof-' + [guid]::NewGuid().ToString('N'))
+    [void] [System.IO.Directory]::CreateDirectory((Join-Path $root 'state'))
+    [void] [System.IO.Directory]::CreateDirectory((Join-Path $root 'bin'))
+    $registerPath = Join-Path $root 'bin\register-host.ps1'
+    $proofPath = Join-Path $root 'state\enforcement.json'
+    $bootedAt = (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
+    $thisBoot = $bootedAt.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+    $otherBoot = $bootedAt.AddHours(-3).ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+    $writeProof = {
+        param($Phase, $State, $Boot)
+        $record = '{"schemaVersion":1,"phase":"' + $Phase + '","state":"' + $State + '","bootTime":"' + $Boot + '","time":"' + $Boot + '","attempts":2,"blockedAfterSeconds":52,"repairedBy":"service-restart"}'
+        [System.IO.File]::WriteAllText($proofPath, $record, $script:Utf8)
+    }
+    try {
+        $harness = Join-Path $root 'harness.ps1'
+        $run = {
+            param($Shell, $Mode, $ExtraArguments)
+            $lines = @(
+                $(if ($Mode -eq 'constrained') { '$ExecutionContext.SessionState.LanguageMode = ''ConstrainedLanguage''' } else { '$null = 1' }),
+                "& '$path' -RiseRoot '$root' $ExtraArguments",
+                'Write-Output (''exit='' + $LASTEXITCODE)'
+            )
+            [System.IO.File]::WriteAllText($harness, ($lines -join "`r`n"), $script:Utf8)
+            return ((& $Shell -NoProfile -ExecutionPolicy Bypass -File $harness 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
+        }
+        $noRise = ((& $pwsh -NoProfile -File $path -RiseRoot (Join-Path $root 'bestaat-niet') 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
+        Assert-True -Condition ($noRise -match '(?m)^rise\.error=NoRiseImage' -and $LASTEXITCODE -eq 1) -Message "zonder C:\RISE is dit geen RISE-image ($noRise)"
+
+        [System.IO.File]::WriteAllText($registerPath, '# an image from before the gate', $script:Utf8)
+        $old = & $run $pwsh 'constrained' '-WaitSeconds 2 -IntervalSeconds 1'
+        Assert-True -Condition ($old -match '(?m)^rise\.langmode=ConstrainedLanguage' -and $old -match '(?m)^rise\.gate=no' -and $old -match '(?m)^rise\.proof=skipped' -and $old -notmatch '(?m)^rise\.tl' -and
+            $old -match '(?m)^rise\.result=ok' -and $old -match '(?m)^exit=0') `
+            -Message "een image zonder de registratiepoort heeft niets om op te wachten ($old)"
+
+        [System.IO.File]::WriteAllText($registerPath, 'param([int] $EnforcementWaitSeconds)', $script:Utf8)
+        $absent = & $run $pwsh 'constrained' '-WaitSeconds 2 -IntervalSeconds 1 -Sample no'
+        Assert-True -Condition ($absent -match '(?m)^rise\.gate=yes' -and $absent -match '(?m)^rise\.proof=absent' -and $absent -notmatch '(?m)^rise\.proofstate=' -and $absent -match '(?m)^rise\.proofwait=[2-9]$' -and
+            $absent -match '(?m)^rise\.result=ok' -and $absent -match '(?m)^exit=0') `
+            -Message "zonder bestand wacht het de tijd uit en meldt absent ($absent)"
+
+        foreach ($case in @(
+            @{ Name = 'een kanarie die nog loopt'; Phase = 'boot'; State = 'running'; Boot = $thisBoot; Proof = 'pending'; StateName = 'running' },
+            @{ Name = 'een bewijs van een andere opstart'; Phase = 'boot'; State = 'blocked'; Boot = $otherBoot; Proof = 'pending'; StateName = 'blocked' },
+            @{ Name = 'een bewijs van de eerste start'; Phase = 'first-start'; State = 'blocked'; Boot = $thisBoot; Proof = 'pending'; StateName = 'blocked' }
+        )) {
+            & $writeProof $case.Phase $case.State $case.Boot
+            $waited = & $run $pwsh 'constrained' '-WaitSeconds 2 -IntervalSeconds 1 -Sample no'
+            Assert-True -Condition ($waited -match "(?m)^rise\.proof=$($case.Proof)" -and $waited -match "(?m)^rise\.proofstate=$($case.StateName)" -and $waited -match '(?m)^rise\.proofwait=[2-9]$' -and $waited -match '(?m)^exit=0') `
+                -Message "$($case.Name) is geen bewijs: het wacht de tijd uit ($waited)"
+        }
+        foreach ($case in @(
+            @{ State = 'never'; Proof = 'never' },
+            @{ State = 'error'; Proof = 'error' }
+        )) {
+            & $writeProof 'boot' $case.State $thisBoot
+            $final = & $run $pwsh 'constrained' '-WaitSeconds 30 -IntervalSeconds 1 -Sample no'
+            Assert-True -Condition ($final -match "(?m)^rise\.proof=$($case.Proof)" -and $final -match '(?m)^rise\.proofwait=[0-2]$' -and $final -match '(?m)^exit=0') `
+                -Message "de staat $($case.State) voor deze opstart is definitief: het wacht niet ($final)"
+        }
+        & $writeProof 'boot' 'blocked' $thisBoot
+        $shells = @($pwsh)
+        if (Test-Path -LiteralPath $windowsPowerShell) {
+            $shells += $windowsPowerShell
+        }
+        foreach ($shell in $shells) {
+            $label = Split-Path -Leaf (Split-Path -Parent $shell)
+            $proven = & $run $shell 'constrained' '-WaitSeconds 30 -IntervalSeconds 1 -Sample no'
+            Assert-True -Condition ($proven -match '(?m)^rise\.proof=proven' -and $proven -match '(?m)^rise\.proofstate=blocked' -and $proven -match '(?m)^rise\.proofafter=52' -and $proven -match '(?m)^rise\.proofrepair=service-restart' -and
+                $proven -match '(?m)^rise\.uptime=\d+' -and $proven -match '(?m)^rise\.proofat=\d+' -and $proven -match '(?m)^rise\.result=ok' -and $proven -notmatch 'Cannot invoke method|Cannot create type|language mode') `
+                -Message "$label een bewijs voor deze opstart in een beperkte taalmodus: proven, met de staat, de tijd tot de blokkade en de herstelstap ($proven)"
+            $sampled = & $run $shell 'full' '-WaitSeconds 30 -IntervalSeconds 1'
+            Assert-True -Condition ($sampled -match '(?m)^rise\.proof=proven' -and $sampled -match '(?m)^rise\.tlsamples=[1-9]' -and $sampled -match '(?m)^rise\.tlchanges=1$' -and $sampled -match '(?m)^rise\.tla=\d+-F-ok---[RSOu]$') `
+                -Message "$label de meting levert een tijdlijn: een nieuwe sessie is FullLanguage en -File op een eigen script slaagt ($sampled)"
+            Assert-True -Condition (-not (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'Temp\rise-tiny.ps1'))) -Message "$label het eigen script van de meting is weer weg"
         }
     }
     finally {
@@ -2755,6 +2876,32 @@ exit 0
                 $good -match '(?m)^rise\.enfafter=52' -and $good -match '(?m)^rise\.enfrepair=service-restart' -and $good -match '(?m)^rise\.result=ok' -and $good -match '(?m)^exit=0' -and $good -notmatch 'tokentokentoken') `
                 -Message "$label met de poort: de wachttijd gaat mee, het bewijs van de kanarie wordt gemeld en het token staat niet in de uitvoer ($good)"
             Assert-Equal 'wait=77 apply=True agent=agent.msi loader=bootloader.msi' ([System.IO.File]::ReadAllText($called).Trim()) "$label register-host.ps1 kreeg -EnforcementWaitSeconds en de twee installatiebestanden"
+            Assert-True -Condition ($good -match '(?m)^rise\.vendor=no' -and $good -match '(?m)^rise\.signatureagent=valid') -Message "$label zonder installatiebestanden in C:\RISE\vendor haalt het script ze zelf op ($good)"
+
+            # An image from 2026.12.7 on has the two installers in C:\RISE\vendor: nothing is fetched and register-host.ps1 gets no paths.
+            $stubVendor = @'
+param([string] $RegistrationToken, [string] $AgentMsi, [string] $BootLoaderMsi, [int] $EnforcementWaitSeconds = -1, [switch] $Apply)
+Set-Content -LiteralPath (Join-Path $PSScriptRoot 'called.txt') -Value ('agent=[' + $AgentMsi + '] loader=[' + $BootLoaderMsi + '] wait=' + $EnforcementWaitSeconds)
+exit 0
+'@
+            [System.IO.File]::WriteAllText((Join-Path $root 'bin\register-host.ps1'), $stubVendor, $script:Utf8)
+            [void] [System.IO.Directory]::CreateDirectory((Join-Path $root 'vendor'))
+            [System.IO.File]::WriteAllText((Join-Path $root 'vendor\Microsoft.RDInfra.RDAgent.Installer-x64-1.0.9999.0.msi'), 'agent', $script:Utf8)
+            [System.IO.File]::WriteAllText((Join-Path $root 'vendor\Microsoft.RDInfra.RDAgentBootLoader.Installer-x64.msi'), 'loader', $script:Utf8)
+            $vendorLines = @(
+                "function Invoke-WebRequest { param([switch] `$UseBasicParsing, `$Uri, `$OutFile, `$MaximumRedirection, `$TimeoutSec) Set-Content -LiteralPath '$(Join-Path $root 'download-called.txt')' -Value `$Uri; Set-Content -LiteralPath `$OutFile -Value 'msi' }",
+                "& '$path' -RegistrationToken 'tokentokentoken' -RiseRoot '$root' -WorkDirectory '$(Join-Path $root 'work')' -FirstStartMinutes 1 -DropAudit no",
+                'Write-Output (''exit='' + $LASTEXITCODE)'
+            )
+            $vendorHarness = Join-Path $root 'harness-vendor.ps1'
+            [System.IO.File]::WriteAllText($vendorHarness, ($vendorLines -join "`r`n"), $script:Utf8)
+            $fromVendor = ((& $shell -NoProfile -ExecutionPolicy Bypass -File $vendorHarness 2>&1) | ForEach-Object { [string] $_ }) -join "`n"
+            Assert-True -Condition ($fromVendor -match '(?m)^rise\.vendor=yes' -and $fromVendor -notmatch '(?m)^rise\.signature' -and $fromVendor -notmatch '(?m)^rise\.sha' -and $fromVendor -match '(?m)^rise\.regexit=0' -and
+                $fromVendor -match '(?m)^rise\.result=ok' -and $fromVendor -match '(?m)^exit=0' -and -not (Test-Path -LiteralPath (Join-Path $root 'download-called.txt'))) `
+                -Message "$label met de installatiebestanden in C:\RISE\vendor wordt er niets opgehaald ($fromVendor)"
+            Assert-Equal 'agent=[] loader=[] wait=180' ([System.IO.File]::ReadAllText($called).Trim()) "$label register-host.ps1 zoekt ze zelf in de vendor-map en krijgt de standaardwachttijd van 180 seconden"
+            Remove-Item -LiteralPath (Join-Path $root 'vendor') -Recurse -Force
+            [System.IO.File]::WriteAllText((Join-Path $root 'bin\register-host.ps1'), $stubNew, $script:Utf8)
 
             $env:RISE_STUB_EXIT = '3'
             try {
