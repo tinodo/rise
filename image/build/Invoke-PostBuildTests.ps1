@@ -96,6 +96,7 @@ function Invoke-TestVmCycle {
         AppControlPolicies = $(if ($appControlInfo.HasOverride) { "verbodsbasis $($appControlInfo.DenyBase), toegestane lijst $($appControlInfo.AllowList)" } else { '' })
         Overlay = $null
         Reach = $null
+        BootEvidence = @()
     }
     $entry = @{ Size = $Settings.VmSize; Minutes = [double] 0; NetworkMinutes = [double] 0; Region = $Plan.Region; Gallery = $Plan.Gallery }
     $started = $null
@@ -104,6 +105,8 @@ function Invoke-TestVmCycle {
     $second = $null
     $reprobe = $null
     $guard = $null
+    # Wat Azure zonder VM-agent over de VM zegt (BootEvidence.Lib.ps1) hoort bij deze test-VM: de lezingen van een vorige VM zijn weg.
+    Reset-BootEvidence
     Write-SafeLine "Test-VM $($Plan.Index): gallery $($Plan.Gallery), regio $($Plan.Region), maat $($Settings.VmSize), modus $Mode."
     try {
         $result.Stage = 'replicatie'
@@ -521,6 +524,14 @@ function Invoke-TestVmCycle {
     catch {
         $result.Passed = $false
         $result.Failure = Get-ShortText -Text $_.Exception.Message -MaxLength 600
+        # Het opstartbewijs van Azure (BootEvidence.Lib.ps1): alleen lezen, zonder VM-agent, en VOOR de diagnose hieronder, want die kan de VM herstarten. Antwoordt de VM niet (de bewaker gaf op of de mislukking
+        # gaat over de agent), dan leest de pipeline altijd; anders alleen als de instance view een agent meldt die niet Ready is. Voor de stappen waarin de VM er nog niet is, is er niets te lezen.
+        if ($created) {
+            $bootForce = Get-BootEvidenceForce -Stage ([string] $result.Stage) -Failure ([string] $result.Failure) -GuardGaveUp ([bool] (Test-VmGuardGaveUp))
+            if ($null -ne $bootForce) {
+                [void] (Read-VmBootEvidence -ResourceGroup $group -VmName $Plan.VmName -Reason "de test van deze VM stopte in stap $($result.Stage): $($result.Failure)" -Force:$bootForce -Clock $clock)
+            }
+        }
         if ($created -and $result.Stage -in 'eerste-start', 'probe-na-overlay', 'herstart', 'na-herstart') {
             if ($result.Stage -eq 'eerste-start') { $result.FirstStart = 'mislukt' }
             try {
@@ -575,6 +586,7 @@ function Invoke-TestVmCycle {
         }
         # De VM verdwijnt zo: de bewaker hoort niet langer bij een VM die er is.
         Exit-VmGuard
+        $result.BootEvidence = @(Get-BootEvidenceReading)
         if ($created) {
             try {
                 $removed = Invoke-TimedStep -Steps $steps -Name 'verwijderen' -Clock $clock -Action {
@@ -610,7 +622,7 @@ function Invoke-TestVmCycle {
 # injectie op de VM deed, de uitkomst en de verwachting naast de meting), LayersLines (de sectie Welke laag deed wat: per poging van
 # de aanvalstest wat het plan en het logboek zeggen, de staat van AppLocker en CiTool en de AppLocker-gebeurtenissen, alleen gelezen), LadderLines (de sectie Herstelladder van de kanarie: alleen als de kanarie nooit blokkeerde: wat de stappen
 # deden en of de kanarie erna blokkeerde; anders leeg), StartLines (de sectie Opstart en AppLocker: alleen in de auditronde: de meldingen van de dienstenbeheerder over AppIDSvc met hun tijden, AppLocker op schijf en in het register, de vingerafdruk van de host
-# en de opstartprestatie van Windows, alleen gelezen), PatternRows (de rijen VM aanmaken en Opstartpatroon voor de bovenkant van de samenvatting: naam en tekst) en SafetyNetLines (de sectie
+# en de opstartprestatie van Windows, alleen gelezen), BootLines (de sectie Opstartbewijs zonder agent: wat Azure zonder VM-agent over een test-VM zegt die niet antwoordde: de instance view, de seriele log van de beheerde boot diagnostics en of er een screenshot is, alleen lezen), PatternRows (de rijen VM aanmaken en Opstartpatroon voor de bovenkant van de samenvatting: naam en tekst) en SafetyNetLines (de sectie
 # Veiligheidsnet (alleen test-VM): alleen met postBuild.safetyNetMinutes). De regel 'Uitkomst van de tests na de build' zegt bij een geslaagde test in de modus audit 'geslaagd (auditversie)': een auditversie is nooit bruikbaar voor een examen.
 function Invoke-PostBuildTests {
     [CmdletBinding()]
@@ -655,6 +667,7 @@ function Invoke-PostBuildTests {
     $layersLines = [System.Collections.Generic.List[string]]::new()
     $ladderLines = [System.Collections.Generic.List[string]]::new()
     $startLines = [System.Collections.Generic.List[string]]::new()
+    $bootLines = [System.Collections.Generic.List[string]]::new()
     $results = [System.Collections.Generic.List[object]]::new()
     $lines.Add("- Modus van de applicatiecontrole: $($modeInfo.Mode)$(if ($modeInfo.FromConfig) { '' } else { ' (appControl.mode staat niet in de configuratie, dus geldt de standaard)' })$(if ($modeInfo.HasOverride) { "; per beleid: verbodsbasis $($modeInfo.DenyBase), toegestane lijst $($modeInfo.AllowList)$(if ($modeInfo.Mixed) { ' (gemengde ronde: het beleid in audit is verwacht, het gehandhaafde beleid en AppLocker tellen mee)' })" })")
     $failed = $false
@@ -687,6 +700,7 @@ function Invoke-PostBuildTests {
             foreach ($line in @(Get-LayersSectionLine -Result $cycle)) { $layersLines.Add($line) }
             foreach ($line in @(Get-CanaryLadderSectionLine -Result $cycle)) { $ladderLines.Add($line) }
             foreach ($line in @(Get-StartEvidenceSectionLine -Result $cycle)) { $startLines.Add($line) }
+            foreach ($line in @(Get-BootEvidenceSectionLine -Result $cycle)) { $bootLines.Add($line) }
         }
     }
     catch {
@@ -706,5 +720,5 @@ function Invoke-PostBuildTests {
     if ($failed) { $reasons.Add($beforeText) }
     $vmReason = Get-PostBuildFailureReason -Results @($results)
     if ($vmReason) { $reasons.Add($vmReason) }
-    return [pscustomobject]@{ Passed = $passed; FailureReason = ($reasons -join ' '); TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); VariantLines = @($variantLines); ExperimentLines = @($experimentLines); LayersLines = @($layersLines); LadderLines = @($ladderLines); StartLines = @($startLines); PatternRows = @(Get-StartPatternRow -Results @($results)) }
+    return [pscustomobject]@{ Passed = $passed; FailureReason = ($reasons -join ' '); TestVms = @($sink); Lines = @($lines); Results = @($results); DiagnoseLines = @($diagnoseLines); SafetyNetLines = @($safetyNetLines); FirewallLines = @($firewallLines); EndStateLines = @($endStateLines); OverlayLines = @($overlayLines); VariantLines = @($variantLines); ExperimentLines = @($experimentLines); LayersLines = @($layersLines); LadderLines = @($ladderLines); StartLines = @($startLines); BootLines = @($bootLines); PatternRows = @(Get-StartPatternRow -Results @($results)) }
 }

@@ -156,7 +156,7 @@ function Invoke-ButtonProof {
         StartedUtc = $null; FinishedUtc = $null; Seconds = 0
         Phase = 'start'; Role = ''; Minutes = $script:ButtonProofMinutes; Reachable = $false
         Build = $null; Before = $null; Wait = $null; Task = $null; History = $null
-        PlacedUtc = $null; FireUtc = $null; GraceUntilUtc = $null; BackUtc = $null; HistoryOnAtBuild = $null
+        PlacedUtc = $null; FireUtc = $null; GraceUntilUtc = $null; BackUtc = $null; HistoryOnAtBuild = $null; BootEvidence = $null
     }
     $guard = $null
     try {
@@ -239,6 +239,10 @@ function Invoke-ButtonProof {
         $state.Reachable = [bool] $wait.Back
         if (-not $state.Reachable) {
             $state.Reachable = ((Get-AzVmAgentStatusText -ResourceGroup ([string] $Session.ResourceGroup) -VmName ([string] $Session.VmName)) -eq 'Ready')
+        }
+        # De VM kwam niet terug: wat Azure zonder agent zegt staat in de sectie 'Opstartbewijs zonder agent' (BootEvidence.Lib.ps1; naast de lezing die het wachten zelf deed na 10 minuten).
+        if (-not $state.Reachable) {
+            $state.BootEvidence = Read-VmBootEvidence -ResourceGroup ([string] $Session.ResourceGroup) -VmName ([string] $Session.VmName) -Reason 'de proef van de herstelknop: de VM kwam niet terug binnen het venster' -Force -Clock $Session.Clock
         }
         if ($state.Reachable) {
             $state.Phase = 'lezen'
@@ -395,7 +399,7 @@ function Get-ButtonProofSection {
     & $add 'Afgegaan' "$firedText$(if ($data.FiredEvidence) { ": $($data.FiredEvidence)" } else { '' })"
     $history = $Experiment.History
     & $add 'Acties volgens Taakplanner' "$(Get-VariantHistoryText -History $history)$(if ($data.CiExits.Count -gt 0) { "; afsluitcode van CiTool: $((@($data.CiExits | ForEach-Object { Format-VariantResultCode -Code $_ })) -join ' en ')" } else { '' })$(if ($data.RebootExit) { "; afsluitcode van shutdown: $(Format-VariantResultCode -Code $data.RebootExit)" } else { '' })"
-    & $add 'De VM terug' $(if ($data.Back) { "ja: de agent antwoordde weer $(Format-Minute -Seconds ([double] $data.BackSeconds)) minuten nadat de pipeline begon te wachten; Windows opgestart om $(Format-LayersTime -Time $data.BootAfter) (voor de proef om $(Format-LayersTime -Time $data.BootBefore))$(if ($data.Language) { "; taalmodus van Run Command: $($data.Language)" })" } else { "NEE: de agent antwoordde niet meer binnen het venster (tot $(Format-LayersTime -Time $Experiment.GraceUntilUtc); reden: $($data.WaitReason)); wat daarna te lezen was, is niet gelezen" })
+    & $add 'De VM terug' $(if ($data.Back) { "ja: de agent antwoordde weer $(Format-Minute -Seconds ([double] $data.BackSeconds)) minuten nadat de pipeline begon te wachten; Windows opgestart om $(Format-LayersTime -Time $data.BootAfter) (voor de proef om $(Format-LayersTime -Time $data.BootBefore))$(if ($data.Language) { "; taalmodus van Run Command: $($data.Language)" })" } else { "NEE: de agent antwoordde niet meer binnen het venster (tot $(Format-LayersTime -Time $Experiment.GraceUntilUtc); reden: $($data.WaitReason)); wat daarna te lezen was, is niet gelezen; wat Azure zonder de agent over de VM zegt, staat in de sectie 'Opstartbewijs zonder agent'" })
     & $add 'Staat na' $(if ($data.VersionAfter) { "$($data.RoleName): versie $($data.VersionAfter), $(& $audit $data.AuditAfter), geladen $($data.ActiveAfter); verwacht de herstelversie $($data.VersionRecovery): $(if ($data.VersionAfter -eq $data.VersionRecovery) { 'ja' } else { 'NEE' })" } else { 'NIET gemeten: de staat van de beleidsregels na het herstel is niet gelezen' })
     $lines.Add('')
     if ($null -ne $history -and @($history.Lines).Count -gt 0) {

@@ -620,6 +620,14 @@ function New-BuildSummaryLine {
         $lines.Add('')
         foreach ($line in $diagnoseLines) { $lines.Add($line) }
     }
+    # Wat Azure zonder VM-agent over een test-VM zegt die niet antwoordde (BootEvidence.Lib.ps1): de instance view, de seriele log van de beheerde boot diagnostics en of er een screenshot is, alleen gelezen.
+    $bootLines = @(Get-OptionalProperty -InputObject $Facts -Name 'BootLines' -Default @())
+    if ($bootLines.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Opstartbewijs zonder agent (boot diagnostics, alleen lezen)')
+        $lines.Add('')
+        foreach ($line in $bootLines) { $lines.Add($line) }
+    }
     # Het veiligheidsnet van de test-VM (SafetyNet.Lib.ps1): alleen als de configuratie het aanzette.
     $safetyNetLines = @(Get-OptionalProperty -InputObject $Facts -Name 'SafetyNetLines' -Default @())
     if ($safetyNetLines.Count -gt 0) {
@@ -720,6 +728,7 @@ function Invoke-ImageBuildAzure {
         LayersLines = @()
         LadderLines = @()
         StartLines = @()
+        BootLines = @()
         PatternRows = @()
         AuditVersion = (Test-AuditVersion -Config $config)
         Warnings = @()
@@ -816,6 +825,7 @@ function Invoke-ImageBuildAzure {
             $facts.LayersLines = @(Get-OptionalProperty -InputObject $hook -Name 'LayersLines' -Default @())
             $facts.LadderLines = @(Get-OptionalProperty -InputObject $hook -Name 'LadderLines' -Default @())
             $facts.StartLines = @(Get-OptionalProperty -InputObject $hook -Name 'StartLines' -Default @())
+            $facts.BootLines = @(Get-OptionalProperty -InputObject $hook -Name 'BootLines' -Default @())
             $facts.PatternRows = @(Get-OptionalProperty -InputObject $hook -Name 'PatternRows' -Default @())
             if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
                 # De reden staat in de fout, en dus bovenaan de samenvatting (de rij Fout): een kanarie die niet blokkeert, staat altijd eerst.
