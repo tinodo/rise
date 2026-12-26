@@ -1007,14 +1007,14 @@ function Format-ProofAvdLines {
         [string] (Get-ProofValue -InputObject $_ -Name 'FirstSeconds' -Default '-') -ne '-' -or
         [string] (Get-ProofValue -InputObject $_ -Name 'RegisterSeconds' -Default '-') -ne '-' -or
         [string] (Get-ProofValue -InputObject $_ -Name 'EnforceState' -Default '-') -ne '-' -or
-        @(Get-ProofValue -InputObject $_ -Name 'ReadyDetails' -Default @()).Count -gt 0 -or
-        [int] (Get-ProofValue -InputObject $_ -Name 'ReadyAttempts' -Default 0) -gt 0 -or
+        @(Get-ProofValue -InputObject $_ -Name 'SettleDetails' -Default @()).Count -gt 0 -or
+        [int] (Get-ProofValue -InputObject $_ -Name 'SettleAttempts' -Default 0) -gt 0 -or
         @(Get-ProofValue -InputObject $_ -Name 'RegisterDetails' -Default @()).Count -gt 0
     })
     if ($orderHosts.Count -gt 0) {
         $lines.Add(
-            'De volgorde van de engine op een RISE-image: de eerste start afwachten, de VM herstarten, wachten tot de VM een Run Command met een beschermde parameter weer uitvoert en dan registreren. register-host.ps1 van het image wacht daarbij op het bewijs van de kanarie bij het opstarten ' +
-            '(de registratiepoort, vanaf 2026.12.6) en weigert zonder dat bewijs met exitcode 3. Per host (tijden in seconden):')
+            'De volgorde van de engine op een RISE-image: de eerste start afwachten, de VM herstarten, wachten tot de kanarie van het image bewijst dat AppLocker in deze opstart een student weigert (een eigen Run Command zonder token, dat ook meet wat een nieuwe sessie van PowerShell krijgt) en dan registreren. ' +
+            'register-host.ps1 van het image weigert zonder dat bewijs met exitcode 3 (de registratiepoort, vanaf 2026.12.6). Een tijdlijn toont alleen veranderingen: de seconden na het opstarten, de taalmodus van een nieuwe sessie (F is FullLanguage, C is ConstrainedLanguage), wat `-File` doet met een eigen script in de map van de Run Command-handler (ok, of dot: Cannot dot-source), wat de call-operator dan doet (- als dat niet nodig was) en of de dienst Application Identity draait (R) of gestopt is (S). Per host (tijden in seconden):')
         $lines.Add('')
         foreach ($item in $orderHosts) {
             $parts = [System.Collections.Generic.List[string]]::new()
@@ -1027,18 +1027,37 @@ function Format-ProofAvdLines {
             if ($null -ne $restartSeconds) {
                 $parts.Add("herstart $(Format-ProofSeconds -Seconds $restartSeconds) s")
             }
-            $readyAttempts = [int] (Get-ProofValue -InputObject $item -Name 'ReadyAttempts' -Default 0)
-            if ($readyAttempts -gt 0) {
-                $readySeconds = Get-ProofValue -InputObject $item -Name 'ReadySeconds'
-                $readyUptime = [string] (Get-ProofValue -InputObject $item -Name 'ReadyUptime' -Default '-')
-                $readyLang = [string] (Get-ProofValue -InputObject $item -Name 'ReadyLang' -Default '-')
+            $settleAttempts = [int] (Get-ProofValue -InputObject $item -Name 'SettleAttempts' -Default 0)
+            $settleProof = [string] (Get-ProofValue -InputObject $item -Name 'SettleProof' -Default '-')
+            if ($settleAttempts -gt 0 -and $settleProof -ne '-') {
+                $settleUptime = [string] (Get-ProofValue -InputObject $item -Name 'SettleUptime' -Default '-')
+                $settleLang = [string] (Get-ProofValue -InputObject $item -Name 'SettleLang' -Default '-')
+                $settleSeconds = [string] (Get-ProofValue -InputObject $item -Name 'SettleSeconds' -Default '-')
+                $settleAt = [string] (Get-ProofValue -InputObject $item -Name 'SettleProofAt' -Default '-')
+                $settleState = [string] (Get-ProofValue -InputObject $item -Name 'SettleState' -Default '-')
+                $settleAfter = [string] (Get-ProofValue -InputObject $item -Name 'SettleAfter' -Default '-')
+                $settleRepair = [string] (Get-ProofValue -InputObject $item -Name 'SettleRepair' -Default '-')
+                $outcome = switch ($settleProof) {
+                    'proven' { "bewijs van de kanarie na $settleSeconds s" + $(if ($settleAt -ne '-') { " (de VM draaide $settleAt s)" } else { '' }) }
+                    'skipped' { 'dit image kent de registratiepoort niet: geen bewijs om op te wachten' }
+                    default { "geen bewijs van de kanarie binnen de tijd ($settleProof)" }
+                }
                 $parts.Add(
-                    "Run Command met beschermde parameter na de herstart: antwoord na $(Format-ProofSeconds -Seconds $readySeconds) s in poging $readyAttempts" +
-                    $(if ($readyUptime -ne '-') { ", de VM draaide $readyUptime s" } else { '' }) +
-                    $(if ($readyLang -ne '-') { ", taalmodus $readyLang" } else { '' }))
+                    "wachten op de kanarie, poging ${settleAttempts}: het Run Command begon toen de VM " + $(if ($settleUptime -ne '-') { "$settleUptime s draaide" } else { 'draaide (onbekend hoe lang)' }) +
+                    $(if ($settleLang -ne '-') { ", taalmodus $settleLang" } else { '' }) + "; $outcome" +
+                    $(if ($settleState -ne '-') { "; kanarie: $settleState" + $(if ($settleAfter -ne '-') { " na $settleAfter s" } else { '' }) + $(if ($settleRepair -ne '-') { ", hersteld door $settleRepair" } else { '' }) } else { '' }))
+                $timeline = @(Get-ProofValue -InputObject $item -Name 'SettleTimeline' -Default @())
+                if ($timeline.Count -gt 0) {
+                    $entries = foreach ($entry in $timeline) {
+                        $match = [regex]::Match([string] $entry, '^(?<up>[0-9]{1,7})-(?<fresh>[A-Za-z])-(?<file>ok|dot|e|x[0-9]{1,4})-(?<call>-|ok|e|x[0-9]{1,4})-(?<svc>[A-Za-z])$')
+                        if ($match.Success) { "$($match.Groups['up'].Value) $($match.Groups['fresh'].Value) $($match.Groups['file'].Value) $($match.Groups['call'].Value) $($match.Groups['svc'].Value)" } else { [string] $entry }
+                    }
+                    $parts.Add(
+                        "tijdlijn tijdens het wachten ($(Get-ProofValue -InputObject $item -Name 'SettleSamples' -Default '-') metingen, $(Get-ProofValue -InputObject $item -Name 'SettleChanges' -Default '-') veranderingen): " + ($entries -join '; '))
+                }
             }
-            foreach ($detail in @(Get-ProofValue -InputObject $item -Name 'ReadyDetails' -Default @())) {
-                $parts.Add("wachten op de VM, $detail")
+            foreach ($detail in @(Get-ProofValue -InputObject $item -Name 'SettleDetails' -Default @())) {
+                $parts.Add("wachten op de kanarie, $detail")
             }
             $registerSeconds = [string] (Get-ProofValue -InputObject $item -Name 'RegisterSeconds' -Default '-')
             if ($registerSeconds -ne '-') {

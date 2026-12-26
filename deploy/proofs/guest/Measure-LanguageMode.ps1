@@ -8,7 +8,8 @@
 # powershell.exe in three ways (a fresh session, an unsigned script with -File, and the RISE probe with -File and with the
 # call operator) and reports exit code and sizes: -File runs a script dot-sourced, and PowerShell refuses to dot-source a
 # script that the policy trusts into a session in another language mode (measured on 2026.12.5: exit code 1, no output).
-# It writes one small script to C:\Windows\Temp and deletes it again; it never reads the registration token.
+# It writes one small script to C:\Windows\Temp (and, when the Run Command handler started this script, one next to it) and deletes
+# it again; it never reads the registration token. It also reports how long the VM has been up (uptime).
 # The output is a list of facts `rise.<name>=<value>`: the pipeline reads those lines and nothing else.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -53,6 +54,16 @@ function Invoke-Child {
 }
 
 Write-Fact 'clmthis' ([string] $ExecutionContext.SessionState.LanguageMode)
+try {
+    $bootedAt = (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime
+    $uptime = [int] (New-TimeSpan -Start $bootedAt -End (Get-Date)).TotalSeconds
+    if ($uptime -ge 0 -and $uptime -lt 100000000) {
+        Write-Fact 'uptime' ([string] $uptime)
+    }
+}
+catch {
+    $null = $_
+}
 
 $constructs = [ordered]@{
     clmstrmethod = { 'abc'.ToUpper() }
@@ -95,6 +106,32 @@ catch {
 }
 finally {
     Remove-Item -LiteralPath $unsigned -Force -ErrorAction SilentlyContinue
+}
+
+# The same two starts for an own script that sits next to this one, in the folder of the Run Command handler: that is where the
+# handler puts every script it starts (with -File, like the registration). Only when this script was started by the handler.
+$handlerFolder = ''
+if ($PSScriptRoot) {
+    $handlerFolder = [string] $PSScriptRoot
+}
+if ($handlerFolder -like '*\Packages\Plugins\*') {
+    $tiny = Join-Path $handlerFolder 'rise-clm-tiny.ps1'
+    try {
+        Set-Content -LiteralPath $tiny -Value "Write-Output 'rise-clm-tiny-ok'" -Encoding ASCII
+        $viaHandlerFile = Invoke-Child -Arguments @('-NoProfile', '-ExecutionPolicy', 'Unrestricted', '-File', $tiny)
+        Write-Fact 'clmfilehandler' $viaHandlerFile.Summary
+        if ($viaHandlerFile.ErrorText -ne 'none') {
+            Write-Fact 'clmfilehandlererr' $viaHandlerFile.ErrorText
+        }
+        $viaHandlerCall = Invoke-Child -Arguments @('-NoProfile', '-ExecutionPolicy', 'Unrestricted', '-Command', ("& '" + $tiny + "'"))
+        Write-Fact 'clmcallhandler' $viaHandlerCall.Summary
+    }
+    catch {
+        Write-Fact 'clmfilehandler' ('error-' + (Get-ShortText -Text ([string] $_.Exception.Message) -Max 45))
+    }
+    finally {
+        Remove-Item -LiteralPath $tiny -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $probe = Join-Path $env:SystemDrive 'RISE\probe.ps1'
