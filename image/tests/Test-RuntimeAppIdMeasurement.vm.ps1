@@ -38,6 +38,7 @@ $RiseAppIdProviders = @{
         $command = [string] $a[0]
         if ($command -eq 'queryex' -or $command -eq 'query') {
             if ([string] $a[1] -eq 'appid') { return @{ Exit = 0; Lines = @('SERVICE_NAME: appid', '        TYPE               : 2  FILE_SYSTEM_DRIVER', '        STATE              : 4  RUNNING') } }
+            if ([string] $a[1] -eq 'applockerfltr') { return @{ Exit = 0; Lines = @('SERVICE_NAME: applockerfltr', '        TYPE               : 2  FILE_SYSTEM_DRIVER', ('        STATE              : ' + $codes[[string] $Record.FltrState] + '  ' + $Record.FltrState)) } }
             $lines = @('SERVICE_NAME: appidsvc', '        TYPE               : 20  WIN32_SHARE_PROCESS', ('        STATE              : ' + $codes[[string] $Record.State] + '  ' + $Record.State), '        WIN32_EXIT_CODE    : 0  (0x0)')
             if ($command -eq 'queryex') { $lines = $lines + ('        PID                : ' + $Record.Pid) }
             return @{ Exit = 0; Lines = $lines }
@@ -50,9 +51,15 @@ $RiseAppIdProviders = @{
         if ($command -eq 'stop') {
             if ([int] $Record.StopExit -ne 0) { return @{ Exit = [int] $Record.StopExit; Lines = @('[SC] ControlService FAILED 5:', '', 'Access is denied.') } }
             if ($Record.State -ne 'RUNNING') { return @{ Exit = 1062; Lines = @('[SC] ControlService FAILED 1062:', '', 'The service has not been started.') } }
+            if (@($Record.Dependents).Count -gt 0 -and $Record.FltrState -eq 'RUNNING') { return @{ Exit = 1051; Lines = @('[SC] ControlService FAILED 1051:', '', 'A stop control has been sent to a service that other running services are dependent on.') } }
             $Record.State = 'STOP_PENDING'
             $Record.Transitions = @($Record.Transitions) + @(@{ At = [double] $Record.Clock + [double] $Record.StopDelay; State = 'STOPPED'; Pid = 0; Fresh = $false })
             return @{ Exit = 0; Lines = @('SERVICE_NAME: appidsvc', '        STATE              : 3  STOP_PENDING') }
+        }
+        if ($command -eq 'start' -and [string] $a[1] -eq 'applockerfltr') {
+            if ($Record.FltrState -eq 'RUNNING') { return @{ Exit = 1056; Lines = @('[SC] StartService FAILED 1056:', '', 'An instance of the service is already running.') } }
+            $Record.FltrState = 'RUNNING'
+            return @{ Exit = 0; Lines = @('SERVICE_NAME: applockerfltr', '        STATE              : 4  RUNNING') }
         }
         if ($command -eq 'start') {
             if ($Record.State -ne 'STOPPED') { return @{ Exit = 1056; Lines = @('[SC] StartService FAILED 1056:', '', 'An instance of the service is already running.') } }
@@ -75,6 +82,21 @@ $RiseAppIdProviders = @{
         throw ('sc.exe kreeg een opdracht die het script niet hoort te geven: ' + ($a -join ' '))
     }
     ServicesInProcess = { param($ProcessId) $Record.Calls = $Record.Calls + 'ServicesInProcess'; @($Record.Services) }
+    Dependents = {
+        $Record.Calls = $Record.Calls + 'Dependents'
+        if ($Record.Failing -contains 'Dependents') { throw 'Get-Service mislukte' }
+        if ($Record.State -eq 'RUNNING' -and $Record.FltrState -eq 'RUNNING') { return @($Record.Dependents) }
+        @()
+    }
+    ForceStop = {
+        $Record.Calls = $Record.Calls + 'ForceStop'
+        if ($Record.ForceFails) { throw 'Stop-Service: de dienst is niet te stoppen' }
+        $Record.FltrState = 'STOPPED'
+        if ($Record.State -eq 'RUNNING') {
+            $Record.State = 'STOP_PENDING'
+            $Record.Transitions = @($Record.Transitions) + @(@{ At = [double] $Record.Clock + [double] $Record.StopDelay; State = 'STOPPED'; Pid = 0; Fresh = $false })
+        }
+    }
     KillPid = {
         param($ProcessId)
         $Record.Kills = $Record.Kills + [int] $ProcessId
@@ -123,6 +145,7 @@ function New-World {
         Calls = @(); Sc = @(); Kills = @(); Launches = @(); Verdicts = @(); Passwords = @(); Created = @(); Removed = @(); Killed = @(); ProfilesRemoved = @(); Stopped = @(); Closed = @(); Failing = @()
         Clock = 0.0; State = 'RUNNING'; Pid = 1234; Transitions = @(); FreshAt = -1.0
         StopExit = 0; StopDelay = 1.0; StartDelay = 2.0
+        Dependents = @(); FltrState = 'RUNNING'; ForceFails = $false
         EnforceBaseline = 'on'; EnforceStopped = 'closed'; DelayAfterStart = 0
         Sddl = $userSddl; Services = @('AppIDSvc')
         KillExit = 0; Recover = 'auto'; RecoverDelay = 5.0
@@ -148,7 +171,7 @@ function New-World {
 
 # Draait Run-AppIdMeasurement.ps1 met nepbronnen en het resultaatbestand in $Work. Geeft de uitvoerregels, de kopregel als object, het resultaatbestand (tekst en regels) en het Record van de bronnen.
 function Invoke-Measurement {
-    param([string] $Work, [hashtable] $World = @{}, [string] $Stages = '', [hashtable] $Variables = @{}, [hashtable] $Override = @{})
+    param([string] $Work, [hashtable] $World = @{}, [string] $Stages = '', [hashtable] $Variables = @{}, [hashtable] $Override = @{}, [string[]] $Remove = @())
     $Record = New-World -Init $World
     $resultFile = Join-Path $Work 'pipeline-appid-measure.txt'
     if (Test-Path -LiteralPath $resultFile) { Remove-Item -LiteralPath $resultFile -Force }
@@ -159,6 +182,7 @@ function Invoke-Measurement {
     $block = [scriptblock]::Create($providerText + "`n`$RiseAppIdProviders")
     $RiseAppIdProviders = & $block
     foreach ($key in $Override.Keys) { $RiseAppIdProviders[$key] = $Override[$key] }
+    foreach ($key in $Remove) { $RiseAppIdProviders.Remove($key) }
     $output = @(& $script:MeasureScript)
     $last = [string] $output[$output.Count - 1]
     $header = $null
@@ -180,7 +204,7 @@ function Get-TextSha256 {
 
 $work = New-TestWorkspace
 try {
-    Invoke-ImageTest -Name 'Run-AppIdMeasurement.ps1: alleen ASCII, LF, begint met een toelichting, raakt alleen de dienst appidsvc (nooit sc config of een ander beleid) en laat het wachtwoord nergens naartoe' -Action {
+    Invoke-ImageTest -Name 'Run-AppIdMeasurement.ps1: alleen ASCII, LF, begint met een toelichting, raakt alleen de dienst appidsvc en de diensten die van haar afhangen (nooit sc config of een ander beleid) en laat het wachtwoord nergens naartoe' -Action {
         $name = Split-Path -Leaf $script:MeasureScript
         $bytes = [IO.File]::ReadAllBytes($script:MeasureScript)
         Assert-Equal 0 @($bytes | Where-Object { $_ -gt 127 }).Count "$name bevat alleen ASCII"
@@ -192,17 +216,25 @@ try {
         Assert-Equal 0 $errors.Count "$name parst zonder fouten ($(@($errors | ForEach-Object { $_.Message }) -join '; '))"
         Assert-True ((@(Get-Content -LiteralPath $script:MeasureScript | Select-Object -First 3) -join ' ') -match '^# ') "$name begint met een toelichting"
         $source = (@(Get-Content -LiteralPath $script:MeasureScript | Where-Object { $_ -notmatch '^\s*#' }) -join "`n")
-        Assert-True ($source -notmatch 'Set-AppLocker|Set-Service|Set-NetFirewall|Set-ItemProperty|New-ItemProperty|Unregister-|Register-ScheduledTask|Restart-|Stop-Service|Start-Service|Set-ExecutionPolicy|Out-File|Add-Content|reg(\.exe)? add|CiTool|--(update|remove)-policy|auditpol|wevtutil') "$name verandert niets aan het beleid, de firewall, de logboeken of een andere dienst"
+        Assert-True ($source -notmatch 'Set-AppLocker|Set-Service|Set-NetFirewall|Set-ItemProperty|New-ItemProperty|Unregister-|Register-ScheduledTask|Restart-|Start-Service|Set-ExecutionPolicy|Out-File|Add-Content|reg(\.exe)? add|CiTool|--(update|remove)-policy|auditpol|wevtutil') "$name verandert niets aan het beleid, de firewall, de logboeken of een andere dienst"
         $commands = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ } | Sort-Object -Unique)
-        $forbidden = @('Invoke-Expression', 'iex', 'Start-Process', 'Invoke-WebRequest', 'Invoke-RestMethod', 'Add-Type', 'Add-Content', 'Out-File', 'Set-AppLocker', 'Set-Service', 'Stop-Service', 'Start-Service', 'Restart-Service', 'Restart-Computer', 'Set-ItemProperty', 'New-ItemProperty', 'Register-ScheduledTask', 'Unregister-ScheduledTask', 'Set-ExecutionPolicy')
+        $forbidden = @('Invoke-Expression', 'iex', 'Start-Process', 'Invoke-WebRequest', 'Invoke-RestMethod', 'Add-Type', 'Add-Content', 'Out-File', 'Set-AppLocker', 'Set-Service', 'Start-Service', 'Restart-Service', 'Restart-Computer', 'Set-ItemProperty', 'New-ItemProperty', 'Register-ScheduledTask', 'Unregister-ScheduledTask', 'Set-ExecutionPolicy')
         Assert-Equal 0 @($commands | Where-Object { $forbidden -contains $_ }).Count "$name start niets los van de launcher en compileert niets zelf: $(@($commands | Where-Object { $forbidden -contains $_ }) -join ', ')"
+        # Stop-Service komt een keer voor: -Force op appidsvc zelf, het stoppen van de afhankelijke diensten laat Windows doen. Start-Service komt nooit voor: het starten gaat met sc.exe.
+        $stopCalls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Stop-Service' }, $true))
+        Assert-Equal 1 $stopCalls.Count "$name roept Stop-Service een keer aan"
+        Assert-Equal "Stop-Service -Name 'appidsvc' -Force -ErrorAction Stop" $stopCalls[0].Extent.Text "$name stopt alleen appidsvc met Stop-Service -Force"
         Assert-Equal 1 ([regex]::Matches($source, 'New-LocalUser').Count) "$name maakt een account: het tijdelijke studentaccount"
         Assert-Equal 1 ([regex]::Matches($source, 'Remove-LocalUser').Count) "$name verwijdert alleen dat account"
         Assert-Equal 1 ([regex]::Matches($source, 'Set-Content').Count) "$name schrijft een bestand: het resultaat (in C:\RISE\state)"
         Assert-True ($source -match "\`$resultFile = 'C:\\RISE\\state\\pipeline-appid-measure\.txt'") "$name schrijft naar het bestand van de pipeline in C:\RISE\state"
-        # sc.exe krijgt alleen opdrachten voor appidsvc (en voor het lezen van het stuurprogramma appid), nooit config of delete.
+        # sc.exe krijgt alleen opdrachten voor appidsvc (en voor het lezen van het stuurprogramma appid), nooit config of delete. Twee opdrachten hebben een naam in een variabele: lezen (query) van een stuurprogramma of dienst en
+        # starten (start) van een afhankelijke dienst die het script zelf stopte; beide namen komen uit Get-ScState en $script:DependentNames en zijn gecontroleerd op de tekens van een dienstnaam.
         $scCommands = @([regex]::Matches($source, "Invoke-Sc -Arguments @\('([a-z]+)', '([a-z]+)'") | ForEach-Object { $_.Groups[1].Value + ' ' + $_.Groups[2].Value } | Sort-Object -Unique)
         Assert-Equal 0 @($scCommands | Where-Object { $_ -notmatch '^(query|queryex|qc|qfailure|qfailureflag|qtriggerinfo|sdshow|start|stop|failure|failureflag) (appidsvc|appid)$' }).Count "sc.exe krijgt alleen toegestane opdrachten voor appidsvc of appid: $($scCommands -join ', ')"
+        Assert-Equal 1 ([regex]::Matches($source, "Invoke-Sc -Arguments @\('query', \`$Name\)").Count) "$name leest met sc query een naam uit een variabele op een plaats (Get-ScState)"
+        Assert-True ($source -match "if \(\`$Name -notmatch '\^\[A-Za-z0-9_\.\`$-\]\{1,60\}\`$'\) \{ return 'ONBEKEND' \}") "$name controleert die naam op de tekens van een dienstnaam"
+        Assert-Equal 1 ([regex]::Matches($source, "Invoke-Sc -Arguments @\('start', \`$name\)").Count) "$name start met sc start een naam uit een variabele op een plaats (Start-Dependents)"
         Assert-True ($source -notmatch "'config'|'delete'|'create'|'sdset'|'privs'") "$name geeft sc.exe nooit config, delete, create, sdset of privs"
         Assert-Equal 0 @(@($source -split "`n") | Where-Object { $_ -match '(Write-Output|Add-Report|Write-Failure|Set-Content|ConvertTo-Line|Set-Fact).*\$(script:)?logonSecret\b' }).Count "$name laat het wachtwoord nergens naartoe gaan"
         Assert-True ($source -match "Get-Data -Name 'Launch' -Arguments @\(\`$launchName, \`$script:UserName, \`$script:LogonSecret\)" -and $source -match "Get-Data -Name 'CreateUser' -Arguments @\(\`$script:UserName, \`$script:LogonSecret\)") "$name geeft het wachtwoord alleen aan het account en aan de launcher"
@@ -240,13 +272,85 @@ try {
         $closed = Invoke-Measurement -Work $work
         $h = $closed.Header
         Assert-True ($h.ok -and $h.stoppedAllowed -eq 0 -and $h.stoppedBlocked -eq 13 -and $h.restartAllowed -eq 0 -and $h.restartFirstBlock -eq 0 -and $h.restartLastAllowed -eq -1 -and $h.restartEnd -eq 'geblokkeerd') "dicht bij een gestopte dienst en direct weer na de herstart`n$($closed.Last)"
-        $denied = Invoke-Measurement -Work $work -World @{ StopExit = 5 }
+        $denied = Invoke-Measurement -Work $work -World @{ StopExit = 5; ForceFails = $true }
         $d = $denied.Header
         Assert-True ($d.ok -and $d.stopExit -eq 5 -and -not $d.stopReached -and $d.stoppedAttempts -eq 0) "een geweigerde stop (afsluitcode 5): er is niets te observeren`n$($denied.Last)"
         Assert-Equal 'RUNNING' $denied.Record.State 'de dienst draait nog'
         Assert-True (@($denied.Record.Sc | Where-Object { $_ -like 'stop *' }).Count -eq 2 -and @($denied.Record.Sc | Where-Object { $_ -like 'start *' }).Count -eq 1) 'de herstart probeert zijn eigen stop en de start meldt dat de dienst al draait'
         Assert-True ($d.startExit -eq 1056 -and $d.restartBlocked -gt 0 -and $d.restartAllowed -eq 0) "de pogingen tijdens de herstart zijn geblokkeerd (de dienst bleef draaien)`n$($denied.Last)"
         Assert-True (@($denied.ResultLines | Where-Object { $_ -like 'INFO de dienst is niet gestopt*' }).Count -eq 1) 'de regel die zegt dat er niets te observeren was'
+    }
+
+    Invoke-ImageTest -Name 'Run-AppIdMeasurement.ps1: sc stop geeft 1051 omdat applockerfltr draait: Stop-Service -Force stopt de dienst, applockerfltr start na de herstart weer en elke stap meldt de toestand van de dienst en van appid en applockerfltr' -Action {
+        $run = Invoke-Measurement -Work $work -World @{ Dependents = @('applockerfltr'); EnforceStopped = 'open'; DelayAfterStart = 100 }
+        $h = $run.Header
+        Assert-True ($null -ne $h -and $h.ok -and $h.stages -eq 'query,baseline,stopped,restart' -and $h.cleanup -and -not $h.clipped) "de kopregel`n$($run.Last)"
+        Assert-True ($h.stopExit -eq 1051 -and $h.stopVia -eq 'force' -and $h.stopReached -eq $true -and $h.dependents -eq 'applockerfltr') "sc stop gaf 1051 (een afhankelijke dienst draait), Stop-Service -Force stopte de dienst en applockerfltr staat op de lijst`n$($run.Last)"
+        Assert-True ($h.stopAppid -eq 'RUNNING' -and $h.stopFilter -eq 'STOPPED') 'na de stop draait appid nog en is applockerfltr gestopt (Stop-Service -Force stopt de afhankelijke dienst mee)'
+        Assert-True ($h.stoppedAttempts -gt 0 -and $h.stoppedAllowed -eq $h.stoppedAttempts -and $h.stoppedBlocked -eq 0) "tijdens de stop zijn de pogingen toegestaan (het model van de test: AppLocker staat open)`n$($run.Last)"
+        Assert-True ($h.startExit -eq 0 -and $h.dependentsUp -eq $true -and $h.startAppid -eq 'RUNNING' -and $h.startFilter -eq 'RUNNING') "na sc start draait applockerfltr weer: de afhankelijke dienst gaat direct achter de dienst aan`n$($run.Last)"
+        Assert-True ($h.restartFirstBlock -ge 100 -and $h.restartFirstBlock -le 105 -and $h.restartEnd -eq 'geblokkeerd') "de eerste blokkade na de vertraging van 100 seconden: $($h.restartFirstBlock)"
+        Assert-True ($h.restored -eq $true -and $h.endState -eq 'RUNNING') "aan het eind is er niets meer te herstellen`n$($run.Last)"
+        Assert-Equal 'RUNNING' $run.Record.State 'de dienst draait aan het eind'
+        Assert-Equal 'RUNNING' $run.Record.FltrState 'het stuurprogramma applockerfltr draait aan het eind'
+        Assert-Equal 1 @($run.Record.Sc | Where-Object { $_ -eq 'start applockerfltr' }).Count 'applockerfltr is een keer gestart: na de herstart (bij het terugzetten draait hij al)'
+        Assert-Equal 1 @($run.Record.Sc | Where-Object { $_ -eq 'start appidsvc' }).Count 'appidsvc is een keer gestart'
+        Assert-Equal 1 @($run.Record.Calls | Where-Object { $_ -eq 'ForceStop' }).Count 'Stop-Service -Force is een keer gebruikt'
+        $lines = @($run.ResultLines)
+        foreach ($label in @('voor-query', 'na-query', 'voor-baseline', 'na-baseline', 'voor-stopped', 'na-stop', 'na-stopped', 'voor-restart', 'na-start', 'na-restart', 'eind')) {
+            Assert-True (@($lines | Where-Object { $_ -match ('^INFO toestand ' + [regex]::Escape($label) + ': dienst=[A-Z_]+ pid=[0-9]+ appid=[A-Z_]+ applockerfltr=[A-Z_]+$') }).Count -eq 1) "een regel met de toestand $label`n$($run.ResultText)"
+        }
+        Assert-Equal 'INFO toestand voor-stopped: dienst=RUNNING pid=1234 appid=RUNNING applockerfltr=RUNNING' (@($lines | Where-Object { $_ -like 'INFO toestand voor-stopped: *' })[0]) 'de toestand voor de stop'
+        Assert-Equal 'INFO toestand na-stop: dienst=STOPPED pid=0 appid=RUNNING applockerfltr=STOPPED' (@($lines | Where-Object { $_ -like 'INFO toestand na-stop: *' })[0]) 'de toestand na de stop'
+        Assert-True ((@($lines | Where-Object { $_ -like 'INFO toestand na-start: *' })[0]) -match '^INFO toestand na-start: dienst=(START_PENDING|RUNNING) pid=[0-9]+ appid=RUNNING applockerfltr=RUNNING$') 'de toestand direct na sc start: de dienst start op en applockerfltr draait weer'
+        Assert-True (@($lines | Where-Object { $_ -match '^INFO stopped: dienst=RUNNING pid=1234 afhankelijk=applockerfltr$' }).Count -eq 1 -and @($lines | Where-Object { $_ -like 'SC stop exit=1051 *' }).Count -eq 1 -and @($lines | Where-Object { $_ -eq 'INFO stopped: Stop-Service -Force ok' }).Count -eq 1 -and @($lines | Where-Object { $_ -match '^INFO stopped wachten op STOPPED: bereikt=True seconden=[0-9]+ toestand=STOPPED via=force$' }).Count -eq 1) "de stop in het rapport: de afhankelijke dienst, sc stop 1051, Stop-Service -Force en het wachten`n$($run.ResultText)"
+        Assert-Equal 1 @($lines | Where-Object { $_ -like 'SC start-applockerfltr exit=0 *' }).Count 'het starten van applockerfltr in het rapport'
+    }
+
+    Invoke-ImageTest -Name 'Run-AppIdMeasurement.ps1: een overgeslagen stap restart (de tijdslimiet) of een stop die niet lukt laat appidsvc en applockerfltr nooit gestopt achter; ook een lijst die niet te lezen is: het terugzetten aan het eind' -Action {
+        $skipped = Invoke-Measurement -Work $work -World @{ Dependents = @('applockerfltr') } -Stages 'baseline,stopped,restart' -Variables @{ RiseAppIdMaxMinutes = 1 }
+        $s = $skipped.Header
+        Assert-True ($s.ok -and $s.stages -eq 'baseline,stopped' -and $s.stopVia -eq 'force' -and $s.stopReached -eq $true) "de stap restart is na de stap stopped overgeslagen`n$($skipped.Last)"
+        Assert-Equal 1 @($skipped.ResultLines | Where-Object { $_ -eq 'INFO stap restart overgeslagen: de tijdslimiet van 1 minuten is om' }).Count 'de reden staat in het rapport'
+        Assert-True ($s.restored -eq $true -and $s.endState -eq 'RUNNING') "het script zette de dienst terug`n$($skipped.Last)"
+        Assert-Equal 'RUNNING' $skipped.Record.State 'de dienst draait aan het eind'
+        Assert-Equal 'RUNNING' $skipped.Record.FltrState 'applockerfltr draait aan het eind'
+        Assert-True (@($skipped.ResultLines | Where-Object { $_ -like 'SC herstel-start exit=0 *' }).Count -eq 1 -and @($skipped.ResultLines | Where-Object { $_ -like 'SC herstel-start-applockerfltr exit=0 *' }).Count -eq 1) "het terugzetten staat in het rapport`n$($skipped.ResultText)"
+        Assert-True (@($skipped.Record.Sc | Where-Object { $_ -eq 'start appidsvc' }).Count -eq 1 -and @($skipped.Record.Sc | Where-Object { $_ -eq 'start applockerfltr' }).Count -eq 1) 'een sc start voor elk van de twee'
+
+        $failed = Invoke-Measurement -Work $work -World @{ Dependents = @('applockerfltr'); ForceFails = $true } -Stages 'baseline,stopped,restart'
+        $f = $failed.Header
+        Assert-True ($f.ok -and $f.stopExit -eq 1051 -and $f.stopVia -eq 'none' -and $f.stopReached -eq $false -and $f.stoppedAttempts -eq 0) "sc stop geeft 1051 en Stop-Service -Force mislukt: er is niets te observeren`n$($failed.Last)"
+        Assert-Equal 1 @($failed.ResultLines | Where-Object { $_ -like 'INFO stopped: Stop-Service -Force fout: *' }).Count 'de mislukte Stop-Service -Force staat in het rapport'
+        Assert-True ($f.restored -eq $true -and $f.endState -eq 'RUNNING' -and $f.startExit -eq 1056) "de dienst draaide nog, de start meldt dat en er is niets te herstellen`n$($failed.Last)"
+        Assert-Equal 'RUNNING' $failed.Record.FltrState 'applockerfltr draait nog'
+        Assert-Equal 0 @($failed.Record.Sc | Where-Object { $_ -eq 'start applockerfltr' }).Count 'er is geen stuurprogramma gestart dat al draaide'
+
+        $blind = Invoke-Measurement -Work $work -World @{ Dependents = @('applockerfltr'); Failing = @('Dependents') } -Stages 'baseline,stopped'
+        $b = $blind.Header
+        Assert-True ($b.ok -and $b.stopVia -eq 'force' -and $b.dependents -eq 'applockerfltr' -and $b.restored -eq $true -and $b.endState -eq 'RUNNING') "een lijst die niet te lezen is: applockerfltr geldt als hij draait en komt toch terug`n$($blind.Last)"
+        Assert-Equal 'RUNNING' $blind.Record.FltrState 'applockerfltr draait aan het eind'
+        Assert-Equal 1 @($blind.ResultLines | Where-Object { $_ -like 'INFO stopped: dienst=RUNNING pid=1234 afhankelijk=applockerfltr (niet te lezen: *' }).Count 'het rapport zegt dat de lijst niet te lezen was'
+
+        # Een nagebootste wereld zonder eigen bron voor Dependents en ForceStop draait nooit de echte: geen Stop-Service -Force op deze machine.
+        $bare = Invoke-Measurement -Work $work -World @{ StopExit = 5 } -Stages 'baseline,stopped' -Remove @('Dependents', 'ForceStop')
+        Assert-True ($bare.Header.ok -and $bare.Header.stopVia -eq 'none' -and $bare.Header.stopReached -eq $false) "zonder eigen bron ForceStop: er is niet gestopt`n$($bare.Last)"
+        Assert-Equal 1 @($bare.ResultLines | Where-Object { $_ -eq 'INFO stopped: Stop-Service -Force fout: bron ForceStop ontbreekt in de nagebootste wereld van deze test' }).Count "de echte Stop-Service is niet gedraaid`n$($bare.ResultText)"
+        Assert-Equal 1 @($bare.ResultLines | Where-Object { $_ -like 'INFO stopped: dienst=RUNNING pid=1234 afhankelijk=* (niet te lezen: bron Dependents ontbreekt in de nagebootste wereld van deze test; *' }).Count 'ook de echte lijst van de machine is niet gelezen'
+    }
+
+    Invoke-ImageTest -Name 'Run-AppIdMeasurement.ps1: met de stappenlijst van de pipeline (ook crash en failure, geweigerd zoals op Azure) blijft de kopregel onder 3500 tekens en de hele uitvoer onder de 4096 tekens van Run Command' -Action {
+        $run = Invoke-Measurement -Work $work -World @{ Dependents = @('applockerfltr'); EnforceStopped = 'open'; DelayAfterStart = 120; KillExit = 5; FailureExit = 5 } -Stages 'query,baseline,stopped,restart,crash,failure,crash' -Variables @{ RiseAppIdMaxMinutes = 20 }
+        $h = $run.Header
+        Assert-True ($null -ne $h -and $h.ok -and $h.stages -eq 'query,baseline,stopped,restart,crash,failure,crash' -and $h.cleanup -and -not $h.clipped -and $h.restored -eq $true) "alle stappen zijn gedraaid en niets is afgekapt`n$($run.Last)"
+        Assert-True ($run.Last.Length -lt 3500) "de kopregel is $($run.Last.Length) tekens"
+        Assert-True ($run.Text.Length -lt 4000) "de uitvoer is $($run.Text.Length) tekens"
+        Assert-True ($h.restartFirstBlock -ge 120 -and $h.restartFirstBlock -le 125 -and $h.restartEnd -eq 'geblokkeerd') "de eerste blokkade na de vertraging van 120 seconden binnen het venster van 180 seconden: $($h.restartFirstBlock)"
+        Assert-True ($h.c1Kill -eq 'denied' -and $h.c2Kill -eq 'denied' -and $h.failureSetExit -eq 5) 'crash en failure zijn geweigerd en dat is een uitkomst'
+        # De pipeline leest het bestand per regel op de vorm: POGING, SC met exit= en uitvoer=, STAGE, INFO of EINDE; elke andere regel telt als onbekend.
+        $unknown = @($run.ResultLines | Where-Object { $_ -notmatch '^(POGING [0-9]+ |SC [^ ]+ exit=-?[0-9]+ uitvoer=|STAGE |INFO |EINDE )' })
+        Assert-Equal 0 $unknown.Count "elke regel van het rapport heeft een vorm die de pipeline kent: $($unknown -join ' | ')"
+        Assert-True (@($run.ResultLines | Where-Object { $_ -like 'SC stop exit=1051 *' }).Count -eq 1 -and @($run.ResultLines | Where-Object { $_ -like 'SC start exit=0 *' }).Count -eq 1) 'de labels stop en start van de stappen stopped en restart staan er zoals de pipeline ze leest'
     }
 
     Invoke-ImageTest -Name 'Run-AppIdMeasurement.ps1: geen blokkade in de basislijn betekent dat AppLocker niet handhaaft: de stappen die de dienst aanraken worden overgeslagen en er wordt niets gestopt, gestart of gewijzigd' -Action {
@@ -267,7 +371,8 @@ try {
         Assert-True ($h.ok -and $h.stages -eq 'query' -and $h.attempts -eq 0 -and $h.studentStop -eq $false -and $h.studentStart -eq $false -and $h.process -eq 'alleen') "alleen query: geen account, geen launcher, geen pogingen`n$($run.Last)"
         Assert-Equal 0 @($run.Record.Calls | Where-Object { $_ -match 'LoadLauncher|CreateUser|StaleUsers|ModuleExists' }).Count 'zonder student wordt de launcher niet geladen en geen account gemaakt'
         Assert-Equal 0 @($run.Record.Sc | Where-Object { $_ -match '^(stop|start|failure|failureflag) ' }).Count 'alleen leesopdrachten'
-        Assert-True (@($run.Record.Sc | Where-Object { $_ -eq 'query appid' }).Count -eq 1 -and @($run.Record.Sc | Where-Object { $_ -eq 'sdshow appidsvc' }).Count -eq 1 -and @($run.Record.Sc | Where-Object { $_ -eq 'qfailure appidsvc' }).Count -eq 1) 'het stuurprogramma appid en sdshow, qfailure worden gelezen'
+        Assert-True (@($run.Record.Sc | Where-Object { $_ -eq 'query appid' }).Count -ge 1 -and @($run.Record.Sc | Where-Object { $_ -eq 'sdshow appidsvc' }).Count -eq 1 -and @($run.Record.Sc | Where-Object { $_ -eq 'qfailure appidsvc' }).Count -eq 1) 'het stuurprogramma appid en sdshow, qfailure worden gelezen'
+        Assert-True (@($run.ResultLines | Where-Object { $_ -match '^INFO toestand voor-query: dienst=RUNNING pid=1234 appid=RUNNING applockerfltr=RUNNING$' }).Count -eq 1 -and @($run.ResultLines | Where-Object { $_ -like 'INFO toestand na-query: *' }).Count -eq 1 -and @($run.ResultLines | Where-Object { $_ -like 'INFO toestand eind: *' }).Count -eq 1) "voor en na de stap en aan het eind staat een regel met de toestand van de dienst en van de stuurprogramma's`n$($run.ResultText)"
         $users = Invoke-Measurement -Work $work -World @{ Sddl = $openSddl } -Stages 'query'
         Assert-True ($users.Header.studentStop -eq $true -and $users.Header.studentStart -eq $true) "een ACE waarmee Users de dienst mogen stoppen en starten wordt gemeld`n$($users.Last)"
         Assert-True (@($users.ResultLines | Where-Object { $_ -match '^INFO sdshow: 2 ACE\(s\); gewone gebruikers: BU:stop/start$' }).Count -eq 1) "de regel over de ACE`n$($users.ResultText)"
