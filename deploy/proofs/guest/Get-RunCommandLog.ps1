@@ -1,8 +1,8 @@
 # Runs inside a RISE image VM, as SYSTEM, through a managed Run Command of proof P-16, on a host where an earlier Run Command ended
 # without a single fact in its output (the script never ran). It reads what the Run Command handler itself wrote down: the files
-# it left (names and sizes), the start of its stdout and stderr files, the starts of powershell.exe for a script file (time and
-# script path, never the parameters) and the lines of its logs that name one of our Run Commands or an error. It changes nothing
-# and needs no token.
+# it left (names and sizes), the start of its stdout and stderr files, the starts of powershell.exe for a script file (time, script name
+# and options, and of its parameters only the names and the lengths of their values) and the lines of its logs that name one of our
+# Run Commands or an error. It changes nothing and needs no token.
 #
 # Written to run in Constrained Language Mode: only cmdlets, operators, casts and property reads. Every line it prints is cut
 # to a short ASCII text; the pipeline masks it again and shows nothing of another form.
@@ -83,19 +83,32 @@ foreach ($start in $starts) {
     if ($found.Count -ge $MaxStartLines) {
         break
     }
-    if ([string] $start.Message -match 'HostApplication=(?<host>[^\r\n]*?\.ps1)') {
+    if ([string] $start.Message -match 'HostApplication=(?<host>[^\r\n]*?\.ps1)(?<rest>[^\r\n]*)') {
         $hostText = [string] $Matches['host']
+        $restText = [string] $Matches['rest']
         $leaf = $hostText -replace '^.*[\\/]', ''
         # The measuring Run Command of the pipeline starts a small script of its own every few seconds: those starts are no news.
         if ($leaf -match '^rise-tiny\.ps1') {
             continue
         }
         $options = ($hostText -replace '^.*?powershell\.exe', '') -replace '\s+\S*\.ps1$', ''
+        # Of the parameters only their names and the lengths of their values: how the handler passes a parameter, never what it holds.
+        $words = @($restText -split '\s+' | Where-Object { $_ })
+        $argText = ''
+        for ($position = 0; $position -lt $words.Count -and $position -lt 8; $position++) {
+            if ($words[$position] -match '^-[A-Za-z]{2,30}$') {
+                $valueLength = 0
+                if ($position + 1 -lt $words.Count -and $words[$position + 1] -notmatch '^-[A-Za-z]') {
+                    $valueLength = $words[$position + 1].Length
+                }
+                $argText += ' ' + $words[$position] + '(' + [string] $valueLength + ')'
+            }
+        }
         $since = ''
         if ($null -ne $bootedAt) {
             $since = '+' + [string] [int] (New-TimeSpan -Start $bootedAt -End $start.TimeCreated).TotalSeconds + ' s '
         }
-        $found += ('p ' + $since + (Format-Text $leaf 48) + ' ' + (Format-Text $options 50))
+        $found += ('p ' + $since + (Format-Text $leaf 48) + ' ' + (Format-Text $options 50) + $(if ($argText) { ' args' + (Format-Text $argText 40) } else { '' }))
     }
 }
 # The events come newest first; the summary reads them oldest first.

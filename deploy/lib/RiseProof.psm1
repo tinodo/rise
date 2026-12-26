@@ -925,7 +925,7 @@ function Format-ProofAvdLines {
     $installVia = [string] (Get-ProofValue -InputObject $Avd -Name 'AgentInstall' -Default 'script')
     $lines.Add(
         $(if ($installVia -eq 'image') {
-            '- Agent en boot loader: geinstalleerd door C:\RISE\bin\register-host.ps1 van het image, met installatiebestanden die de proef zelf ophaalt en op de handtekening van Microsoft controleert (de vendor-map van het image is nog leeg). ' +
+            '- Agent en boot loader: geinstalleerd door C:\RISE\bin\register-host.ps1 van het image, met de installatiebestanden uit C:\RISE\vendor als het image ze heeft en anders met bestanden die de proef zelf ophaalt en op de handtekening van Microsoft controleert. ' +
             'Dat script wacht niet op de eerste start maar weigert zonder, en een image met de registratiepoort weigert ook zonder bewijs van de kanarie voor deze opstart: een eerste Run Command wacht daarom op de eerste start, de VM wordt herstart, en pas dan registreert het Run Command met het token. De kolommen Agent en Boot loader tonen de exitcode van dat ene script.'
         }
         else {
@@ -1009,7 +1009,9 @@ function Format-ProofAvdLines {
         [string] (Get-ProofValue -InputObject $_ -Name 'EnforceState' -Default '-') -ne '-' -or
         @(Get-ProofValue -InputObject $_ -Name 'SettleDetails' -Default @()).Count -gt 0 -or
         [int] (Get-ProofValue -InputObject $_ -Name 'SettleAttempts' -Default 0) -gt 0 -or
-        @(Get-ProofValue -InputObject $_ -Name 'RegisterDetails' -Default @()).Count -gt 0
+        @(Get-ProofValue -InputObject $_ -Name 'RegisterDetails' -Default @()).Count -gt 0 -or
+        @(Get-ProofValue -InputObject $_ -Name 'RegisterControls' -Default @()).Count -gt 0 -or
+        @(Get-ProofValue -InputObject $_ -Name 'ScriptPolicy' -Default @()).Count -gt 0
     })
     if ($orderHosts.Count -gt 0) {
         $lines.Add(
@@ -1068,6 +1070,18 @@ function Format-ProofAvdLines {
             }
             foreach ($detail in @(Get-ProofValue -InputObject $item -Name 'RegisterDetails' -Default @())) {
                 $parts.Add("registratie, $detail")
+            }
+            foreach ($policy in @(Get-ProofValue -InputObject $item -Name 'ScriptPolicy' -Default @())) {
+                $parts.Add("beleid van PowerShell na de eerste weigering van de registratie, $policy")
+            }
+            foreach ($control in @(Get-ProofValue -InputObject $item -Name 'RegisterControls' -Default @())) {
+                $parts.Add("controle na de eerste weigering van de registratie, $control")
+            }
+            if ([string] (Get-ProofValue -InputObject $item -Name 'TokenVia' -Default 'protected') -eq 'plain') {
+                $parts.Add('het token ging daarna als gewone parameter naar de VM in plaats van als beschermde (een gemeten afwijking van het ontwerp: de Run Command met het token werd na elke poging gewist en het token is aan het eind ingetrokken)')
+            }
+            elseif ([string] (Get-ProofValue -InputObject $item -Name 'TokenVia' -Default 'protected') -eq 'inline') {
+                $parts.Add('het token ging daarna in de tekst van het script naar de VM, zonder parameter (een gemeten afwijking van het ontwerp: de Run Command met het token werd na elke poging gewist en het token is aan het eind ingetrokken)')
             }
             $enforceState = [string] (Get-ProofValue -InputObject $item -Name 'EnforceState' -Default '-')
             if ($enforceState -ne '-') {
