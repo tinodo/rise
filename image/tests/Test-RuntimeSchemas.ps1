@@ -93,6 +93,22 @@ Invoke-ImageTest -Name 'Schema first-boot-state: stappen, uitkomst, controles en
     Assert-Invalid (Edit-Doc $good { param($d) $d.pending = @('Geen Code') }) 'first-boot-state.schema.json' 'een code met hoofdletters en spatie in pending'
     Assert-Invalid (Edit-Doc $good { param($d) $d.pending = @(1..11 | ForEach-Object { 'code-' + $_ }) }) 'first-boot-state.schema.json' 'meer dan tien codes in pending'
     Assert-Invalid (Edit-Doc $good { param($d) $d.bootTime = '2026-12-21 12:00' }) 'first-boot-state.schema.json' 'een opstarttijd zonder T en Z'
+
+    # Het bewijs van de omzetting van AppLocker (stap 4b): proven of pending-after-restart, met de tijden en de herstelstappen. De eigenschap is niet verplicht (een bestand van voor de wijziging) en mag null zijn.
+    $proof = '{"result":"pending-after-restart","code":"applocker-conversion-failed","via":"","since":"' + $time + '","finished":"' + $time + '","convertedTime":null,"seconds":255,"steps":[{"step":"gpupdate","ok":true,"after":31,"detail":"afsluitcode 0"},{"step":"service-restart","ok":false,"after":75,"detail":"NIET uitgevoerd: pid 1960 gelijk; sc stop 1051"}]}'
+    $withProof = $good.Substring(0, $good.Length - 1) + ',"appLockerProof":' + $proof + '}'
+    Assert-Valid $withProof 'first-boot-state.schema.json' 'een staat met een bewijs pending-after-restart'
+    Assert-Valid ($good.Substring(0, $good.Length - 1) + ',"appLockerProof":null}') 'first-boot-state.schema.json' 'een staat met appLockerProof null'
+    Assert-Valid (Edit-Doc $withProof { param($d) $d.appLockerProof.result = 'proven'; $d.appLockerProof.via = 'bestanden'; $d.appLockerProof.convertedTime = '2026-12-21T12:00:00Z'; $d.appLockerProof.steps = @() }) 'first-boot-state.schema.json' 'een bewijs proven zonder stappen'
+    Assert-Invalid (Edit-Doc $withProof { param($d) $d.appLockerProof.result = 'misschien' }) 'first-boot-state.schema.json' 'een onbekende uitkomst van het bewijs'
+    Assert-Invalid (Edit-Doc $withProof { param($d) $d.appLockerProof.steps[0].step = 'reboot' }) 'first-boot-state.schema.json' 'een onbekende herstelstap'
+    Assert-Invalid (Edit-Doc $withProof { param($d) $d.appLockerProof.steps[0].detail = 'caf' + [char] 233 }) 'first-boot-state.schema.json' 'een detail met een teken buiten ASCII'
+    Assert-Invalid (Edit-Doc $withProof { param($d) $d.appLockerProof.steps[0].detail = ('x' * 161) }) 'first-boot-state.schema.json' 'een detail van meer dan 160 tekens'
+    Assert-Invalid (Edit-Doc $withProof { param($d) $d.appLockerProof | Add-Member -NotePropertyName token -NotePropertyValue 'x' }) 'first-boot-state.schema.json' 'een onbekende eigenschap in het bewijs'
+    Assert-Invalid (Edit-Doc $withProof { param($d) $d.appLockerProof.PSObject.Properties.Remove('code') }) 'first-boot-state.schema.json' 'een bewijs zonder code'
+    Assert-Invalid (Edit-Doc $withProof { param($d) $d.appLockerProof.seconds = 4000 }) 'first-boot-state.schema.json' 'meer dan 3600 seconden'
+    Assert-Invalid (Edit-Doc $withProof { param($d) $d.appLockerProof.steps = @(1..9 | ForEach-Object { [pscustomobject]@{ step = 'gpupdate'; ok = $true; after = 1; detail = 'x' } }) }) 'first-boot-state.schema.json' 'meer dan acht herstelstappen'
+    Assert-Invalid (Edit-Doc $withProof { param($d) $d.appLockerProof.finished = '2026-12-21 12:00' }) 'first-boot-state.schema.json' 'een tijd zonder T en Z in het bewijs'
 }
 
 Invoke-ImageTest -Name 'Schema applied-profile en firewall-expected' -Action {

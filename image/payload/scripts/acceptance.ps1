@@ -397,6 +397,8 @@ function Get-AcceptanceProviders {
     }
     $p['StateWriter'] = { param($Record) Write-RiseEnforcementState -Record $Record }
     $p['Repair'] = { param($Step) Invoke-RiseAppLockerRepairStep -Step $Step -Apply }
+    # Hoe lang AppIDSvc draait (seconden, of $null): bepaalt hoe lang de kanarie na gpupdate wacht (tot de eerste omzetting van de service).
+    $p['ServiceAge'] = { Get-RiseAppLockerServiceAge }
     # Staan de omgezette bestanden van AppLocker er nog en zijn ze van na het zetten van het beleid (Test-RiseAppLockerArtifactsFresh: state fresh, stale, missing of unknown)? Alleen lezen. Voor de kanarie met -Ladder: zijn ze er niet of te oud,
     # dan handhaaft AppLocker na deze opstart niet voor er een omzetting is geweest en gaat de kanarie meteen de ladder in.
     $p['AppLockerArtifacts'] = { Test-RiseAppLockerArtifactsFresh }
@@ -1163,7 +1165,7 @@ function Invoke-Canary {
     else {
         Start-RiseLog -Name 'canary' -Fresh -MaxBytes 12000
     }
-    Write-RiseLog -Message ('kanarie: elke ' + $IntervalSeconds + ' seconden cmd.exe /c exit 42 als de student, tot de eerste blokkade of ' + $MaxMinutes + ' minuten' + $(if ($Ladder) { '; zonder blokkade de herstelladder (converter-task, service-restart, gpupdate)' } else { '' }) + $(if ($recording) { '; de uitkomst komt in state\enforcement.json (fase ' + $Phase + ')' } else { '' }))
+    Write-RiseLog -Message ('kanarie: elke ' + $IntervalSeconds + ' seconden cmd.exe /c exit 42 als de student, tot de eerste blokkade of ' + $MaxMinutes + ' minuten' + $(if ($Ladder) { '; zonder blokkade de herstelladder (' + ((Get-RiseAppLockerLadder) -join ', ') + ')' } else { '' }) + $(if ($recording) { '; de uitkomst komt in state\enforcement.json (fase ' + $Phase + ')' } else { '' }))
     # De staat voor deze opstart (alleen met -RecordState): eerst running, daarna de uitkomst. De opstarttijd is de ijkwaarde: de probe vergelijkt haar met die van nu. Een account van een eerdere kanarie die halverwege
     # stopte (de VM viel uit) ruimt het script eerst op.
     $script:CanaryState = @{ Recording = $recording; Started = [datetime] (& $P['Now']); Boot = $null; Ladder = (New-Object System.Collections.Generic.List[object]) }
@@ -1249,7 +1251,7 @@ function Invoke-Canary {
             $serviceNow = ''
             try { $serviceNow = [string] (& $P['ServiceStatus'] 'AppIDSvc') } catch { $serviceNow = '' }
             if ($serviceNow -cne 'Running') { [void] $ladderSteps.Add('start-service') }
-            foreach ($ladderName in 'converter-task', 'service-restart', 'gpupdate') { [void] $ladderSteps.Add($ladderName) }
+            foreach ($ladderName in @(Get-RiseAppLockerLadder)) { [void] $ladderSteps.Add([string] $ladderName) }
             Write-RiseLog -Message $(if ($immediateLadder) { 'geen blokkade bij de eerste poging en de omgezette bestanden van AppLocker zijn niet nieuw; meteen de herstelladder (geen venster van ' + $MaxMinutes + ' minuten): ' + ($ladderSteps -join ', ') } else { 'geen blokkade na ' + $MaxMinutes + ' minuten; de herstelladder: ' + ($ladderSteps -join ', ') }) -Level WARN
             foreach ($ladderStep in $ladderSteps) {
                 $repair = $null
@@ -1260,7 +1262,13 @@ function Invoke-Canary {
                 [void] $script:CanaryState['Ladder'].Add([pscustomobject]@{ step = $ladderStep; ok = $repairOk; after = (([datetime] (& $P['Now'])) - [datetime] $began).TotalSeconds; detail = $repairDetail })
                 Write-RiseLog -Message ('herstelstap ' + $ladderStep + ': ' + $(if ($repairOk) { 'ok' } else { 'mislukt' }) + ' (' + $repairDetail + ')') -Level $(if ($repairOk) { 'INFO' } else { 'WARN' })
                 Save-CanaryState -P $P -State 'running' -Attempts $records.Count
-                $blocked = [bool] (Invoke-CanaryWindow -Context $context -Seconds 60 -Every 15)
+                # Na een herstart van de service die echt gebeurde 150 seconden wachten en na gpupdate tot de service 140 seconden draait (een melding van het groepsbeleid wacht tot de eerste omzetting van de service, ongeveer 120
+                # seconden na haar start; gemeten), na een stap die niets deed maar kort.
+                $serviceAge = $null
+                try { $serviceAge = & $P['ServiceAge'] } catch { $serviceAge = $null }
+                $ladderWindow = Get-RiseAppLockerStepWait -Step $ladderStep -Ok $repairOk -ServiceAgeSeconds $serviceAge -StepWaitSeconds 60
+                Write-RiseLog -Message ('wachttijd na herstelstap ' + $ladderStep + ': ' + [string] ([int] $ladderWindow) + ' seconden (de service draait ' + $(if ($null -ne $serviceAge) { [string] ([int] [Math]::Round([double] $serviceAge)) + ' seconden' } else { 'onbekend' }) + ')')
+                $blocked = [bool] (Invoke-CanaryWindow -Context $context -Seconds $ladderWindow -Every 15)
                 if ($blocked) { break }
             }
         }

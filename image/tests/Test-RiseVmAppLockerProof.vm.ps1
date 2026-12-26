@@ -14,6 +14,10 @@ Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseVm.psm1')
 #   policyTime        de wijzigingstijd van state\applocker.sha256 (het moment waarop het beleid is gezet); zonder dit scenario is het bestand er niet
 #   eventsThrow, filesThrow, serviceThrows, srpThrows, taskThrows, policyFilesThrows, policyTimeThrows   de haak gooit een fout
 #   startFails, stopFails, converterFails, gpupdateFails  de actie mislukt (of gooit een fout)
+#   forceStopFails, netStopFails, startServicesFails  Stop-Service -Force, net stop en het starten van de afhankelijke services mislukken (of gooien een fout; zonder deze sleutels lukt een stop die de eerdere pogingen niet deden)
+#   dependents        de namen van de services die van AppIDSvc afhangen en draaien (sc stop geeft dan 1051 tenzij stopFails 0 is)
+#   keepPid           een nieuwe start geeft hetzelfde proces-id (en een nieuwe starttijd: een hergebruikt id)
+#   serviceAge        de leeftijd van het proces van de service bij het begin, in seconden (standaard 30)
 function New-ProofWorld {
     param([hashtable] $Scenario = @{})
     $start = [datetime]::SpecifyKind([datetime] '2026-12-25T12:00:00', 'Utc')
@@ -22,6 +26,8 @@ function New-ProofWorld {
         Start     = $start
         Clock     = $start
         Service   = 'Running'
+        ProcId    = 4321
+        ProcStart = $start.AddSeconds(-30)
         Calls     = (New-Object System.Collections.Generic.List[string])
         Events    = (New-Object System.Collections.Generic.List[object])
         Files     = (New-Object System.Collections.Generic.List[object])
@@ -29,6 +35,7 @@ function New-ProofWorld {
         Sleeps    = 0
     }
     if ($Scenario.ContainsKey('service')) { $world.Service = [string] $Scenario['service'] }
+    if ($Scenario.ContainsKey('serviceAge')) { $world.ProcStart = $start.AddSeconds(-1 * [double] $Scenario['serviceAge']) }
     return $world
 }
 
@@ -79,7 +86,7 @@ function New-ProofProviders {
     }.GetNewClosure()
     $p['AppIdService'] = {
         if ($w.Scenario.ContainsKey('serviceThrows')) { throw 'Win32_Service niet te lezen' }
-        [pscustomobject]@{ Exists = $true; Status = $w.Service; StartType = 'Auto'; ProcessId = 4321; ProcessStart = $w.Clock.AddSeconds(-30); Driver = 'Running'; Filter = 'Stopped' }
+        [pscustomobject]@{ Exists = $true; Status = $w.Service; StartType = 'Auto'; ProcessId = $(if ($w.Service -ceq 'Running') { [int] $w.ProcId } else { 0 }); ProcessStart = $w.ProcStart; Driver = 'Running'; Filter = 'Stopped' }
     }.GetNewClosure()
     $p['ServiceEvents'] = { param($Since)
         if ($w.Scenario.ContainsKey('scmThrows')) { throw 'Service Control Manager niet te lezen' }
@@ -113,6 +120,11 @@ function New-ProofProviders {
     $p['StartService'] = { param($Name)
         [void] $w.Calls.Add('StartService ' + $Name)
         if ($w.Scenario.ContainsKey('startFails')) { return (Get-ProofExit -Value $w.Scenario['startFails'] -Message 'sc.exe weigert') }
+        if ($w.Service -cne 'Running') {
+            # Een nieuw proces: een nieuw proces-id en een nieuwe starttijd (met keepPid een hergebruikt id).
+            if (-not $w.Scenario.ContainsKey('keepPid')) { $w.ProcId++ }
+            $w.ProcStart = $w.Clock
+        }
         $w.Service = 'Running'
         if ($w.Scenario.ContainsKey('convertOn') -and $w.Scenario['convertOn'] -ceq 'StartService') { Add-ProofConversion -World $w }
         return 0
@@ -120,9 +132,33 @@ function New-ProofProviders {
     $p['StopService'] = { param($Name)
         [void] $w.Calls.Add('StopService ' + $Name)
         if ($w.Scenario.ContainsKey('stopFails')) { return (Get-ProofExit -Value $w.Scenario['stopFails'] -Message 'sc.exe weigert') }
+        if ($w.Scenario.ContainsKey('dependents') -and @($w.Scenario['dependents']).Count -gt 0 -and -not $w.ContainsKey('DependentsStopped')) { return 1051 }
         $w.Service = 'Stopped'
         if ($w.Scenario.ContainsKey('convertOn') -and $w.Scenario['convertOn'] -ceq 'StopService') { Add-ProofConversion -World $w }
         return 0
+    }.GetNewClosure()
+    $p['ForceStopService'] = { param($Name)
+        [void] $w.Calls.Add('ForceStopService ' + $Name)
+        if ($w.Scenario.ContainsKey('forceStopFails')) { throw 'Stop-Service: toegang geweigerd' }
+        $w.DependentsStopped = $true
+        $w.Service = 'Stopped'
+    }.GetNewClosure()
+    $p['NetStopService'] = { param($Name)
+        [void] $w.Calls.Add('NetStopService ' + $Name)
+        if ($w.Scenario.ContainsKey('netStopFails')) { return (Get-ProofExit -Value $w.Scenario['netStopFails'] -Message 'net.exe niet te starten') }
+        $w.DependentsStopped = $true
+        $w.Service = 'Stopped'
+        return 0
+    }.GetNewClosure()
+    $p['ServiceDependents'] = {
+        if ($w.Scenario.ContainsKey('dependentsThrow')) { throw 'Get-Service: toegang geweigerd' }
+        if ($w.Scenario.ContainsKey('dependents')) { return , [string[]] @($w.Scenario['dependents']) }
+        return , [string[]] @()
+    }.GetNewClosure()
+    $p['StartServices'] = { param($Names)
+        [void] $w.Calls.Add('StartServices ' + (@($Names) -join ','))
+        if ($w.Scenario.ContainsKey('startServicesFails')) { return (@($Names) -join ',') }
+        return ''
     }.GetNewClosure()
     $p['EnableConverter'] = {
         [void] $w.Calls.Add('EnableConverter')
@@ -323,9 +359,10 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: elke herstelstap doet wat hij zegt, in
 
     $world.Calls.Clear()
     $restart = Invoke-RiseAppLockerRepairStep -Step 'service-restart' -Providers $p -Apply
-    Assert-True ($restart.Ok -and $restart.Detail -match 'sc stop 0; gestopt ja; sc start 0; dienst Running; taak ok') ('service-restart: ' + $restart.Detail)
-    Assert-Equal 'StopService AppIDSvc,StartService AppIDSvc,EnableConverter,StartConverter' ($world.Calls -join ',') 'stop, start, dan de taak (een verse service zet pas na ongeveer twee minuten om)'
+    Assert-True ($restart.Ok -and $restart.Detail -match '\Aherstart uitgevoerd: pid 4321 -> 4322; sc stop 0; sc start 0; taak ok; gpupdate 0\z') ('service-restart: ' + $restart.Detail)
+    Assert-Equal 'StopService AppIDSvc,StartService AppIDSvc,EnableConverter,StartConverter,GroupPolicyRefresh' ($world.Calls -join ',') 'stop, start, dan de taak en gpupdate (een verse service zet pas na ongeveer twee minuten om, en een ongewijzigd beleid alleen na een melding van het groepsbeleid)'
     Assert-True ($world.Sleeps -ge 1) 'tussen de start en de taak wacht het even'
+    Assert-Equal 4322 $world.ProcId 'de service draait nu in een ander proces'
 
     $world.Calls.Clear()
     $gp = Invoke-RiseAppLockerRepairStep -Step 'gpupdate' -Providers $p -Apply
@@ -344,8 +381,8 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: elke herstelstap doet wat hij zegt, in
     $cases = @(
         @{ Name = 'start-service: sc start geeft 5 en de dienst blijft gestopt'; Step = 'start-service'; Scenario = @{ service = 'Stopped'; startFails = 5 }; Ok = $false; Detail = 'sc start 5; dienst Stopped' },
         @{ Name = 'start-service: sc start gooit een fout'; Step = 'start-service'; Scenario = @{ service = 'Stopped'; startFails = 'throw' }; Ok = $false; Detail = 'sc start fout: sc.exe weigert; dienst Stopped' },
-        @{ Name = 'service-restart: stoppen mislukt, de dienst draait nog en start geeft 5'; Step = 'service-restart'; Scenario = @{ stopFails = 5; startFails = 5 }; Ok = $true; Detail = 'sc stop 5; gestopt nee (Running)' },
-        @{ Name = 'service-restart: stop gooit een fout en de dienst start niet meer'; Step = 'service-restart'; Scenario = @{ stopFails = 'throw'; service = 'Stopped'; startFails = 5 }; Ok = $false; Detail = 'sc stop fout: sc.exe weigert' },
+        @{ Name = 'service-restart: elke manier om te stoppen mislukt, de dienst draait door in hetzelfde proces'; Step = 'service-restart'; Scenario = @{ stopFails = 5; forceStopFails = $true; netStopFails = 2; startFails = 5 }; Ok = $false; Detail = 'NIET uitgevoerd: pid 4321 gelijk; sc stop 5; force fout: Stop-Service: toegang geweigerd; net stop 2' },
+        @{ Name = 'service-restart: stop gooit een fout en de dienst start niet meer'; Step = 'service-restart'; Scenario = @{ stopFails = 'throw'; forceStopFails = $true; netStopFails = 'throw'; service = 'Stopped'; startFails = 5 }; Ok = $false; Detail = 'NIET uitgevoerd: dienst draait niet; sc stop fout: sc.exe weigert' },
         @{ Name = 'converter-task: de taak start niet'; Step = 'converter-task'; Scenario = @{ converterFails = 'start' }; Ok = $false; Detail = 'aanzetten ok; starten fout: toegang geweigerd' },
         @{ Name = 'converter-task: aanzetten en starten mislukken'; Step = 'converter-task'; Scenario = @{ converterFails = 'enable' }; Ok = $false; Detail = 'aanzetten fout: toegang geweigerd; starten fout: toegang geweigerd' },
         @{ Name = 'gpupdate: afsluitcode 1'; Step = 'gpupdate'; Scenario = @{ gpupdateFails = 1 }; Ok = $false; Detail = 'afsluitcode 1' },
@@ -362,6 +399,60 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: elke herstelstap doet wat hij zegt, in
     $unknown = $false
     try { [void] (Invoke-RiseAppLockerRepairStep -Step 'herstart-de-vm' -Providers $p -Apply) } catch { $unknown = $true }
     Assert-True $unknown 'een andere stap (zoals de herstart van de VM) kent het script niet: die doet de engine of de pipeline'
+}
+
+Invoke-ImageTest -Name 'AppLocker-bewijs: service-restart is alleen ok als het proces een ander proces is geworden; sc stop 1051 gaat naar Stop-Service -Force en net stop /y, met de afhankelijke services daarna weer gestart' -Action {
+    # sc stop weigert met 1051 zolang een afhankelijke service draait (de Azure-VM van 2026.12.7): Stop-Service -Force stopt eerst die service.
+    $world = New-ProofWorld -Scenario @{ dependents = @('SvcA', 'SvcB') }
+    $p = New-ProofProviders -World $world
+    $restart = Invoke-RiseAppLockerRepairStep -Step 'service-restart' -Providers $p -Apply
+    Assert-True $restart.Ok ('de herstart lukte via Stop-Service -Force: ' + $restart.Detail)
+    Assert-True ($restart.Detail -match '\Aherstart uitgevoerd: pid 4321 -> 4322; sc stop 1051; force ok; sc start 0; afhankelijk SvcA,SvcB weer gestart; taak ok; gpupdate 0\z') ('detail: ' + $restart.Detail)
+    Assert-Equal 'StopService AppIDSvc,ForceStopService AppIDSvc,StartService AppIDSvc,StartServices SvcA,SvcB,EnableConverter,StartConverter,GroupPolicyRefresh' ($world.Calls -join ',') 'eerst sc stop, dan Stop-Service -Force, de service starten, de afhankelijke services starten, dan de taak en gpupdate'
+
+    # Faalt Stop-Service -Force ook, dan net stop /y.
+    $world2 = New-ProofWorld -Scenario @{ dependents = @('SvcA'); forceStopFails = $true }
+    $p2 = New-ProofProviders -World $world2
+    $restart2 = Invoke-RiseAppLockerRepairStep -Step 'service-restart' -Providers $p2 -Apply
+    Assert-True ($restart2.Ok -and $restart2.Detail -match 'sc stop 1051; force fout: Stop-Service: toegang geweigerd; net stop 0; sc start 0; afhankelijk SvcA weer gestart') ('net stop /y: ' + $restart2.Detail)
+    Assert-Equal 'StopService AppIDSvc,ForceStopService AppIDSvc,NetStopService AppIDSvc,StartService AppIDSvc,StartServices SvcA,EnableConverter,StartConverter,GroupPolicyRefresh' ($world2.Calls -join ',') 'sc stop, Stop-Service -Force, net stop, start, afhankelijke services, taak, gpupdate'
+
+    # Een afhankelijke service die niet terugkomt, staat in het detail.
+    $world3 = New-ProofWorld -Scenario @{ dependents = @('SvcA'); startServicesFails = $true }
+    $p3 = New-ProofProviders -World $world3
+    $restart3 = Invoke-RiseAppLockerRepairStep -Step 'service-restart' -Providers $p3 -Apply
+    Assert-True ($restart3.Ok -and $restart3.Detail.Contains('afhankelijk SvcA NIET allemaal gestart')) ('een afhankelijke service die niet start: ' + $restart3.Detail)
+
+    # Dezelfde proces-id na een stop die niet lukte: NIET uitgevoerd, de service wordt niet gestart en de taak niet aangeraakt.
+    $world4 = New-ProofWorld -Scenario @{ stopFails = 1051; forceStopFails = $true; netStopFails = 2 }
+    $p4 = New-ProofProviders -World $world4
+    $restart4 = Invoke-RiseAppLockerRepairStep -Step 'service-restart' -Providers $p4 -Apply
+    Assert-True (-not $restart4.Ok -and $restart4.Detail.StartsWith('NIET uitgevoerd: pid 4321 gelijk')) ('geen herstart: ' + $restart4.Detail)
+    Assert-Equal 'StopService AppIDSvc,ForceStopService AppIDSvc,NetStopService AppIDSvc' ($world4.Calls -join ',') 'alleen de pogingen om te stoppen; geen start en geen taak'
+
+    # Een hergebruikt proces-id met een nieuwe starttijd is wel een herstart.
+    $world5 = New-ProofWorld -Scenario @{ keepPid = $true }
+    $p5 = New-ProofProviders -World $world5
+    $restart5 = Invoke-RiseAppLockerRepairStep -Step 'service-restart' -Providers $p5 -Apply
+    Assert-True ($restart5.Ok -and $restart5.Detail.StartsWith('herstart uitgevoerd: pid 4321 -> 4321')) ('hetzelfde id maar een nieuwe starttijd: ' + $restart5.Detail)
+
+    # De namen van de afhankelijke services zijn niet te lezen: de herstart gaat door zonder ze.
+    $world6 = New-ProofWorld -Scenario @{ dependentsThrow = $true }
+    $p6 = New-ProofProviders -World $world6
+    $restart6 = Invoke-RiseAppLockerRepairStep -Step 'service-restart' -Providers $p6 -Apply
+    Assert-True ($restart6.Ok -and $restart6.Detail -notmatch 'afhankelijk') 'zonder lijst gaat de herstart gewoon door'
+
+    # De wachttijd na een stap: 150 seconden na een herstart die echt gebeurde, kort na een stap die niets deed, anders 40.
+    Assert-Equal 150 (Get-RiseAppLockerStepWait -Step 'service-restart' -Ok $true) 'na een echte herstart minstens 150 seconden (een verse service zet pas na 110 tot 130 seconden om)'
+    Assert-Equal 10 (Get-RiseAppLockerStepWait -Step 'service-restart' -Ok $false) 'na een herstart die niet gebeurde maar 10 seconden'
+    Assert-Equal 40 (Get-RiseAppLockerStepWait -Step 'converter-task' -Ok $true) 'een gewone stap 40 seconden'
+    Assert-Equal 40 (Get-RiseAppLockerStepWait -Step 'gpupdate' -Ok $true -ServiceAgeSeconds 600) 'gpupdate op een oude service 40 seconden'
+    Assert-Equal 130 (Get-RiseAppLockerStepWait -Step 'gpupdate' -Ok $true -ServiceAgeSeconds 10) 'gpupdate op een verse service: wachten tot ze 140 seconden draait'
+    Assert-Equal 140 (Get-RiseAppLockerStepWait -Step 'gpupdate' -Ok $true -ServiceAgeSeconds 0) 'een service die net start: wachten tot ze 140 seconden draait'
+    Assert-Equal 10 (Get-RiseAppLockerStepWait -Step 'converter-task' -Ok $false) 'een stap die niets deed 10 seconden'
+    Assert-Equal 60 (Get-RiseAppLockerStepWait -Step 'gpupdate' -Ok $true -ServiceAgeSeconds 600 -StepWaitSeconds 60) 'de kanarie wacht 60 seconden na een gewone stap'
+    Assert-Equal 5 (Get-RiseAppLockerStepWait -Step 'gpupdate' -Ok $false -StepWaitSeconds 5) 'nooit langer dan de gewone wachttijd'
+    Assert-Equal 'converter-task,gpupdate,service-restart' ((Get-RiseAppLockerLadder) -join ',') 'de volgorde van de ladder (een plaats): de taak, gpupdate, de herstart van de service'
 }
 
 Invoke-ImageTest -Name 'AppLocker-bewijs: is het beleid al omgezet, dan is het bewijs applied en doet de ladder niets' -Action {
@@ -405,7 +496,7 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: een omzetting die alleen als 8001 in h
     $result = Invoke-Proof -World $world -Providers $p -Apply
     Assert-Equal 2 $world.Events.Count 'de nepwereld logde twee meldingen 8001'
     Assert-True (-not $result.Ok -and $result.Code -ceq 'applocker-conversion-failed') ('geen bewijs zonder bestanden: ' + $result.Code)
-    Assert-Equal 'converter-task,service-restart,gpupdate' (@($result.Steps | ForEach-Object { $_.Step }) -join ',') 'de hele ladder is gedaan'
+    Assert-Equal 'converter-task,gpupdate,service-restart' (@($result.Steps | ForEach-Object { $_.Step }) -join ',') 'de hele ladder is gedaan'
     Assert-Equal 0 $world.Files.Count 'er is geen bestand geschreven'
 
     # Schrijft een stap van de ladder daarna wel de bestanden, dan is dat bewijs, ook als er al eerder een 8001 was.
@@ -414,7 +505,7 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: een omzetting die alleen als 8001 in h
     $ph['StopService'] = { param($Name) [void] $healing.Calls.Add('StopService ' + $Name); $healing.Service = 'Stopped'; foreach ($file in 'Appx.AppLocker', 'Exe.AppLocker', 'Msi.AppLocker', 'Script.AppLocker') { Set-ProofFile -World $healing -Name $file -Time $healing.Clock.AddSeconds(0.5) }; return 0 }.GetNewClosure()
     $repaired = Invoke-Proof -World $healing -Providers $ph -Apply
     Assert-True ($repaired.Ok -and $repaired.Code -ceq 'repaired-service-restart' -and $repaired.Via -ceq 'bestanden') ('de stap die de bestanden schrijft herstelt: ' + $repaired.Code)
-    Assert-Equal 'converter-task,service-restart' (@($repaired.Steps | ForEach-Object { $_.Step }) -join ',') 'tot en met die stap'
+    Assert-Equal 'converter-task,gpupdate,service-restart' (@($repaired.Steps | ForEach-Object { $_.Step }) -join ',') 'tot en met die stap'
 }
 
 Invoke-ImageTest -Name 'AppLocker-bewijs: een gestopte service wordt eerst gestart, en komt de omzetting daarna, dan is de code repaired-start-service' -Action {
@@ -425,20 +516,20 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: een gestopte service wordt eerst gesta
     Assert-Equal 'start-service' (@($result.Steps | ForEach-Object { $_.Step }) -join ',') 'een stap'
     Assert-Equal 'StartService AppIDSvc' ($world.Calls -join ',') 'alleen de service is gestart'
 
-    # Een gestopte service die niet start en nooit omzet: de ladder loopt volledig en de uitkomst is applocker-service-failed.
+    # Een gestopte service die niet start en nooit omzet: de ladder loopt volledig en de uitkomst is applocker-service-failed. De herstart die mislukte (de service staat nog stil) wordt gevolgd door een nieuwe poging om te starten.
     $world2 = New-ProofWorld -Scenario @{ service = 'Stopped'; startFails = 5; stopFails = 5 }
     $p2 = New-ProofProviders -World $world2
     $result2 = Invoke-Proof -World $world2 -Providers $p2 -Apply
     Assert-True (-not $result2.Ok -and $result2.Code -ceq 'applocker-service-failed') ('de service draait niet: ' + $result2.Code)
-    Assert-Equal 'start-service,converter-task,service-restart,gpupdate' (@($result2.Steps | ForEach-Object { $_.Step }) -join ',') 'start-service en daarna de hele ladder'
+    Assert-Equal 'start-service,converter-task,gpupdate,service-restart,start-service' (@($result2.Steps | ForEach-Object { $_.Step }) -join ',') 'start-service, de hele ladder en na de herstart die de service stil liet nog een keer starten'
 }
 
 Invoke-ImageTest -Name 'AppLocker-bewijs: de ladder loopt in volgorde en stopt bij de eerste stap waarna de omzetting er is' -Action {
-    $restartCalls = 'StopService AppIDSvc,StartService AppIDSvc,EnableConverter,StartConverter'
+    $restartCalls = 'StopService AppIDSvc,StartService AppIDSvc,EnableConverter,StartConverter,GroupPolicyRefresh'
     foreach ($case in @(
             @{ On = 'StartConverter'; Code = 'repaired-converter-task'; Steps = 'converter-task'; Calls = 'EnableConverter,StartConverter' },
-            @{ On = 'StopService'; Code = 'repaired-service-restart'; Steps = 'converter-task,service-restart'; Calls = ('EnableConverter,StartConverter,' + $restartCalls) },
-            @{ On = 'GroupPolicyRefresh'; Code = 'repaired-gpupdate'; Steps = 'converter-task,service-restart,gpupdate'; Calls = ('EnableConverter,StartConverter,' + $restartCalls + ',GroupPolicyRefresh') })) {
+            @{ On = 'GroupPolicyRefresh'; Code = 'repaired-gpupdate'; Steps = 'converter-task,gpupdate'; Calls = 'EnableConverter,StartConverter,GroupPolicyRefresh' },
+            @{ On = 'StopService'; Code = 'repaired-service-restart'; Steps = 'converter-task,gpupdate,service-restart'; Calls = ('EnableConverter,StartConverter,GroupPolicyRefresh,' + $restartCalls) })) {
         # De taak start in de eerste stap altijd, maar de omzetting laat zich alleen door de gekozen haak veroorzaken: StartConverter doet in de andere gevallen niets meer dan de aanroep onthouden.
         $world = New-ProofWorld -Scenario @{ convertOn = $case.On }
         $p = New-ProofProviders -World $world
@@ -459,18 +550,33 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: blijft de omzetting uit, dan mislukt h
     $p = New-ProofProviders -World $world
     $result = Invoke-Proof -World $world -Providers $p -Apply
     Assert-True (-not $result.Ok -and $result.Code -ceq 'applocker-conversion-failed') ('applocker-conversion-failed: ' + $result.Code)
-    Assert-Equal 'converter-task,service-restart,gpupdate' (@($result.Steps | ForEach-Object { $_.Step }) -join ',') 'de hele ladder, in volgorde'
+    Assert-Equal 'converter-task,gpupdate,service-restart' (@($result.Steps | ForEach-Object { $_.Step }) -join ',') 'de hele ladder, in volgorde'
     Assert-True (@($result.Steps | Where-Object { -not $_.Ok }).Count -eq 0) 'elke stap zelf lukte'
-    # 25 seconden wachten, dan drie stappen met elk 40 seconden wachten en wat de stappen zelf kosten (de herstart van de service wacht een paar seconden).
-    Assert-True ($result.Seconds -ge 140 -and $result.Seconds -le 175) ('begrensd in tijd: ' + $result.Seconds + ' seconden')
+    # 25 seconden wachten, converter-task met 40 seconden, gpupdate met wachten tot de service 140 seconden draait (zij draaide al 97) en een echte herstart met 150 seconden, plus wat de stappen zelf kosten.
+    Assert-True ($result.Seconds -ge 255 -and $result.Seconds -le 285) ('begrensd in tijd: ' + $result.Seconds + ' seconden')
     Assert-True ($world.Sleeps -lt 400) 'het aantal pogingen is begrensd'
 
     # Een eigen ladder en eigen wachttijden worden gevolgd.
     $world2 = New-ProofWorld
     $p2 = New-ProofProviders -World $world2
-    $custom = Invoke-Proof -World $world2 -Providers $p2 -Apply -Ladder @('gpupdate') -Initial 6 -StepWait 10 -Poll 2
-    Assert-Equal 'gpupdate' (@($custom.Steps | ForEach-Object { $_.Step }) -join ',') 'alleen de gekozen stap'
+    $custom = Invoke-Proof -World $world2 -Providers $p2 -Apply -Ladder @('converter-task') -Initial 6 -StepWait 10 -Poll 2
+    Assert-Equal 'converter-task' (@($custom.Steps | ForEach-Object { $_.Step }) -join ',') 'alleen de gekozen stap'
     Assert-True ($custom.Seconds -ge 16 -and $custom.Seconds -le 20) ('6 seconden wachten, de stap, 10 seconden wachten: ' + $custom.Seconds)
+
+    # Na gpupdate wacht het bewijs tot de service 140 seconden draait: een melding van het groepsbeleid wacht op een verse service tot haar eerste omzetting (gemeten: 117 seconden na de start). Een oude service: 40 seconden.
+    foreach ($case in @(@{ Age = 600; Min = 40; Max = 46 }, @{ Age = 11; Min = 124; Max = 132 }, @{ Age = 100; Min = 40; Max = 46 })) {
+        $ageWorld = New-ProofWorld -Scenario @{ serviceAge = $case.Age }
+        $pa = New-ProofProviders -World $ageWorld
+        $aged = Invoke-Proof -World $ageWorld -Providers $pa -Apply -Ladder @('gpupdate') -Initial 2 -StepWait 40 -Poll 2
+        $gpWait = $aged.Seconds - 2
+        Assert-True ($gpWait -ge $case.Min -and $gpWait -le $case.Max) ('een service van ' + $case.Age + ' seconden oud: na gpupdate ' + $gpWait + ' seconden wachten (' + $case.Min + ' tot ' + $case.Max + ')')
+    }
+    # De leeftijd van de service is niet te lezen: voorzichtig, 150 seconden.
+    $unknownWorld = New-ProofWorld -Scenario @{ serviceThrows = $true }
+    $unknownWorld.Service = 'Running'
+    $pu = New-ProofProviders -World $unknownWorld
+    Assert-True ($null -eq (Get-RiseAppLockerServiceAge -Providers $pu)) 'zonder leesbare service is de leeftijd onbekend'
+    Assert-Equal 150 (Get-RiseAppLockerStepWait -Step 'gpupdate' -Ok $true -ServiceAgeSeconds $null) 'een onbekende leeftijd: 150 seconden na gpupdate'
 
     # Haken die falen veranderen niets aan het besluit en geven geen uitzondering.
     $world3 = New-ProofWorld -Scenario @{ serviceThrows = $true; scmThrows = $true; eventsThrow = $true; filesThrow = $true; taskThrows = $true; srpThrows = $true; policyFilesThrows = $true; converterFails = 'enable'; stopFails = 'throw'; startFails = 'throw'; gpupdateFails = 'throw' }
@@ -496,9 +602,11 @@ Invoke-ImageTest -Name 'AppLocker-bewijs: alles wat gebeurt staat in het logboek
         Assert-True ($result.Ok -and $result.Code -ceq 'repaired-service-restart') ('repaired-service-restart: ' + $result.Code)
         $log = [IO.File]::ReadAllText((Join-Path $workspace 'RISE\logs\first-boot.log'))
         Assert-True ($log -cmatch '\A[\x20-\x7e\r\n]+\z') 'het logboek is ASCII'
-        foreach ($part in 'applocker: bewijs van de omzetting sinds 2026-12-25T12:00:00Z', 'applocker: momentopname begin', 'applocker: geen omzetting na 25 seconden; de herstelladder: converter-task, service-restart, gpupdate',
+        foreach ($part in 'applocker: bewijs van de omzetting sinds 2026-12-25T12:00:00Z', 'applocker: momentopname begin', 'applocker: geen omzetting na 25 seconden; de herstelladder: converter-task, gpupdate, service-restart',
             'applocker: geen omgezette bestanden die nieuw genoeg zijn \(ontbreekt: Appx\.AppLocker, Exe\.AppLocker, Msi\.AppLocker, Script\.AppLocker\); 8001 gezien sinds het begin: 0 \(een melding bewijst de omzetting niet\)',
-            'applocker: stap converter-task: ok \(aanzetten ok; starten ok\)', 'applocker: stap service-restart: ok', 'applocker: momentopname na service-restart', 'applocker: bewijs geleverd: repaired-service-restart na [0-9]+ seconden \(omgezet via bestanden \+[0-9.]+s\)') {
+            'applocker: stap converter-task: ok \(aanzetten ok; starten ok\)', 'applocker: stap gpupdate: ok \(afsluitcode 0\)', 'applocker: wachttijd na herstelstap gpupdate: [0-9]+ seconden \(de service draait [0-9]+ seconden\)',
+            'applocker: stap service-restart: ok \(herstart uitgevoerd: pid 4321 -> 4322; sc stop 0; sc start 0; taak ok; gpupdate 0\)', 'applocker: wachttijd na herstelstap service-restart: 150 seconden',
+            'applocker: momentopname na service-restart', 'applocker: bewijs geleverd: repaired-service-restart na [0-9]+ seconden \(omgezet via bestanden \+[0-9.]+s\)') {
             Assert-True ($log -match $part) ('het logboek noemt: ' + $part)
         }
         $failedWorld = New-ProofWorld -Scenario @{ convertAtSeconds = 3; convertVia = '8001' }

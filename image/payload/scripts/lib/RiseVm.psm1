@@ -2486,6 +2486,7 @@ function New-RiseFirstBootState {
         bootTime      = $null
         steps         = @()
         checks        = [ordered]@{}
+        appLockerProof = $null
     }
 }
 
@@ -5824,11 +5825,13 @@ function ConvertTo-RiseRegistryMap {
 # GEMETEN op de runner van GitHub (Windows Server 2025, build 26100.34034, run 51793156620, AuditOnly, de keten van apply-profile): AppIDSvc zet een beleid om (een 8001 en nieuwe bestanden in System32\AppLocker) via de taak
 # \Microsoft\Windows\AppID\PolicyConverter. Direct na het (her)starten van de service blijft de omzetting 110 tot 130 seconden uit (de taak is Disabled en is nooit gelopen; Srp\Gp heeft alleen LastGpNotifyTime), ook als het
 # beleid al stond. Daarna zet elk nieuw beleid binnen een seconde om. Dat Enable-ScheduledTask en Start-ScheduledTask op PolicyConverter de omzetting 15 tot 20 seconden na het zetten geeft (A2), is gemeten; appidtel.exe start
-# deed niets (A3). De grootte van het beleid speelt geen rol (tot 195 uitzonderingen en 88 duizend tekens: omgezet binnen 1,3 seconden). NIET GEMETEN: of een tweede Set-AppLockerPolicy de omzetting forceert (de poging
-# set-again liep niet: de eerste Set had al omgezet), en alles op de Azure-VM zelf (daar meet de herstelladder van de pipeline, run E).
+# deed niets (A3). De grootte van het beleid speelt geen rol (tot 195 uitzonderingen en 88 duizend tekens: omgezet binnen 1,3 seconden). Een tweede Set-AppLockerPolicy met hetzelfde beleid forceert de omzetting wel (zie de
+# wachttijden hieronder). NIET GEMETEN: alles op de Azure-VM zelf (daar meet de herstelladder van de pipeline, run E).
 # AFGELEID: wie op een verse service het beleid zet, wacht tot de service klaar is om te zetten; de ladder doet dat niet af, maar controleert wat er te zien is (8001, Exe.AppLocker) en herstelt in vaste stappen.
-# De stappen heten zoals in de herstelladder van de pipeline (CanaryLadder.Lib.ps1): de dienst herstarten, gpupdate, de herstart (door de engine of de pipeline, niet door dit script).
-$script:RiseAppLockerLadder = @('converter-task', 'service-restart', 'gpupdate')
+# De stappen heten zoals in de herstelladder van de pipeline (CanaryLadder.Lib.ps1): de taak PolicyConverter, gpupdate, de dienst herstarten, de herstart (door de engine of de pipeline, niet door dit script). De volgorde is die van
+# de metingen hieronder: converter-task (een nieuw beleid op een verse service is er dan binnen 30 seconden), gpupdate (schrijft de bestanden bij een ongewijzigd beleid weer, tot twee minuten na de start van de service) en als laatste
+# de herstart van de service (die op zichzelf geen bestanden schrijft: de stap doet daarna ook de taak en gpupdate).
+$script:RiseAppLockerLadder = @('converter-task', 'gpupdate', 'service-restart')
 
 # Het bewijs dat het beleid is omgezet zijn de omgezette bestanden, niet een melding. [GEMETEN door de pipeline op de test-VM van de bouw van 2026.12.6 (run 51851496336, 25 december 2026, een trage VM): een 8001 om +29 s na het
 # einde van apply-profile en een om +124 s na de herstart gaven geen omzetting; alle vijf de bestanden in System32\AppLocker (Exe 30396 B, Dll 72, Appx 852, Msi 746, Script 726) kregen pas op +409 s dezelfde wijzigingstijd en de eerste
@@ -5839,6 +5842,60 @@ $script:RiseAppLockerCompiledFiles = @('Appx.AppLocker', 'Exe.AppLocker', 'Msi.A
 # een paar seconden ouder zijn dan dat bestand: wie het moment van zetten uit dat bestand haalt (Get-RiseAppLockerSetSince), trekt deze speling af. NIET GEMETEN op een Azure-VM.
 $script:RiseAppLockerSetSlackSeconds = 60
 
+# Hoe lang het script na een herstelstap wacht voor het oordeelt. [GEMETEN op de runner, Windows Server 2025, runs 51897437084 en 51899153346 van de tijdelijke branch image/tmp-applocker-timing, AuditOnly] (1) Een nieuw beleid op een
+# verse service wordt pas ongeveer 120 seconden na de start van de service omgezet (123,6 en 124,5 s na de start). (2) Is het beleid al omgezet en ontbreken of verouderen de bestanden, dan schrijft een melding van het groepsbeleid
+# ze weer: gpupdate (/target:computer /force) en het beleid opnieuw zetten schrijven alle vijf de bestanden 0,3 tot 0,5 seconde later, als de service al langer dan twee minuten draait (139 tot 257 s). De taak PolicyConverter starten
+# (8001 zonder bestanden) en de service herstarten (8001 na 140 s, geen bestanden, 240 seconden gevolgd) doen dat niet. (3) Op een VERSE service wacht zo'n melding tot de eerste omzetting van de service: gpupdate op een service van 11 en
+# van 60 seconden oud en het beleid opnieuw zetten op 11 seconden gaven de bestanden op 117 seconden na de start van de service, niet eerder. Dus: na gpupdate wachten tot de service 140 seconden draait (hoogstens 150, minstens 40
+# seconden); na een herstart van de service die echt gebeurde 150 seconden. Een stap die niets deed (Ok false, bijvoorbeeld een service die niet te stoppen was) verandert niets en krijgt maar een korte wachttijd.
+# NIET GEMETEN: dit alles op een Azure-VM met Windows 11 (de trage VM's van 2026.12.6 en 2026.12.7 zijn daar nooit nagebootst).
+$script:RiseAppLockerStepWaitSeconds = 40
+$script:RiseAppLockerRestartWaitSeconds = 150
+$script:RiseAppLockerIdleWaitSeconds = 10
+$script:RiseAppLockerInitialPassSeconds = 140
+
+# De volgorde van de herstelladder, voor de eerste start (Invoke-RiseAppLockerProof) en de kanarie bij het opstarten (acceptance.ps1): een plaats waar ze veranderen.
+function Get-RiseAppLockerLadder {
+    [CmdletBinding()]
+    param()
+    return [string[]] @($script:RiseAppLockerLadder)
+}
+
+# De wachttijd in seconden na een herstelstap: een stap die niets deed (Ok false) IdleWaitSeconds (10), een service-restart die echt gebeurde RestartWaitSeconds (150), gpupdate tot de service InitialPassSeconds (140) draait
+# (minstens StepWaitSeconds, hoogstens RestartWaitSeconds; zonder bekende leeftijd van de service RestartWaitSeconds), anders StepWaitSeconds (40).
+function Get-RiseAppLockerStepWait {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Step,
+        [Parameter(Mandatory)][bool] $Ok,
+        [AllowNull()] $ServiceAgeSeconds = $null,
+        [int] $StepWaitSeconds = $script:RiseAppLockerStepWaitSeconds,
+        [int] $RestartWaitSeconds = $script:RiseAppLockerRestartWaitSeconds
+    )
+    if (-not $Ok) { return [int] [Math]::Min($StepWaitSeconds, $script:RiseAppLockerIdleWaitSeconds) }
+    if ($Step -ceq 'service-restart') { return [int] $RestartWaitSeconds }
+    if ($Step -ceq 'gpupdate') {
+        if ($null -eq $ServiceAgeSeconds) { return [int] $RestartWaitSeconds }
+        $remaining = [int] [Math]::Ceiling($script:RiseAppLockerInitialPassSeconds - [double] $ServiceAgeSeconds)
+        return [int] [Math]::Max($StepWaitSeconds, [Math]::Min($RestartWaitSeconds, $remaining))
+    }
+    return [int] $StepWaitSeconds
+}
+
+# Hoe lang AppIDSvc draait, in seconden (de starttijd van haar proces); $null als dat niet te lezen is of de service niet draait.
+function Get-RiseAppLockerServiceAge {
+    [CmdletBinding()]
+    param([hashtable] $Providers)
+    $p = Get-RiseAppLockerProviders -Overrides $Providers
+    $read = Invoke-RiseGuardedCall -Action $p['AppIdService']
+    if (-not $read.Ok -or $null -eq $read.Value) { return $null }
+    if (([string] (Get-RisePropertyValue $read.Value 'Status')) -ine 'Running') { return $null }
+    $start = ConvertTo-RiseUtcTime (Get-RisePropertyValue $read.Value 'ProcessStart')
+    if ($null -eq $start) { return $null }
+    $age = (([datetime] (& $p['Now'])) - ([datetime] $start)).TotalSeconds
+    if ($age -lt 0) { return [double] 0 }
+    return [double] $age
+}
 # Alle haken die deze functies kennen, met de echte uitvoering als standaard. Een test of een aanroeper vervangt ze (Overrides). Elke haak mag een fout gooien: de aanroeper vangt die af.
 function Get-RiseAppLockerProviders {
     [CmdletBinding()]
@@ -5989,6 +6046,25 @@ function Get-RiseAppLockerProviders {
     $p['StopService'] = {
         param($Name)
         return [int] (Invoke-RiseBoundedProcess -FilePath (Get-RiseNativePath -Relative 'sc.exe') -ArgumentList @('stop', $Name) -TimeoutSeconds 30).ExitCode
+    }
+    # sc stop weigert met 1051 (ERROR_DEPENDENT_SERVICES_RUNNING) zolang een service draait die van AppIDSvc afhangt [GEMETEN op de trage Azure-VM van 2026.12.7]. Stop-Service -Force en net stop /y stoppen eerst die services;
+    # ServiceDependents noemt ze (de lopende), StartServices start ze daarna weer. Welke services dat zijn op het image, is NIET vastgesteld: de stap legt de namen vast in het logboek.
+    $p['ForceStopService'] = { param($Name) Stop-Service -Name $Name -Force -ErrorAction Stop }
+    $p['NetStopService'] = {
+        param($Name)
+        return [int] (Invoke-RiseBoundedProcess -FilePath (Get-RiseNativePath -Relative 'net.exe') -ArgumentList @('stop', $Name, '/y') -TimeoutSeconds 60).ExitCode
+    }
+    $p['ServiceDependents'] = {
+        $service = Get-Service -Name 'AppIDSvc' -ErrorAction Stop
+        return , [string[]] @($service.DependentServices | Where-Object { ([string] $_.Status) -eq 'Running' } | ForEach-Object { [string] $_.Name })
+    }
+    $p['StartServices'] = {
+        param($Names)
+        $failed = New-Object System.Collections.Generic.List[string]
+        foreach ($name in @($Names)) {
+            try { Start-Service -Name ([string] $name) -ErrorAction Stop } catch { [void] $failed.Add([string] $name) }
+        }
+        return [string] ($failed.ToArray() -join ',')
     }
     $p['EnableConverter'] = { [void] (Enable-ScheduledTask -TaskPath '\Microsoft\Windows\AppID\' -TaskName 'PolicyConverter' -ErrorAction Stop) }
     $p['StartConverter'] = { Start-ScheduledTask -TaskPath '\Microsoft\Windows\AppID\' -TaskName 'PolicyConverter' -ErrorAction Stop }
@@ -6218,7 +6294,8 @@ function Get-RiseAppLockerSnapshot {
 }
 
 # Een herstelstap van de ladder (zonder -Apply alleen een plan, er verandert niets): start-service, converter-task (de taak PolicyConverter aanzetten en starten), service-restart (stop, start, dan de taak) of gpupdate.
-# Geeft Step, Ok en Detail (ASCII, hoogstens 160 tekens). De herstart van de VM staat er niet bij: die doet de engine of de pipeline.
+# Geeft Step, Ok en Detail (ASCII, hoogstens 160 tekens). Ok is bij service-restart alleen waar als het proces van de service een ander proces is geworden (proces-id voor en na): een stop die mislukte is 'NIET uitgevoerd'.
+# De herstart van de VM staat er niet bij: die doet de engine of de pipeline.
 function Invoke-RiseAppLockerRepairStep {
     [CmdletBinding()]
     param(
@@ -6246,21 +6323,69 @@ function Invoke-RiseAppLockerRepairStep {
             $ok = $started.Ok
         }
         'service-restart' {
+            # De herstart telt alleen als het proces een ander proces is geworden: het proces-id (of de starttijd van het proces) voor en na. Een stop die niet lukte (sc stop 1051 op de Azure-VM van 2026.12.7: een afhankelijke
+            # service draait) of een service die gewoon doorliep, is geen herstart en mag niet als ok gelden; de ladder gaat dan door met de volgende stap.
+            $began = [datetime] (& $p['Now'])
+            $beforeRead = Invoke-RiseGuardedCall -Action $p['AppIdService']
+            $beforePid = 0
+            if ($beforeRead.Ok -and $null -ne $beforeRead.Value) { $beforePid = [int] (Get-RisePropertyValue $beforeRead.Value 'ProcessId') }
+            $dependentsRead = Invoke-RiseGuardedCall -Action $p['ServiceDependents']
+            $dependents = @()
+            if ($dependentsRead.Ok -and $null -ne $dependentsRead.Value) { $dependents = @($dependentsRead.Value | Where-Object { $_ } | ForEach-Object { [string] $_ }) }
+            $notes = New-Object System.Collections.Generic.List[string]
+            $escalated = $false
             $stop = Invoke-RiseGuardedCall -Action $p['StopService'] -Arguments @('AppIDSvc')
-            if ($stop.Ok) { [void] $parts.Add('sc stop ' + [string] $stop.Value) } else { [void] $parts.Add('sc stop fout: ' + $stop.Error) }
-            $stopped = Wait-RiseAppIdStatus -Status Stopped -Seconds 30 -Providers $p
-            [void] $parts.Add('gestopt ' + $(if ($stopped -ieq 'Stopped') { 'ja' } else { 'nee (' + $stopped + ')' }))
-            $start = Invoke-RiseGuardedCall -Action $p['StartService'] -Arguments @('AppIDSvc')
-            if ($start.Ok) { [void] $parts.Add('sc start ' + [string] $start.Value) } else { [void] $parts.Add('sc start fout: ' + $start.Error) }
-            $status = Wait-RiseAppIdStatus -Status Running -Seconds 30 -Providers $p
-            [void] $parts.Add('dienst ' + $(if ($status) { $status } else { 'onbekend' }))
-            $ok = ($status -ieq 'Running')
-            if ($ok) {
-                # Een verse service zet een beleid pas na ongeveer twee minuten om (gemeten): de taak PolicyConverter direct aanzetten en starten.
+            $stopInitiated = ($stop.Ok -and [int] $stop.Value -eq 0)
+            if ($stop.Ok) { [void] $notes.Add('sc stop ' + [string] $stop.Value) } else { [void] $notes.Add('sc stop fout: ' + $stop.Error) }
+            $stopped = ((Wait-RiseAppIdStatus -Status Stopped -Seconds $(if ($stopInitiated) { 30 } else { 3 }) -Providers $p) -ieq 'Stopped')
+            if (-not $stopped) {
+                $escalated = $true
+                $force = Invoke-RiseGuardedCall -Action $p['ForceStopService'] -Arguments @('AppIDSvc')
+                if ($force.Ok) { [void] $notes.Add('force ok') } else { [void] $notes.Add('force fout: ' + (ConvertTo-RiseAscii -Text ([string] $force.Error) -MaxLength 40)) }
+                $stopped = ((Wait-RiseAppIdStatus -Status Stopped -Seconds $(if ($force.Ok) { 30 } else { 3 }) -Providers $p) -ieq 'Stopped')
+            }
+            if (-not $stopped) {
+                $net = Invoke-RiseGuardedCall -Action $p['NetStopService'] -Arguments @('AppIDSvc')
+                $netInitiated = ($net.Ok -and [int] $net.Value -eq 0)
+                if ($net.Ok) { [void] $notes.Add('net stop ' + [string] $net.Value) } else { [void] $notes.Add('net stop fout: ' + (ConvertTo-RiseAscii -Text ([string] $net.Error) -MaxLength 40)) }
+                $stopped = ((Wait-RiseAppIdStatus -Status Stopped -Seconds $(if ($netInitiated) { 30 } else { 3 }) -Providers $p) -ieq 'Stopped')
+            }
+            $running = $false
+            if ($stopped) {
+                $start = Invoke-RiseGuardedCall -Action $p['StartService'] -Arguments @('AppIDSvc')
+                if ($start.Ok) { [void] $notes.Add('sc start ' + [string] $start.Value) } else { [void] $notes.Add('sc start fout: ' + $start.Error) }
+                $running = ((Wait-RiseAppIdStatus -Status Running -Seconds 30 -Providers $p) -ieq 'Running')
+            }
+            else { $running = ((Wait-RiseAppIdStatus -Status Running -Seconds 1 -Providers $p) -ieq 'Running') }
+            if ($escalated -and $dependents.Count -gt 0) {
+                $dependentStart = Invoke-RiseGuardedCall -Action $p['StartServices'] -Arguments @(, [string[]] $dependents)
+                $dependentText = ConvertTo-RiseAscii -Text ($dependents -join ',') -MaxLength 40
+                if ($dependentStart.Ok -and [string]::IsNullOrEmpty([string] $dependentStart.Value)) { [void] $notes.Add('afhankelijk ' + $dependentText + ' weer gestart') }
+                else { [void] $notes.Add('afhankelijk ' + $dependentText + ' NIET allemaal gestart') }
+            }
+            elseif ($dependents.Count -gt 0) { [void] $notes.Add('afhankelijk ' + (ConvertTo-RiseAscii -Text ($dependents -join ',') -MaxLength 40)) }
+            $afterRead = Invoke-RiseGuardedCall -Action $p['AppIdService']
+            $afterPid = 0
+            $afterStart = $null
+            if ($afterRead.Ok -and $null -ne $afterRead.Value) { $afterPid = [int] (Get-RisePropertyValue $afterRead.Value 'ProcessId'); $afterStart = ConvertTo-RiseUtcTime (Get-RisePropertyValue $afterRead.Value 'ProcessStart') }
+            $restarted = $false
+            if ($running -and $afterPid -gt 0) {
+                if ($afterPid -ne $beforePid) { $restarted = $true }
+                elseif ($null -ne $afterStart -and ([datetime] $afterStart) -ge $began.AddSeconds(-1)) { $restarted = $true }
+            }
+            $ok = $restarted
+            if ($restarted) { [void] $parts.Add('herstart uitgevoerd: pid ' + $beforePid + ' -> ' + $afterPid) }
+            else { [void] $parts.Add('NIET uitgevoerd: ' + $(if (-not $running) { 'dienst draait niet' } elseif ($afterPid -gt 0 -and $afterPid -eq $beforePid) { 'pid ' + $beforePid + ' gelijk' } else { 'pid onbekend (' + $beforePid + ' -> ' + $afterPid + ')' })) }
+            foreach ($note in $notes) { [void] $parts.Add($note) }
+            if ($restarted) {
+                # Een verse service zet een beleid pas na ongeveer twee minuten om (gemeten) en schrijft de bestanden bij een ongewijzigd beleid alleen na een melding van het groepsbeleid: de taak PolicyConverter direct
+                # aanzetten en starten (een nieuw beleid is dan binnen 30 seconden omgezet) en gpupdate (die melding wacht tot de eerste omzetting van de nieuwe service, ongeveer 120 seconden na haar start).
                 & $p['Sleep'] 3
                 $enable = Invoke-RiseGuardedCall -Action $p['EnableConverter']
                 $started = Invoke-RiseGuardedCall -Action $p['StartConverter']
                 [void] $parts.Add('taak ' + $(if ($enable.Ok -and $started.Ok) { 'ok' } else { 'fout: ' + $(if ($enable.Ok) { $started.Error } else { $enable.Error }) }))
+                $refresh = Invoke-RiseGuardedCall -Action $p['GroupPolicyRefresh']
+                [void] $parts.Add($(if ($refresh.Ok) { 'gpupdate ' + [string] $refresh.Value } else { 'gpupdate fout: ' + $refresh.Error }))
             }
         }
         'gpupdate' {
@@ -6285,11 +6410,11 @@ function Wait-RiseAppLockerConversion {
 }
 
 # Het bewijs van de eerste start dat AppIDSvc het beleid heeft omgezet (de omgezette bestanden Appx, Exe, Msi en Script in System32\AppLocker zijn er allemaal en niet ouder dan Since; een 8001 telt NIET), met de herstelladder
-# als dat uitblijft. Volgorde: de service starten als ze niet draait (start-service), InitialWaitSeconds wachten op de omzetting, en dan per stap van Ladder (standaard converter-task, service-restart, gpupdate): de stap doen,
-# een momentopname, StepWaitSeconds wachten.
+# als dat uitblijft. Volgorde: de service starten als ze niet draait (start-service), InitialWaitSeconds wachten op de omzetting, en dan per stap van Ladder (Get-RiseAppLockerLadder): de stap doen, een momentopname, wachten
+# (Get-RiseAppLockerStepWait: StepWaitSeconds, RestartWaitSeconds na een service-restart die echt gebeurde, een korte tijd na een stap die niets deed).
 # De eerste stap na welke de omzetting er is, bepaalt de uitkomst: Code applied (zonder herstel) of repaired-<stap>. Blijft ze uit: applocker-conversion-failed (de service draait wel) of applocker-service-failed (ze draait
 # niet). Zonder -Apply verandert niets: een enkele controle (Code applied of applocker-not-applied). Alles wat gebeurt, staat in het logboek (Write-RiseLog) met tijden ten opzichte van Since; Steps heeft per stap Step, Ok,
-# Detail en After (seconden sinds het begin). Het gooit nooit een fout.
+# Detail en After (seconden sinds het begin); Time is het moment waarop de laatste van de omgezette bestanden is geschreven (alleen bij Ok). Het gooit nooit een fout.
 function Invoke-RiseAppLockerProof {
     [CmdletBinding()]
     param(
@@ -6297,11 +6422,12 @@ function Invoke-RiseAppLockerProof {
         [string[]] $Ladder,
         [ValidateRange(1, 600)][int] $InitialWaitSeconds = 25,
         [ValidateRange(1, 600)][int] $StepWaitSeconds = 40,
+        [ValidateRange(1, 600)][int] $RestartWaitSeconds = 150,
         [ValidateRange(1, 30)][int] $PollSeconds = 2,
         [hashtable] $Providers,
         [switch] $Apply
     )
-    if ($null -eq $Ladder -or @($Ladder).Count -eq 0) { $Ladder = @($script:RiseAppLockerLadder) }
+    if ($null -eq $Ladder -or @($Ladder).Count -eq 0) { $Ladder = @(Get-RiseAppLockerLadder) }
     $p = Get-RiseAppLockerProviders -Overrides $Providers
     $began = [datetime] (& $p['Now'])
     $steps = New-Object System.Collections.Generic.List[object]
@@ -6318,7 +6444,7 @@ function Invoke-RiseAppLockerProof {
         param([bool] $Ok, [string] $Code, $Conversion)
         $after = ([datetime] (& $p['Now']) - $began).TotalSeconds
         & $log ('applocker: bewijs ' + $(if ($Ok) { 'geleverd' } else { 'NIET geleverd' }) + ': ' + $Code + ' na ' + ([int] [Math]::Round($after)) + ' seconden' + $(if ($null -ne $Conversion -and $Conversion.Converted) { ' (omgezet via ' + $Conversion.Via + ' ' + (Format-RiseRelativeTime -Time $Conversion.Time -Base $Since) + ')' } else { '' })) $(if ($Ok) { '' } else { 'ERROR' })
-        return [pscustomobject]@{ Ok = $Ok; Code = $Code; Via = $(if ($null -ne $Conversion) { [string] $Conversion.Via } else { '' }); Seconds = [int] [Math]::Round($after); Steps = @($steps.ToArray()) }
+        return [pscustomobject]@{ Ok = $Ok; Code = $Code; Via = $(if ($null -ne $Conversion) { [string] $Conversion.Via } else { '' }); Seconds = [int] [Math]::Round($after); Time = $(if ($Ok -and $null -ne $Conversion) { $Conversion.Time } else { $null }); Steps = @($steps.ToArray()) }
     }
     & $log ('applocker: bewijs van de omzetting sinds ' + (Format-RiseTime -Time $Since) + $(if ($Apply) { '' } else { ' (plan: alleen lezen)' })) ''
     & $snapshot 'begin'
@@ -6349,7 +6475,20 @@ function Invoke-RiseAppLockerProof {
         $record = Invoke-RiseAppLockerRepairStep -Step $stepName -Providers $p -Apply
         [void] $steps.Add([pscustomobject]@{ Step = $record.Step; Ok = [bool] $record.Ok; Detail = [string] $record.Detail; After = ([datetime] (& $p['Now']) - $began).TotalSeconds })
         & $log ('applocker: stap ' + $record.Step + ': ' + $(if ($record.Ok) { 'ok' } else { 'mislukt' }) + ' (' + $record.Detail + ')') $(if ($record.Ok) { '' } else { 'WARN' })
-        $conversion = Wait-RiseAppLockerConversion -Since $Since -Seconds $StepWaitSeconds -PollSeconds $PollSeconds -Providers $p
+        if ($record.Step -ceq 'service-restart' -and -not $record.Ok) {
+            # Een herstart die mislukte kan de service gestopt hebben achtergelaten: dan eerst weer starten (zonder service geen omzetting en geen handhaving).
+            $after = Invoke-RiseGuardedCall -Action $p['AppIdService']
+            $afterRunning = ($after.Ok -and $null -ne $after.Value -and ([string] (Get-RisePropertyValue $after.Value 'Status')) -ieq 'Running')
+            if (-not $afterRunning) {
+                $restore = Invoke-RiseAppLockerRepairStep -Step 'start-service' -Providers $p -Apply
+                [void] $steps.Add([pscustomobject]@{ Step = $restore.Step; Ok = [bool] $restore.Ok; Detail = [string] $restore.Detail; After = ([datetime] (& $p['Now']) - $began).TotalSeconds })
+                & $log ('applocker: stap start-service (na een herstart die de service stopte): ' + $restore.Detail) $(if ($restore.Ok) { '' } else { 'WARN' })
+            }
+        }
+        $serviceAge = Get-RiseAppLockerServiceAge -Providers $p
+        $wait = Get-RiseAppLockerStepWait -Step ([string] $record.Step) -Ok ([bool] $record.Ok) -ServiceAgeSeconds $serviceAge -StepWaitSeconds $StepWaitSeconds -RestartWaitSeconds $RestartWaitSeconds
+        & $log ('applocker: wachttijd na herstelstap ' + $record.Step + ': ' + $wait + ' seconden (de service draait ' + $(if ($null -ne $serviceAge) { [string] ([int] [Math]::Round([double] $serviceAge)) + ' seconden' } else { 'onbekend' }) + ')') ''
+        $conversion = Wait-RiseAppLockerConversion -Since $Since -Seconds $wait -PollSeconds $PollSeconds -Providers $p
         & $snapshot ('na ' + $record.Step)
         if ($conversion.Converted) { return (& $finish $true ('repaired-' + $record.Step) $conversion) }
     }
@@ -6358,6 +6497,38 @@ function Invoke-RiseAppLockerProof {
     $code = 'applocker-conversion-failed'
     if (-not $running) { $code = 'applocker-service-failed' }
     return (& $finish $false $code $conversion)
+}
+
+# De uitkomst van het bewijs als record voor first-boot.json (appLockerProof; schema first-boot-state.schema.json): result proven (de omgezette bestanden zijn er) of pending-after-restart (niet bewezen: de kanarie bij het
+# opstarten en de registratiepoort beslissen), de code, via, de tijden (since, finished, convertedTime), het aantal seconden en de herstelstappen. Geen geheim: alleen codes, tijden en korte tekst.
+function New-RiseAppLockerProofRecord {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Proof, [Parameter(Mandatory)][datetime] $Since, [Parameter(Mandatory)][datetime] $Finished)
+    $ok = [bool] (Get-RisePropertyValue $Proof 'Ok')
+    $code = [string] (Get-RisePropertyValue $Proof 'Code')
+    if (-not (Test-RiseMatch $code $script:RisePattern.Code)) { $code = 'applocker-proof-error' }
+    $converted = ConvertTo-RiseUtcTime (Get-RisePropertyValue $Proof 'Time')
+    $seconds = Get-RisePropertyValue $Proof 'Seconds'
+    if (($seconds -isnot [int]) -and ($seconds -isnot [long]) -and ($seconds -isnot [double])) { $seconds = 0 }
+    $steps = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in @((Get-RisePropertyValue $Proof 'Steps') | Where-Object { $null -ne $_ } | Select-Object -First 8)) {
+        $stepName = [string] (Get-RisePropertyValue $entry 'Step')
+        if (@('start-service', 'converter-task', 'service-restart', 'gpupdate') -cnotcontains $stepName) { continue }
+        $stepAfter = [double] 0
+        $afterValue = Get-RisePropertyValue $entry 'After'
+        if (($afterValue -is [int]) -or ($afterValue -is [long]) -or ($afterValue -is [double])) { $stepAfter = [double] $afterValue }
+        [void] $steps.Add([ordered]@{ step = $stepName; ok = [bool] (Get-RisePropertyValue $entry 'Ok'); after = [int] [Math]::Max(0, [Math]::Min(3600, [Math]::Round($stepAfter))); detail = (ConvertTo-RiseAscii -Text ([string] (Get-RisePropertyValue $entry 'Detail')) -MaxLength 160) })
+    }
+    return [ordered]@{
+        result        = $(if ($ok) { 'proven' } else { 'pending-after-restart' })
+        code          = $code
+        via           = (ConvertTo-RiseAscii -Text ([string] (Get-RisePropertyValue $Proof 'Via')) -MaxLength 20)
+        since         = (Format-RiseTime -Time $Since)
+        finished      = (Format-RiseTime -Time $Finished)
+        convertedTime = $(if ($null -ne $converted) { Format-RiseTime -Time ([datetime] $converted) } else { $null })
+        seconds       = [int] [Math]::Max(0, [Math]::Min(3600, [Math]::Round([double] $seconds)))
+        steps         = @($steps.ToArray())
+    }
 }
 
 # De staat van de kanarie bij het opstarten (state\enforcement.json): een record met phase (boot of first-start), state (running, blocked, never of error), de opstarttijd waarvoor het geldt, de tijden, het aantal

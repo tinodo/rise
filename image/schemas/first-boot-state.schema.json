@@ -56,6 +56,41 @@
       "type": "object",
       "maxProperties": 30,
       "additionalProperties": { "type": "boolean" }
+    },
+    "appLockerProof": {
+      "description": "Het bewijs van stap 4b dat AppLocker het beleid heeft omgezet (de omgezette bestanden in System32\\AppLocker zijn nieuwer dan het begin van stap 4). Null zolang de stap niet is gedaan en in een bestand van voor deze eigenschap. result proven: de bestanden zijn er. result pending-after-restart: de omzetting is binnen de ladder niet gezien (de eerste start slaagt dan toch; pending bevat applocker-proof) en de kanarie bij het opstarten (state\\enforcement.json) en de registratiepoort bewijzen na de herstart dat AppLocker handhaaft. Alleen codes, tijden en korte tekst; nooit een geheim.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["result", "code", "via", "since", "finished", "convertedTime", "seconds", "steps"],
+      "properties": {
+        "result": { "enum": ["proven", "pending-after-restart"] },
+        "code": { "type": "string", "pattern": "^[a-z0-9-]{1,48}$" },
+        "via": { "type": "string", "maxLength": 20 },
+        "since": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+        "finished": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+        "convertedTime": {
+          "description": "Het moment waarop de laatste van de omgezette bestanden is geschreven. Null zonder bewijs.",
+          "type": ["string", "null"],
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "seconds": { "type": "integer", "minimum": 0, "maximum": 3600 },
+        "steps": {
+          "description": "De herstelstappen van de ladder, in de volgorde waarin ze zijn gedaan. after is het aantal seconden sinds het begin van het bewijs; ok false bij service-restart betekent dat de service niet is herstart (het proces-id bleef gelijk).",
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["step", "ok", "after", "detail"],
+            "properties": {
+              "step": { "enum": ["start-service", "converter-task", "service-restart", "gpupdate"] },
+              "ok": { "type": "boolean" },
+              "after": { "type": "integer", "minimum": 0, "maximum": 3600 },
+              "detail": { "type": "string", "maxLength": 160, "pattern": "^[\\x20-\\x7e]*$" }
+            }
+          }
+        }
+      }
     }
   }
 }

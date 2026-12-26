@@ -7,7 +7,8 @@
 #      heeft het profiel een tenantId, dan moet de tenant van de join daaraan gelijk zijn
 #   3. WinRM en Secondary Logon uitzetten
 #   4. apply-profile.ps1 aanroepen
-#   4b. het bewijs dat AppLocker het beleid heeft omgezet (de omgezette bestanden in System32\AppLocker, nieuwer dan het begin van stap 4; een 8001 telt niet), met de herstelladder; zonder bewijs mislukt de eerste start
+#   4b. het bewijs dat AppLocker het beleid heeft omgezet (de omgezette bestanden in System32\AppLocker, nieuwer dan het begin van stap 4; een 8001 telt niet), met de herstelladder; blijft het uit, dan slaagt de eerste start
+#       toch met pendingReboot en appLockerProof pending-after-restart (de kanarie bij het opstarten en de registratiepoort bewijzen het na de herstart); alleen een service die niet te starten is, mislukt de eerste start
 #   5. controleren wat meteen actief is en of de rest klaarstaat voor de herstart (ook: de RISE-shell neemt het profiel aan)
 #   6. de staat wegschrijven (state\first-boot.json), met pendingReboot en de opstarttijd
 # Het script registreert de host niet en herstart de machine niet: de engine roept register-host.ps1 aan
@@ -258,7 +259,7 @@ function Invoke-FirstBoot {
         Add-Line '3. Controleert dat niets luistert op TCP 5985 en 5986.'
         Add-Line ('4. Roept ' + (Join-Path $PSScriptRoot 'apply-profile.ps1') + ' -Apply aan (zie het plan van dat script). De firewall gaat daarin als transactie en als laatste dicht, met een controle als SYSTEM (WireServer, DNS); mislukt die, dan wordt alles teruggedraaid en is de reden firewall-agent-unreachable, firewall-dns-unreachable, firewall-apply-failed of firewall-rollback-failed. Is dit profiel al toegepast en slaagt de eigen controle (stap 5) nu, dan wordt de stap overgeslagen; anders wordt het profiel opnieuw toegepast.')
         Add-Line '4b. AppLocker-bewijs: start Application Identity als ze niet draait en wacht begrensd tot de omgezette bestanden (Appx, Exe, Msi en Script in System32\AppLocker) er allemaal zijn en niet ouder dan het begin van stap 4; een melding 8001 bewijst niets.'
-        Add-Line '    Anders de herstelladder (de taak PolicyConverter, de service herstarten, gpupdate). Blijft het uit, dan mislukt de eerste start met applocker-conversion-failed of applocker-service-failed (de host wordt niet geregistreerd).'
+        Add-Line '    Anders de herstelladder (de taak PolicyConverter, de service echt herstarten en 150 seconden wachten, gpupdate). Blijft het uit, dan slaagt de eerste start toch (pendingReboot, appLockerProof pending-after-restart): de kanarie bij het opstarten en de registratiepoort bewijzen het na de herstart. Alleen applocker-service-failed (de service start niet) mislukt.'
         Add-Line '5. Eigen controle. Moet nu kloppen: firewall standaard dicht op de drie profielen, actieve regels gelijk aan de verwachte lijst, AppLocker-regels gelijk aan de vastgelegde vingerafdruk, Application Identity op automatisch, profiel toegepast, de RISE-shell neemt het profiel aan (RiseShell.exe --validate --check-files), WinRM en Secondary Logon uit, de .cip-bestanden van applicatiecontrole (twee basisbeleiden en de aanvullingen) gekopieerd, beide lagen van Registry.pol compleet en elk met een gpt.ini met de extensielijst van het register. Mag na de herstart pas actief zijn (pendingReboot): applicatiecontrole, de service Application Identity en het beleid van de computer.'
         Add-Line ('6. Schrijft ' + (Get-RisePath -Name FirstBootFile) + ' (met pendingReboot en de opstarttijd) en zet de taak ''RISE First Boot'' uit. Het script registreert de host niet en herstart de machine niet; de probe zegt pas ready na een herstart als pendingReboot waar is.')
         if ($previousResult -eq 'success') { Add-Line 'Let op: de eerste start is al geslaagd; een uitvoering met -Apply doet niets meer.' }
@@ -429,9 +430,10 @@ function Invoke-FirstBoot {
         }
         Save-RiseFirstBootState -State $state
 
-        # 4b. Het bewijs dat AppLocker het beleid heeft omgezet (de omgezette bestanden in System32\AppLocker zijn nieuwer dan het begin van stap 4; een melding 8001 telt niet), met de herstelladder (de taak PolicyConverter, de service
-        # herstarten, gpupdate). Blijft de omzetting uit, dan mislukt de eerste start (fail-closed): de host wordt niet geregistreerd. Dat AppLocker daarna ook een student weigert, bewijst de kanarie bij het opstarten (RISE Boot Canary,
-        # state\enforcement.json).
+        # 4b. Het bewijs dat AppLocker het beleid heeft omgezet (de omgezette bestanden in System32\AppLocker zijn nieuwer dan het begin van stap 4; een melding 8001 telt niet), met de herstelladder (de taak PolicyConverter, de
+        # service herstarten, gpupdate). Blijft de omzetting uit, dan is dat NIET fataal: de ladder is begrensd, de uitkomst staat in first-boot.json (appLockerProof: proven of pending-after-restart, met de tijden en de stappen), de
+        # eerste start slaagt met pendingReboot en de VM kan herstarten. De kanarie bij het opstarten (RISE Boot Canary, state\enforcement.json, 45 seconden na het opstarten, direct met de ladder bij oude bestanden) en de
+        # registratiepoort van register-host.ps1 blijven het fail-closed gezag: zonder bewijs na de herstart wordt de host niet geregistreerd. Alleen een service die niet te starten is (applocker-service-failed) mislukt de eerste start.
         $proofProvider = Get-Provider 'AppLockerProof' {
             param($ProofSince)
             return (Invoke-RiseAppLockerProof -Since $ProofSince -Apply)
@@ -441,11 +443,21 @@ function Invoke-FirstBoot {
         catch { $proof = [pscustomobject]@{ Ok = $false; Code = 'applocker-proof-error'; Via = ''; Seconds = 0; Steps = @() } }
         $proofCode = [string] (Get-RisePropertyValue $proof 'Code')
         if (-not (Test-RiseMatch $proofCode '\A[a-z0-9-]{1,48}\z')) { $proofCode = 'applocker-proof-error' }
-        if (-not [bool] (Get-RisePropertyValue $proof 'Ok')) {
+        $proofOk = [bool] (Get-RisePropertyValue $proof 'Ok')
+        $state['appLockerProof'] = New-RiseAppLockerProofRecord -Proof $proof -Since ([datetime] $proofSince) -Finished (& $now)
+        $proofPending = $false
+        if ($proofOk) {
+            Set-RiseFirstBootStep -State $state -Name 'applocker-proof' -Status success -Code $proofCode -Time (& $now)
+        }
+        elseif ($proofCode -ceq 'applocker-service-failed') {
             Write-RiseLog -Message ('AppLocker-bewijs mislukt: ' + $proofCode) -Level ERROR
             return (Stop-WithFailure -State $state -Step 'applocker-proof' -Code $proofCode)
         }
-        Set-RiseFirstBootStep -State $state -Name 'applocker-proof' -Status success -Code $proofCode -Time (& $now)
+        else {
+            $proofPending = $true
+            Write-RiseLog -Message ('AppLocker-omzetting niet bewezen (' + $proofCode + '); de eerste start gaat door met pendingReboot: de kanarie bij het opstarten en de registratiepoort bewijzen na de herstart dat AppLocker handhaaft') -Level WARN
+            Set-RiseFirstBootStep -State $state -Name 'applocker-proof' -Status skipped -Code 'pending-after-restart' -Time (& $now)
+        }
         Save-RiseFirstBootState -State $state
         if ($null -eq $self) { $self = Invoke-SelfCheck -Profile $profile -Ceiling $ceiling -ServiceResults $serviceResults }
         $checks = $self.Checks
@@ -455,10 +467,12 @@ function Invoke-FirstBoot {
             Write-RiseLog -Message ('eigen controle mislukt: ' + ($failed -join ',')) -Level ERROR
             return (Stop-WithFailure -State $state -Step 'self-check' -Code 'self-check-failed')
         }
-        # Wat pas na de herstart actief is, staat als pendingReboot in de staat. De opstarttijd is de ijkwaarde voor de probe.
+        # Wat pas na de herstart actief is, staat als pendingReboot in de staat. De opstarttijd is de ijkwaarde voor de probe. Een omzetting van AppLocker die nog niet is bewezen (stap 4b) hoort daarbij: pending applocker-proof.
         $bootTime = $self.BootTime
         if ($null -eq (ConvertTo-RiseUtcTime $bootTime)) { $bootTime = & $now }
-        Set-RiseFirstBootPending -State $state -Pending $self.Pending -BootTime $bootTime
+        $pendingCodes = @($self.Pending)
+        if ($proofPending) { $pendingCodes += 'applocker-proof' }
+        Set-RiseFirstBootPending -State $state -Pending ([string[]] $pendingCodes) -BootTime $bootTime
         $selfCode = 'ok'
         if ($state['pendingReboot']) { $selfCode = 'pending-reboot' }
         Set-RiseFirstBootStep -State $state -Name 'self-check' -Status success -Code $selfCode -Time (& $now)
@@ -470,6 +484,7 @@ function Invoke-FirstBoot {
         if ($state['pendingReboot']) {
             Write-RiseLog -Message ('eerste start geslaagd; pas na de herstart actief: ' + (@($state['pending']) -join ','))
             Add-Line ('Eerste start geslaagd. Pas na een herstart actief: ' + (@($state['pending']) -join ',') + '. De host is niet geregistreerd en de machine is niet herstart.')
+            if ($proofPending) { Add-Line 'AppLocker: de omzetting van het beleid is nog niet bewezen (appLockerProof pending-after-restart); de kanarie bij het opstarten bewijst na de herstart dat AppLocker handhaaft, en zonder dat bewijs registreert register-host.ps1 de host niet.' }
         }
         else {
             Write-RiseLog -Message 'eerste start geslaagd'
