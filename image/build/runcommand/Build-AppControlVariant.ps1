@@ -10,9 +10,11 @@
 #      blokkeert. Een beleid dat al gehandhaafd is, wordt overgeslagen (skipped);
 #   c. registreert de HERSTELKNOP: een eenmalige taak RISE-Variant-Recovery als SYSTEM over $RiseVariantMinutes minuten (op de klok van de VM) met een native actie CiTool.exe --update-policy
 #      <herstelvariant> per beleid en daarna shutdown.exe /r. Geen script, dus geen probleem met Constrained Language Mode, en beide programma's zijn door Windows ondertekend. De herstelvariant
-#      heeft een hogere versie dan de gehandhaafde: CiTool werkt dus een beleid bij en de herstart laadt de auditkopie.
+#      heeft een hogere versie dan de gehandhaafde: CiTool werkt dus een beleid bij en de herstart laadt de auditkopie. Voor het registreren zet het script de geschiedenis van Taakplanner aan (het
+#      logboek Microsoft-Windows-TaskScheduler/Operational): Windows legt dan zelf van elke actie vast wanneer ze begon en met welke afsluitcode ze eindigde (Control-AppControlVariant.ps1, deel history),
+#      zonder dat de taak een actie meer heeft dan CiTool en shutdown. Lukt dat aanzetten niet, dan staat het in de uitvoer ('history' false) en gaat de bouw gewoon door.
 # Het script activeert niets: dat doet Control-AppControlVariant.ps1 (deel activate), nadat de pipeline de herstelknop heeft gezien. De pipeline zet voor dit script $RiseVariantChunks,
-# $RiseVariantLength en $RiseVariantSha256 (het pakket), $RiseVariantPolicies en $RiseVariantMinutes (10 tot en met 90). De tests zetten ook $RiseVariantRoot, $RiseVariantAllowSkeleton,
+# $RiseVariantLength en $RiseVariantSha256 (het pakket), $RiseVariantPolicies en $RiseVariantMinutes (3 tot en met 90; de variant gebruikt er minstens 20, de proef van de herstelknop 4). De tests zetten ook $RiseVariantRoot, $RiseVariantAllowSkeleton,
 # $RiseVariantTaskName en $RiseVariantProviders (nepbronnen). De uitvoer is een regel VARIANT <tekst> per stap en de laatste regel
 # RISE-VARIANT {"ok":true,"action":"build","policies":"deny,allow","minutes":60,...,"deny":{"activeVersion":"1.0.0.0","enforcedVersion":"1.0.0.1","recoveryVersion":"1.0.0.2","cip":"{ID}.cip",...},
 # "allow":{...}} of RISE-VARIANT {"ok":false,"reason":"..."}.
@@ -80,6 +82,16 @@ $script:Default['RegisterTask'] = {
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes $LimitMinutes) -MultipleInstances IgnoreNew
     $null = Register-ScheduledTask -TaskName $Name -Action $actionList -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop
 }
+# De geschiedenis van Taakplanner aanzetten (het logboek Microsoft-Windows-TaskScheduler/Operational staat standaard uit): Windows legt dan van elke actie van de herstelknop vast wanneer ze begon en met welke afsluitcode ze
+# eindigde. Het programma is wevtutil.exe (native); Enabled is wat wevtutil gl daarna meldt, niet wat sl zei.
+$script:Default['EnableHistory'] = {
+    $wevtutil = Join-Path $env:SystemRoot 'System32\wevtutil.exe'
+    if (-not (Test-Path -LiteralPath $wevtutil -PathType Leaf)) { throw 'wevtutil.exe bestaat niet' }
+    $null = @(& $wevtutil sl 'Microsoft-Windows-TaskScheduler/Operational' /e:true 2>&1)
+    $code = [int] $LASTEXITCODE
+    $text = (@(& $wevtutil gl 'Microsoft-Windows-TaskScheduler/Operational' 2>&1 | ForEach-Object { "$_" }) -join "`n")
+    @{ Enabled = [regex]::IsMatch($text, '(?im)^\s*enabled:\s*true\s*$'); Detail = ('wevtutil sl gaf afsluitcode ' + $code) }
+}
 $script:Default['TaskInfo'] = {
     param($Name)
     $task = $null
@@ -137,7 +149,7 @@ try {
     $minutes = [int] $RiseVariantMinutes
     $policies = 'deny'
     if (Test-Path variable:RiseVariantPolicies) { $policies = [string] $RiseVariantPolicies }
-    if ($count -lt 1 -or $count -gt 99 -or $expectedSha -notmatch '^[0-9a-f]{64}$' -or $minutes -lt 10 -or $minutes -gt 90 -or $taskName -notmatch '^[A-Za-z0-9-]{3,40}$') { throw 'param' }
+    if ($count -lt 1 -or $count -gt 99 -or $expectedSha -notmatch '^[0-9a-f]{64}$' -or $minutes -lt 3 -or $minutes -gt 90 -or $taskName -notmatch '^[A-Za-z0-9-]{3,40}$') { throw 'param' }
     if (@('deny', 'allow', 'both') -cnotcontains $policies) { throw 'param' }
     $wantDeny = ($policies -ceq 'deny' -or $policies -ceq 'both')
     $wantAllow = ($policies -ceq 'allow' -or $policies -ceq 'both')
@@ -287,6 +299,16 @@ try {
     $actions = @()
     foreach ($role in $roles) { $actions += @{ Exe = $ciTool; Args = ('--update-policy "' + $role.RecoveryCip + '"') } }
     $actions += @{ Exe = $shutdown; Args = '/r /f /t 10 /c "RISE herstelknop"' }
+    # De geschiedenis van Taakplanner aan voor de taak er is, zodat ook het registreren en de eerste uitvoering erin staan. Mislukt het aanzetten, dan gaat de bouw door: de knop werkt ook zonder, de pipeline meldt dan dat de geschiedenis NIET aan stond.
+    $historyOn = $false
+    $historyDetail = ''
+    try {
+        $history = Get-Data -Name 'EnableHistory'
+        $historyOn = [bool] $history.Enabled
+        $historyDetail = ConvertTo-Safe ([string] $history.Detail) 60
+    }
+    catch { $historyDetail = ConvertTo-Safe $_.Exception.Message 80 }
+    $out += ('VARIANT taakgeschiedenis van Taakplanner: ' + $(if ($historyOn) { 'aan' } else { 'NIET aan' }) + $(if ($historyDetail) { ' (' + $historyDetail + ')' } else { '' }))
     try {
         Get-Data -Name 'RegisterTask' -Arguments @($taskName, $when, @($actions), 10)
     }
@@ -304,7 +326,7 @@ try {
     }
     $builtNames = @($roles | ForEach-Object { $_.Role })
     $builtPolicies = $(if ($builtNames.Count -eq 2) { 'both' } else { [string] $builtNames[0] })
-    $final = 'RISE-VARIANT {"ok":true,"action":"build","policies":"' + $builtPolicies + '","skipped":"' + ($skipped -join ',') + '","minutes":' + $minutes + ',"nowUtc":"' + (Format-Utc $now) + '","fireUtc":"' + (Format-Utc $when) + '","bootUtc":"' + $(if ($boot -is [datetime]) { Format-Utc $boot } else { '' }) + '","task":"' + $taskName + '",' + ($json -join ',') + '}'
+    $final = 'RISE-VARIANT {"ok":true,"action":"build","policies":"' + $builtPolicies + '","skipped":"' + ($skipped -join ',') + '","minutes":' + $minutes + ',"nowUtc":"' + (Format-Utc $now) + '","fireUtc":"' + (Format-Utc $when) + '","bootUtc":"' + $(if ($boot -is [datetime]) { Format-Utc $boot } else { '' }) + '","task":"' + $taskName + '","history":"' + $(if ($historyOn) { 'true' } else { 'false' }) + '",' + ($json -join ',') + '}'
 }
 catch {
     $reason = 'error'

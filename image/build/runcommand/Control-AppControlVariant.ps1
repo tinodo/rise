@@ -8,6 +8,10 @@
 #   window    wat de gehandhaafde variant blokkeerde vanaf $RiseVariantSince (yyyy-MM-ddTHH:mm:ssZ): gebeurtenissen 3077 van Code Integrity, per bestand geteld, met de uitgever uit 3089 (zelfde
 #             ActivityID), het proces, het ondertekeningsniveau en het beleid (de rol volgt uit de naam: RISE-AppControl-Deny of -Allow). Bij meer dan 8 bestanden (een gehandhaafde toegestane lijst)
 #             eerst per uitgever (UITGEVER) en per map (MAP) het aantal bestanden en voorbeelden. Alleen lezen; de XML komt van wevtutil qe.
+#   history   de geschiedenis van de herstelknop volgens Taakplanner (het logboek Microsoft-Windows-TaskScheduler/Operational, dat Build-AppControlVariant.ps1 aanzet): of ze aan staat en per
+#             gebeurtenis van de taak (taak gestart, actie gestart, actie klaar met haar afsluitcode, actie mislukt) de tijd, het nummer, het programma (alleen de bestandsnaam) en de code, plus wat
+#             de pipeline nodig heeft: wanneer de taak begon, hoeveel acties begonnen, klaar waren of mislukten, en de afsluitcode van CiTool (ciExits: bij meer dan een actie met een dubbele punt ertussen, in volgorde)
+#             en van de actie die de VM herstart (rebootExit). Alleen lezen; de XML komt van wevtutil qe.
 # De uitvoer is korter dan 4096 tekens (de grens van Run Command), gemaskeerd (GUID's, SID's, gebruikersmappen, namen van e-mailadressen) en eindigt met
 # RISE-VCONTROL {"ok":true,"part":"state",...}. De tests zetten $RiseVariantProviders (nepbronnen) en $RiseVariantRoot.
 $ErrorActionPreference = 'Continue'
@@ -179,6 +183,18 @@ $script:Default['Events'] = {
     $lines = @(& $exe qe $Log ('/q:' + $query) ('/c:' + $Max) '/rd:true' '/f:xml' 2>&1 | ForEach-Object { "$_" })
     if ($LASTEXITCODE -ne 0) { throw ('wevtutil qe mislukte (afsluitcode ' + $LASTEXITCODE + ')') }
     @([regex]::Matches(($lines -join "`n"), '(?s)<Event[ >].*?</Event>') | ForEach-Object { $_.Value })
+}
+# De geschiedenis van de taak volgens Taakplanner: of het logboek aan staat (wevtutil gl) en de gebeurtenissen van de taak, de oudste eerst (wevtutil qe; de naam van de taak staat in de gegevens als \naam).
+$script:Default['History'] = {
+    param($Name, $Max)
+    $exe = Join-Path $env:SystemRoot 'System32\wevtutil.exe'
+    $logName = 'Microsoft-Windows-TaskScheduler/Operational'
+    $info = @(& $exe gl $logName 2>&1 | ForEach-Object { "$_" })
+    $enabled = [regex]::IsMatch(($info -join "`n"), '(?im)^\s*enabled:\s*true\s*$')
+    $query = "*[EventData[Data[@Name='TaskName']='\" + $Name + "' or Data[@Name='TaskName']='" + $Name + "']]"
+    $lines = @(& $exe qe $logName ('/q:' + $query) ('/c:' + $Max) '/rd:false' '/f:xml' 2>&1 | ForEach-Object { "$_" })
+    if ($LASTEXITCODE -ne 0) { throw ('wevtutil qe mislukte (afsluitcode ' + $LASTEXITCODE + ')') }
+    @{ Enabled = $enabled; Events = @([regex]::Matches(($lines -join "`n"), '(?s)<Event[ >].*?</Event>') | ForEach-Object { $_.Value }) }
 }
 
 function Get-Data {
@@ -466,6 +482,65 @@ function Invoke-WindowPart {
     return (',"blocks":' + $blocks + ',"distinct":' + $groups.Count + ',"read":' + $events.Count + ',"denyBlocks":' + $denyBlocks + ',"allowBlocks":' + $allowBlocks + ',"publishers":' + $publisherCount + ',"folders":' + $folderCount + ',"capped":"' + $capped + '","first":"' + (ConvertTo-Token $first 30) + '","last":"' + (ConvertTo-Token $last 30) + '"')
 }
 
+# Een code uit Taakplanner (ResultCode of ErrorCode: een decimaal getal, een HRESULT als getal zonder teken): alleen cijfers en een min, hoogstens 12 tekens; een streepje als er geen is.
+function Get-HistoryCode {
+    param([AllowNull()][string] $Text)
+    $t = [regex]::Replace([string] $Text, '[^0-9-]', '')
+    if ($t.Length -gt 12) { $t = $t.Substring(0, 12) }
+    if ($t -eq '') { return '-' }
+    return $t
+}
+
+function Invoke-HistoryPart {
+    $read = Get-Data -Name 'History' -Arguments @($taskName, 60)
+    if (-not $read.Ok) {
+        Add-Line ('GESCHIEDENIS niet gelezen (' + $read.Error + ')')
+        $script:stats['ok'] = 'false'
+        return ',"enabled":"unknown","events":0'
+    }
+    $enabled = 'false'
+    if ((Get-Scalar $read.Value 'Enabled') -eq 'True') { $enabled = 'true' }
+    $events = @(Get-List $read.Value 'Events')
+    $rows = @()
+    $started = ''
+    $actions = 0
+    $done = 0
+    $failed = 0
+    $ciExits = @()
+    $rebootExit = ''
+    foreach ($item in $events) {
+        $e = [string] $item
+        $id = ''
+        $m = [regex]::Match($e, '<EventID[^>]*>(\d+)</EventID>')
+        if ($m.Success) { $id = $m.Groups[1].Value }
+        $time = ''
+        $m = [regex]::Match($e, '<TimeCreated SystemTime=[''"](\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})')
+        if ($m.Success) { $time = $m.Groups[1].Value + 'T' + $m.Groups[2].Value + 'Z' }
+        $action = Get-Leaf -Path (Get-XmlData -Event $e -Names @('ActionName'))
+        if ($action -eq '') { $action = '-' }
+        $result = Get-HistoryCode -Text (Get-XmlData -Event $e -Names @('ResultCode'))
+        $errorCode = Get-HistoryCode -Text (Get-XmlData -Event $e -Names @('ErrorCode'))
+        if ((($id -eq '100') -or ($id -eq '129') -or ($id -eq '200')) -and ($started -eq '')) { $started = $time }
+        if ($id -eq '200') { $actions = $actions + 1 }
+        if ($id -eq '201') {
+            $done = $done + 1
+            if ($action -like 'citool*') { $ciExits = $ciExits + @($result) }
+            if ($action -like 'shutd*') { $rebootExit = $result }
+        }
+        if (($id -eq '101') -or ($id -eq '202') -or ($id -eq '203')) { $failed = $failed + 1 }
+        $rows = $rows + @('GEBEURTENIS ' + $(if ($time -ne '') { $time } else { 'onbekend' }) + ' id=' + $id + ' actie=' + $action + ' code=' + $result + ' fout=' + $errorCode)
+    }
+    Add-Line ('GESCHIEDENIS van Taakplanner ' + $(if ($enabled -eq 'true') { 'aan' } else { 'UIT (er is niets vastgelegd)' }) + '; ' + $events.Count + ' gebeurtenissen van de taak ' + $taskName + '; acties gestart ' + $actions + ', klaar ' + $done + ', mislukt ' + $failed)
+    $shown = 0
+    foreach ($row in $rows) {
+        if ($shown -ge 24) { break }
+        $shown = $shown + 1
+        Add-Line $row 140
+    }
+    if ($rows.Count -gt $shown) { Add-Line ('GESCHIEDENIS nog ' + ($rows.Count - $shown) + ' gebeurtenissen niet getoond') }
+    return (',"enabled":"' + $enabled + '","events":' + $events.Count + ',"started":"' + (ConvertTo-Token $started 30) + '","actions":' + $actions + ',"done":' + $done + ',"failed":' + $failed + ',"ciExits":"' + (ConvertTo-Token ($ciExits -join ':') 60) + '","rebootExit":"' + (ConvertTo-Token $rebootExit 14) + '"')
+}
+
 $tail = ''
 $known = $true
 if ($part -eq 'state') { $tail = Invoke-StatePart }
@@ -473,6 +548,7 @@ elseif ($part -eq 'activate') { $tail = Invoke-ActivatePart }
 elseif ($part -eq 'task') { $tail = Invoke-TaskPart }
 elseif ($part -eq 'remove') { $tail = Invoke-RemovePart }
 elseif ($part -eq 'window') { $tail = Invoke-WindowPart }
+elseif ($part -eq 'history') { $tail = Invoke-HistoryPart }
 else { $known = $false }
 
 Write-Output ('VARIANT-CONTROL begin ' + (ConvertTo-Token $part 20))
