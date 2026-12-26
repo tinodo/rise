@@ -9,20 +9,28 @@
 #              Uit de SDDL volgt of Users, Authenticated Users, Everyone of INTERACTIVE de dienst mogen stoppen of starten (de student mag dat nooit).
 #   baseline   een tijdelijke student (lid van Users) start elke $RiseAppIdIntervalSeconds seconden 'cmd.exe /c exit 42', hoogstens $RiseAppIdBaselineAttempts keer, tot de eerste blokkade. Geen blokkade: AppLocker
 #              handhaaft nu niet, de stappen die de dienst aanraken worden overgeslagen en er verandert niets.
-#   stopped    sc stop appidsvc, wachten tot STOPPED (hoogstens 30 seconden), dan $RiseAppIdStoppedSeconds seconden pogingen. Antwoord op vraag 2: blokkeren de pogingen nog (AppLocker dicht) of lukken ze (open)?
-#   restart    sc start appidsvc (draait de dienst nog, dan eerst stop en start direct erachter), dan $RiseAppIdRestartSeconds seconden pogingen. Antwoord op vraag 3: lukt er nog een poging, en na hoeveel seconden is de
-#              blokkade er weer (een verse dienst zette op de runner een beleid pas 110 tot 130 seconden na het starten om)?
+#   stopped    appidsvc stoppen zoals de herstelstap service-restart van het image: sc stop; weigert dat (1051: een afhankelijke dienst draait, het stuurprogramma applockerfltr), dan Stop-Service -Force, dat die dienst eerst stopt.
+#              Daarna wachten tot STOPPED (hoogstens 30 seconden per poging) en $RiseAppIdStoppedSeconds seconden pogingen. Antwoord op vraag 1 van 26 december: staat AppLocker open zolang de dienst gestopt is
+#              (de pogingen blokkeren nog of lukken)? De diensten die draaiden en meestopten (applockerfltr) staan in het rapport en worden aan het eind altijd teruggezet.
+#   restart    appidsvc starten (draait de dienst nog, dan eerst dezelfde stop), de gestopte afhankelijke diensten direct erachter starten (sc start, zoals het image), dan $RiseAppIdRestartSeconds seconden pogingen elke
+#              $RiseAppIdIntervalSeconds seconden. Antwoord op vraag 2: hoe lang duurt het tot de eerste blokkade (een verse dienst zet een beleid pas 110 tot 130 seconden na het starten om; gemeten)?
+#   Bij elke stap staan regels INFO toestand met de toestand van de dienst en van de stuurprogramma's appid en applockerfltr (voor en na de stap, na de stop en na de start).
 #   crash      alleen als het proces van appidsvc alleen die dienst draait: taskkill /f op dat proces ('een crash'), dan $RiseAppIdCrashSeconds seconden pogingen en de toestand van de dienst per poging. Komt de dienst niet
 #              terug, dan start het script hem met sc start. Een beschermd proces laat zich vermoedelijk niet stoppen (dan staat er kill=denied: ook een antwoord). Twee keer is zinvol: voor en na 'failure'.
 #   failure    sc failure appidsvc reset= 86400 actions= restart/5000/restart/5000/restart/30000 en sc failureflag appidsvc 1, en teruglezen met qfailure en qfailureflag. De test-VM gaat na de run weg: er wordt niets teruggezet.
-# Het script raakt alleen de dienst appidsvc (en voor het lezen het stuurprogramma appid), nooit het beleid, de firewall, een andere dienst of 'sc config'. Het account en zijn profiel worden altijd opgeruimd.
+# Het script raakt alleen de dienst appidsvc, de diensten die van haar afhangen en meestoppen (applockerfltr; het stuurprogramma appid wordt alleen gelezen), nooit het beleid, de firewall, een andere dienst of 'sc config'.
+# Wat het stopte, zet het aan het eind altijd terug (ook bij een fout of een overgeslagen stap): appidsvc en die diensten starten met sc start (feit restored). Het account en zijn profiel worden altijd opgeruimd.
 # Run Command geeft hoogstens de laatste 4096 tekens terug. Daarom schrijft het script alle regels (INFO, SC, POGING, STAGE, EINDE) als een regel met ~NL~ ertussen naar C:\RISE\state\pipeline-appid-measure.txt (hoogstens
 # 20000 tekens) en geeft het alleen een kopregel terug: RISE-APPID {"ok":true,"action":"appid-measure","stages":"query,baseline,...","baseline":"blocked",...,"lines":N,"length":N,"sha256":"<64 tekens>","clipped":false}, of
 # RISE-APPID {"ok":false,"action":"appid-measure","reason":"<code>","detail":"<korte tekst>"} met reden stages-invalid, language-mode, module-missing, module-not-loaded, launcher-unavailable, user-failed, write-failed
 # of hash-failed. De pipeline haalt het bestand in stukken van 3000 tekens op met Read-EvidenceChunk.ps1 ($RiseChunkFile) en controleert de lengte en de SHA-256. Seconden die niet te bepalen zijn, staan als -1.
-# Variabelen die de pipeline of de tests voor het script zetten: $RiseAppIdStages, $RiseAppIdIntervalSeconds (5), $RiseAppIdBaselineAttempts (8), $RiseAppIdStoppedSeconds (60), $RiseAppIdRestartSeconds (240),
-# $RiseAppIdCrashSeconds (90), $RiseAppIdMaxMinutes (30, daarna worden de volgende stappen overgeslagen), $RiseAppIdModule, $RiseAppIdResult en $RiseAppIdProviders (een hashtable met scriptblokken per bron).
-# Niet gemeten (dit script is nog nooit op een VM gedraaid): alles hierboven. De tests (Test-RuntimeAppIdMeasurement.vm.ps1) draaien het met nepbronnen en een nepklok.
+# Variabelen die de pipeline of de tests voor het script zetten: $RiseAppIdStages, $RiseAppIdIntervalSeconds (5), $RiseAppIdBaselineAttempts (8), $RiseAppIdStoppedSeconds (60), $RiseAppIdRestartSeconds (180),
+# $RiseAppIdCrashSeconds (90), $RiseAppIdMaxMinutes (30, daarna worden de volgende stappen overgeslagen), $RiseAppIdModule, $RiseAppIdResult en $RiseAppIdProviders (een hashtable met scriptblokken per bron; de bronnen
+# Dependents en ForceStop moet een test zelf geven: zonder eigen bron draait ze niet de echte Stop-Service -Force op deze machine).
+# [GEMETEN door de pipeline, run 51906405953, snelle VM van 2026.12.6] sc stop gaf 1051; een gewone gebruiker mag de dienst niet stoppen of starten (alleen SY en BA, IU en SU alleen query); taskkill en sc failure op de dienst
+# gaven toegang geweigerd, ook voor SYSTEM; de herstelacties staan standaard op RESTART na 120 s en dan na 300 s; AppLocker bleef blokkeren (48 van 48). Dat de stap stopped en restart daar niets konden doen, kwam door 1051.
+# [GEMETEN op de Azure-VM van bouw 2026.12.8] Stop-Service -Force stopte de dienst en applockerfltr (het enige afhankelijke deel), daarna gaf sc start 0 en startte applockerfltr met sc start weer. Niet gemeten (deze versie
+# van het script is nog nooit op een VM gedraaid): wat AppLocker doet zolang de dienst gestopt is en hoe snel de blokkade terug is na een herstart. De tests (Test-RuntimeAppIdMeasurement.vm.ps1) draaien het met nepbronnen en een nepklok.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
 
@@ -30,7 +38,7 @@ $stageText = 'query,baseline,stopped,restart'
 $interval = 5
 $baselineAttempts = 8
 $stoppedSeconds = 60
-$restartSeconds = 240
+$restartSeconds = 180
 $crashSeconds = 90
 $maxMinutes = 30
 $modulePath = 'C:\RISE\bin\lib\RiseLaunch.psm1'
@@ -54,6 +62,10 @@ $script:Report = @()
 $script:Facts = [ordered] @{}
 $script:AttemptCount = 0
 $script:ScCalls = 0
+$script:DependentNames = @()
+$script:StopTouched = $false
+# Bronnen die een test met nepbronnen zelf moet geven: zonder eigen bron draait er niet de echte (Stop-Service -Force op appidsvc, de echte lijst van de machine). Zonder nepbronnen (de VM) gelden de standaardbronnen.
+$script:NeedsOverride = @('Dependents', 'ForceStop')
 
 function ConvertTo-JsonText {
     param([AllowNull()][string] $Text, [int] $Max = 160)
@@ -184,7 +196,7 @@ $script:Default['LoadLauncher'] = {
     Import-Module -Name $Path -Force -Global -DisableNameChecking -ErrorAction Stop
     Test-RiseLauncherAvailable
 }
-# sc.exe met argumenten: de afsluitcode en de regels. Alleen sc.exe; het script geeft hem alleen opdrachten voor appidsvc en appid.
+# sc.exe met argumenten: de afsluitcode en de regels. Alleen sc.exe; het script geeft hem alleen opdrachten voor appidsvc, het stuurprogramma appid (lezen) en de diensten die van appidsvc afhangen (lezen en starten).
 $script:Default['Sc'] = {
     param($ScArguments)
     $exe = Join-Path $env:SystemRoot 'System32\sc.exe'
@@ -209,6 +221,12 @@ $script:Default['KillPid'] = {
     $text = @(& $exe /f /pid ([int] $ProcessId) 2>&1 | ForEach-Object { "$_" })
     @{ Exit = $LASTEXITCODE; Lines = $text }
 }
+# De lopende diensten die van appidsvc afhangen (op het image: het stuurprogramma applockerfltr). sc stop weigert met 1051 zolang er een draait.
+$script:Default['Dependents'] = {
+    @((Get-Service -Name 'appidsvc' -ErrorAction Stop).DependentServices | Where-Object { [string] $_.Status -eq 'Running' } | ForEach-Object { [string] $_.Name })
+}
+# Stop-Service -Force op appidsvc: stopt eerst de afhankelijke diensten. Het enige dat dit script met Stop-Service doet.
+$script:Default['ForceStop'] = { Stop-Service -Name 'appidsvc' -Force -ErrorAction Stop }
 $script:Default['StaleUsers'] = {
     @(Get-LocalUser -ErrorAction Stop | Where-Object { [string] $_.Name -like 'riseapp*' } | ForEach-Object { @{ Name = [string] $_.Name; Sid = [string] $_.SID.Value } })
 }
@@ -248,7 +266,9 @@ function Get-Data {
     param([string] $Name, [object[]] $Arguments = @())
     try {
         $block = $null
-        if ($override.ContainsKey($Name)) { $block = $override[$Name] } else { $block = $script:Default[$Name] }
+        if ($override.ContainsKey($Name)) { $block = $override[$Name] }
+        elseif ($override.Count -gt 0 -and $script:NeedsOverride -contains $Name) { throw ('bron ' + $Name + ' ontbreekt in de nagebootste wereld van deze test') }
+        else { $block = $script:Default[$Name] }
         if ($null -eq $block) { throw ('bron ' + $Name + ' is onbekend') }
         $value = & $block @Arguments
         return @{ Ok = $true; Value = $value }
@@ -327,6 +347,104 @@ function Wait-ServiceState {
         $state = (Get-ServiceFacts).State
     }
     return @{ Reached = ($state -eq $Wanted); Seconds = (Get-SecondsSince -Then $started -Now (Get-Now)); State = $state }
+}
+
+# De toestand (RUNNING, STOPPED, ...) van een stuurprogramma of een dienst die van appidsvc afhangt, uit sc query. ONBEKEND als het er niet staat. Alleen een naam van tekens die in een dienstnaam horen.
+function Get-ScState {
+    param([string] $Name)
+    if ($Name -notmatch '^[A-Za-z0-9_.$-]{1,60}$') { return 'ONBEKEND' }
+    $answer = Invoke-Sc -Arguments @('query', $Name)
+    foreach ($line in @($answer.Lines)) {
+        $match = [regex]::Match([string] $line, '^\s*STATE\s*:\s*[0-9]+\s+([A-Z_]+)')
+        if ($match.Success) { return $match.Groups[1].Value }
+    }
+    return 'ONBEKEND'
+}
+
+# Een regel INFO met wat de dienst en de stuurprogramma's appid en applockerfltr nu doen; geeft de toestanden terug.
+function Add-StateReport {
+    param([string] $Label)
+    $facts = Get-ServiceFacts
+    $appid = Get-ScState -Name 'appid'
+    $filter = Get-ScState -Name 'applockerfltr'
+    Add-Report -Text ('INFO toestand ' + $Label + ': dienst=' + $facts.State + ' pid=' + $facts.Pid + ' appid=' + $appid + ' applockerfltr=' + $filter)
+    return @{ Service = $facts.State; Pid = $facts.Pid; Appid = $appid; Filter = $filter }
+}
+
+# Stopt appidsvc zoals de herstelstap service-restart van het image: sc stop; weigert dat (1051: een afhankelijke dienst draait) of lukt het niet binnen de tijd, dan Stop-Service -Force, dat die diensten eerst stopt. De lopende
+# afhankelijke diensten gaan voor de stop in $script:DependentNames: het script zet ze aan het eind terug. Geeft de afsluitcode van sc stop, of STOPPED is bereikt, na hoeveel seconden en via sc, force of none.
+# StopLabel is het label van de regel SC met het antwoord van sc stop (de pipeline leest 'stop' voor de stap stopped).
+function Stop-AppIdService {
+    param([string] $Label, [string] $StopLabel = '')
+    if (-not $StopLabel) { $StopLabel = $Label + '-stop' }
+    $facts = Get-ServiceFacts
+    $listed = Get-Data -Name 'Dependents'
+    $running = @()
+    $note = ''
+    if ($listed.Ok) { $running = @(@($listed.Value) | Where-Object { $_ -and ([string] $_ -match '^[A-Za-z0-9_.$-]{1,60}$') } | ForEach-Object { [string] $_ }) }
+    else {
+        # Niet te lezen: het stuurprogramma applockerfltr is het bekende afhankelijke deel; draait het, dan gaat het mee op de lijst om terug te zetten.
+        $note = ' (niet te lezen: ' + (ConvertTo-Line -Text ([string] $listed.Error) -Max 100) + '; applockerfltr geldt als het draait)'
+        if ((Get-ScState -Name 'applockerfltr') -eq 'RUNNING') { $running = @('applockerfltr') }
+    }
+    foreach ($name in $running) { if ($script:DependentNames -notcontains $name) { $script:DependentNames = @($script:DependentNames) + $name } }
+    Add-Report -Text ('INFO ' + $Label + ': dienst=' + $facts.State + ' pid=' + $facts.Pid + ' afhankelijk=' + $(if ($running.Count -gt 0) { ($running -join ',') } else { 'geen' }) + $note)
+    $script:StopTouched = $true
+    $stop = Invoke-Sc -Arguments @('stop', 'appidsvc')
+    Add-ScReport -Label $StopLabel -Answer $stop
+    $via = 'sc'
+    $limit = 3
+    if ($stop.Exit -eq 0) { $limit = 30 }
+    $waited = Wait-ServiceState -Wanted 'STOPPED' -Limit $limit
+    if (-not $waited.Reached) {
+        $via = 'force'
+        $force = Get-Data -Name 'ForceStop'
+        Add-Report -Text ('INFO ' + $Label + ': Stop-Service -Force ' + $(if ($force.Ok) { 'ok' } else { 'fout: ' + $force.Error }))
+        $limit = 3
+        if ($force.Ok) { $limit = 30 }
+        $waited = Wait-ServiceState -Wanted 'STOPPED' -Limit $limit
+    }
+    if (-not $waited.Reached) { $via = 'none' }
+    Add-Report -Text ('INFO ' + $Label + ' wachten op STOPPED: bereikt=' + $waited.Reached + ' seconden=' + $waited.Seconds + ' toestand=' + $waited.State + ' via=' + $via)
+    return @{ Exit = $stop.Exit; Reached = [bool] $waited.Reached; Seconds = $waited.Seconds; Via = $via }
+}
+
+# Start de diensten die het script met appidsvc stopte (sc start; 1056 is al gestart) en wacht per dienst hoogstens $Limit seconden op RUNNING. Geeft of ze allemaal draaien.
+function Start-Dependents {
+    param([string] $Label, [int] $Limit = 15)
+    $all = $true
+    foreach ($name in @($script:DependentNames)) {
+        if ((Get-ScState -Name $name) -ne 'RUNNING') {
+            $start = Invoke-Sc -Arguments @('start', $name)
+            Add-ScReport -Label ($Label + '-' + $name) -Answer $start -Count 3
+            $began = Get-Now
+            $state = Get-ScState -Name $name
+            while ($state -ne 'RUNNING' -and (Get-SecondsSince -Then $began -Now (Get-Now)) -lt $Limit) {
+                Invoke-Pause -Seconds 1
+                $state = Get-ScState -Name $name
+            }
+            if ($state -ne 'RUNNING') { $all = $false }
+        }
+    }
+    return $all
+}
+
+# Aan het eind van de meting, altijd (ook na een fout of een overgeslagen stap): wat het script stopte weer draaien: appidsvc en de afhankelijke diensten die liepen. Raakte het script niets aan, dan gebeurt er niets.
+function Restore-AppIdService {
+    if (-not $script:StopTouched) { return $true }
+    $ok = $true
+    $facts = Get-ServiceFacts
+    if ($facts.State -eq 'STOP_PENDING') {
+        $null = Wait-ServiceState -Wanted 'STOPPED' -Limit 30
+        $facts = Get-ServiceFacts
+    }
+    if ($facts.State -ne 'RUNNING') {
+        if ($facts.State -ne 'START_PENDING') { Add-ScReport -Label 'herstel-start' -Answer (Invoke-Sc -Arguments @('start', 'appidsvc')) -Count 3 }
+        $waited = Wait-ServiceState -Wanted 'RUNNING' -Limit 60
+        if (-not $waited.Reached) { $ok = $false }
+    }
+    if (-not (Start-Dependents -Label 'herstel-start')) { $ok = $false }
+    return $ok
 }
 
 # De uitkomst van een start: blokkade (Win32-fout 1260, HRESULT 0x800704ec), toegestaan (het proces startte) of mislukt (een andere stap mislukte: geen oordeel over AppLocker).
@@ -515,16 +633,16 @@ function Invoke-BaselineStage {
 }
 
 function Invoke-StoppedStage {
-    Add-Report -Text 'STAGE stopped (sc stop, dan pogingen)'
-    $facts = Get-ServiceFacts
-    Add-Report -Text ('INFO voor de stop: dienst=' + $facts.State + ' pid=' + $facts.Pid)
-    $stop = Invoke-Sc -Arguments @('stop', 'appidsvc')
-    Add-ScReport -Label 'stop' -Answer $stop
+    Add-Report -Text 'STAGE stopped (sc stop of Stop-Service -Force, dan pogingen)'
+    $stop = Stop-AppIdService -Label 'stopped' -StopLabel 'stop'
     Set-Fact 'stopExit' $stop.Exit
-    $waited = Wait-ServiceState -Wanted 'STOPPED' -Limit 30
-    Add-Report -Text ('INFO wachten op STOPPED: bereikt=' + $waited.Reached + ' seconden=' + $waited.Seconds + ' toestand=' + $waited.State)
-    Set-Fact 'stopReached' ([bool] $waited.Reached)
-    if (-not $waited.Reached) {
+    Set-Fact 'stopVia' $stop.Via
+    Set-Fact 'stopReached' ([bool] $stop.Reached)
+    if (@($script:DependentNames).Count -gt 0) { Set-Fact 'dependents' (@($script:DependentNames) -join ',') }
+    $after = Add-StateReport -Label 'na-stop'
+    Set-Fact 'stopAppid' $after.Appid
+    Set-Fact 'stopFilter' $after.Filter
+    if (-not $stop.Reached) {
         Add-Report -Text 'INFO de dienst is niet gestopt: er is niets te observeren zonder stop'
         Set-Fact 'stoppedAttempts' 0
         return
@@ -537,13 +655,11 @@ function Invoke-StoppedStage {
 }
 
 function Invoke-RestartStage {
-    Add-Report -Text 'STAGE restart (sc start, dan pogingen)'
+    Add-Report -Text 'STAGE restart (sc start en de afhankelijke diensten, dan pogingen)'
     $facts = Get-ServiceFacts
     Add-Report -Text ('INFO voor het starten: dienst=' + $facts.State + ' pid=' + $facts.Pid)
     if ($facts.State -eq 'RUNNING') {
-        $stop = Invoke-Sc -Arguments @('stop', 'appidsvc')
-        Add-ScReport -Label 'stop-voor-herstart' -Answer $stop
-        $null = Wait-ServiceState -Wanted 'STOPPED' -Limit 30
+        $null = Stop-AppIdService -Label 'voor-herstart'
     }
     $startAt = Get-Now
     $start = Invoke-Sc -Arguments @('start', 'appidsvc')
@@ -551,6 +667,12 @@ function Invoke-RestartStage {
     Set-Fact 'startExit' $start.Exit
     $afterStart = Get-ServiceFacts
     Add-Report -Text ('INFO direct na sc start (na ' + (Get-SecondsSince -Then $startAt -Now (Get-Now)) + ' seconden): dienst=' + $afterStart.State + ' pid=' + $afterStart.Pid)
+    # De afhankelijke diensten die het script stopte direct erachter, zoals de herstelstap van het image doet.
+    $dependentsUp = Start-Dependents -Label 'start'
+    if (@($script:DependentNames).Count -gt 0) { Set-Fact 'dependentsUp' ([bool] $dependentsUp) }
+    $started = Add-StateReport -Label 'na-start'
+    Set-Fact 'startAppid' $started.Appid
+    Set-Fact 'startFilter' $started.Filter
     $watch = Watch-Enforcement -Stage 'restart' -Seconds $restartSeconds -Start $startAt
     Set-Fact 'startRunningAfter' $watch.RunningAt
     Set-Fact 'restartAttempts' $watch.Attempts
@@ -704,8 +826,10 @@ try {
             Add-Report -Text ('INFO stap ' + $stage + ' overgeslagen: de tijdslimiet van ' + $maxMinutes + ' minuten is om')
             continue
         }
-        if ($stage -eq 'query') { Invoke-QueryStage; $done += $stage; continue }
-        if ($stage -eq 'failure') { Invoke-FailureStage; $done += $stage; continue }
+        # Bij elke stap wat de dienst en de stuurprogramma's appid en applockerfltr doen: voor en na.
+        $null = Add-StateReport -Label ('voor-' + $stage)
+        if ($stage -eq 'query') { Invoke-QueryStage; $done += $stage; $null = Add-StateReport -Label 'na-query'; continue }
+        if ($stage -eq 'failure') { Invoke-FailureStage; $done += $stage; $null = Add-StateReport -Label 'na-failure'; continue }
         if ($stage -eq 'baseline') {
             $word = Invoke-BaselineStage
             if ($word -ne 'blocked') {
@@ -713,6 +837,7 @@ try {
                 Add-Report -Text 'INFO AppLocker handhaaft nu niet (geen blokkade): de stappen die de dienst aanraken worden overgeslagen'
             }
             $done += $stage
+            $null = Add-StateReport -Label 'na-baseline'
             continue
         }
         if (-not $dynamicOk) {
@@ -723,6 +848,7 @@ try {
         elseif ($stage -eq 'restart') { Invoke-RestartStage }
         elseif ($stage -eq 'crash') { $crashIndex = $crashIndex + 1; Invoke-CrashStage -Index $crashIndex }
         $done += $stage
+        $null = Add-StateReport -Label ('na-' + $stage)
     }
 }
 catch {
@@ -731,13 +857,19 @@ catch {
     Set-Fact 'error' $message
 }
 finally {
+    # Wat het script stopte weer draaien, ook na een fout of een overgeslagen stap.
+    $restored = $false
+    try { $restored = [bool] (Restore-AppIdService) }
+    catch { Add-Report -Text ('FOUT bij het terugzetten: ' + (ConvertTo-Line -Text ([string] $_.Exception.Message) -Max 150)) }
+    Set-Fact 'restored' $restored
     $cleanup = @{ Ok = $true; Notes = @() }
     if ($needsStudent) { $cleanup = Invoke-Cleanup -Name $script:UserName -Sid $userSid }
 }
 $final = Get-ServiceFacts
+$endStates = Add-StateReport -Label 'eind'
 $cleanupWord = 'ok'
 if (-not $cleanup.Ok) { $cleanupWord = (@($cleanup.Notes) -join '; ') }
-Add-Report -Text ('EINDE dienst=' + $final.State + ' pid=' + $final.Pid + ' pogingen=' + $script:AttemptCount + ' sc-opdrachten=' + $script:ScCalls + ' opruimen=' + $cleanupWord)
+Add-Report -Text ('EINDE dienst=' + $final.State + ' pid=' + $final.Pid + ' appid=' + $endStates.Appid + ' applockerfltr=' + $endStates.Filter + ' pogingen=' + $script:AttemptCount + ' sc-opdrachten=' + $script:ScCalls + ' opruimen=' + $cleanupWord)
 
 # --- Het resultaat ---
 
