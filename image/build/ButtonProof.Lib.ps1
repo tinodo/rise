@@ -5,6 +5,10 @@ Set-StrictMode -Version Latest
 # of CiTool slaagde, of de VM herstartte) was niet te lezen, want de VM bleef onbereikbaar. De proef draait de knop ZONDER gehandhaafd beleid, zodat de VM terugkomt en alles te lezen is.
 # Uitkomst van de eerste proef (run 51895326151, 26 december 2026, de knop als een taak met twee acties): CiTool.exe --update-policy keerde in de taak niet terug, Taakplanner brak de taak na de tijdslimiet van 10 minuten af,
 # de tweede actie (de herstart) begon nooit en de VM antwoordde gewoon door; het herstelbeleid was wel actief. Sindsdien is de herstart een eigen taak, los van CiTool, en meet een waarnemer wat CiTool doet.
+# Uitkomst van de tweede proef (run 51931185896, 26 december 2026, versie 2026.12.8, de knop met twee taken): de knop WERKT. Beide taken gingen af om 11:19:36Z; het herstelbeleid (1.0.0.2) was actief op de eerste peiling erna (+1 s);
+# CiTool.exe bleef daarna draaien (nog bij +112 s) en eindigde pas toen de herstart het afbrak (gebeurtenis 201 met 0x8007050B, precies 120 s na het begin van de actie); shutdown.exe /r /f /t 120 was klaar met code 0, Windows startte
+# opnieuw op om 11:21:52Z en de agent antwoordde weer na 6,6 minuten wachten. Het oordeel stond toen op DEELS omdat de afsluitcode van CiTool niet 0 is: te streng. Het oordeel is nu GESLAAGD (applied) als de herstelversie actief werd
+# (knob.log of CiTool --list-policies), Windows opnieuw is opgestart en de VM terugkwam (Test-ButtonProofWorked); de afsluitcode van CiTool is dan informatie. DEELS blijft voor: afgegaan en de VM kwam terug, maar de herstelversie werd niet actief.
 #
 # Wat de pipeline doet, als LAATSTE stap van de test (fase after-restart; de VM wordt herstart door de knop zelf, dus alles wat de test meet is dan al gelezen):
 #   1. de staat van de beleidsregels lezen (Get-VariantState) en een ONSCHULDIG, al aanwezig auditbeleid kiezen: de verbodsbasis als die in audit staat, anders de toegestane lijst. De proef maakt daar een auditkopie
@@ -97,10 +101,13 @@ function Get-ButtonProofFacts {
     $knob = Get-OptionalProperty -InputObject $State -Name 'Knob' -Default $null
     $fireVm = ConvertTo-LayersUtc -Text (ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $State.Build -Name 'Json' -Default $null) -Name 'fireUtc' -Default ''))
     $knobFacts = Get-VariantKnobFacts -Knob $knob -Role $(if ($role -eq 'allow') { 'allow' } else { 'deny' }) -RecoveryVersion $recoveryVersion -FireVm $fireVm
+    # Een gebeurtenis 201 met afsluitcode 0 zegt zeker dat CiTool terugkeerde. Een 201 met een andere code kan ook het afbreken door de herstart zijn (op 2026.12.8 kwam 201 met 0x8007050B op het moment dat de herstart
+    # begon, terwijl de waarnemer CiTool nog zag draaien): dan weegt wat de waarnemer zag zwaarder.
     $ciReturned = $null
     if ($stopped.Count -gt 0) { $ciReturned = $false }
-    elseif ($ciEnd.Count -gt 0) { $ciReturned = $true }
+    elseif ($ciEnd.Count -gt 0 -and [string] $ciEnd[0].Code -eq '0') { $ciReturned = $true }
     elseif ($null -ne $knobFacts.CiToolReturned) { $ciReturned = [bool] $knobFacts.CiToolReturned }
+    elseif ($ciEnd.Count -gt 0) { $ciReturned = $true }
 
     # Of er een herstart kwam: de VM antwoordt met een nieuwe opstarttijd (restarted), antwoordt maar is niet opnieuw opgestart (no-restart), antwoordt niet (unreachable) of is niet te beoordelen (unknown).
     $restart = 'unknown'
@@ -122,6 +129,10 @@ function Get-ButtonProofFacts {
     if ($back -and $advanced -and $recoveryVersion -and $versionAfter -eq $recoveryVersion) {
         $fired = $true
         $evidence.Add('de VM is herstart en de herstelversie van het beleid is actief')
+    }
+    if ($knobFacts.RecoveryUtc -is [datetime]) {
+        $fired = $true
+        $evidence.Add("de waarnemer (knob.log) zag de herstelversie van het beleid actief worden om $(Format-LayersTime -Time $knobFacts.RecoveryUtc)")
     }
     if ($null -eq $fired -and $taskRan -eq $false) {
         $fired = $false
@@ -315,8 +326,47 @@ function Test-ButtonProofCiToolOk {
     return ($exits.Count -gt 0 -and @($exits | Where-Object { $_ -ne '0' }).Count -eq 0)
 }
 
-# Deed de knop wat ze moest doen? applied (afgegaan, CiTool geen fout, de VM kwam terug en de herstelversie is actief), partial (afgegaan en de VM kwam terug, maar CiTool gaf een fout of de herstelversie is niet actief)
-# of failed (niet afgegaan, of de VM kwam niet terug). De haak Effect van de tabel.
+# Werkte de knop? Drie voorwaarden, alle drie uit metingen: (a) de herstelversie van het beleid is actief geworden (volgens knob.log zag de waarnemer ze, of volgens CiTool --list-policies na de herstart), (b) Windows is opnieuw
+# opgestart en (c) de VM kwam terug. De afsluitcode van CiTool is GEEN voorwaarde: ze is informatie. Aanleiding: de proef van 26 december 2026 op 2026.12.8 (run 51931185896): het herstelbeleid was 1 seconde na het tijdstip van
+# de knop actief, CiTool.exe bleef daarna draaien (nog bij +112 s) en gebeurtenis 201 van Taakplanner (code 0x8007050B, ERROR_DRIVER_PROCESS_TERMINATED) kwam precies 120 seconden na het begin van de actie, het moment waarop
+# de herstart begon: de code is het gevolg van de herstart die CiTool afbrak, niet van een mislukte knop [AFGELEID uit de tijden]. Waarom CiTool in een taak niet terugkeert, is niet vastgesteld.
+function Test-ButtonProofWorked {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Data
+    )
+
+    if ($null -eq $Data) { return $false }
+    $recovery = [string] (Get-OptionalProperty -InputObject $Data -Name 'VersionRecovery' -Default '')
+    if (-not $recovery) { return $false }
+    $observerSaw = ((Get-OptionalProperty -InputObject (Get-OptionalProperty -InputObject $Data -Name 'Knob' -Default $null) -Name 'RecoveryUtc' -Default $null) -is [datetime])
+    $listed = ([string] (Get-OptionalProperty -InputObject $Data -Name 'VersionAfter' -Default '') -eq $recovery)
+    $restarted = ([string] (Get-OptionalProperty -InputObject $Data -Name 'Restart' -Default '') -eq 'restarted')
+    $back = ((Get-OptionalProperty -InputObject $Data -Name 'Back' -Default $false) -eq $true)
+    return (($observerSaw -or $listed) -and $restarted -and $back)
+}
+
+# Een afsluitcode van CiTool anders dan 0 bij een knop die werkte: alleen informatie, geen reden voor DEELS. Leeg als er geen code is, alle codes 0 zijn of de knop niet werkte. Een tekst voor achter de afsluitcode.
+function Get-ButtonProofCiToolInfo {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Data
+    )
+
+    $exits = @(Get-OptionalProperty -InputObject $Data -Name 'CiExits' -Default @())
+    if (@($exits | Where-Object { [string] $_ -ne '0' }).Count -eq 0 -or -not (Test-ButtonProofWorked -Data $Data)) { return '' }
+    $stopped = ((Get-OptionalProperty -InputObject $Data -Name 'CiToolStopped' -Default $false) -eq $true)
+    $returned = Get-OptionalProperty -InputObject $Data -Name 'CiToolReturned' -Default $null
+    if ($returned -eq $false -and -not $stopped) {
+        return ' (alleen informatie, de knop werkte: de herstelversie is actief en de VM herstartte; CiTool bleef draaien tot de herstart haar afbrak en deze code is het gevolg van de herstart, niet van een mislukte knop [AFGELEID uit de tijden])'
+    }
+    return ' (alleen informatie, de knop werkte: de herstelversie is actief en de VM herstartte; waarom CiTool een andere code dan 0 gaf, is niet vastgesteld)'
+}
+
+# Deed de knop wat ze moest doen? applied (afgegaan en Test-ButtonProofWorked: de herstelversie is actief geworden, Windows is opnieuw opgestart en de VM kwam terug; de afsluitcode van CiTool telt niet mee), partial (afgegaan en
+# de VM kwam terug, maar de herstelversie is niet actief geworden: een herstart zonder herstelbeleid) of failed (niet afgegaan, of de VM kwam niet terug). De haak Effect van de tabel.
 function Get-ButtonProofEffect {
     [CmdletBinding()]
     param(
@@ -331,10 +381,7 @@ function Get-ButtonProofEffect {
     $fired = Get-OptionalProperty -InputObject $Data -Name 'Fired' -Default $null
     $back = ((Get-OptionalProperty -InputObject $Data -Name 'Back' -Default $false) -eq $true)
     if ($fired -ne $true -or -not $back) { return 'failed' }
-    $recovered = ([string] (Get-OptionalProperty -InputObject $Data -Name 'VersionRecovery' -Default '') -ne '' -and [string] (Get-OptionalProperty -InputObject $Data -Name 'VersionAfter' -Default '') -eq [string] (Get-OptionalProperty -InputObject $Data -Name 'VersionRecovery' -Default ''))
-    $exits = @(Get-OptionalProperty -InputObject $Data -Name 'CiExits' -Default @())
-    $ciBad = (@($exits | Where-Object { $_ -ne '0' }).Count -gt 0)
-    if ($recovered -and -not $ciBad) { return 'applied' }
+    if (Test-ButtonProofWorked -Data $Data) { return 'applied' }
     return 'partial'
 }
 
@@ -350,11 +397,11 @@ function Get-ButtonProofCiToolText {
     $stopped = ((Get-OptionalProperty -InputObject $Data -Name 'CiToolStopped' -Default $false) -eq $true)
     $seconds = Get-OptionalProperty -InputObject $Data -Name 'CiToolSeconds' -Default $null
     $returned = Get-OptionalProperty -InputObject $Data -Name 'CiToolReturned' -Default $null
-    $text = $(if ($exits.Count -gt 0) { "CiTool gaf afsluitcode $($exits -join ' en ')" } else { 'de afsluitcode van CiTool is NIET gemeten (de geschiedenis van Taakplanner gaf er geen)' })
+    $text = $(if ($exits.Count -gt 0) { "CiTool gaf afsluitcode $(@($exits | ForEach-Object { Format-VariantResultCode -Code ([string] $_) }) -join ' en ')" } else { 'de afsluitcode van CiTool is NIET gemeten (de geschiedenis van Taakplanner gaf er geen)' })
     if ($stopped) { $text += "; Taakplanner stopte de taak (gebeurtenis 329) omdat CiTool niet terugkeerde$(if ($null -ne $seconds) { " (de actie duurde $seconds s)" })" }
     elseif ($returned -eq $false) { $text += '; volgens de waarnemer keerde CiTool NIET terug voor de herstart' }
     elseif ($returned -eq $true -and $exits.Count -eq 0) { $text += '; volgens de waarnemer keerde CiTool wel zelf terug' }
-    return $text
+    return ($text + (Get-ButtonProofCiToolInfo -Data $Data))
 }
 
 # Wat de proef las in een zin. De haak Outcome van de tabel.
@@ -412,17 +459,19 @@ function Get-ButtonProofCompare {
     $ciStopped = ((Get-OptionalProperty -InputObject $data -Name 'CiToolStopped' -Default $false) -eq $true)
     $version = [string] (Get-OptionalProperty -InputObject $data -Name 'VersionAfter' -Default '')
     $recovery = [string] (Get-OptionalProperty -InputObject $data -Name 'VersionRecovery' -Default '')
+    # De afsluitcode van CiTool telt niet mee voor het oordeel (zie Test-ButtonProofWorked): bij een knop die werkte is een andere code dan 0 informatie en geen tegenspraak.
+    $worked = Test-ButtonProofWorked -Data $data
     $checks = [System.Collections.Generic.List[string]]::new()
     $parts = [System.Collections.Generic.List[string]]::new()
     $checks.Add($(if ($fired -eq $true) { 'match' } elseif ($fired -eq $false) { 'contradict' } else { 'unknown' }))
     $parts.Add($(if ($fired -eq $true) { 'de knop ging af' } elseif ($fired -eq $false) { 'de knop ging NIET af' } else { 'of de knop afging is niet te zeggen' }))
-    $checks.Add($(if ($exits.Count -gt 0) { if (Test-ButtonProofCiToolOk -Data $data) { 'match' } else { 'contradict' } } elseif ($ciReturned -eq $false) { 'contradict' } else { 'unknown' }))
+    $checks.Add($(if ($exits.Count -gt 0) { if ((Test-ButtonProofCiToolOk -Data $data) -or $worked) { 'match' } else { 'contradict' } } elseif ($ciReturned -eq $false) { if ($worked) { 'match' } else { 'contradict' } } else { 'unknown' }))
     $parts.Add((Get-ButtonProofCiToolText -Data $data))
     $checks.Add($(if ($back) { 'match' } else { 'contradict' }))
     $parts.Add($(if ($back) { 'de VM herstartte en kwam terug' } elseif ($restart -eq 'no-restart') { 'er kwam GEEN herstart (de VM antwoordde wel)' } else { 'de VM kwam NIET terug' }))
     $checks.Add($(if (-not $version -or -not $recovery) { 'unknown' } elseif ($version -eq $recovery) { 'match' } else { 'contradict' }))
     $parts.Add($(if (-not $version) { 'de actieve versie na het herstel is NIET gemeten' } elseif ($version -eq $recovery) { "de herstelversie $recovery is actief" } else { "versie $version is actief, niet de herstelversie $recovery" }))
-    $ciPart = $(if ($exits.Count -gt 0) { "CiTool gaf afsluitcode $($exits -join ' en ')" } else { 'de afsluitcode van CiTool is NIET gemeten (de herstelversie is wel actief, dus CiTool werkte het beleid bij)' })
+    $ciPart = $(if ($exits.Count -gt 0) { "CiTool gaf afsluitcode $(@($exits | ForEach-Object { Format-VariantResultCode -Code ([string] $_) }) -join ' en ')$(if (Get-ButtonProofCiToolInfo -Data $data) { ' (alleen informatie, zie de meting hierboven)' })" } else { 'de afsluitcode van CiTool is NIET gemeten (de herstelversie is wel actief, dus CiTool werkte het beleid bij)' })
     $ciNote = $(if ($ciStopped -or $ciReturned -eq $false) { ' CiTool keerde in deze proef NIET terug: de herstart wacht daar niet meer op (een eigen taak), maar waarom CiTool in een taak niet terugkeert, is niet vastgesteld.' } else { '' })
     $verdict = switch (Get-ButtonProofEffect -Data $data -Experiment $experiment) {
         'applied' { "de herstelknop werkte in deze proef: ze ging af, $ciPart, de VM herstartte en kwam terug en de herstelversie is actief. Dat is zonder gehandhaafd beleid gemeten: of de knop ook werkt als een gehandhaafd beleid haar acties kan blokkeren, is NIET gemeten.$ciNote" }
@@ -478,7 +527,8 @@ function Get-ButtonProofSection {
         $lines.Add('')
     }
     foreach ($line in @(Get-VariantKnobBlockLine -Knob $Experiment.Knob)) { $lines.Add($line) }
-    $lines.Add('- Gemeten op 26 december 2026 (run 51895326151, de proef met de oude taak van twee acties): CiTool.exe --update-policy keerde niet uit zichzelf terug, Taakplanner brak de taak na de tijdslimiet van 10 minuten af (gebeurtenis 201 met code 2147943691 op precies 10 minuten na het begin van de actie, daarna 102 en 329, laatste uitkomst 267014), de tweede actie (shutdown) begon nooit en er kwam geen herstart; het herstelbeleid (versie 1.0.0.2) was na afloop wel actief. Waarom CiTool niet terugkeert, is niet gemeten; de hypothese (NIET gemeten) is dat CiTool in een taak zonder console op invoer wacht, zoals de repository aanneemt waar ze CiTool met een lege invoer aanroept. Sinds die proef is de herstart een eigen taak, los van CiTool; de proef hierboven laat zien of dat werkt.')
+    $lines.Add('- Gemeten op 26 december 2026 (run 51895326151, de proef met de oude taak van twee acties): CiTool.exe --update-policy keerde niet uit zichzelf terug, Taakplanner brak de taak na de tijdslimiet van 10 minuten af (gebeurtenis 201 met code 2147943691 op precies 10 minuten na het begin van de actie, daarna 102 en 329, laatste uitkomst 267014), de tweede actie (shutdown) begon nooit en er kwam geen herstart; het herstelbeleid (versie 1.0.0.2) was na afloop wel actief. Waarom CiTool niet terugkeert, is niet gemeten; de hypothese (NIET gemeten) is dat CiTool in een taak zonder console op invoer wacht, zoals de repository aanneemt waar ze CiTool met een lege invoer aanroept. Sindsdien is de herstart een eigen taak, los van CiTool; de proef hierboven laat zien of dat werkt.')
+    $lines.Add('- Gemeten op 26 december 2026 (run 51931185896, versie 2026.12.8, de knop met twee taken en de waarnemer): beide taken gingen af om 11:19:36Z; het herstelbeleid (versie 1.0.0.2) stond 1 seconde na het tijdstip van de knop actief (knob.log); CiTool.exe bleef daarna draaien (nog bij +112 s) en eindigde pas toen de herstart het afbrak (gebeurtenis 201 met code 0x8007050B op precies 120 seconden na het begin van de actie; afgeleid: het gevolg van de herstart); shutdown.exe /r /f /t 120 was klaar met code 0, Windows startte opnieuw op om 11:21:52Z en de agent antwoordde weer na 6,6 minuten wachten; na het herstel was versie 1.0.0.2 (audit) actief. De knop werkt dus; de afsluitcode van CiTool is informatie en geen reden voor DEELS. Waarom CiTool in een taak niet terugkeert, is niet vastgesteld.')
     $lines.Add('- NIET gemeten: of de knop onder een gehandhaafd beleid werkt (deze proef draait zonder gehandhaafd beleid; of CiTool.exe, shutdown.exe of powershell.exe onder een gehandhaafde toegestane lijst starten, vraagt een gehandhaafde dummy-lijst), en of de VM ook terugkomt als een gehandhaafd beleid de VM-agent heeft gebroken. De naam van de taak in de gegevens van Taakplanner (\RISE-Variant-Recovery) en de namen van de velden (ActionName, ResultCode) en de betekenis van gebeurtenis 329 zijn afgeleid uit documentatie van derden, niet op deze VM gemeten; foutcode 2147943691 (0x8007050B) is volgens Microsoft Learn (System Error Codes 1000-1299, 2025-07-16) ERROR_DRIVER_PROCESS_TERMINATED (1291) en de pipeline weet niet waarom Taakplanner die code geeft voor een gestopt proces.')
     $lines.Add('')
     return @($lines)
