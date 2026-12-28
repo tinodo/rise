@@ -326,12 +326,12 @@ try {
     # Een nep-Receive-VmEvidence voor Invoke-CiAfterRead: het schrijft een vooraf gemaakt bestand en onthoudt het voorvoegsel. De echte functie is getest in Test-BuildPostBuild.ps1 met een nep-VM.
     $script:MockReceive = [pscustomobject]@{ Calls = [System.Collections.Generic.List[object]]::new(); Xml = $null; Throws = ''; Truncated = $false }
     function Receive-VmEvidence {
-        param($Session, [string] $OutputFile, [string] $ScriptPrefix = '', [string] $Purpose = '')
-        $script:MockReceive.Calls.Add([pscustomobject]@{ Prefix = $ScriptPrefix; Purpose = $Purpose; OutputFile = $OutputFile })
+        param($Session, [string] $OutputFile, [string] $ScriptPrefix = '', [string] $Purpose = '', [switch] $Clm)
+        $script:MockReceive.Calls.Add([pscustomobject]@{ Prefix = $ScriptPrefix; Purpose = $Purpose; OutputFile = $OutputFile; Clm = [bool] $Clm })
         if ($script:MockReceive.Throws) { throw $script:MockReceive.Throws }
-        if ($null -eq $script:MockReceive.Xml) { return [pscustomobject]@{ Header = [pscustomobject]@{ Read = 0; Truncated = $false }; Chunks = 0; File = $null; Events = 0; Facts = $null } }
+        if ($null -eq $script:MockReceive.Xml) { return [pscustomobject]@{ Header = [pscustomobject]@{ Read = 0; Truncated = $false }; Chunks = 0; File = $null; Events = 0; Facts = $null; Format = 'gzip-base64' } }
         [IO.File]::WriteAllText($OutputFile, $script:MockReceive.Xml, [Text.UTF8Encoding]::new($false))
-        return [pscustomobject]@{ Header = [pscustomobject]@{ Read = 12; Truncated = $script:MockReceive.Truncated }; Chunks = 1; File = $OutputFile; Events = 8; Facts = $null }
+        return [pscustomobject]@{ Header = [pscustomobject]@{ Read = 12; Truncated = $script:MockReceive.Truncated }; Chunks = 1; File = $OutputFile; Events = 8; Facts = $null; Format = $(if ($script:MockReceive.Xml.StartsWith('RISE-CI-COMPACT/')) { 'compact' } else { 'gzip-base64' }) }
     }
 
     Invoke-ImageTest -Name 'Invoke-CiAfterRead: de VM krijgt de grens (het hoogste recordnummer van de eerste lezing), de voorvoegsels van het pad en een korte telling van het logboek; het resultaat is de samenvatting; zonder nieuwe gebeurtenissen een lege samenvatting' -Action {
@@ -382,6 +382,69 @@ try {
         $warning = @(Get-CiAfterWarning -State $failed)
         Assert-True ($warning.Count -eq 1 -and $warning[0].Contains('niet gelukt') -and $warning[0].Contains('NIET gemeten')) 'een mislukte lezing is een waarschuwing'
         Assert-Equal 0 @(Get-CiAfterWarning -State $null).Count 'zonder lezing geen waarschuwing'
+    }
+
+    # Het compacte bewijs van de lezing in Constrained Language Mode (Read-CodeIntegrityBlocks.ps1): records met < ertussen, velden met | en een spatie als >.
+    $compactGuid = '00000000-0000-0000-0000-000000000201'
+    $compactEdgeGuid = '00000000-0000-0000-0000-000000000202'
+    $compactText = @(
+        'RISE-CI-COMPACT/1', 'M|42|3'
+        "E|3077|40|$compactGuid|true|RISE-AppControl-Allow|2|\Device\HarddiskVolume3\WindowsAzure\GuestAgent_2.7.0_1\WaAppAgent.exe"
+        "S|$compactGuid|Microsoft>Corporation"
+        "E|3077|41|$compactEdgeGuid|true|RISE-AppControl-Allow|1|\Device\HarddiskVolume3\Program>Files>(x86)\Microsoft\Edge\Application\msedge.exe"
+        "S|$compactEdgeGuid|"
+        'E|3076|39||||1|\Device\HarddiskVolume3\Users\jan\x.dll') -join '<'
+    $compactFile = Join-Path $work 'compact.txt'
+    [IO.File]::WriteAllText($compactFile, $compactText, [Text.UTF8Encoding]::new($false))
+    $compactBroken = Join-Path $work 'compact-kapot.txt'
+    [IO.File]::WriteAllText($compactBroken, 'RISE-CI-COMPACT/2<M|1|1', [Text.UTF8Encoding]::new($false))
+
+    Invoke-ImageTest -Name 'Het compacte bewijs (Constrained Language Mode): Read-CiBlockEvent leest het zoals de XML (aantallen met herhaling, ondertekenaar per ActivityID met de spaties terug, hoogste recordnummer) en een kapot bestand geeft een reden' -Action {
+        Assert-True ((Test-CiCompactFile -Path $compactFile) -and -not (Test-CiCompactFile -Path $file) -and -not (Test-CiCompactFile -Path (Join-Path $work 'bestaat-niet.txt'))) 'het formaat wordt aan het begin van het bestand herkend (XML niet, een bestand dat er niet is niet)'
+        $read = Read-CiBlockEvent -EventsFile $compactFile
+        Assert-Equal '' $read.Problem "het bestand is te lezen ($($read.Problem))"
+        Assert-True ($read.Counts['3077'] -eq 3 -and $read.Counts['3076'] -eq 1 -and $read.Counts['3089'] -eq 3 -and $read.MaxRecordId -eq 42) "een bestand telt zoveel keer als zijn aantal; het hoogste recordnummer komt uit het record M ($($read.Counts['3077']), $($read.MaxRecordId))"
+        Assert-Equal 4 @($read.Blocks).Count 'vier blokkades: twee keer de gastagent, een keer Edge en een keer een bibliotheek onder Users'
+        $edge = @($read.Blocks | Where-Object { $_.Relative -like 'Program Files (x86)\Microsoft\Edge*' })[0]
+        Assert-True ($edge.Id -eq 3077 -and $edge.UserWriteable -eq 'true' -and $edge.Policy -eq 'RISE-AppControl-Allow' -and $edge.RecordId -eq 41) 'de velden van een record E: de spaties zijn terug (Program Files (x86)), UserWriteable true'
+        Assert-Equal 'Microsoft Corporation' ([string] $read.Signatures[$compactGuid][0]) 'de uitgever uit het record S, met de spatie terug'
+        Assert-Equal '' ([string] $read.Signatures[$compactEdgeGuid][0]) 'een leeg veld bij S is ongetekend'
+        Assert-True ((Read-CiBlockEvent -EventsFile $compactBroken).Problem -match 'compacte formaat') 'een versie die de pipeline niet kent: een reden'
+    }
+
+    Invoke-ImageTest -Name 'Een gehandhaafde bouw: de verwachtingen noemen 3077, Get-CiBlockProblem noemt elk platformonderdeel waar de lijst op blokkeert (3077) en een pad-regel die gehandhaafd niet geldt, en zegt dat het bewijs niet gelezen is als het ontbreekt; de sectie zegt dat het een voorwaarde is' -Action {
+        $summary = Get-CiBlockSummary -EventsFile $compactFile -PathPatterns $defaultPatterns -EventLabel '3077'
+        Assert-True ($summary.Ok -and $summary.EventLabel -eq '3077' -and $summary.Total -eq 4 -and $summary.Files -eq 3) 'de samenvatting van het compacte bewijs'
+        Assert-True (@($summary.Expectations | Where-Object { $_.Text -like 'geen 3077 voor WindowsAzure\GuestAgent_*' })[0].Count -eq 2 -and @($summary.Expectations | Where-Object { $_.Text -like 'geen 3076 voor *' }).Count -eq 0) 'de verwachting zegt 3077 en telt de gastagent twee keer'
+        $problems = @(Get-CiBlockProblem -Summary $summary)
+        Assert-True ($problems.Count -eq 2 -and $problems[0].Contains('WindowsAzure\GuestAgent_* (de gastagent, pad-regel) (2 gebeurtenissen, 1 bestanden)') -and $problems[0].Contains('gebeurtenis 3077') -and $problems[0].Contains('platform-signers.json')) "een 3077 voor de gastagent is een fout met de naam van het onderdeel`n$($problems -join "`n")"
+        Assert-True ($problems[1].Contains('UserWriteable true') -and $problems[1].Contains('pad-regel')) 'een pad-regel die gehandhaafd niet geldt (de gastagent valt onder een pad-regel)'
+        $clean = Join-Path $work 'compact-schoon.txt'
+        [IO.File]::WriteAllText($clean, ('RISE-CI-COMPACT/1<M|5|0<E|3077|5|||RISE-AppControl-Allow|1|\Device\HarddiskVolume3\Program>Files\Contoso\app.exe'), [Text.UTF8Encoding]::new($false))
+        Assert-Equal 0 @(Get-CiBlockProblem -Summary (Get-CiBlockSummary -EventsFile $clean -PathPatterns $defaultPatterns -EventLabel '3077')).Count 'een 3077 voor een programma buiten het platform is geen fout van het platform'
+        Assert-Equal 0 @(Get-CiBlockProblem -Summary (Get-CiBlockSummary -EventsFile '' -PathPatterns $defaultPatterns -EventLabel '3077')).Count 'een bewijs zonder gebeurtenissen: niets geblokkeerd'
+        Assert-True ((@(Get-CiBlockProblem -Summary $null) -join ' ').Contains('is niet gelezen')) 'zonder bewijs: niet vastgesteld, dus een fout'
+        $unreadable = Get-CiBlockSummary -EventsFile $compactBroken -EventLabel '3077'
+        Assert-True ((@(Get-CiBlockProblem -Summary $unreadable) -join ' ').Contains('niet te lezen')) 'een bewijs dat niet te lezen is: een fout'
+        $text = @(Get-CiBlockSectionLine -Summary $summary) -join "`n"
+        Assert-True ($text.Contains('GEHANDHAAFDE BOUW') -and $text.Contains('een VOORWAARDE van het oordeel') -and $text -match '\| geen 3077 voor WindowsAzure\\GuestAgent_\* \(de gastagent, pad-regel\) \| 2 gebeurtenissen, 1 bestanden \| AFWIJKING \|' -and $text.Contains('| bij de 3077 voor bestanden die een pad-regel') -and -not $text.Contains('De verwachting van de eigenaar van de payload voor de toegestane lijst v2 (#131, image/policy/appcontrol/README.md, De auditronde')) "de sectie van een gehandhaafde bouw`n$text"
+        Assert-True ((@(Get-CiBlockSectionLine -Summary (Get-CiBlockSummary -EventsFile '' -EventLabel '3077')) -join ' ').Contains('de gehandhaafde lijst blokkeerde tot nu toe niets')) 'zonder gebeurtenissen: de zin voor een gehandhaafde bouw'
+    }
+
+    Invoke-ImageTest -Name 'De tweede lezing in Constrained Language Mode: Invoke-CiAfterRead geeft Clm en Enforced door en leest het compacte bewijs; de sectie zegt dat er niets als dubbel vervalt en noemt 3077 bij Edge' -Action {
+        $session = [pscustomobject]@{ ResourceGroup = 'rg'; VmName = 'vm'; WorkDirectory = $work; Clock = { [datetime]::UtcNow }; Sleep = { param($Seconds) } }
+        $script:MockReceive.Calls.Clear()
+        $script:MockReceive.Xml = $compactText
+        $out = Join-Path $work 'out-clm.xml'
+        $state = Invoke-CiAfterRead -Session $session -Evidence ([pscustomobject]@{ Blocks = [pscustomobject]@{ Ok = $true; MaxRecordId = [long] 40 }; Truncated = $false }) -OutputFile $out -Clm -Enforced
+        $script:MockReceive.Xml = $null
+        Assert-True ($script:MockReceive.Calls.Count -eq 1 -and $script:MockReceive.Calls[0].Clm -eq $true) 'de lezing vraagt het script voor Constrained Language Mode'
+        Assert-True ($state.Ok -and $state.Format -eq 'compact' -and $state.Enforced -eq $true -and $state.Summary.Total -eq 1 -and $state.Summary.EdgeEvents -eq 1 -and $state.Summary.MsedgeEvents -eq 1) "alleen Edge is nieuw (record 41) en valt onder Program Files ($($state.Summary.Total))"
+        $text = @(Get-CiAfterSectionLine -State $state -EdgeOutcome 'allowed') -join "`n"
+        Assert-True ($text.Contains('het compacte formaat van Read-CodeIntegrityBlocks.ps1') -and $text.Contains('er vervalt niets als dubbel') -and -not $text.Contains('laat de export weg (dubbele groepen)') -and $text.Contains('een 3077 zegt dat de gehandhaafde lijst het bestand blokkeerde')) "de sectie van de tweede lezing in Constrained Language Mode`n$text"
+        $script:MockReceive.Calls.Clear()
+        [void] (Invoke-CiAfterRead -Session $session -Evidence ([pscustomobject]@{ Blocks = [pscustomobject]@{ Ok = $true; MaxRecordId = [long] 40 }; Truncated = $false }) -OutputFile $out)
+        Assert-True ($script:MockReceive.Calls.Count -eq 1 -and $script:MockReceive.Calls[0].Clm -eq $false) 'zonder Clm het gewone script'
     }
 }
 finally {

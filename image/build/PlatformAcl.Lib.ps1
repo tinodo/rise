@@ -268,7 +268,7 @@ function Get-PlatformAclOutcomeText {
         [object] $State
     )
 
-    if ($null -eq $State) { return 'NIET gemeten: de meting is niet gedraaid (alleen in de auditronde).' }
+    if ($null -eq $State) { return 'NIET gemeten: de meting is niet gedraaid (alleen in de auditronde: in een gehandhaafde bouw heeft het script FullLanguage nodig, en de tekst van een Run Command draait daar in Constrained Language Mode; de gebeurtenissen 3077 met UserWriteable in de tabel hierboven zijn daar het bewijs voor de pad-regels).' }
     if (-not $State.Attempted -and $State.Detail) { return "NIET gemeten: $($State.Detail)." }
     if (-not $State.Ok) { return "NIET gemeten: $($State.Detail)." }
     $violations = Get-PlatformAclFact -State $State -Name 'violations'

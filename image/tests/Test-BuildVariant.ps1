@@ -66,7 +66,7 @@ function Format-SimTime {
 # terug is; de herstart brengt de agent niet terug, de herstelknop wel).
 function Reset-Sim {
     param([string] $Scenario = 'enforced', [hashtable] $Option = @{})
-    $defaults = @{ FireAfterMinutes = 0; CanarySeconds = 30; Blocks = 'default'; LanguageMode = 'ConstrainedLanguage'; TaskRemoveFails = $false; WindowFails = $false; ActivateFailsFor = ''; HistoryOff = $false; HistoryFails = $false; CiExit = '0'; KnobMissing = $false; KnobFails = $false; ObserverOff = $false }
+    $defaults = @{ FireAfterMinutes = 0; CanarySeconds = 30; Blocks = 'default'; LanguageMode = 'ConstrainedLanguage'; TaskRemoveFails = $false; WindowFails = $false; ActivateFailsFor = ''; HistoryOff = $false; HistoryFails = $false; CiExit = '0'; KnobMissing = $false; KnobFails = $false; ObserverOff = $false; HelperMissing = $false; HelperFails = $false }
     foreach ($key in $Option.Keys) { $defaults[$key] = $Option[$key] }
     $script:Now = $baseTime
     Clear-AzDeploymentValidation
@@ -75,6 +75,7 @@ function Reset-Sim {
         Scenario = $Scenario
         Option = $defaults
         Parts = [System.Collections.Generic.List[string]]::new()
+        HelperReads = 0
         Chunks = @{}
         Restarts = 0
         Loaded = 'audit'
@@ -164,6 +165,14 @@ function Get-SimControlAnswer {
     param([string] $Text)
     $sim = $script:Sim
     $part = [regex]::Match($Text, "(?m)^\`$RiseVariantPart = '([a-z]+)'").Groups[1].Value
+    # De lezing van de launcher-helper (deel helper) staat buiten de lijst Parts: die lijst is de volgorde van het beleid zelf (staat, activeren, venster, ...). Optie HelperMissing: de exe ontbreekt in het image; HelperFails: de lezing mislukt.
+    if ($part -eq 'helper') {
+        $sim.HelperReads++
+        $helperSha = ('9f' * 32)
+        if ($sim.Option.HelperFails) { return 'RISE-VCONTROL {"ok":false,"part":"helper","exists":"unknown","size":0,"sha256":""}' }
+        if ($sim.Option.HelperMissing) { return ('HELPER RiseLaunchHelper.exe bestaat niet op deze VM (de stap launchhelper van de bouw van het image heeft hem niet gemaakt)' + "`n" + 'RISE-VCONTROL {"ok":true,"part":"helper","exists":"false","size":0,"sha256":""}') }
+        return ('HELPER RiseLaunchHelper.exe aanwezig, 20480 bytes, sha256 ' + $helperSha + "`n" + 'RISE-VCONTROL {"ok":true,"part":"helper","exists":"true","size":20480,"sha256":"' + $helperSha + '"}')
+    }
     $sim.Parts.Add($part)
     $lang = $sim.Option.LanguageMode
     switch ($part) {
@@ -257,7 +266,7 @@ function Get-SimControlAnswer {
             if ($sim.Option.Blocks -eq 'agent') { $rows = @('BLOK 9x waappagent.exe | pad <vol>\WindowsAzure\GuestAgent_2.7.41491.1175\WaAppAgent.exe | proces services.exe | uitgever - | niveau 0 | beleid RISE-AppControl-Deny') + $rows }
             if ($sim.Option.Blocks -eq 'none') { $rows = @() }
             $aggregate = @()
-            if ($sim.Option.Blocks -in 'allow', 'both') {
+            if ($sim.Option.Blocks -in 'allow', 'both', 'allow-deny') {
                 # Een gehandhaafde toegestane lijst blokkeert veel: de uitvoer heeft dan eerst de lijnen per uitgever en per map, dan de eerste bestanden.
                 $aggregate = @(
                     'UITGEVER Microsoft Corporation | 21 bestanden, 88x | bijv. waappagent.exe, windowsazureguestagent.exe, collectguestlogs.exe, rdagent.exe'
@@ -271,6 +280,11 @@ function Get-SimControlAnswer {
                     'BLOK 9x runcommandextension.exe | pad <vol>\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\1.1.19\bin\runcommandextension.exe | proces waappagent.exe | uitgever Microsoft Corporation | niveau 12 | beleid RISE-AppControl-Allow'
                 )
                 if ($sim.Option.Blocks -eq 'both') { $rows += 'BLOK 4x msbuild.exe | pad <vol>\Windows\Microsoft.NET\Framework64\v4.0.30319\msbuild.exe | proces cmd.exe | uitgever Microsoft Windows | niveau 8 | beleid RISE-AppControl-Deny' }
+                # De toegestane lijst vervangt de lijst van het image, dat zijn verbodsbasis zelf gehandhaafd heeft (run 52303837102): de blokkades van de verbodsbasis staan dan ook in het venster.
+                if ($sim.Option.Blocks -eq 'allow-deny') {
+                    $rows += 'BLOK 3x wscript.exe | pad <vol>\Windows\System32\wscript.exe | proces cmd.exe | uitgever Microsoft Windows | niveau 8 | beleid RISE-AppControl-Deny'
+                    $rows += 'BLOK 2x nieuwetool.exe | pad <vol>\Windows\System32\nieuwetool.exe | proces cmd.exe | uitgever Microsoft Windows | niveau 8 | beleid RISE-AppControl-Deny'
+                }
             }
             $total = 0
             $allowTotal = 0
@@ -280,7 +294,7 @@ function Get-SimControlAnswer {
                 $total += $count
                 if ($row.EndsWith('Allow')) { $allowTotal += $count } else { $denyTotal += $count }
             }
-            $manyBlocks = ($sim.Option.Blocks -in 'allow', 'both')
+            $manyBlocks = ($sim.Option.Blocks -in 'allow', 'both', 'allow-deny')
             $distinct = @($rows).Count + $(if ($manyBlocks) { 21 } else { 0 })
             return ((@($aggregate) + @($rows) + ('RISE-VCONTROL {"ok":true,"part":"window","blocks":' + $total + ',"denyBlocks":' + $denyTotal + ',"allowBlocks":' + $allowTotal + ',"distinct":' + $distinct + ',"read":' + ($total * 2) + ',"publishers":' + $(if ($manyBlocks) { 4 } else { 0 }) + ',"folders":' + $(if ($manyBlocks) { 5 } else { 0 }) + ',"capped":"false","first":"2026-12-25T10:20:00Z","last":"2026-12-25T10:45:00Z"}')) -join "`n")
         }
@@ -643,7 +657,8 @@ try {
         # Per beleid zijn de bestanden anders: de lijst heeft platform-signers.json nodig, niet block-list.json; beide heeft ze alle drie.
         $allow = New-AppControlVariantPackage -RepositoryRoot (Get-RepositoryRoot) -Policies 'allow'
         Assert-Equal 'RiseAppControlPolicy.psm1,platform-signers.json' (@($allow.Files | ForEach-Object { $_.Name }) -join ',') 'allow: de generator en platform-signers.json'
-        Assert-Equal 0 @($allow.BlockNames).Count 'allow: geen namen uit de verbodslijst'
+        Assert-True (@($allow.BlockNames) -contains 'msbuild.exe' -and @($allow.BlockNames) -contains 'wsl.exe' -and @($allow.BlockNames) -contains 'wscript.exe' -and -not (@($allow.BlockNames) -contains 'cmd.exe')) 'allow: de namen uit de verbodslijst komen toch uit block-list.json van de checkout (de verbodsbasis van het image is dan gehandhaafd en blokkeert; run 52303837102: wscript, cscript, mshta en wsl stonden onterecht als onverwacht)'
+        Assert-Equal (@($package.BlockNames) -join ',') (@($allow.BlockNames) -join ',') 'allow: dezelfde namen als wanneer het pakket de verbodsbasis wel meestuurt'
         $both = New-AppControlVariantPackage -RepositoryRoot (Get-RepositoryRoot) -Policies 'both'
         Assert-Equal 'RiseAppControlPolicy.psm1,block-list.json,platform-signers.json' (@($both.Files | ForEach-Object { $_.Name }) -join ',') 'both: de generator, de verbodslijst en de ondertekenaars'
         Assert-True (@($both.BlockNames) -contains 'msbuild.exe') 'both: de namen uit de verbodslijst'
@@ -759,7 +774,7 @@ try {
         Assert-True ((Get-VariantBuiltRole -Build $state.Build) -join ',' -eq 'allow') 'de bouwstap maakte alleen het beleid allow'
         $package = $state.Package.Files | ForEach-Object { $_.Name }
         Assert-Equal 'RiseAppControlPolicy.psm1,platform-signers.json' ($package -join ',') 'het pakket: de generator en de ondertekenaars'
-        Assert-Equal 0 @($state.BlockNames).Count 'geen namen uit de verbodslijst'
+        Assert-True (@($state.BlockNames) -contains 'msbuild.exe' -and @($state.BlockNames) -contains 'wscript.exe') 'de namen uit de verbodslijst zijn ook zonder block-list.json in het pakket bekend (de lijst van de checkout)'
 
         $text = (@(Get-AppControlVariantSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $state; Acceptance = $null })) -join "`n")
         Assert-True ($text.Contains('experiment: de toegestane lijst is op de test-VM gehandhaafd')) 'de banner noemt de lijst'
@@ -956,33 +971,57 @@ try {
         Assert-True ($pending.What -eq 'de herstelknop van de gehandhaafde variant loopt' -and $pending.Until -eq $baseTime.AddMinutes(37)) 'de bewaker wacht op de herstelknop tot het einde van het venster'
     }
 
-    Invoke-ImageTest -Name 'De launcher-helper (haak voor Build-LaunchHelper.ps1 van de eigenaar van de payload): zonder script doet de plaatshouder niets en de sectie zegt het; een haak die mislukt stopt de variant voor er iets is gebouwd; een haak die slaagt laat de keten doorgaan' -Action {
+    Invoke-ImageTest -Name 'De launcher-helper (RiseLaunchHelper.exe in het image): de pipeline LEEST of hij er is en meldt grootte en SHA-256 (geen plaatshouder meer); een ontbrekende of onleesbare helper is een melding en geen reden om te stoppen (Add-Type werkte in run 52303837102 onder de lijst); alleen een haak kan de variant hier laten stoppen' -Action {
         $run = Invoke-Start -Scenario 'enforced' -Complete
         $helper = $run.State.LaunchHelper
-        Assert-True ($null -ne $helper -and -not $helper.Ran -and $helper.Ok -and $helper.Detail.StartsWith('plaatshouder:')) 'de plaatshouder: niet gedraaid, niet mislukt, met de reden'
+        Assert-True ($null -ne $helper -and $helper.Ran -and $helper.Ok -and $helper.Present -eq $true -and $helper.Detail.StartsWith('RiseLaunchHelper.exe staat in het image: C:\RISE\bin\RiseLaunchHelper.exe, 20480 bytes, SHA-256 ' + ('9f' * 32))) "de helper staat in het image: gelezen met de grootte en de SHA-256 ($($helper.Detail))"
+        Assert-Equal 1 $script:Sim.HelperReads 'een Run Command voor de helper, voor het pakket en de bouw'
         Assert-Equal 'gehandhaafd' $run.State.Outcome 'de keten loopt gewoon door'
         $text = (@(Get-AppControlVariantSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $run.State; Acceptance = $null })) -join "`n")
-        Assert-True ($text.Contains('- Launcher-helper (RiseLaunch.exe') -and $text.Contains('niet gebouwd (plaatshouder: Build-LaunchHelper.ps1') -and $text.Contains('NIET gemeten (draait Run Command dan in Constrained Language Mode')) "de sectie noemt de helper`n$text"
+        Assert-True ($text.Contains('- Launcher-helper (RiseLaunchHelper.exe: de stap launchhelper van de bouw van het image compileert hem met csc.exe') -and $text.Contains('LEEST voor de variant of hij er is): aanwezig in het image (RiseLaunchHelper.exe staat in het image') -and -not $text.Contains('plaatshouder') -and -not $text.Contains('niet gebouwd')) "de sectie noemt de helper van het image, geen plaatshouder`n$text"
+        Assert-True ($text.Contains('Add-Type werkte in run 52303837102 onder de gehandhaafde lijst in een FullLanguage-script van het image') -and -not $text.Contains('nodig omdat Add-Type') -and $text.Contains('NIET gemeten: of de exe zelf onder een gehandhaafde lijst draait')) 'de sectie beweert niet dat Add-Type onder de lijst niet werkt (run 52303837102 liet het tegendeel zien) en zegt wat niet gemeten is'
+        Assert-Equal 0 @($run.State.Notes | Where-Object { $_ -match 'launcher-helper' }).Count 'een aanwezige helper geeft geen notitie'
+
+        $missing = Invoke-Start -Scenario 'enforced' -Policies 'allow' -Option @{ HelperMissing = $true } -Complete
+        Assert-Equal 'gehandhaafd' $missing.State.Outcome 'een helper die ontbreekt terwijl de variant de toegestane lijst vraagt: de keten loopt door (de launcher gebruikt Add-Type)'
+        Assert-True ($missing.State.LaunchHelper.Ran -and $missing.State.LaunchHelper.Ok -and $missing.State.LaunchHelper.Present -eq $false -and $missing.State.LaunchHelper.Detail.Contains('staat niet in dit image') -and $missing.State.LaunchHelper.Detail.Contains('gebruikt dan Add-Type')) 'de uitkomst van de lezing: niet aanwezig, met de reden'
+        Assert-True (@($missing.State.Notes | Where-Object { $_.StartsWith('de launcher-helper: RiseLaunchHelper.exe staat niet in dit image') }).Count -eq 1) 'een notitie'
+        $missingText = (@(Get-AppControlVariantSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $missing.State; Acceptance = $null })) -join "`n")
+        Assert-True ($missingText.Contains('ONTBREEKT in het image') -and $missingText.Contains('een versie van voor die stap') -and $missingText.Contains('geen reden om te stoppen')) 'de sectie: ontbreekt, en dat is geen reden om te stoppen'
+        $unread = Invoke-Start -Scenario 'enforced' -Policies 'both' -Option @{ HelperFails = $true } -Complete
+        Assert-True ($unread.State.Outcome -eq 'gehandhaafd' -and -not $unread.State.LaunchHelper.Ran -and $unread.State.LaunchHelper.Ok -and $null -eq $unread.State.LaunchHelper.Present -and $unread.State.LaunchHelper.Detail.StartsWith('niet gelezen:')) 'een lezing die mislukt: een melding met de reden, de keten loopt door'
+        $unreadText = (@(Get-AppControlVariantSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $unread.State; Acceptance = $null })) -join "`n")
+        Assert-True ($unreadText.Contains('LEEST voor de variant of hij er is): niet gelezen (niet gelezen:')) 'de sectie: niet gelezen'
         try {
             $script:VariantLaunchHelperHook = { param($Session, $State, $Settings) [pscustomobject]@{ Ran = $true; Ok = $false; Detail = 'csc.exe gaf afsluitcode 1' } }
             $failed = Invoke-Start -Scenario 'enforced' -Complete
             Assert-Equal 'launcher-helper-mislukt' $failed.State.Outcome 'een haak die mislukt'
             Assert-Equal '' ($script:Sim.Parts -join ',') 'er is geen enkel controledeel gedraaid'
+            Assert-Equal 0 $script:Sim.HelperReads 'een haak vervangt de lezing van de helper'
             Assert-True ($script:Sim.Restarts -eq 0 -and $script:Sim.Chunks.Count -eq 0 -and -not $script:Sim.TaskRegistered -and $null -eq $failed.Guard.Variant) 'niets gebouwd, geen stuk gestuurd, geen herstelknop, niet herstart'
             Assert-True ((@($failed.State.Notes) -join ' ').Contains('de launcher-helper kon niet worden gebouwd: csc.exe gaf afsluitcode 1; er is niets geactiveerd')) 'de notitie'
             Assert-True ((Get-AppControlVariantOutcomeText -State $failed.State).StartsWith('niet geactiveerd: de launcher-helper kon niet worden gebouwd')) 'de uitkomst in woorden'
             $failedText = (@(Get-AppControlVariantSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $failed.State; Acceptance = $null })) -join "`n")
-            Assert-True ($failedText.Contains('Launcher-helper (RiseLaunch.exe') -and $failedText.Contains('NIET gebouwd (csc.exe gaf afsluitcode 1)')) 'de sectie: NIET gebouwd met de reden'
+            Assert-True ($failedText.Contains('Launcher-helper (RiseLaunchHelper.exe') -and $failedText.Contains('ONTBREEKT in het image (csc.exe gaf afsluitcode 1)')) 'de sectie: ONTBREEKT met de reden'
 
             $script:VariantLaunchHelperHook = { param($Session, $State, $Settings) [pscustomobject]@{ Ran = $true; Ok = $true; Detail = '' } }
             $built = Invoke-Start -Scenario 'enforced' -Complete
             Assert-Equal 'gehandhaafd' $built.State.Outcome 'een haak die slaagt: de keten gaat door'
             $builtText = (@(Get-AppControlVariantSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $built.State; Acceptance = $null })) -join "`n")
-            Assert-True ($builtText.Contains('gebouwd op de test-VM voor de variant')) 'de sectie: gebouwd'
+            Assert-True ($builtText.Contains('aanwezig in het image')) 'de sectie: aanwezig'
         }
         finally {
             $script:VariantLaunchHelperHook = $null
         }
+    }
+
+    Invoke-ImageTest -Name 'De variant met alleen de toegestane lijst terwijl de verbodsbasis van het image gehandhaafd is (run 52303837102): een blokkade van de verbodsbasis staat tegen block-list.json van de checkout (ja, verwacht) en alleen een naam die er niet in staat is onverwacht' -Action {
+        $run = Invoke-Start -Scenario 'enforced' -Policies 'allow' -Option @{ Blocks = 'allow-deny' } -Complete
+        $state = $run.State
+        Assert-Equal 'gehandhaafd' $state.Outcome "de uitkomst (notities: $(@($state.Notes) -join ' | '))"
+        Assert-True (@($state.BlockNames) -contains 'wscript.exe' -and -not (@($state.BlockNames) -contains 'nieuwetool.exe')) 'de namen komen uit de verbodslijst van de checkout, ook al stuurde het pakket alleen de toegestane lijst mee'
+        $text = (@(Get-AppControlVariantSectionLine -Result ([pscustomobject]@{ Index = 1; Gallery = 'rise_exam_primary'; Variant = $state; Acceptance = $null })) -join "`n")
+        Assert-True ($text.Contains('| wscript.exe | 3 | ja (verwacht) |') -and $text.Contains('| nieuwetool.exe | 2 | **nee (onverwacht)** |')) "wscript staat in block-list.json (verwacht), nieuwetool niet (onverwacht)`n$text"
     }
 
     Invoke-ImageTest -Name 'De cyclus: met Experiments (mode test) en postBuild.appControlVariant draait de stap variant tussen het bewijs en de aanvalstest en variant-einde na de eindstand; de test telt nooit als geslaagd' -Action {

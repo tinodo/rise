@@ -215,6 +215,20 @@ function Set-FakeAz {
     }
 }
 
+# Een gehandhaafde bouw (appControl.mode enforced) leest het bewijs van Code Integrity compact (Read-CodeIntegrityBlocks.ps1, zonder gebeurtenissen) en de kanarie van het image (Read-EnforcementEvidence.ps1: state blocked):
+# zonder die twee antwoorden is de voorwaarde niet vastgesteld en slaagt de test van de nep-VM niet. Alleen in een test met -Enforced (New-HookContext), zodat de auditronde zijn lege antwoorden houdt.
+$script:FakeEnforced = $false
+
+function New-CompactEvidenceFixture {
+    $encoded = 'RISE-CI-COMPACT/1<M|0|0'
+    $sha = Get-BytesSha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($encoded))
+    return [pscustomobject]@{ Encoded = $encoded; Output = ("RISE-EVIDENCE read=0 groups=0 unique=0 kept=0 truncated=0 length=$($encoded.Length) sha256=$sha format=compact") }
+}
+
+function New-EnforcementAnswer {
+    return (@('START begin enforcement', 'TIJD nu=2026-12-24T08:50:00Z', 'OPSTART tijd=2026-12-24T08:40:00Z', 'STAAT state=blocked', 'STAAT blockedAfterSeconds=61', 'BESTAND naam=enforcement.json map=state grootte=300 tijd=2026-12-24T08:41:10Z', 'RISE-START {"ok":true,"part":"enforcement","fields":2,"files":1,"items":0,"steps":0,"limited":false}') -join "`n")
+}
+
 function Invoke-FakeCommand {
     param([string] $Command, [object[]] $Arguments)
 
@@ -348,6 +362,9 @@ function Invoke-FakeCommand {
                 if ($o.FailLogPages) { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
                 return New-RunCommandAnswer -StdOut (New-LogPageAnswer -File $logFile -Filter $logFilter)
             }
+            if ($script:FakeEnforced -and $text -match '(?m)^# Read-EnforcementEvidence\.ps1 - ') { return New-RunCommandAnswer -StdOut (New-EnforcementAnswer) }
+            if ($script:FakeEnforced -and $text -match '(?m)^# Read-CodeIntegrityBlocks\.ps1 - ') { return New-RunCommandAnswer -StdOut (New-CompactEvidenceFixture).Output }
+            if ($script:FakeEnforced -and $text -match '\$RiseChunkIndex = (\d+)') { return New-RunCommandAnswer -StdOut ((New-CompactEvidenceFixture).Encoded) }
             if ($text -match 'first-boot\.json') {
                 if ($fake.ManualStarted) { $fake.StatePollsAfterManual++ } elseif ($fake.Restarted) { $fake.StatePollsAfterRestart++ }
                 if (Test-FakeStateVisible) {
@@ -395,7 +412,8 @@ function New-HookContext {
     $config = Read-ImageConfig -Path 'image/config/rise-test.json'
     $config.postBuild.enabled = $true
     $config.postBuild | Add-Member -NotePropertyName firstBootTimeoutMinutes -NotePropertyValue $FirstBootMinutes -Force
-    # Een gehandhaafde ronde verzamelt het bewijs voor de ondertekenaars niet (dat is er alleen in de auditronde): zo kan een test van de nep-VM slagen.
+    # Een gehandhaafde ronde leest het bewijs van Code Integrity compact en de kanarie van het image (zie New-CompactEvidenceFixture): de nep-VM antwoordt daarop alleen met -Enforced.
+    $script:FakeEnforced = [bool] $Enforced
     if ($Enforced) { $config.appControl.mode = 'enforced' }
     if ($Overlay -or $ConfigOverlay) {
         $config.postBuild | Add-Member -NotePropertyName payloadOverlay -NotePropertyValue $true -Force
@@ -1038,7 +1056,7 @@ try {
         # De volgorde op de VM: de probe uit het image, de staat, de stukken, het neerzetten, de staat, en pas daarna de probe uit de repository en de aanvalstest.
         $texts = $script:Fake.ScriptTexts
         $probes = @(0..($texts.Count - 1) | Where-Object { $texts[$_].Trim() -eq 'C:\RISE\probe.ps1' })
-        $stateReads = @(0..($texts.Count - 1) | Where-Object { $texts[$_] -match 'first-boot\.json' -and $texts[$_] -notmatch 'RiseDiagnosePart' -and $texts[$_] -notmatch '(?m)^# (Run-EnforcementCanary|Read-BootTimeline)\.ps1 - ' })
+        $stateReads = @(0..($texts.Count - 1) | Where-Object { $texts[$_] -match 'first-boot\.json' -and $texts[$_] -notmatch 'RiseDiagnosePart' -and $texts[$_] -notmatch '(?m)^# (Run-EnforcementCanary|Read-BootTimeline|Read-EnforcementEvidence)\.ps1 - ' })
         $chunk0 = Get-ScriptIndex -Pattern '(?s)\A\$RiseOverlayIndex = 0\r?\n'
         $apply = Get-ScriptIndex -Pattern '(?s)\A\$RiseOverlayChunks = '
         Assert-Equal 2 $stateReads.Count 'de staat van de eerste start is twee keer gelezen: voor en na het neerzetten'

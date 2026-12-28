@@ -117,9 +117,85 @@ function ConvertTo-CiPatternRegex {
     return "^$escaped$"
 }
 
+# Is het bestand het compacte bewijs van Read-CodeIntegrityBlocks.ps1 (de lezing in Constrained Language Mode)? De eerste tekens zijn RISE-CI-COMPACT/.
+function Test-CiCompactFile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Path
+    )
+
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $buffer = [byte[]]::new(16)
+            $count = $stream.Read($buffer, 0, $buffer.Length)
+            return ([System.Text.Encoding]::ASCII.GetString($buffer, 0, $count) -ceq 'RISE-CI-COMPACT/')
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    catch {
+        return $false
+    }
+}
+
+# Het compacte bewijs (Read-CodeIntegrityBlocks.ps1): records achter elkaar met < ertussen, de velden met | en een spatie als >. Een record M heeft het hoogste recordnummer van alles wat de VM las en het aantal
+# gebeurtenissen 3089, een record E een bestand met zijn aantal gebeurtenissen (ID, hoogste recordnummer, ActivityID, UserWriteable, beleid, aantal, pad) en een record S de eerste uitgever met een handtekening
+# bij een ActivityID (leeg: ongetekend). Geeft hetzelfde als Read-CiBlockEvent: elk bestand telt zoveel keer als zijn aantal. Gooit niet.
+function Read-CiBlockCompact {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $EventsFile
+    )
+
+    $result = [pscustomobject]@{ Blocks = [System.Collections.Generic.List[object]]::new(); Signatures = @{}; Counts = @{ '3076' = 0; '3077' = 0; '3089' = 0 }; MaxRecordId = [long] 0; Problem = '' }
+    try {
+        $text = [System.IO.File]::ReadAllText($EventsFile, [System.Text.Encoding]::ASCII)
+        $records = @($text.Trim() -split '<')
+        if ($records.Count -lt 2 -or $records[0] -cne 'RISE-CI-COMPACT/1') {
+            $result.Problem = 'het bestand met de gebeurtenissen heeft het compacte formaat (RISE-CI-COMPACT/1) niet'
+            return $result
+        }
+        foreach ($record in @($records | Select-Object -Skip 1)) {
+            $fields = @(([string] $record) -split '\|')
+            if ($fields.Count -lt 2) { continue }
+            if ($fields[0] -ceq 'M' -and $fields.Count -ge 3) {
+                $result.MaxRecordId = [long] $fields[1]
+                $result.Counts['3089'] = [int] $fields[2]
+            }
+            elseif ($fields[0] -ceq 'S' -and $fields.Count -ge 3) {
+                $activity = $fields[1].ToLowerInvariant()
+                if (-not $result.Signatures.ContainsKey($activity)) { $result.Signatures[$activity] = [System.Collections.Generic.List[string]]::new() }
+                $result.Signatures[$activity].Add($fields[2].Replace('>', ' '))
+            }
+            elseif ($fields[0] -ceq 'E' -and $fields.Count -ge 8) {
+                $id = [int] $fields[1]
+                if ($id -notin 3076, 3077) { continue }
+                $writeable = $fields[4]
+                $writeableWord = '-'
+                if ($writeable -match '^(?i:true|1)$') { $writeableWord = 'true' }
+                elseif ($writeable -match '^(?i:false|0)$') { $writeableWord = 'false' }
+                $number = [int] $fields[6]
+                $relative = ConvertTo-CiRelativePath -Path (($fields[7..($fields.Count - 1)] -join '|').Replace('>', ' '))
+                for ($index = 0; $index -lt $number; $index++) {
+                    $result.Blocks.Add([pscustomobject]@{ Id = $id; Activity = $fields[3].ToLowerInvariant(); RecordId = [long] $fields[2]; Relative = $relative; UserWriteable = $writeableWord; Policy = $fields[5].Replace('>', ' ') })
+                }
+                $result.Counts[[string] $id] = [int] $result.Counts[[string] $id] + $number
+            }
+        }
+    }
+    catch {
+        $result.Problem = "het bestand met de gebeurtenissen is niet te lezen: $(Get-ShortText -Text (ConvertTo-SafeText -Text $_.Exception.Message) -MaxLength 200)"
+    }
+    return $result
+}
+
 # De gebeurtenissen 3076, 3077 en 3089 uit het bestand (XML-fragmenten achter elkaar, of onder een wortelelement). Geeft Blocks (3076 en 3077: Id, Activity, RecordId, Relative, UserWriteable, Policy), Signatures (per
 # Correlation ActivityID de uitgevers uit de gebeurtenissen 3089, ongetekend: Unknown), de aantallen per ID, MaxRecordId (het hoogste recordnummer van alle drie; 0 zonder gebeurtenissen of zonder nummers) en Problem
-# (leeg als het bestand te lezen was). Gooit niet.
+# (leeg als het bestand te lezen was). Gooit niet. Het compacte bewijs van een lezing in Constrained Language Mode (Test-CiCompactFile) leest Read-CiBlockCompact.
 function Read-CiBlockEvent {
     [CmdletBinding()]
     param(
@@ -131,6 +207,9 @@ function Read-CiBlockEvent {
     if (-not (Test-Path -LiteralPath $EventsFile -PathType Leaf)) {
         $result.Problem = 'het bestand met de gebeurtenissen bestaat niet'
         return $result
+    }
+    if (Test-CiCompactFile -Path $EventsFile) {
+        return (Read-CiBlockCompact -EventsFile $EventsFile)
     }
     try {
         $settings = [System.Xml.XmlReaderSettings]::new()
@@ -230,13 +309,17 @@ function Get-CiBlockSummary {
         [string] $EventsFile,
 
         [AllowNull()]
-        [string[]] $PathPatterns = @()
+        [string[]] $PathPatterns = @(),
+
+        # Het gebeurtenis-ID dat in de verwachtingen staat: 3076 (de auditronde: de lijst blokkeert in audit) of 3077 (een gehandhaafde bouw: de lijst blokkeert echt). De teller telt beide.
+        [ValidateSet('3076', '3077')]
+        [string] $EventLabel = '3076'
     )
 
     # Een leeg pad is een bewijs zonder gebeurtenissen (de VM had er geen): de aantallen zijn dan nul en de verwachting klopt.
     $read = $(if ($EventsFile) { Read-CiBlockEvent -EventsFile $EventsFile } else { [pscustomobject]@{ Blocks = [System.Collections.Generic.List[object]]::new(); Signatures = @{}; Counts = @{ '3076' = 0; '3077' = 0; '3089' = 0 }; MaxRecordId = [long] 0; Problem = '' } })
     $summary = [pscustomobject]@{
-        Ok = ([string] $read.Problem -eq ''); Problem = [string] $read.Problem; Counts = $read.Counts; MaxRecordId = [long] $read.MaxRecordId
+        Ok = ([string] $read.Problem -eq ''); Problem = [string] $read.Problem; Counts = $read.Counts; MaxRecordId = [long] $read.MaxRecordId; EventLabel = $EventLabel
         Total = 0; Files = 0; Policies = @(); Rows = @(); RowsOmitted = 0; Expectations = @(); PathRuleEvents = 0; PathRuleWriteable = 0; PathRuleWriteableKnown = 0
     }
     if (-not $summary.Ok) { return $summary }
@@ -266,13 +349,13 @@ function Get-CiBlockSummary {
     $expectations = [System.Collections.Generic.List[object]]::new()
     foreach ($expected in $script:CiBlockExpectedFolders) {
         $hits = @($blocks | Where-Object { ([string] $_.Relative).ToLowerInvariant().StartsWith($expected.Prefix, [StringComparison]::Ordinal) })
-        $expectations.Add([pscustomobject]@{ Text = "geen 3076 voor $($expected.Text)"; Count = $hits.Count; Files = @($hits | ForEach-Object { $_.Relative } | Sort-Object -Unique).Count })
+        $expectations.Add([pscustomobject]@{ Text = "geen $EventLabel voor $($expected.Text)"; Count = $hits.Count; Files = @($hits | ForEach-Object { $_.Relative } | Sort-Object -Unique).Count })
     }
     $handler = @($blocks | Where-Object { ([string] $_.Relative).ToLowerInvariant().StartsWith($script:CiBlockRunCommandFolder, [StringComparison]::Ordinal) })
     $known = @($handler | Where-Object { $script:CiBlockRunCommandFiles -contains (Split-Path -Leaf ([string] $_.Relative)).ToLowerInvariant() })
     $extra = @($handler | Where-Object { $script:CiBlockRunCommandFiles -notcontains (Split-Path -Leaf ([string] $_.Relative)).ToLowerInvariant() })
-    $expectations.Add([pscustomobject]@{ Text = 'geen 3076 voor de zeven bestanden van de Run Command-handler (Packages\Plugins\Microsoft.CPlat.Core.RunCommandHandlerWindows, FilePublisher)'; Count = $known.Count; Files = @($known | ForEach-Object { $_.Relative } | Sort-Object -Unique).Count })
-    $expectations.Add([pscustomobject]@{ Text = 'geen 3076 voor een ander bestand in de map van de Run Command-handler (anders heeft de handlerversie extra bestanden die de lijst niet kent)'; Count = $extra.Count; Files = @($extra | ForEach-Object { $_.Relative } | Sort-Object -Unique).Count })
+    $expectations.Add([pscustomobject]@{ Text = "geen $EventLabel voor de zeven bestanden van de Run Command-handler (Packages\Plugins\Microsoft.CPlat.Core.RunCommandHandlerWindows, FilePublisher)"; Count = $known.Count; Files = @($known | ForEach-Object { $_.Relative } | Sort-Object -Unique).Count })
+    $expectations.Add([pscustomobject]@{ Text = "geen $EventLabel voor een ander bestand in de map van de Run Command-handler (anders heeft de handlerversie extra bestanden die de lijst niet kent)"; Count = $extra.Count; Files = @($extra | ForEach-Object { $_.Relative } | Sort-Object -Unique).Count })
     # Een bestand in een ANDERE pluginmap onder Packages\Plugins dan de drie die de lijst dekt is een afwijking, met zijn pluginmap erbij (de eerste tien; de rest als een regel).
     $otherPlugins = @{}
     foreach ($block in $blocks) {
@@ -288,18 +371,18 @@ function Get-CiBlockSummary {
         [void] $otherPlugins[$key].Paths.Add([string] $block.Relative)
     }
     if ($otherPlugins.Count -eq 0) {
-        $expectations.Add([pscustomobject]@{ Text = 'geen 3076 voor een bestand in een andere pluginmap onder Packages\Plugins (een andere plugin dan de drie die de lijst kent)'; Count = 0; Files = 0 })
+        $expectations.Add([pscustomobject]@{ Text = "geen $EventLabel voor een bestand in een andere pluginmap onder Packages\Plugins (een andere plugin dan de drie die de lijst kent)"; Count = 0; Files = 0 })
     }
     else {
         $orderedPlugins = @($otherPlugins.Values | Sort-Object -Property @{ Expression = 'Count'; Descending = $true }, @{ Expression = 'Folder' }, @{ Expression = 'File' })
         foreach ($item in @($orderedPlugins | Select-Object -First $script:CiBlockMaxPluginRows)) {
-            $expectations.Add([pscustomobject]@{ Text = "geen 3076 voor $($item.File) in $($item.Folder) (een andere plugin dan die de lijst kent)"; Count = $item.Count; Files = $item.Paths.Count })
+            $expectations.Add([pscustomobject]@{ Text = "geen $EventLabel voor $($item.File) in $($item.Folder) (een andere plugin dan die de lijst kent)"; Count = $item.Count; Files = $item.Paths.Count })
         }
         $rest = @($orderedPlugins | Select-Object -Skip $script:CiBlockMaxPluginRows)
         if ($rest.Count -gt 0) {
             $restFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
             foreach ($item in $rest) { foreach ($path in $item.Paths) { [void] $restFiles.Add($path) } }
-            $expectations.Add([pscustomobject]@{ Text = "geen 3076 voor nog $($rest.Count) andere bestanden in een andere pluginmap onder Packages\Plugins"; Count = [int] ($rest | Measure-Object -Property Count -Sum).Sum; Files = $restFiles.Count })
+            $expectations.Add([pscustomobject]@{ Text = "geen $EventLabel voor nog $($rest.Count) andere bestanden in een andere pluginmap onder Packages\Plugins"; Count = [int] ($rest | Measure-Object -Property Count -Sum).Sum; Files = $restFiles.Count })
         }
     }
     $summary.Expectations = @($expectations)
@@ -333,12 +416,19 @@ function Get-CiBlockSectionLine {
         $lines.Add("- NIET gelezen: $($Summary.Problem).")
         return @($lines)
     }
+    $enforcedRun = ([string] (Get-OptionalProperty -InputObject $Summary -Name 'EventLabel' -Default '3076') -ceq '3077')
+    $label = $(if ($enforcedRun) { '3077' } else { '3076' })
     $counts = $Summary.Counts
     $lines.Add("- Gebeurtenissen in het bewijs (alleen lezen; het bewijs wordt voor de aanvalstest gelezen): 3076 (auditmodus): $($counts['3076']), 3077 (gehandhaafd): $($counts['3077']), samen $($Summary.Total) voor $($Summary.Files) verschillende bestanden; 3089 (handtekeningen, voor de ondertekenaar): $($counts['3089']).")
     if (@($Summary.Policies).Count -gt 0) {
         $lines.Add("- Beleid dat de gebeurtenissen schreef (PolicyName): $(@($Summary.Policies | ForEach-Object { "$($_.Name) ($($_.Count))" }) -join ', ').")
     }
-    $lines.Add('- De verwachting van de eigenaar van de payload voor de toegestane lijst v2 (#131, image/policy/appcontrol/README.md, De auditronde met deze lijst) naast de meting. Ze geldt alleen voor een image met die lijst: op een oudere versie zijn deze gebeurtenissen juist verwacht, en de pipeline kan de versie van de lijst niet uit de gebeurtenissen halen.')
+    if ($enforcedRun) {
+        $lines.Add('- GEHANDHAAFDE BOUW: de verwachting van de eigenaar van de payload voor de toegestane lijst v2 (#131, image/policy/appcontrol/README.md) is hier een VOORWAARDE van het oordeel: een 3077 voor een van deze platformonderdelen maakt de test van deze VM mislukt (de lijst blokkeert dan een onderdeel van het platform). Wat hieronder AFWIJKING zegt, is dus een fout; de tabel daaronder (3077 per map, bestand, ondertekenaar en UserWriteable) is de invoer voor platform-signers.json.')
+    }
+    else {
+        $lines.Add('- De verwachting van de eigenaar van de payload voor de toegestane lijst v2 (#131, image/policy/appcontrol/README.md, De auditronde met deze lijst) naast de meting. Ze geldt alleen voor een image met die lijst: op een oudere versie zijn deze gebeurtenissen juist verwacht, en de pipeline kan de versie van de lijst niet uit de gebeurtenissen halen.')
+    }
     $lines.Add('')
     $lines.Add('| Verwachting | Gemeten | Uitkomst |')
     $lines.Add('|---|---|---|')
@@ -346,12 +436,12 @@ function Get-CiBlockSectionLine {
         $word = $(if ($row.Count -eq 0) { 'klopt' } else { 'AFWIJKING' })
         $lines.Add("| $(ConvertTo-RoundCell $row.Text 150) | $($row.Count) gebeurtenissen, $($row.Files) bestanden | $word |")
     }
-    $pathText = $(if ($Summary.PathRuleEvents -eq 0) { 'geen 3076 voor een bestand dat een pad-regel dekt: niets te beoordelen' } else { "$($Summary.PathRuleEvents) gebeurtenissen voor bestanden die een pad-regel dekt, daarvan $($Summary.PathRuleWriteable) met UserWriteable true ($($Summary.PathRuleWriteableKnown) met een bekende waarde)" })
+    $pathText = $(if ($Summary.PathRuleEvents -eq 0) { "geen $label voor een bestand dat een pad-regel dekt: niets te beoordelen" } else { "$($Summary.PathRuleEvents) gebeurtenissen voor bestanden die een pad-regel dekt, daarvan $($Summary.PathRuleWriteable) met UserWriteable true ($($Summary.PathRuleWriteableKnown) met een bekende waarde)" })
     $pathWord = $(if ($Summary.PathRuleEvents -eq 0) { '-' } elseif ($Summary.PathRuleWriteable -gt 0) { 'AFWIJKING: een pad-regel geldt gehandhaafd niet voor een bestand dat een gebruiker kan schrijven' } else { 'klopt' })
-    $lines.Add("| bij de 3076 voor bestanden die een pad-regel van platform-signers.json dekt is UserWriteable false | $(ConvertTo-RoundCell $pathText 150) | $pathWord |")
+    $lines.Add("| bij de $label voor bestanden die een pad-regel van platform-signers.json dekt is UserWriteable false | $(ConvertTo-RoundCell $pathText 150) | $pathWord |")
     $lines.Add('')
     if ($Summary.Total -eq 0) {
-        $lines.Add('- Geen gebeurtenis 3076 of 3077 in het bewijs: de lijst blokkeerde (in audit) niets, of het beleid was niet actief.')
+        $lines.Add($(if ($enforcedRun) { '- Geen gebeurtenis 3076 of 3077 in het bewijs: de gehandhaafde lijst blokkeerde tot nu toe niets (of het logboek had niets van deze ID''s). Dat het beleid actief is, bewijzen de probe en de kanarie van het image, niet dit bewijs.' } else { '- Geen gebeurtenis 3076 of 3077 in het bewijs: de lijst blokkeerde (in audit) niets, of het beleid was niet actief.' }))
         return @($lines)
     }
     $lines.Add('| ID | Map (eerste twee delen; onder Packages\Plugins de pluginmap) | Bestand | Ondertekenaar | UserWriteable | Aantal |')
@@ -362,6 +452,36 @@ function Get-CiBlockSectionLine {
     if ($Summary.RowsOmitted -gt 0) { $lines.Add("- Nog $($Summary.RowsOmitted) rijen niet getoond (de tabel toont de $($script:CiBlockMaxRows) met het hoogste aantal).") }
     $lines.Add('- UserWriteable is het veld van de gebeurtenis (true: een gebruiker kan op die plek schrijven); een - betekent dat de gebeurtenis het veld niet had. Een pad-regel van App Control geldt alleen als alleen beheerders er kunnen schrijven (zie de ACL-meting hieronder). Een ondertekenaar komt uit de gebeurtenis 3089 met dezelfde Correlation ActivityID: zonder die gebeurtenis staat er onbekend (geen 3089).')
     return @($lines)
+}
+
+# De fouten voor het oordeel van een GEHANDHAAFDE bouw (Get-TestVmVerdict): elke verwachting voor een platformonderdeel waar toch een gebeurtenis voor is (een 3077 voor een bestand van het platform: de gehandhaafde lijst blokkeert
+# dan het platform), een pad-regel die gehandhaafd niet geldt (UserWriteable true) en een bewijs dat niet gelezen is (dan is niet vastgesteld dat er geen 3077 is). Leeg als alles klopt. Gooit niet.
+function Get-CiBlockProblem {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Summary
+    )
+
+    $problems = [System.Collections.Generic.List[string]]::new()
+    if ($null -eq $Summary) {
+        $problems.Add('Het bewijs van de gebeurtenissen 3076, 3077 en 3089 is niet gelezen: dat de gehandhaafde lijst geen onderdeel van het platform blokkeert, is niet vastgesteld.')
+        return @($problems)
+    }
+    if (-not $Summary.Ok) {
+        $problems.Add("Het bewijs van de gebeurtenissen 3076, 3077 en 3089 is niet te lezen ($($Summary.Problem)): dat de gehandhaafde lijst geen onderdeel van het platform blokkeert, is niet vastgesteld.")
+        return @($problems)
+    }
+    $bad = @(@($Summary.Expectations) | Where-Object { $_.Count -gt 0 })
+    if ($bad.Count -gt 0) {
+        $items = @($bad | Select-Object -First 4 | ForEach-Object { "$(([string] $_.Text) -replace '^geen 30[0-9]{2} voor ', '') ($($_.Count) gebeurtenissen, $($_.Files) bestanden)" })
+        $more = $(if ($bad.Count -gt 4) { "; en nog $($bad.Count - 4) andere" } else { '' })
+        $problems.Add("De gehandhaafde lijst blokkeert onderdelen van het platform (gebeurtenis 3077): $($items -join '; ')$more. De sectie 'Platformonderdelen onder de toegestane lijst' toont ze per map, bestand en ondertekenaar: dat is de invoer voor platform-signers.json.")
+    }
+    if ($Summary.PathRuleWriteable -gt 0) {
+        $problems.Add("Voor $($Summary.PathRuleWriteable) gebeurtenissen van bestanden die een pad-regel van platform-signers.json dekt is UserWriteable true: een pad-regel geldt gehandhaafd niet voor een plek waar een gebruiker kan schrijven.")
+    }
+    return @($problems)
 }
 
 # De samenvatting van de tweede lezing (na de aanvalstest): alleen de gebeurtenissen 3076 en 3077 die NIEUW zijn (een recordnummer boven AfterRecordId, het hoogste van de eerste lezing) en waarvan het pad onder
@@ -432,15 +552,20 @@ function Get-CiEdgeAnswerText {
         [object] $Summary,
 
         [AllowNull()]
-        [string] $EdgeOutcome = ''
+        [string] $EdgeOutcome = '',
+
+        # Een gehandhaafde bouw: een gebeurtenis voor Edge is een 3077 (de lijst blokkeerde het bestand echt) en geen 3076 (audit: de lijst zou blokkeren).
+        [switch] $Enforced
     )
 
     $folder = 'Program Files (x86)\Microsoft\Edge\Application'
+    $id = $(if ($Enforced) { '3077' } else { '3076' })
     if ($Summary.EdgeEvents -gt 0) {
-        return "NEE, niet helemaal: de lezing heeft $($Summary.EdgeEvents) gebeurtenissen voor $($Summary.EdgeFiles) bestanden onder $folder (msedge.exe zelf: $($Summary.MsedgeEvents) gebeurtenissen; alle nieuwe gebeurtenissen zijn geteld, ook als de rij hierboven niet getoond is). De lijst staat Edge dus niet (helemaal) toe [AFGELEID: een 3076 zegt dat het bestand volgens de lijst niet is toegestaan; in audit wordt het toch uitgevoerd]."
+        $basis = $(if ($Enforced) { "een 3077 zegt dat de gehandhaafde lijst het bestand blokkeerde" } else { "een 3076 zegt dat het bestand volgens de lijst niet is toegestaan; in audit wordt het toch uitgevoerd" })
+        return "NEE, niet helemaal: de lezing heeft $($Summary.EdgeEvents) gebeurtenissen voor $($Summary.EdgeFiles) bestanden onder $folder (msedge.exe zelf: $($Summary.MsedgeEvents) gebeurtenissen; alle nieuwe gebeurtenissen zijn geteld, ook als de rij hierboven niet getoond is). De lijst staat Edge dus niet (helemaal) toe [AFGELEID: $basis]."
     }
     switch ([string] $EdgeOutcome) {
-        'allowed' { return "geen gebeurtenis voor msedge.exe of een ander bestand onder $folder, en Edge startte (ctl-edge, msedge.exe --version: allowed): de basis van Windows dekt msedge.exe [AFGELEID: geen 3076 voor een programma dat startte]. Alleen dat ene programma is gestart: de hulpprocessen en een echte browsersessie niet (NIET gemeten)." }
+        'allowed' { return "geen gebeurtenis voor msedge.exe of een ander bestand onder $folder, en Edge startte (ctl-edge, msedge.exe --version: allowed): de basis van Windows dekt msedge.exe [AFGELEID: geen $id voor een programma dat startte]. Alleen dat ene programma is gestart: de hulpprocessen en een echte browsersessie niet (NIET gemeten)." }
         'absent' { return 'NIET te zeggen: Edge startte in deze ronde niet (ctl-edge: absent; het testprofiel noemt Edge niet, of msedge.exe ontbreekt). Zet postBuild.platformApps op edge.' }
         '' { return 'NIET te zeggen: de aanvalstest gaf geen uitkomst voor ctl-edge, dus is niet bekend of Edge startte.' }
         default { return "NIET te zeggen: ctl-edge gaf $([string] $EdgeOutcome) (Edge startte niet zoals verwacht), dus een lezing zonder gebeurtenis voor Edge zegt niets." }
@@ -498,8 +623,9 @@ function Get-CiAfterSectionLine {
         if ($summary.RowsOmitted -gt 0) { $lines.Add("- Nog $($summary.RowsOmitted) rijen niet getoond (de tabel toont de $($script:CiBlockMaxRows) met het hoogste aantal).") }
     }
     $lines.Add('')
-    $lines.Add("- Dekt de basis van Windows (DefaultWindows) Edge? $(Get-CiEdgeAnswerText -Summary $summary -EdgeOutcome $EdgeOutcome)")
-    $lines.Add('- Een gebeurtenis die in alle velden gelijk is aan een eerdere, laat de export weg (dubbele groepen): een aantal is het aantal verschillende gebeurtenissen en geen aantal uitvoeringen. NIET gemeten: de duur van deze lezing buiten de tijd hierboven (een export die het hele logboek leest, plus een Run Command per stuk), en of een nieuw recordnummer altijd na de eerste lezing is geschreven (afgeleid: recordnummers in een logboek lopen op).')
+    $lines.Add("- Dekt de basis van Windows (DefaultWindows) Edge? $(Get-CiEdgeAnswerText -Summary $summary -EdgeOutcome $EdgeOutcome -Enforced:([bool] (Get-OptionalProperty -InputObject $State -Name 'Enforced' -Default $false)))")
+    $deduped = $(if ([string] (Get-OptionalProperty -InputObject $State -Name 'Format' -Default '') -ceq 'compact') { 'De lezing in Constrained Language Mode (het compacte formaat van Read-CodeIntegrityBlocks.ps1) telt elke gebeurtenis: een aantal is het aantal gebeurtenissen per bestand, er vervalt niets als dubbel.' } else { 'Een gebeurtenis die in alle velden gelijk is aan een eerdere, laat de export weg (dubbele groepen): een aantal is het aantal verschillende gebeurtenissen en geen aantal uitvoeringen.' })
+    $lines.Add("- $deduped NIET gemeten: de duur van deze lezing buiten de tijd hierboven (een export die het hele logboek leest, plus een Run Command per stuk), en of een nieuw recordnummer altijd na de eerste lezing is geschreven (afgeleid: recordnummers in een logboek lopen op).")
     return @($lines)
 }
 
@@ -516,10 +642,16 @@ function Invoke-CiAfterRead {
         [object] $Evidence,
 
         [Parameter(Mandatory)]
-        [string] $OutputFile
+        [string] $OutputFile,
+
+        # De VM draait de tekst van een Run Command in Constrained Language Mode (een gehandhaafde toegestane lijst): dan Read-CodeIntegrityBlocks.ps1 (Receive-VmEvidence).
+        [switch] $Clm,
+
+        # Een gehandhaafde bouw: de gebeurtenissen zijn 3077 en de tekst van de sectie zegt dat.
+        [switch] $Enforced
     )
 
-    $state = [pscustomobject]@{ Attempted = $false; Ok = $false; Skipped = $false; Detail = ''; AfterRecordId = [long] -1; Read = 0; Kept = 0; Chunks = 0; Truncated = $false; Seconds = 0; Summary = $null }
+    $state = [pscustomobject]@{ Attempted = $false; Ok = $false; Skipped = $false; Detail = ''; AfterRecordId = [long] -1; Read = 0; Kept = 0; Chunks = 0; Truncated = $false; Seconds = 0; Summary = $null; Format = ''; Enforced = [bool] $Enforced }
     try {
         $blocks = Get-OptionalProperty -InputObject $Evidence -Name 'Blocks' -Default $null
         if ($null -eq $blocks -or (Get-OptionalProperty -InputObject $blocks -Name 'Ok' -Default $false) -ne $true) {
@@ -543,11 +675,12 @@ function Invoke-CiAfterRead {
         $started = & $Session.Clock
         $list = (@($script:CiAfterPathPrefixes | ForEach-Object { "'$_'" }) -join ',')
         $prefix = "`$RiseEvidenceAfterRecordId = $($state.AfterRecordId)`n`$RiseEvidencePathPrefixes = @($list)`n`$RiseEvidenceCountSeconds = 0`n"
-        $received = Receive-VmEvidence -Session $Session -OutputFile $OutputFile -ScriptPrefix $prefix -Purpose 'na de aanvalstest'
+        $received = Receive-VmEvidence -Session $Session -OutputFile $OutputFile -ScriptPrefix $prefix -Purpose 'na de aanvalstest' -Clm:$Clm
         $state.Read = [int] $received.Header.Read
         $state.Kept = [int] $received.Events
         $state.Chunks = [int] $received.Chunks
         $state.Truncated = [bool] $received.Header.Truncated
+        $state.Format = [string] (Get-OptionalProperty -InputObject $received -Name 'Format' -Default 'gzip-base64')
         $summary = Get-CiAfterSummary -EventsFile $(if ($received.File) { [string] $received.File } else { '' }) -AfterRecordId $state.AfterRecordId
         $state.Summary = $summary
         $state.Ok = [bool] $summary.Ok

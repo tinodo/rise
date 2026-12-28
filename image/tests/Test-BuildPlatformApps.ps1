@@ -88,4 +88,22 @@ Invoke-ImageTest -Name 'Configuratie rise-smoke-deny-audit-edge.json: gelijk aan
     Assert-True (-not $settings.PayloadOverlay) 'de gewone auditconfiguratie heeft de overlay niet: haar test telt als een echte test'
 }
 
+Invoke-ImageTest -Name 'Configuratie rise-smoke-enforced.json (de gehandhaafde bouw): gelijk aan rise-smoke-deny-audit-edge.json op appControl.mode na, de applicatiecontrole gehandhaafd (geen auditversie), geen experiment, geen variant, geen overlay en Edge in het testprofiel' -Action {
+    $enforcedText = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-enforced.json') -Raw
+    $enforced = $enforcedText | ConvertFrom-Json
+    Assert-Equal 'enforced' $enforced.appControl.mode 'appControl.mode is enforced'
+    $enforced.appControl.mode = 'audit'
+    Assert-Equal ($auditText | ConvertFrom-Json | ConvertTo-Json -Depth 20) ($enforced | ConvertTo-Json -Depth 20) 'verder gelijk aan rise-smoke-deny-audit-edge.json (firstBootTimeoutMinutes 30, platformApps edge)'
+    Assert-ImageConfig -ConfigText $enforcedText -CheckPacks
+    $config = Read-ImageConfig -Path 'image/config/rise-smoke-enforced.json' -CheckPacks
+    $mode = Get-AppControlMode -Config $config
+    Assert-True ($mode.Mode -eq 'enforced' -and $mode.DenyBase -eq 'enforced' -and $mode.AllowList -eq 'enforced' -and -not $mode.Mixed) 'beide beleidsregels gehandhaafd: een gewone gehandhaafde ronde, geen gemengde'
+    Assert-True (-not (Test-AuditVersion -Config $config)) 'geen auditversie: de samenvatting heeft de tekst AUDITVERSIE niet'
+    $settings = Get-PostBuildSettings -Config $config
+    Assert-True ($settings.Enabled -and $settings.SafetyNetMinutes -eq 12 -and $settings.FirstBootTimeoutMinutes -eq 30) 'de tests aan, het veiligheidsnet van 12 minuten en een eerste start tot 30 minuten'
+    Assert-Equal '' $settings.Experiment 'geen foutinjectie'
+    Assert-True (-not $settings.AppControlVariant.Active -and -not $settings.PayloadOverlay) 'geen variant en geen overlay: het image zelf is gehandhaafd, en de overlay zet na de eerste start scripts over het image waarvan de hashes niet op de gehandhaafde lijst staan (alleen de eigen auditconfiguraties vragen hem: zie Test-BuildTestMode.ps1)'
+    Assert-Equal 'edge' (@($settings.PlatformApps) -join ',') 'Edge staat in het testprofiel, dus ctl-edge wordt ook onder de gehandhaafde lijst gemeten'
+}
+
 Write-TestSummary
