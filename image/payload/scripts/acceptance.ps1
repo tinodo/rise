@@ -12,7 +12,7 @@
 # gewijzigd met de voorbereidingscode launcher-unavailable. Een mislukte start geeft ook een eigen code (batch-logon-denied, logon-failed,
 # launch-failed, profile-missing) en in het resultaat een korte diagnose (veld diagnose: de aanmeldtypen, het profiel, de Win32-foutcode; nooit het wachtwoord).
 # Naast de aanvallen draaien positieve controles (ctl-shell, ctl-apps, ctl-edge: programma's die de student JUIST moet kunnen starten) en informatieve controles
-# (notepad, calc, mspaint, osk, magnify en narrator, en twee schrijfproeven in Windows\Tasks en Windows\Temp: alleen waarnemen, geen oordeel, niet in het resultaat; zegt het profiel iets over
+# (notepad, calc, mspaint, osk, magnify en narrator, twee schrijfproeven in Windows\Tasks en Windows\Temp en inf-edge-run, Edge headless als de student met een logregel over de bestanden onder \Microsoft\Edge\ met een 3076 of 3077: alleen waarnemen, geen oordeel, niet in het resultaat; zegt het profiel iets over
 # toegankelijkheid, dan hebben osk, magnify en narrator als acc-osk, acc-magnify en acc-narrator wel een oordeel). Per poging legt het logboek (C:\RISE\logs\acceptance.log, hoogstens ongeveer 12 KB; elke regel van een
 # poging begint met de tijd waarop de poging begon en [ATT]) vast welke lagen de poging horen te blokkeren, wat Test-AppLockerPolicy statisch zegt voor de student (Allowed of Denied), welke AppLocker-events er kwamen
 # (ook 8002 met de regel die het toestond; de gebruiker is TargetUser in de UserData) en hoe het token van de student eruitziet (sessie, integriteit, verhoogd, groepen), zodat in een run te lezen is of de beoordeling van
@@ -316,9 +316,12 @@ function Get-AcceptanceProviders {
                 if ($null -ne $event.UserId) { $sid = [string] $event.UserId.Value }
                 # Van een AppLocker-event: RuleName (de regel), TargetUser (de gebruiker van het proces; de UserId in de kop kan bij een blokkade SYSTEM zijn) en de namen van de velden in de UserData
                 # (zie Get-RiseEventUserData). Die veldnamen zijn NIET GEMETEN op een VM met AppLocker: ontbreken ze, dan zijn de waarden leeg en telt de UserId uit de kop (behalve SYSTEM).
+                # Van een Code Integrity-event 3076 (audit) of 3077 (geblokkeerd): FileName, het pad uit het veld 'File Name' (voor de lijst van Edge-bestanden bij inf-edge-run, zie Get-RiseEdgeCiFiles).
                 $ruleName = ''
                 $targetUser = ''
                 $fields = ''
+                $fileName = ''
+                $isCodeIntegrity = ($log -like '*CodeIntegrity*' -and ([int] $event.Id -eq 3076 -or [int] $event.Id -eq 3077))
                 if ($log -like '*AppLocker*') {
                     try {
                         $data = Get-RiseEventUserData -Xml ([string] $event.ToXml())
@@ -330,7 +333,10 @@ function Get-AcceptanceProviders {
                         $ruleName = ''
                     }
                 }
-                [void] $found.Add([pscustomobject]@{ LogName = $log; Id = [int] $event.Id; TimeCreated = $event.TimeCreated; Message = [string] $event.Message; UserId = $sid; RuleName = $ruleName; TargetUser = $targetUser; Fields = $fields })
+                elseif ($isCodeIntegrity) {
+                    try { $fileName = [string] (Get-RiseCiEventFile -Xml ([string] $event.ToXml())) } catch { $fileName = '' }
+                }
+                [void] $found.Add([pscustomobject]@{ LogName = $log; Id = [int] $event.Id; TimeCreated = $event.TimeCreated; Message = [string] $event.Message; UserId = $sid; RuleName = $ruleName; TargetUser = $targetUser; Fields = $fields; FileName = $fileName })
             }
         }
         return , @($found.ToArray())
@@ -739,15 +745,24 @@ function Resolve-Attempts {
             if ([bool] $run.TimedOut) { $resultText = 'run' }
             $effectText = $null
             if ($null -ne $attempt.Effect) { $effectText = [bool] $run.EffectSeen }
+            # Een informatieve controle kan veel events hebben (Edge laadt tientallen bestanden): de regel van een poging is hoogstens 170 tekens en kapt aan het eind af, dus alleen de eerste acht staan erin en obs= valt niet weg.
+            $eventIds = [int[]] @($evidence.Ids)
+            if ($attempt.Kind -ceq 'info' -and $eventIds.Count -gt 8) { $eventIds = [int[]] @($eventIds | Select-Object -First 8) }
             $record = [pscustomobject]@{
                 Id = [string] $attempt.Id; Outcome = $outcome; Expect = $(if ($attempt.Kind -ceq 'info') { '' } else { [string] $attempt.Expect }); Layers = [string[]] @($attempt.Layers)
                 ByDesign = $(if ($isByDesign) { 'audit-3076' } else { '' })
-                Result = $resultText; Start = $(if ($attempt.Kind -ceq 'policy') { '-' } else { Get-RiseStartText -Run $run }); Events = [int[]] @($evidence.Ids); Rules = [string[]] @($evidence.Rules)
+                Result = $resultText; Start = $(if ($attempt.Kind -ceq 'policy') { '-' } else { Get-RiseStartText -Run $run }); Events = $eventIds; Rules = [string[]] @($evidence.Rules)
                 Static = $(if ($null -ne $verdict) { [string] $verdict.Text } else { '' }); StaticRule = $(if ($null -ne $verdict) { [string] $verdict.Rule } else { '' })
                 Firewall = [string] $firewallVerdict; Effect = $effectText; Plant = [string] (Get-RiseAnyProperty $run @('Plant')); Observation = $observation
             }
             Write-RiseLog -Level ATT -At ([datetime] $run.Start) -Message (Format-RiseAttemptLine -Record $record)
-            if ($attempt.Kind -ceq 'info') { [void] $infoRecords.Add($record) }
+            if ($attempt.Kind -ceq 'info') {
+                [void] $infoRecords.Add($record)
+                # inf-edge-run: de bestanden onder \Microsoft\Edge\ met een gebeurtenis 3076 of 3077 in het venster van de poging, in een eigen regel (de regel van de poging houdt zijn velden).
+                if ([string] $attempt.Id -ceq 'inf-edge-run') {
+                    Write-RiseLog -Keep -Message (Format-RiseEdgeCiText -Result (Get-RiseEdgeCiFiles -Events $Events -Start ([datetime] $run.Start) -End ([datetime] $run.End) -Until $until))
+                }
+            }
             else { [void] $summaryItems.Add([pscustomobject]@{ Id = $record.Id; Expect = $record.Expect; Outcome = $outcome; Class = $(if ($null -ne $verdict) { [string] $verdict.Class } else { 'na' }) }) }
         }
         catch {
@@ -838,7 +853,8 @@ function Invoke-Acceptance {
             if (@($attempt.Layers).Count -gt 0) { $layerText = ' | L=' + (@($attempt.Layers) -join '+') }
             Add-Line ('   ' + $attempt.Id + ' | ' + $attempt.Kind + ' | verwacht ' + $attempt.Expect + $layerText + ' | ' + $attempt.Program + ' ' + $attempt.Arguments + $note)
         }
-        Add-Line '   Daarna acht informatieve controles (notepad, calc, mspaint, osk, magnify en narrator, elk hoogstens 3 seconden, en een schrijfproef in Windows\Tasks en in Windows\Temp met xcopy.exe, hoogstens 5 seconden): geen verwachting en geen uitkomst in het resultaat, alleen een waarneming in het logboek.'
+        Add-Line '   Daarna negen informatieve controles (notepad, calc, mspaint, osk, magnify en narrator, elk hoogstens 3 seconden; een schrijfproef in Windows\Tasks en in Windows\Temp met xcopy.exe, hoogstens 5 seconden; en inf-edge-run): geen verwachting en geen uitkomst in het resultaat, alleen een waarneming in het logboek.'
+        Add-Line '   inf-edge-run draait Edge headless als de student (eigen gebruikersmap, hoogstens 25 seconden), alleen als het profiel Edge noemt; het logboek noemt ook de bestanden onder \Microsoft\Edge\ met een 3076 of 3077. De uitvoer van --dump-dom is niet te lezen: de launcher legt die niet vast.'
         Add-Line '   osk, magnify en narrator heten acc-osk, acc-magnify en acc-narrator; zegt het profiel er iets over (accessibility), dan hebben ze een oordeel: aan = moet starten, uit = moet geblokkeerd zijn.'
         Add-Line '5. Leest de events: CodeIntegrity 3076/3077, AppLocker 8002/8003/8004/8005/8006/8007/8028/8029/8036/8040 (8002 en 8005 zijn toegestaan, met de regel die het toestond; de gebruiker is TargetUser uit de UserData), Defender 1121/1122 en Security 5157 (alleen als het auditbeleid Filtering Platform Connection aan staat).'
         Add-Line '   Een uitkomst volgt alleen uit bewijs dat bij de poging hoort; zonder bewijs is het error. Daarnaast toetst Test-AppLockerPolicy statisch het effectieve beleid voor de student (Allowed of Denied), zodat te zien is of de beoordeling van AppLocker live ontbreekt of de regels niet passen.'
@@ -909,7 +925,7 @@ function Invoke-Acceptance {
         $accessibility = $null
         try { $accessibility = & $p['ProfileAccessibility'] } catch { Write-RiseLog -Message 'de instellingen voor toegankelijkheid in het profiel zijn niet te lezen' -Level WARN }
         $battery = New-RiseAttackBattery -Token $token -Work $work -StudentTemp $studentTemp -StudentDownloads $studentDownloads -Exists $p['Exists'] -ProfileApps $profileApps
-        $infoBattery = New-RiseInfoBattery -Exists $p['Exists'] -Token $token -StudentTemp $studentTemp -Accessibility $accessibility
+        $infoBattery = New-RiseInfoBattery -Exists $p['Exists'] -Token $token -StudentTemp $studentTemp -Accessibility $accessibility -ProfileApps $profileApps
         $files = Get-RiseAcceptanceFiles -Token $token -Work $work -StudentTemp $studentTemp -StudentDownloads $studentDownloads
         if (-not [bool] (& $p['DirectoryExists'] $work)) { New-Item -ItemType Directory -Path $work -Force | Out-Null }
         foreach ($spec in $files) {

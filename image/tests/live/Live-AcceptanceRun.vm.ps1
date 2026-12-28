@@ -121,8 +121,8 @@ Invoke-ImageTest -Name 'Live: acceptance.ps1 -Apply met de echte providers en de
         Assert-Equal 1 @($logLines | Where-Object { $_ -like '*token van de student (aanmelding *): sess=*' }).Count 'het token van de student staat in het logboek'
         Assert-True (@($logLines | Where-Object { $_ -like '*AppLocker-beleid (effectief):*' }).Count -eq 1) 'het effectieve beleid is samengevat'
         foreach ($id in (Get-RiseAttackIds)) { Assert-True (@($logLines | Where-Object { $_ -match ('\A\S+ \[ATT\] ' + [regex]::Escape($id) + '( |\z)') }).Count -eq 1) ('een logregel voor ' + $id) }
-        # De informatieve controles, inclusief de toegankelijkheidshulpmiddelen en de schrijfproeven, hebben ook een regel met [ATT]; de rechten van de mappen en de gebruiker bij de events staan als gewone regels.
-        foreach ($id in 'inf-notepad', 'inf-calc', 'inf-mspaint', 'acc-osk', 'acc-magnify', 'acc-narrator', 'inf-write-tasks', 'inf-write-temp') {
+        # De informatieve controles, inclusief de toegankelijkheidshulpmiddelen, de schrijfproeven en inf-edge-run (op de runner noemt het profiel Edge niet: absent, ab=profile), hebben ook een regel met [ATT]; de rechten van de mappen en de gebruiker bij de events staan als gewone regels.
+        foreach ($id in 'inf-notepad', 'inf-calc', 'inf-mspaint', 'acc-osk', 'acc-magnify', 'acc-narrator', 'inf-write-tasks', 'inf-write-temp', 'inf-edge-run') {
             Assert-Equal 1 @($logLines | Where-Object { $_ -match ('\A\S+ \[ATT\] ' + [regex]::Escape($id) + ' ') }).Count ('een logregel voor ' + $id)
         }
         Assert-True (@($logLines | Where-Object { $_ -match '\[INFO\] acl .*\\Tasks: ' }).Count -ge 1) 'de rechten op Windows\Tasks staan in het logboek'

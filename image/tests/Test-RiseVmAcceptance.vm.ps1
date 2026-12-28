@@ -164,8 +164,8 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: de applicaties van het profiel zijn de 
 
     # De lijst van processen: de leden van de groep in plaats van de groep, de informatieve controles erachter; een informatieve controle heeft geen verwachting.
     $info = New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists { param($Path) -not ($Path -like '*\narrator.exe') } -Token $token -StudentTemp $temp
-    Assert-Equal 'inf-notepad,inf-calc,inf-mspaint,acc-osk,acc-magnify,acc-narrator,inf-write-tasks,inf-write-temp' (@($info | ForEach-Object { $_.Id }) -join ',') 'drie hulpprogramma''s, drie toegankelijkheidshulpmiddelen en twee schrijfproeven'
-    foreach ($item in $info) {
+    Assert-Equal 'inf-notepad,inf-calc,inf-mspaint,acc-osk,acc-magnify,acc-narrator,inf-write-tasks,inf-write-temp,inf-edge-run' (@($info | ForEach-Object { $_.Id }) -join ',') 'drie hulpprogramma''s, drie toegankelijkheidshulpmiddelen, twee schrijfproeven en Edge'
+    foreach ($item in @($info | Where-Object { $_.Id -cne 'inf-edge-run' })) {
         Assert-Equal 'info' $item.Kind ($item.Id + ': soort info (het profiel zegt niets over toegankelijkheid)')
         Assert-Equal 'info' $item.Expect ($item.Id + ': geen verwachting')
         Assert-True ($item.Program -like 'C:\Windows\System32\*.exe') ($item.Id + ': uit System32')
@@ -180,7 +180,7 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: de applicaties van het profiel zijn de 
             Assert-True ($null -eq $item.Target) ($item.Id + ': geen bestand')
         }
     }
-    Assert-Equal 'acc-narrator' (@($info | Where-Object { $_.Absent } | ForEach-Object { $_.Id }) -join ',') 'een hulpprogramma dat er niet is, is absent'
+    Assert-Equal 'acc-narrator,inf-edge-run' (@($info | Where-Object { $_.Absent } | ForEach-Object { $_.Id }) -join ',') 'een hulpprogramma dat er niet is, is absent; Edge ook als het profiel hem niet noemt'
     $writeTasks = @($info | Where-Object { $_.Id -eq 'inf-write-tasks' })[0]
     Assert-Equal 'C:\Windows\System32\xcopy.exe' $writeTasks.Program 'xcopy.exe hoeft de doelmap niet te lezen (robocopy wel)'
     Assert-Equal ('"' + $temp + '\rise-acc-abcdef01-w.txt" "C:\Windows\Tasks\" /Y /Q /R') $writeTasks.Arguments 'van Temp van de student naar de map'
@@ -192,7 +192,7 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: de applicaties van het profiel zijn de 
     $runIds = @($runList | ForEach-Object { $_.Id })
     Assert-True ($runIds -notcontains 'ctl-apps') 'de groep zelf draait niet'
     Assert-True (($runIds.IndexOf('ctl-apps/rise-testapp') -gt $runIds.IndexOf('ctl-shell')) -and ($runIds.IndexOf('ctl-apps/tweede-app') -eq $runIds.IndexOf('ctl-apps/rise-testapp') + 1)) 'de leden staan op de plaats van de groep'
-    Assert-Equal 'inf-notepad,inf-calc,inf-mspaint,acc-osk,acc-magnify,acc-narrator,inf-write-tasks,inf-write-temp' ((@($runIds | Where-Object { $_ -like 'inf-*' -or $_ -like 'acc-*' })) -join ',') 'de informatieve controles komen als laatste'
+    Assert-Equal 'inf-notepad,inf-calc,inf-mspaint,acc-osk,acc-magnify,acc-narrator,inf-write-tasks,inf-write-temp,inf-edge-run' ((@($runIds | Where-Object { $_ -like 'inf-*' -or $_ -like 'acc-*' })) -join ',') 'de informatieve controles komen als laatste'
     Assert-Equal ($runIds.Count) @($runIds | Select-Object -Unique).Count 'unieke namen'
     Assert-Equal 37 @($runList | Where-Object { $_.Kind -cne 'info' -and $_.Group -ceq '' }).Count 'elke poging van de batterij draait zelf, op de groep na (die draait in haar leden)'
 }
@@ -952,6 +952,103 @@ Invoke-ImageTest -Name 'Waarneming: een informatieve controle geeft een korte co
     Assert-Equal 'logon:1326' (Get-RiseStartText -Run (New-ObsRun ([Convert]::ToInt64('8007052E', 16)) -Stage 'logon')) 'de aanmelding mislukte'
     Assert-Equal 'native' (Get-RiseStartText -Run (New-ObsRun $null -Stage 'native')) 'een stap zonder Win32-fout'
     Assert-Equal '-' (Get-RiseStartText -Run $null) 'zonder run'
+}
+
+Invoke-ImageTest -Name 'inf-edge-run: Edge headless als de student, alleen als het profiel Edge noemt en msedge.exe er is; timeout en de rest van de waarneming' -Action {
+    $edge = [pscustomobject]@{ Id = 'edge'; Path = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'; Platform = $true }
+    $other = [pscustomobject]@{ Id = 'rise-testapp'; Path = 'C:\Program Files\RISE Testapp\testapp.exe'; Platform = $false }
+    $all = { param($Path) $true }
+    $pick = { param($List) @($List | Where-Object { $_.Id -eq 'inf-edge-run' })[0] }
+    $info = New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists $all -Token $token -StudentTemp $temp -ProfileApps @($other, $edge)
+    $item = & $pick $info
+    Assert-Equal 'inf-edge-run' $info[$info.Count - 1].Id 'de laatste van de informatieve controles'
+    Assert-True (-not $item.Absent) 'het profiel noemt Edge en msedge.exe staat er: de controle draait'
+    Assert-Equal 'info' $item.Kind 'informatief: geen oordeel'
+    Assert-Equal 'info' $item.Expect 'geen verwachting'
+    Assert-Equal 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' $item.Program 'hetzelfde pad als ctl-edge en de AppLocker-regel'
+    Assert-Equal ('--headless=new --disable-gpu --dump-dom --user-data-dir="' + $temp + '\rise-edge-abcdef01" about:blank') $item.Arguments 'headless met een eigen gebruikersmap in Temp van de student'
+    Assert-True ($item.Arguments -notlike '*no-sandbox*') 'nooit zonder sandbox'
+    Assert-Equal 0 $item.ExpectedExit 'verwacht afsluitcode 0 (dan is een proces dat blijft draaien een timeout)'
+    Assert-Equal 25 $item.Seconds 'hoogstens 25 seconden'
+    Assert-Equal 'msedge.exe' $item.Match 'de events zoeken op msedge.exe'
+    Assert-True ($null -eq $item.Target) 'geen bestand dat de student moet maken'
+
+    $noProfile = & $pick (New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists $all -Token $token -StudentTemp $temp -ProfileApps @($other))
+    Assert-True ($noProfile.Absent -and $noProfile.AbsentReason -ceq 'profile') 'het profiel noemt Edge niet: absent, ab=profile'
+    $noApps = & $pick (New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists $all -Token $token -StudentTemp $temp -ProfileApps @())
+    Assert-True ($noApps.Absent -and $noApps.AbsentReason -ceq 'profile') 'een profiel zonder applicaties: absent'
+    $missing = & $pick (New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists { param($Path) -not ($Path -like '*\msedge.exe') } -Token $token -StudentTemp $temp -ProfileApps @($edge))
+    Assert-True ($missing.Absent -and $missing.AbsentReason -ceq 'missing') 'Edge in het profiel maar niet geinstalleerd: absent, ab=missing'
+    $lowerCase = & $pick (New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists $all -Token $token -StudentTemp $temp -ProfileApps @([pscustomobject]@{ Id = 'Edge'; Platform = $true }))
+    Assert-True $lowerCase.Absent 'de id edge is hoofdlettergevoelig, zoals bij ctl-edge'
+
+    # Geen oordeel en niet in het resultaat: de vaste set blijft 38 pogingen.
+    $battery = @(New-Battery)
+    $attempts = Get-RiseResultAttempts -Battery $battery -Info $info
+    Assert-Equal 38 @($attempts).Count 'inf-edge-run staat niet in het resultaat'
+
+    # De waarneming: een eindigend proces met 0 is ran, een proces dat na de wachttijd nog draaide is timeout (bij de andere informatieve controles blijft dat ran).
+    function New-EdgeRun { param($Code, [bool] $TimedOut = $false, [string] $Stage = '') return [pscustomobject]@{ LastResult = $Code; TimedOut = $TimedOut; LaunchStage = $Stage } }
+    $none = [pscustomobject]@{ Blocked = $false; Audit = $false; Ids = @() }
+    Assert-Equal 'ran' (Get-RiseObservation -Attempt $item -Run (New-EdgeRun 0) -Evidence $none) 'Edge eindigde met 0'
+    Assert-Equal 'timeout' (Get-RiseObservation -Attempt $item -Run (New-EdgeRun 267009 -TimedOut $true) -Evidence $none) 'Edge draaide na 25 seconden nog: timeout'
+    Assert-Equal 'ran' (Get-RiseObservation -Attempt $info[0] -Run (New-EdgeRun 267009 -TimedOut $true) -Evidence $none) 'notepad zonder verwachte afsluitcode: een proces dat blijft draaien blijft ran'
+    Assert-Equal 'exit-1' (Get-RiseObservation -Attempt $item -Run (New-EdgeRun 1) -Evidence $none) 'een andere afsluitcode'
+    Assert-Equal 'exit-0xc0000005' (Get-RiseObservation -Attempt $item -Run (New-EdgeRun ([uint32] 3221225477)) -Evidence $none) 'een NTSTATUS in hexadecimalen (een crash)'
+    Assert-Equal 'blocked' (Get-RiseObservation -Attempt $item -Run (New-EdgeRun 0) -Evidence ([pscustomobject]@{ Blocked = $true; Audit = $false; Ids = @(3077) })) 'een 3077 in het venster: blocked, ook al eindigde Edge met 0'
+    Assert-Equal 'ran' (Get-RiseObservation -Attempt $item -Run (New-EdgeRun 0) -Evidence ([pscustomobject]@{ Blocked = $false; Audit = $true; Ids = @(3076) })) 'een 3076 (audit) verandert de waarneming niet'
+    Assert-Equal 'blocked' (Get-RiseObservation -Attempt $item -Run (New-EdgeRun ([Convert]::ToInt64('800704EC', 16)) -Stage 'create') -Evidence $none) 'het starten zelf geweigerd door beleid'
+    Assert-Equal 'launch-2' (Get-RiseObservation -Attempt $item -Run (New-EdgeRun ([Convert]::ToInt64('80070002', 16)) -Stage 'create') -Evidence $none) 'het proces startte niet'
+    Assert-Equal 'absent' (Get-RiseObservation -Attempt $noProfile -Run $null -Evidence $null) 'absent'
+}
+
+Invoke-ImageTest -Name 'inf-edge-run: de bestanden onder \Microsoft\Edge\ met een 3076 of 3077 in het venster van de poging, uit het veld File Name van de gebeurtenis' -Action {
+    $xml = {
+        param($Value)
+        '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><EventID>3077</EventID></System><EventData><Data Name="File Name">' + $Value + '</Data><Data Name="Process Name">\Device\HarddiskVolume3\Program Files (x86)\Microsoft\Edge\Application\msedge.exe</Data></EventData></Event>'
+    }
+    $edgeDir = '\Device\HarddiskVolume3\Program Files (x86)\Microsoft\Edge\Application\131.0.2903.70\'
+    Assert-Equal ($edgeDir + 'msedge.dll') (Get-RiseCiEventFile -Xml (& $xml ($edgeDir + 'msedge.dll'))) 'het veld File Name, niet Process Name'
+    Assert-Equal 'C:\x\FileNameBuffer.dll' (Get-RiseCiEventFile -Xml '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData><Data Name="FileNameBuffer">C:\x\FileNameBuffer.dll</Data></EventData></Event>') 'de andere veldnaam die Windows gebruikt'
+    Assert-Equal '' (Get-RiseCiEventFile -Xml '<Event><EventData><Data Name="Process Name">C:\x.exe</Data></EventData></Event>') 'zonder File Name: leeg'
+    Assert-Equal '' (Get-RiseCiEventFile -Xml 'dit is geen xml') 'geen xml: leeg'
+    Assert-Equal '' (Get-RiseCiEventFile -Xml '') 'geen tekst: leeg'
+    Assert-Equal '' (Get-RiseCiEventFile -Xml $null) 'geen tekst: leeg'
+
+    function New-CiEvent { param([double] $At, [int] $Id, [string] $File, [string] $Log = $codeIntegrity) return [pscustomobject]@{ TimeCreated = $start.AddSeconds($At); Id = $Id; LogName = $Log; Message = ''; UserId = ''; FileName = $File } }
+    $coreDir = '\Device\HarddiskVolume3\Program Files (x86)\Microsoft\EdgeCore\131.0.2903.70\'
+    $events = @(
+        (New-CiEvent (-1) 3077 ($edgeDir + 'msedge.dll')),
+        (New-CiEvent 1 3077 ($edgeDir + 'msedge.dll')),
+        (New-CiEvent 1.5 3077 ($edgeDir + 'msedge.dll')),
+        (New-CiEvent 2 3076 ($edgeDir + 'msedge_elf.dll')),
+        (New-CiEvent 2.5 3076 ($coreDir + 'msedgewebview2.exe')),
+        (New-CiEvent 3 3076 'C:\Leerling\AppData\Local\Temp\rise-edge-abcdef01\foo.dll'),
+        (New-CiEvent 3 3076 '\Device\HarddiskVolume3\Program Files (x86)\Microsoft\EdgeUpdate\MicrosoftEdgeUpdate.exe'),
+        (New-CiEvent 3.5 3076 ''),
+        (New-CiEvent 3.5 8004 ($edgeDir + 'x.dll') $appLockerExe),
+        (New-CiEvent 3.5 3099 ($edgeDir + 'y.dll')),
+        (New-CiEvent 9.5 3077 ($edgeDir + 'later.dll'))
+    )
+    $found = Get-RiseEdgeCiFiles -Events $events -Start $start -End $end -Until $null
+    Assert-Equal '3077:msedge.dll 3076:msedge_elf.dll 3076:msedgewebview2.exe@core' ($found.Files -join ' ') 'de bestanden onder Edge, zonder dubbelen, EdgeCore met @core; EdgeUpdate hoort er niet bij'
+    Assert-Equal 7 $found.Window 'de gebeurtenissen 3076 en 3077 in het venster (tot End plus 5 seconden): niet die van 1 seconde ervoor, niet 8004 of 3099 en niet die van 9,5 seconden'
+    Assert-Equal 2 $found.Elsewhere 'twee bestanden buiten Edge (de gebruikersmap van de proef en EdgeUpdate)'
+    Assert-Equal 1 $found.Unknown 'een gebeurtenis zonder bestandsnaam'
+    $until = Get-RiseEdgeCiFiles -Events $events -Start $start -End $end -Until $start.AddSeconds(2.2)
+    Assert-Equal '3077:msedge.dll 3076:msedge_elf.dll' ($until.Files -join ' ') 'Until: het venster eindigt waar de volgende poging begint'
+    $empty = Get-RiseEdgeCiFiles -Events @() -Start $start -End $end -Until $null
+    Assert-Equal 0 @($empty.Files).Count 'geen gebeurtenissen: geen bestanden'
+    Assert-Equal 'App Control: Edge (inf-edge-run): 3076/3077 in het venster 0; onder \Microsoft\Edge\ (@core = \EdgeCore\): geen' (Format-RiseEdgeCiText -Result $empty) 'de regel zonder bestanden'
+    $text = Format-RiseEdgeCiText -Result $found
+    Assert-Equal 'App Control: Edge (inf-edge-run): 3076/3077 in het venster 7; onder \Microsoft\Edge\ (@core = \EdgeCore\): 3077:msedge.dll 3076:msedge_elf.dll 3076:msedgewebview2.exe@core; elders 2; zonder bestandsnaam 1' $text 'de regel in het logboek'
+    Assert-True ($text -cmatch '\A[\x20-\x7e]+\z' -and $text.Length -le 300) 'ASCII en niet langer dan de samenvatting van de pijplijn toont'
+    $many = [pscustomobject]@{ Window = 40; Unknown = 0; Elsewhere = 0; Files = [string[]] @(1..14 | ForEach-Object { '3077:f' + $_ + '.dll' }) }
+    $manyText = Format-RiseEdgeCiText -Result $many
+    Assert-True ($manyText.EndsWith('3077:f10.dll en 4 meer')) 'hoogstens tien bestanden, de rest als aantal'
+    Assert-True (-not $manyText.Contains('f11.dll')) 'het elfde bestand staat er niet'
+    $long = Get-RiseEdgeCiFiles -Events @((New-CiEvent 1 3077 ($edgeDir + ('a' * 60) + '.dll'))) -Start $start -End $end -Until $null
+    Assert-Equal 35 $long.Files[0].Length 'een naam wordt na 30 tekens afgekapt (met 3077: ervoor)'
 }
 
 Invoke-ImageTest -Name 'Statische controle van AppLocker: bestandssoorten, doelen per poging, codes, beleid met regels en samenvattingen' -Action {
