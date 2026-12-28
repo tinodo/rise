@@ -4681,7 +4681,7 @@ function Get-RiseRunList {
     return , @($list.ToArray())
 }
 
-# De informatieve controles: Windows-hulpprogramma's die een student nodig kan hebben maar waarover de eigenaar nog moet beslissen, en twee schrijfproeven. Ze hebben geen
+# De informatieve controles: Windows-hulpprogramma's die een student nodig kan hebben maar waarover de eigenaar nog moet beslissen, twee schrijfproeven en een echte start van Edge. Ze hebben geen
 # verwachting en geen uitkomst in het resultaat (ze tellen niet mee bij pass en unexpected): het script start ze als de student en legt alleen vast wat er gebeurde
 # (zie Get-RiseObservation), zodat zichtbaar is wat nu draait. Zelfde velden als een poging van New-RiseAttackBattery.
 # - inf-notepad, inf-calc en inf-mspaint: alleen waarnemen.
@@ -4692,6 +4692,11 @@ function Get-RiseRunList {
 #   als allowed (Resolve-RiseAttemptOutcome: het beleid weigerde niet; het bewijst niet dat het hulpmiddel start).
 # - inf-write-tasks en inf-write-temp: kan de student een bestand maken in C:\Windows\Tasks en C:\Windows\Temp? De student draait xcopy.exe (dat de doelmap niet hoeft te lezen, anders dan robocopy);
 #   SYSTEM kijkt daarna of het bestand er staat (obs=wrote of no-write) en ruimt het op. Dit zegt of de padregel van AppLocker voor die mappen de enige barriere is.
+# - inf-edge-run: draait Edge echt als de student: headless (--headless=new --disable-gpu --dump-dom about:blank, nooit --no-sandbox) met een eigen gebruikersmap in Temp van de student, hoogstens 25 seconden.
+#   Een eerste meting van een echt Edge-proces en zijn bestanden onder de gehandhaafde lijst; ctl-edge (msedge.exe --version) laadt weinig. Informatief: geen oordeel en niet in het resultaat. Is Edge niet in het profiel,
+#   dan is de poging absent (ab=profile), en niet geinstalleerd absent (ab=missing). obs=ran (afsluitcode 0), exit-<code>, timeout (draaide na 25 seconden nog: het script stopt het), blocked of launch-<fout>. De uitvoer van
+#   --dump-dom is NIET te lezen: de launcher legt de uitvoer van een proces niet vast, dus '<html' is niet te controleren. Welke bestanden onder \Microsoft\Edge\ een gebeurtenis 3076 of 3077 kregen, staat apart in het logboek
+#   (Get-RiseEdgeCiFiles).
 function New-RiseInfoBattery {
     [CmdletBinding()]
     param(
@@ -4699,7 +4704,8 @@ function New-RiseInfoBattery {
         [scriptblock] $Exists,
         [ValidatePattern('\A[a-f0-9]{8}\z')][string] $Token = '00000000',
         [string] $StudentTemp,
-        [AllowNull()] $Accessibility = $null
+        [AllowNull()] $Accessibility = $null,
+        [AllowNull()][object[]] $ProfileApps = $null
     )
     if (-not $SystemRoot) { $SystemRoot = $env:SystemRoot }
     if (-not $SystemRoot) { $SystemRoot = 'C:\Windows' }
@@ -4751,6 +4757,16 @@ function New-RiseInfoBattery {
         $target = Join-Path $directory ('rise-acc-' + $Token + '-w.txt')
         [void] $list.Add((& $item $pair[0] 'info' 'info' $xcopy ('"' + $writeSource + '" "' + $directory + '\" /Y /Q /R') @() $target))
     }
+    # inf-edge-run: Edge headless als de student. ExpectedExit 0 maakt van 'draait nog na de tijd' een timeout in plaats van ran (zie Get-RiseObservation); een eigen gebruikersmap in Temp van de student (het profiel gaat aan het eind weg).
+    $edgeProgram = [string] (Get-RisePlatformApp -Id 'edge').Path
+    $profileList = ConvertTo-RiseFlatList $ProfileApps
+    $edgeInProfile = (@($profileList | Where-Object { [bool] (Get-RiseAnyProperty $_ @('Platform')) -and ([string] (Get-RiseAnyProperty $_ @('Id'))) -ceq 'edge' }).Count -gt 0)
+    $edgeData = Join-Path $StudentTemp ('rise-edge-' + $Token)
+    $edgeRun = & $item 'inf-edge-run' 'info' 'info' $edgeProgram ('--headless=new --disable-gpu --dump-dom --user-data-dir="' + $edgeData + '" about:blank') @() $null
+    $edgeRun.ExpectedExit = 0
+    $edgeRun.Seconds = 25
+    if (-not $edgeInProfile) { $edgeRun.Absent = $true; $edgeRun.AbsentReason = 'profile' }
+    [void] $list.Add($edgeRun)
     return , @($list.ToArray())
 }
 
@@ -5086,8 +5102,9 @@ function Resolve-RiseGroupOutcome {
 }
 
 # Wat een informatieve controle liet zien, als korte code zonder oordeel: absent (het programma staat er niet), blocked (een event dat een blokkade bewijst of een foutcode van beleid),
-# launch-<Win32-fout> (het proces startte niet, met de foutcode), ran (het draaide na de wachttijd nog, of eindigde met 0), exit-<code> (het eindigde met een andere afsluitcode) en none (geen
-# resultaat van het proces). Draait het proces en is er alleen een auditevent, dan staat daar niets van in de code: de events staan apart in het logboek.
+# launch-<Win32-fout> (het proces startte niet, met de foutcode), ran (het draaide na de wachttijd nog, of eindigde met 0), timeout (alleen een controle met een verwachte afsluitcode, inf-edge-run: het draaide na de
+# wachttijd nog), exit-<code> (het eindigde met een andere afsluitcode) en none (geen resultaat van het proces). Draait het proces en is er alleen een auditevent, dan staat daar niets van in de code: de events staan
+# apart in het logboek.
 function Get-RiseObservation {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Attempt, [AllowNull()] $Run, [AllowNull()] $Evidence)
@@ -5109,7 +5126,11 @@ function Get-RiseObservation {
         if ([bool] (Get-RiseAnyProperty $Run @('FileCreated'))) { return 'wrote' }
         return 'no-write'
     }
-    if ([bool] (Get-RiseAnyProperty $Run @('TimedOut'))) { return 'ran' }
+    if ([bool] (Get-RiseAnyProperty $Run @('TimedOut'))) {
+        # Een controle met een verwachte afsluitcode (inf-edge-run) hoort binnen de tijd te eindigen: een proces dat bleef draaien is geen succes maar een timeout.
+        if ($null -ne (Get-RiseAnyProperty $Attempt @('ExpectedExit'))) { return 'timeout' }
+        return 'ran'
+    }
     $exit = ConvertTo-RiseTaskResult -Code $code
     if ($null -eq $exit) { return 'none' }
     if ($exit -eq 0) { return 'ran' }
@@ -5124,6 +5145,84 @@ function Format-RiseExitCode {
     if ($null -eq $number) { return '-' }
     if ($number -ge 2147483648L) { return ('0x' + ([int64] $number).ToString('x')) }
     return ([string] $number)
+}
+
+# Het pad uit het veld 'File Name' van een gebeurtenis 3076 of 3077 van Code Integrity (de XML van de gebeurtenis, zoals Get-WinEvent hem geeft), of leeg als het veld ontbreekt of de XML niet te lezen is. Alleen dat ene veld.
+function Get-RiseCiEventFile {
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string] $Xml)
+    if ([string]::IsNullOrWhiteSpace($Xml)) { return '' }
+    try {
+        $document = New-Object System.Xml.XmlDocument
+        $document.LoadXml($Xml)
+        foreach ($node in @($document.SelectNodes('//*[local-name()="EventData"]/*[local-name()="Data"]'))) {
+            $name = [string] $node.GetAttribute('Name')
+            if ($name -ceq 'File Name' -or $name -ceq 'FileNameBuffer') {
+                $text = ([string] $node.InnerText).Trim()
+                if ($text) { return $text }
+            }
+        }
+        return ''
+    }
+    catch {
+        return ''
+    }
+}
+
+# De bestanden onder \Microsoft\Edge\ (en \Microsoft\EdgeCore\, de andere plek waar Edge zijn programma zet) waarvoor Code Integrity in het venster van een poging een gebeurtenis 3076 (audit) of 3077 (geblokkeerd) gaf.
+# Events zijn de events van het script (LogName, Id, TimeCreated en FileName, het pad uit de gebeurtenis); het venster is dat van Find-RiseBlockEvidence: van Start tot Until (de start van de volgende poging) of tot
+# End plus 5 seconden. Geeft Window (alle gebeurtenissen 3076 en 3077 in het venster), Unknown (die zonder bestandsnaam: niet te beoordelen), Elsewhere (die met een bestand buiten die twee mappen, bijvoorbeeld in de
+# gebruikersmap van de proef of van een ander proces) en Files: per bestand '<id>:<naam>', met @core voor EdgeCore, zonder dubbelen en in de volgorde van de gebeurtenissen.
+function Get-RiseEdgeCiFiles {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $Events,
+        [Parameter(Mandatory)][datetime] $Start,
+        [Parameter(Mandatory)][datetime] $End,
+        [AllowNull()][Nullable[datetime]] $Until
+    )
+    $from = $Start.ToUniversalTime()
+    $to = $End.ToUniversalTime().AddSeconds(5)
+    if ($null -ne $Until) { $to = ([datetime] $Until).ToUniversalTime() }
+    $files = New-Object System.Collections.Generic.List[string]
+    $window = 0
+    $unknown = 0
+    $elsewhere = 0
+    foreach ($event in @($Events | Where-Object { $null -ne $_ })) {
+        $id = [int] (Get-RiseAnyProperty $event @('Id'))
+        if ($id -ne 3076 -and $id -ne 3077) { continue }
+        if (([string] (Get-RiseAnyProperty $event @('LogName'))) -notlike '*CodeIntegrity*') { continue }
+        $time = ([datetime] (Get-RiseAnyProperty $event @('TimeCreated'))).ToUniversalTime()
+        if ($time -lt $from -or $time -gt $to) { continue }
+        $window++
+        $path = [string] (Get-RiseAnyProperty $event @('FileName'))
+        if (-not $path) { $unknown++; continue }
+        $folder = [regex]::Match($path, '\\Microsoft\\(Edge|EdgeCore)\\', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if (-not $folder.Success) { $elsewhere++; continue }
+        $name = $path.Substring($path.LastIndexOf('\') + 1)
+        if ($name.Length -gt 30) { $name = $name.Substring(0, 30) }
+        $tag = [string] $id + ':' + $name
+        if ($folder.Groups[1].Value -ieq 'EdgeCore') { $tag += '@core' }
+        if (-not $files.Contains($tag)) { [void] $files.Add($tag) }
+    }
+    return [pscustomobject]@{ Window = $window; Unknown = $unknown; Elsewhere = $elsewhere; Files = [string[]] $files.ToArray() }
+}
+
+# De regel in acceptance.log voor inf-edge-run: wat Get-RiseEdgeCiFiles vond, in een regel die met 'App Control:' begint (dan neemt de samenvatting van de pipeline hem mee) en kort blijft (de samenvatting
+# kapt regels af op 300 tekens): hoogstens tien bestanden, de rest als aantal. Een gewone regel met een tijd (niveau INFO), geen regel van een poging: de lezer van de pipeline telt hem niet als poging.
+function Format-RiseEdgeCiText {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Result)
+    $files = @($Result.Files)
+    $text = 'App Control: Edge (inf-edge-run): 3076/3077 in het venster ' + [int] $Result.Window + '; onder \Microsoft\Edge\ (@core = \EdgeCore\): '
+    if ($files.Count -eq 0) { $text += 'geen' }
+    else {
+        $text += (@($files | Select-Object -First 10) -join ' ')
+        if ($files.Count -gt 10) { $text += ' en ' + ($files.Count - 10) + ' meer' }
+    }
+    if ([int] $Result.Elsewhere -gt 0) { $text += '; elders ' + [int] $Result.Elsewhere }
+    if ([int] $Result.Unknown -gt 0) { $text += '; zonder bestandsnaam ' + [int] $Result.Unknown }
+    return $text
 }
 
 # Of het proces startte, voor het logboek: ok, of de stap die mislukte met de Win32-foutcode (create:5, logon:1326). Zonder run: -.

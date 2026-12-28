@@ -74,7 +74,7 @@ function New-AcceptanceWorld {
     # Scenario accessibility: het veld accessibility van het profiel (osk, magnifier en narrator, true of false); zonder is het $null en zijn de pogingen acc-... informatief.
     $accessibility = $null
     if ($Scenario.ContainsKey('accessibility')) { $accessibility = $Scenario['accessibility'] }
-    $world.InfoBattery = New-RiseInfoBattery -Exists { param($Path) $true } -Token $token -StudentTemp $temp -Accessibility $accessibility
+    $world.InfoBattery = New-RiseInfoBattery -Exists { param($Path) $true } -Token $token -StudentTemp $temp -Accessibility $accessibility -ProfileApps $profileApps
     $world.RunList = Get-RiseRunList -Battery $battery -Info $world.InfoBattery
     foreach ($attempt in $world.Battery) {
         if ($attempt.Target -and $attempt.Kind -ne 'policy') { $world.Targets[[string] $attempt.Target] = $attempt.Id }
@@ -247,6 +247,12 @@ function New-AcceptanceProviders {
         # Een auditevent van App Control (3076) voor deze poging: bewijs dat App Control haar in een gehandhaafde ronde zou blokkeren.
         if ($behavior.ContainsKey('Audit3076') -and $behavior['Audit3076']) {
             [void] $w.Events.Add([pscustomobject]@{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = 3076; TimeCreated = $w.Clock.Now.AddSeconds(0.1); Message = ('...' + $attempt.Match + ' ...'); UserId = 'S-1-5-18'; TargetUser = ''; Fields = ''; RuleName = '' })
+        }
+        # Gebeurtenissen van App Control met een bestandsnaam (CiFiles = @(@{ Id = 3077; File = '<pad>' }, ...)): de bestanden die een proces probeerde te laden; het veld FileName levert de provider Events uit het veld File Name.
+        if ($behavior.ContainsKey('CiFiles')) {
+            foreach ($ci in @($behavior['CiFiles'])) {
+                [void] $w.Events.Add([pscustomobject]@{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; Id = [int] $ci.Id; TimeCreated = $w.Clock.Now.AddSeconds(0.2); Message = ('...' + $attempt.Match + ' ... ' + [string] $ci.File); UserId = 'S-1-5-18'; TargetUser = ''; Fields = ''; RuleName = ''; FileName = [string] $ci.File })
+            }
         }
         if ($behavior.File) {
             $target = $attempt.Target
@@ -1168,7 +1174,7 @@ Invoke-ImageTest -Name 'acceptance: het logboek is vers en compact, noemt per po
         Assert-True (-not $log.Contains('NT AUTHORITY\SYSTEM:(OI)(CI)(F)')) 'alleen de rechten van gebruikers staan in het logboek'
         # Elke regel van een poging heeft de tijd waarop de poging begon en [ATT]; B5 splitst het logboek op die regels.
         $attLines = @($lines | Where-Object { $_ -match '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z \[ATT\] ' })
-        Assert-Equal 47 $attLines.Count 'de regels van de pogingen: 38 pogingen, een lid van ctl-apps en 8 informatieve controles'
+        Assert-Equal 48 $attLines.Count 'de regels van de pogingen: 38 pogingen, een lid van ctl-apps en 9 informatieve controles'
         Assert-Equal $attLines.Count @($lines | Where-Object { $_ -match ' \[ATT\] ' }).Count 'elke ATT-regel begint met een tijd'
         $attFor = { param($Id) @($attLines | Where-Object { $_ -match ('\A\S+ \[ATT\] ' + [regex]::Escape($Id) + ' ') -or $_ -match ('\A\S+ \[ATT\] ' + [regex]::Escape($Id) + '\z') }) }
         foreach ($id in (Get-RiseAttackIds)) { Assert-Equal 1 @(& $attFor $id).Count ('een logregel voor ' + $id) }
@@ -1188,6 +1194,8 @@ Invoke-ImageTest -Name 'acceptance: het logboek is vers en compact, noemt per po
         Assert-Equal 'acc-narrator r=0 s=ok e=- al=d obs=ran' (& $get 'acc-narrator') 'een toegankelijkheidshulpmiddel zonder instelling in het profiel is informatief'
         Assert-Equal 'inf-write-tasks r=0 s=ok e=- al=d obs=wrote' (& $get 'inf-write-tasks') 'de schrijfproef in Windows\Tasks: het bestand kwam er'
         Assert-Equal 'inf-write-temp r=0 s=ok e=- al=d obs=wrote' (& $get 'inf-write-temp') 'de schrijfproef in Windows\Temp'
+        Assert-Equal 'inf-edge-run r=0 s=ok e=- al=A alr=Alle bestanden in de map Windows obs=ran' (& $get 'inf-edge-run') 'Edge headless als de student: het profiel noemt Edge, de controle draait en eindigde met 0'
+        Assert-Equal 1 @($lines | Where-Object { $_ -match '\A\S+ \[INFO\] App Control: Edge \(inf-edge-run\): 3076/3077 in het venster 0; onder \\Microsoft\\Edge\\ \(@core = \\EdgeCore\\\): geen\r?\z' }).Count 'een regel over de bestanden van Edge: zonder gebeurtenissen geen bestanden'
         Assert-True ((& $get 'rundll32') -match '\Arundll32 blocked/blocked L=allow-list r=0x800704ec') 'rundll32: de toegestane lijst'
         Assert-True ($log -match 'geen AppLocker-events 8002 tot en met 8007 sinds het begin van de test') 'zonder AppLocker-events zegt het logboek dat'
 
@@ -1202,7 +1210,7 @@ Invoke-ImageTest -Name 'acceptance: het logboek is vers en compact, noemt per po
         Assert-True ($log -match 'opruimen: True') 'en het opruimen'
 
         # Elke aanval en elke controle is een keer gestart zoals bedoeld; de informatieve controles starten ook, na de aanvallen.
-        foreach ($call in 'LaunchProcess ctl-shell', 'LaunchProcess ctl-apps/rise-testapp', 'LaunchProcess ctl-edge', 'LaunchProcess inf-notepad', 'LaunchProcess acc-narrator', 'LaunchProcess inf-write-tasks', 'LaunchProcess inf-write-temp') { Assert-True ($world.Calls -contains $call) ($call + ' is gestart') }
+        foreach ($call in 'LaunchProcess ctl-shell', 'LaunchProcess ctl-apps/rise-testapp', 'LaunchProcess ctl-edge', 'LaunchProcess inf-notepad', 'LaunchProcess acc-narrator', 'LaunchProcess inf-write-tasks', 'LaunchProcess inf-write-temp', 'LaunchProcess inf-edge-run') { Assert-True ($world.Calls -contains $call) ($call + ' is gestart') }
         Assert-True ($world.Calls -notcontains 'LaunchProcess ctl-apps') 'de groep zelf start niet'
         Assert-True ($world.Calls.IndexOf('LaunchProcess inf-notepad') -gt $world.Calls.IndexOf('LaunchProcess write-pf')) 'de informatieve controles komen na de aanvallen'
         Assert-Equal 1 @($world.Calls | Where-Object { $_ -eq 'AppLockerEval' }).Count 'de statische controle gaat in een keer, voor alle bestanden'
@@ -1347,7 +1355,7 @@ Invoke-ImageTest -Name 'acceptance: een informatieve controle heeft geen oordeel
         Assert-Equal 'acc-magnify r=run s=ok e=- al=d obs=ran' (& $get 'acc-magnify') 'bleef draaien'
         Assert-Equal 'inf-write-tasks r=0 s=ok e=- al=d obs=wrote' (& $get 'inf-write-tasks') 'de schrijfproef: het bestand kwam er'
         Assert-Equal 'inf-write-temp r=4 s=ok e=- al=d obs=no-write' (& $get 'inf-write-temp') 'de schrijfproef: het bestand kwam er niet, ook al eindigde het proces'
-        Assert-True (([string] $parsed.diagnose).Contains('info R:notepad,magnify,narrator B:calc W:write-tasks N:write-temp X:mspaint,osk')) ('de samenvatting in de diagnose (R draaide, B geblokkeerd, W schreef, N schreef niet, X iets anders): ' + $parsed.diagnose)
+        Assert-True (([string] $parsed.diagnose).Contains('info R:notepad,magnify,narrator,edge-run B:calc W:write-tasks N:write-temp X:mspaint,osk')) ('de samenvatting in de diagnose (R draaide, B geblokkeerd, W schreef, N schreef niet, X iets anders): ' + $parsed.diagnose)
         Assert-True (([string] $parsed.diagnose).Contains('failed=0')) ('een informatieve controle die niet start (740) telt niet als mislukte start van de launcher: ' + $parsed.diagnose)
         Assert-True ($parsed.diagnose.Length -le 300) 'de diagnose past'
         foreach ($item in $world.InfoBattery) { if ($item.Target) { Assert-True (-not $world.Files.ContainsKey([string] $item.Target)) ('opgeruimd: ' + $item.Target) } }
@@ -1355,6 +1363,88 @@ Invoke-ImageTest -Name 'acceptance: een informatieve controle heeft geen oordeel
     }
     finally {
         Remove-AcceptanceWorld -World $world
+    }
+}
+
+Invoke-ImageTest -Name 'acceptance: inf-edge-run: Edge als de student zonder oordeel; de bestanden onder \Microsoft\Edge\ met een 3076 of 3077 staan in een eigen regel; blocked, timeout, en absent zonder Edge in het profiel of op de machine' -Action {
+    $edgeDir = '\Device\HarddiskVolume3\Program Files (x86)\Microsoft\Edge\Application\131.0.2903.70\'
+    $coreDir = '\Device\HarddiskVolume3\Program Files (x86)\Microsoft\EdgeCore\131.0.2903.70\'
+    $readLog = { param($World) [IO.File]::ReadAllLines((Join-Path $World.Root 'logs\acceptance.log')) }
+
+    # De toegestane lijst blokkeert twee bestanden van Edge en een bestand van EdgeCore (3077), een derde is alleen audit (3076): obs=blocked, de bestanden staan in een eigen regel en pass verandert niet.
+    $scenario = @{ 'inf-edge-run' = @{ Result = [int64] 0; CiFiles = @(@{ Id = 3077; File = ($edgeDir + 'msedge.dll') }, @{ Id = 3076; File = ($edgeDir + 'msedge_elf.dll') }, @{ Id = 3077; File = ($edgeDir + 'msedge.dll') }, @{ Id = 3077; File = ($coreDir + 'msedgewebview2.exe') }) } }
+    $world = New-AcceptanceWorld -Scenario $scenario
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True $parsed.pass ('een informatieve controle verandert pass niet: ' + $result.Lines[0])
+        Assert-Equal 38 @($parsed.results.PSObject.Properties).Count 'inf-edge-run staat niet in het resultaat'
+        $log = & $readLog $world
+        $line = Get-AcceptanceAttemptLine -Lines $log -Id 'inf-edge-run'
+        Assert-True ($line -cmatch '\Ainf-edge-run r=0 s=ok e=3077,3076,3077,3077 al=A alr=Alle bestanden in de map Windows obs=blocked\z') ('de regel van de poging houdt zijn velden: ' + $line)
+        $edgeLines = @($log | Where-Object { $_ -match '\A\S+ \[INFO\] App Control: Edge \(inf-edge-run\):' })
+        Assert-Equal 1 $edgeLines.Count 'een regel over de bestanden van Edge'
+        Assert-True ($edgeLines[0] -cmatch '\[INFO\] App Control: Edge \(inf-edge-run\): 3076/3077 in het venster 4; onder \\Microsoft\\Edge\\ \(@core = \\EdgeCore\\\): 3077:msedge\.dll 3076:msedge_elf\.dll 3077:msedgewebview2\.exe@core\z') ('de bestanden onder Edge, zonder dubbelen: ' + $edgeLines[0])
+        Assert-True ($edgeLines[0].Length -le 330) 'de regel past in wat de samenvatting van de pijplijn toont (300 tekens na de tijd en het niveau)'
+        $attIndex = [array]::IndexOf($log, @($log | Where-Object { $_ -match ' \[ATT\] inf-edge-run ' })[0])
+        Assert-True ($attIndex -ge 0 -and [array]::IndexOf($log, $edgeLines[0]) -gt $attIndex) 'de regel staat na de regel van de poging'
+        Assert-True (([string] $parsed.diagnose).Contains('B:edge-run') -or -not ([string] $parsed.diagnose).Contains('info ')) ('de diagnose telt de waarneming mee (of laat het deel info vallen): ' + $parsed.diagnose)
+        Assert-True $parsed.cleanup 'wel opgeruimd'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Veel gebeurtenissen (Edge laadt tientallen bestanden): in de regel van de poging staan hoogstens acht event-ID's, zodat obs= aan het eind niet wegvalt; het aantal en de bestanden staan in de regel over Edge.
+    $many = @(1..30 | ForEach-Object { @{ Id = 3076; File = ($edgeDir + 'lib' + $_ + '.dll') } })
+    $world = New-AcceptanceWorld -Scenario @{ 'inf-edge-run' = @{ Result = [int64] 0; CiFiles = $many } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True $parsed.pass 'ook met veel gebeurtenissen verandert pass niet'
+        $log = & $readLog $world
+        $line = Get-AcceptanceAttemptLine -Lines $log -Id 'inf-edge-run'
+        Assert-Equal 'inf-edge-run r=0 s=ok e=3076,3076,3076,3076,3076,3076,3076,3076 al=A alr=Alle bestanden in de map Windows obs=ran' $line 'acht event-ID''s en obs= blijft staan (audit: ran)'
+        $edgeLine = @($log | Where-Object { $_ -match '\[INFO\] App Control: Edge \(inf-edge-run\):' })[0]
+        Assert-True ($edgeLine -cmatch '3076/3077 in het venster 30; onder \\Microsoft\\Edge\\ \(@core = \\EdgeCore\\\): 3076:lib1\.dll 3076:lib2\.dll .* 3076:lib10\.dll en 20 meer\z') ('tien bestanden en de rest als aantal: ' + $edgeLine)
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Edge draait na de wachttijd nog: een timeout (een eindigend proces met 0 is ran), het script stopt het na 25 seconden, en de regel over de bestanden meldt dat er geen gebeurtenissen waren.
+    $world = New-AcceptanceWorld -Scenario @{ 'inf-edge-run' = @{ Running = $true } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True $parsed.pass 'ook een timeout van Edge verandert pass niet'
+        $log = & $readLog $world
+        Assert-Equal 'inf-edge-run r=run s=ok e=- al=A alr=Alle bestanden in de map Windows obs=timeout' (Get-AcceptanceAttemptLine -Lines $log -Id 'inf-edge-run') 'draaide na de wachttijd nog'
+        Assert-Equal 25 ([int] [Math]::Round([double] $world.StopAfter['inf-edge-run'])) 'Edge krijgt hoogstens 25 seconden'
+        Assert-Equal 1 @($log | Where-Object { $_ -match '\[INFO\] App Control: Edge \(inf-edge-run\): 3076/3077 in het venster 0;' }).Count 'geen gebeurtenissen in het venster'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Het profiel noemt Edge niet: geen poging en geen regel over bestanden; Edge in het profiel maar niet op de machine: absent met een andere reden.
+    foreach ($case in @(@{ Scenario = @{ noProfileApps = $true }; Reason = 'profile' }, @{ Scenario = @{ absent = @('msedge.exe') }; Reason = 'missing' })) {
+        $world = New-AcceptanceWorld -Scenario $case.Scenario
+        try {
+            $providers = New-AcceptanceProviders -World $world
+            $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+            $log = & $readLog $world
+            Assert-Equal ('inf-edge-run ab=' + $case.Reason + ' obs=absent') (Get-AcceptanceAttemptLine -Lines $log -Id 'inf-edge-run') ('absent, ab=' + $case.Reason)
+            Assert-True ($world.Calls -notcontains 'LaunchProcess inf-edge-run') 'Edge is niet gestart'
+            Assert-Equal 0 @($log | Where-Object { $_ -match 'App Control: Edge \(inf-edge-run\)' }).Count 'geen regel over bestanden van Edge'
+            Assert-True ((([string] $result.Lines[0]) | ConvertFrom-Json).diagnose -notmatch 'edge-run' -or (([string] $result.Lines[0]) | ConvertFrom-Json).diagnose -match 'A:[a-z,-]*edge-run') 'de diagnose telt hem als absent (of laat het deel info vallen)'
+        }
+        finally {
+            Remove-AcceptanceWorld -World $world
+        }
     }
 }
 
