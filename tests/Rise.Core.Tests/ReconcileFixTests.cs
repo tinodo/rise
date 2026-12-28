@@ -986,6 +986,45 @@ public sealed class ReconcileFixTests
             JsonSerializer.Serialize(repeated.Seats));
     }
 
+    [TestMethod]
+    public void Decide_GuestFailedAttemptIsReplacedInItsPoolAndNeverAdopted()
+    {
+        var fixture = TwoPoolFixture();
+        var creating = Creating(
+            fixture.Plan,
+            fixture.Plan.Pools[0].Pool.Key);
+        var classification = FailureClassifier.ClassifyHostStep(
+            HostStep.Register,
+            "register-failed");
+        var failed = SeatStateMachine.Transition(
+            creating,
+            SeatState.Failed,
+            fixture.Now,
+            classification.Reason,
+            failureClassification: classification);
+        var first = Reconciler.Decide(
+            new ReconcileExamState(fixture.Plan, [failed]),
+            [],
+            GovernorSnapshot.Empty,
+            fixture.Now,
+            new ReconcileParameters(avdEnabled: false));
+        var replaced = first.Seats.Single();
+
+        var later = fixture.Now.AddSeconds(1);
+        var second = Reconciler.Decide(
+            first.Exams.Single(),
+            [ReadyObservation(creating.Resources.VmName, later)],
+            PrimeCleanup(creating.Pool),
+            later,
+            new ReconcileParameters(avdEnabled: false));
+
+        Assert.AreEqual(2, replaced.Attempt);
+        Assert.AreEqual(creating.Pool, replaced.Pool);
+        Assert.IsFalse(second.Actions.Any(
+            action => action.Kind == ReconcileActionKind.Adopt));
+        Assert.AreEqual(2, second.Seats.Single().Attempt);
+    }
+
     private static OnePoolFixtureData OnePoolFixture(
         long places = 1)
     {

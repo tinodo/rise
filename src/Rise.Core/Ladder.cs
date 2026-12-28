@@ -115,7 +115,8 @@ public sealed record LadderInput
         bool mixingAllowed = false,
         IEnumerable<PoolKey>? blockedPools = null,
         bool requireFreshK1 = false,
-        IEnumerable<string>? allowedRegions = null)
+        IEnumerable<string>? allowedRegions = null,
+        TimeSpan? hostReplacementTime = null)
     {
         ArgumentNullException.ThrowIfNull(seat);
         ArgumentNullException.ThrowIfNull(failure);
@@ -134,6 +135,11 @@ public sealed record LadderInput
         if (readyBufferSeats < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(readyBufferSeats));
+        }
+
+        if (hostReplacementTime < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(hostReplacementTime));
         }
 
         var observedAt = nowUtc ?? seat.StateEnteredAtUtc
@@ -213,6 +219,7 @@ public sealed record LadderInput
                         nameof(allowedRegions)))
                 .Distinct(StringComparer.Ordinal)
                 .Order(StringComparer.Ordinal));
+        HostReplacementTime = hostReplacementTime ?? TimeSpan.Zero;
     }
 
     public Seat Seat { get; }
@@ -246,6 +253,8 @@ public sealed record LadderInput
     public bool RequireFreshK1 { get; }
 
     public IReadOnlyList<string> AllowedRegions { get; }
+
+    public TimeSpan HostReplacementTime { get; }
 
     private static void ValidateUtc(
         DateTimeOffset value,
@@ -319,15 +328,14 @@ public static class Ladder
             .ThenBy(pool => pool.Key.StableId, StringComparer.Ordinal)
             .ToArray();
 
+        if (input.Failure.LifecycleClass is { } lifecycleClass)
+        {
+            return DecideGuestFailure(input, lifecycleClass, eligible);
+        }
+
         if (input.ShortagePlaces == 0)
         {
-            return new LadderDecision(
-                7,
-                LadderAction.ReplanBatch,
-                null,
-                input.NowUtc,
-                false,
-                "FR-K2-03 step 7 / ready and in-flight coverage leaves no shortage");
+            return NoShortage(input);
         }
 
         if (input.Failure.IsSameAttemptRetryAllowed)
@@ -452,13 +460,7 @@ public static class Ladder
         if (input.ShortagePlaces > 0
             && input.ReadyBufferSeats > 0)
         {
-            return new LadderDecision(
-                6,
-                LadderAction.UseBuffer,
-                null,
-                null,
-                false,
-                "FR-K6-01 step 6 / R < N and a ready buffer seat exists");
+            return UseReadyBuffer();
         }
 
         if (input.ShortagePlaces > 0
@@ -613,6 +615,65 @@ public static class Ladder
 
     private static bool SameZone(PoolKey left, PoolKey right) =>
         left.Zone.Equals(right.Zone, StringComparison.OrdinalIgnoreCase);
+
+    // Engine design 3.4: a guest failure says nothing about zones, sizes or
+    // regions, so it never walks the capacity steps.
+    private static LadderDecision DecideGuestFailure(
+        LadderInput input,
+        LifecycleFailureClass lifecycleClass,
+        IReadOnlyList<PoolCapacityAnswer> eligible)
+    {
+        if (lifecycleClass == LifecycleFailureClass.Wave)
+        {
+            return Human("§3.4 wave stop / no new attempt and the reserve is kept");
+        }
+
+        if (input.ShortagePlaces == 0)
+        {
+            return NoShortage(input);
+        }
+
+        if (input.ReadyBufferSeats > 0)
+        {
+            return UseReadyBuffer();
+        }
+
+        var samePool = eligible.FirstOrDefault(pool =>
+            pool.Key == input.Seat.Pool);
+        if (samePool is not null
+            && input.Seat.HighestAttemptIssued < 9
+            && input.DeadlineUtc - input.NowUtc >= input.HostReplacementTime)
+        {
+            return new LadderDecision(
+                7,
+                LadderAction.ReplanBatch,
+                samePool.Key,
+                input.NowUtc,
+                true,
+                "§3.4 host failure / new attempt in the same pool");
+        }
+
+        return Human(
+            "§3.4 host failure / no reserve, and no time or pool for another attempt");
+    }
+
+    private static LadderDecision NoShortage(LadderInput input) =>
+        new(
+            7,
+            LadderAction.ReplanBatch,
+            null,
+            input.NowUtc,
+            false,
+            "FR-K2-03 step 7 / ready and in-flight coverage leaves no shortage");
+
+    private static LadderDecision UseReadyBuffer() =>
+        new(
+            6,
+            LadderAction.UseBuffer,
+            null,
+            null,
+            false,
+            "FR-K6-01 step 6 / R < N and a ready buffer seat exists");
 
     private static LadderDecision Candidate(
         int step,
