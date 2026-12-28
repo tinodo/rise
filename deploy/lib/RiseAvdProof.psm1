@@ -48,6 +48,11 @@ if ($LASTEXITCODE -eq 0) { Write-Output 'rise.cilog=on' } else { Write-Output 'r
 '@
 $script:CiChunkChars = 3000
 $script:CiMaxXmlChars = 64000000
+# The export of the whole log (scope all) takes bigger chunks (Run Command returns at most 4096 bytes) and only as many as
+# fit before the deadline: a chunk is one Run Command of about 40 to 45 seconds (measured), and some time stays for the rest.
+$script:CiAllChunkChars = 3900
+$script:CiSecondsPerChunk = 45
+$script:CiReserveSeconds = 180
 # What a host without a heartbeat gets first, in the repair measurement: a restart of the boot loader service (which restarts
 # the agent) and, when the agent service stays down, a start of it. Cmdlets only.
 $script:RestartAgentScript = @'
@@ -126,6 +131,8 @@ function New-ProofAvdState {
         AgentInstall = 'script'
         RestartGate = 'none'
         CiSigners = $null
+        # Minutes that the host was registered, and minutes since its restart, when the audit events were fetched (with a wait).
+        CiSoak = $null
         Notes = [System.Collections.Generic.List[string]]::new()
     }
 }
@@ -1915,6 +1922,130 @@ function ConvertFrom-ProofAvdEvidencePayload {
     return $builder.ToString()
 }
 
+function ConvertTo-ProofAvdSealedFiles {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string[]] $Path,
+
+        # RSA public key (SubjectPublicKeyInfo, base64). Only the holder of the private key can open the result.
+        [Parameter(Mandatory)]
+        [string] $PublicKey,
+
+        [Parameter(Mandatory)]
+        [string] $OutFile
+    )
+
+    # The raw events never leave the runner readable: the repository is public, so an artifact of a run can be read by
+    # others. The files are zipped, encrypted with a fresh AES-256-GCM key, and that key with the given RSA key.
+    $rsa = [System.Security.Cryptography.RSA]::Create()
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $read = 0
+        $rsa.ImportSubjectPublicKeyInfo([Convert]::FromBase64String($PublicKey), [ref] $read)
+        if ($rsa.KeySize -lt 3072) {
+            throw 'De openbare sleutel is korter dan 3072 bits.'
+        }
+        $memory = [System.IO.MemoryStream]::new()
+        $zip = [System.IO.Compression.ZipArchive]::new($memory, [System.IO.Compression.ZipArchiveMode]::Create, $true)
+        foreach ($file in $Path) {
+            $stream = $zip.CreateEntry((Split-Path -Leaf $file)).Open()
+            $bytes = [System.IO.File]::ReadAllBytes($file)
+            $stream.Write($bytes, 0, $bytes.Length)
+            $stream.Dispose()
+        }
+        $zip.Dispose()
+        $plain = $memory.ToArray()
+        $memory.Dispose()
+
+        $key = [byte[]]::new(32)
+        $rng.GetBytes($key)
+        $nonce = [byte[]]::new(12)
+        $rng.GetBytes($nonce)
+        $cipher = [byte[]]::new($plain.Length)
+        $tag = [byte[]]::new(16)
+        $aes = New-ProofAvdAesGcm -Key $key
+        $aes.Encrypt($nonce, $plain, $cipher, $tag)
+        $aes.Dispose()
+        $sealed = [ordered]@{
+            version = 1
+            algorithm = 'RSA-OAEP-SHA256+AES-256-GCM'
+            key = [Convert]::ToBase64String($rsa.Encrypt($key, [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256))
+            nonce = [Convert]::ToBase64String($nonce)
+            tag = [Convert]::ToBase64String($tag)
+            data = [Convert]::ToBase64String($cipher)
+        }
+        [void] [System.IO.Directory]::CreateDirectory((Split-Path -Parent $OutFile))
+        [System.IO.File]::WriteAllText($OutFile, (ConvertTo-Json -InputObject $sealed -Compress))
+    }
+    finally {
+        $rsa.Dispose()
+        $rng.Dispose()
+    }
+}
+
+function ConvertFrom-ProofAvdSealedFiles {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Path,
+
+        # RSA private key (PKCS#8, base64) that belongs to the public key of the run.
+        [Parameter(Mandatory)]
+        [string] $PrivateKey,
+
+        [Parameter(Mandatory)]
+        [string] $Destination
+    )
+
+    $sealed = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json
+    if ($sealed.version -ne 1) {
+        throw 'Onbekende versie van het verzegelde bestand.'
+    }
+    $rsa = [System.Security.Cryptography.RSA]::Create()
+    try {
+        $read = 0
+        $rsa.ImportPkcs8PrivateKey([Convert]::FromBase64String($PrivateKey), [ref] $read)
+        $key = $rsa.Decrypt([Convert]::FromBase64String($sealed.key), [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+        $cipher = [Convert]::FromBase64String($sealed.data)
+        $plain = [byte[]]::new($cipher.Length)
+        $aes = New-ProofAvdAesGcm -Key $key
+        $aes.Decrypt([Convert]::FromBase64String($sealed.nonce), $cipher, [Convert]::FromBase64String($sealed.tag), $plain)
+        $aes.Dispose()
+    }
+    finally {
+        $rsa.Dispose()
+    }
+    [void] [System.IO.Directory]::CreateDirectory($Destination)
+    $zip = [System.IO.Compression.ZipArchive]::new([System.IO.MemoryStream]::new($plain), [System.IO.Compression.ZipArchiveMode]::Read)
+    try {
+        foreach ($entry in $zip.Entries) {
+            $target = Join-Path $Destination $entry.Name
+            $source = $entry.Open()
+            $file = [System.IO.File]::Create($target)
+            try { $source.CopyTo($file) }
+            finally {
+                $file.Dispose()
+                $source.Dispose()
+            }
+            $target
+        }
+    }
+    finally {
+        $zip.Dispose()
+    }
+}
+
+function New-ProofAvdAesGcm {
+    param([Parameter(Mandatory)] [byte[]] $Key)
+
+    # .NET 8 wants the size of the tag; older versions do not have that constructor.
+    if ([System.Environment]::Version.Major -ge 8) {
+        return [System.Security.Cryptography.AesGcm]::new($Key, 16)
+    }
+    return [System.Security.Cryptography.AesGcm]::new($Key)
+}
+
 function Invoke-ProofAvdCiEvidence {
     [CmdletBinding()]
     param(
@@ -1936,21 +2067,33 @@ function Invoke-ProofAvdCiEvidence {
         [ValidateRange(0.0001, 1)]
         [double] $BudgetScale = 1,
 
-        [ValidateRange(1, 60)]
+        [ValidateRange(1, 200)]
         [int] $MaxChunks = 40,
 
         [string] $ToolPath = '',
 
-        [string] $SignersFile = ''
+        [string] $SignersFile = '',
+
+        # platform: only the events about the AVD and Azure components, for candidate signers. all: every event 3076, 3077
+        # and 3089 of the log, for whoever writes the rules of the allow list.
+        [ValidateSet('platform', 'all')]
+        [string] $Scope = 'platform',
+
+        # Scope all: where the sealed file with the raw events and the output of the tool goes, and the public key for it.
+        [string] $ExportDirectory = '',
+
+        [string] $ExportKey = ''
     )
 
-    # The audit events of App Control (Code Integrity) about the AVD components of one registered host, for the owner of
-    # the allow list of the image: the events 3076, 3077 and 3089 about files under \Microsoft RDInfra\ and \DeployAgent\.
-    # The VM selects them (guest\Select-AvdCiEvents.ps1) and the export script of the image groups, compresses and
-    # summarises them (image\build\runcommand\Export-CodeIntegrityEvents.ps1); the pipeline fetches the result in chunks of
-    # at most 3000 characters (Run Command returns at most 4 KB), checks length and SHA-256, unpacks it on the runner and lets
+    # The audit events of App Control (Code Integrity) of one registered host, for the owner of the allow list of the image:
+    # the events 3076, 3077 and 3089. With scope platform only about files under the AVD and Azure folders, which the VM
+    # selects (guest\Select-AvdCiEvents.ps1); with scope all the whole log. The export script of the image groups,
+    # compresses and summarises them (image\build\runcommand\Export-CodeIntegrityEvents.ps1); the pipeline fetches the
+    # result in chunks (Run Command returns at most 4 KB), checks length and SHA-256, unpacks it on the runner and lets
     # image\tools\Get-AppControlAuditSigners.ps1 (PowerShell 7) turn it into candidate signers. Never a reason to fail the
     # proof: what goes wrong becomes a note.
+    $all = ($Scope -eq 'all')
+    $chunkChars = $(if ($all) { $script:CiAllChunkChars } else { $script:CiChunkChars })
     $result = [pscustomobject]@{
         Status = 'not-run'
         Notes = [System.Collections.Generic.List[string]]::new()
@@ -1958,6 +2101,10 @@ function Invoke-ProofAvdCiEvidence {
         Selected = $null
         Chunks = 0
         Json = ''
+        Scope = $Scope
+        ChunkChars = $chunkChars
+        FactLines = @()
+        SealedFile = ''
     }
     $repository = [System.IO.Path]::GetFullPath((Join-Path $ProofDirectory '..\..'))
     $exportFile = Join-Path $repository 'image\build\runcommand\Export-CodeIntegrityEvents.ps1'
@@ -1976,12 +2123,28 @@ function Invoke-ProofAvdCiEvidence {
         }
     }
 
-    $selectText = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Select-AvdCiEvents.ps1'))
+    if ($all) {
+        $affordable = [int] [math]::Floor((($DeadlineUtc - [datetime]::UtcNow).TotalSeconds - $script:CiReserveSeconds) / $script:CiSecondsPerChunk)
+        $allowed = [math]::Min($MaxChunks, [math]::Max(1, $affordable))
+        $exportText = "`$RiseEvidenceMaxChars = $($allowed * $chunkChars)`n" + [System.IO.File]::ReadAllText($exportFile)
+    }
+    else {
+        $exportText = [System.IO.File]::ReadAllText((Join-Path $ProofDirectory 'guest\Select-AvdCiEvents.ps1')) +
+            [System.IO.File]::ReadAllText($exportFile)
+    }
     $export = Invoke-ProofAvdVmScript `
         -Item $Item -SubscriptionId $SubscriptionId -Name "$script:CiRunCommandName-export" `
-        -ScriptText ($selectText + [System.IO.File]::ReadAllText($exportFile)) `
+        -ScriptText $exportText `
         -TimeoutMinutes (8 * $BudgetScale) -DeadlineUtc $DeadlineUtc -PollSeconds $PollSeconds -ScriptTimeoutSeconds 600
     $selected = ConvertFrom-ProofAvdFacts -Output $export.Output
+    # The fact lines of the export script only hold letters, digits and a few signs (it sanitises names itself); anything
+    # else is dropped.
+    $result.FactLines = @(
+        @(([string] $export.Output) -split "`r?`n") |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -cmatch '^RISE-EVIDENCE-(?:LOG|IDS|READ|DIR|POLICY) [A-Za-z0-9._=: -]{0,900}$' -and $_ -notmatch '::' } |
+            Select-Object -First 10
+    )
     $directories = @(
         @('cidira', 'cidirb', 'cidirc', 'cidird', 'cidire', 'cidirf') |
             Where-Object { $selected.ContainsKey($_) } |
@@ -2021,18 +2184,21 @@ function Invoke-ProofAvdCiEvidence {
         $result.Status = 'empty'
         return $result
     }
-    $chunkCount = [int] [math]::Ceiling($header.Length / [double] $script:CiChunkChars)
+    $chunkCount = [int] [math]::Ceiling($header.Length / [double] $chunkChars)
     $result.Chunks = $chunkCount
     if ($chunkCount -gt $MaxChunks) {
         $result.Status = 'too-large'
-        $result.Notes.Add("De gebeurtenissen zijn $($header.Length) tekens lang: $chunkCount stukken van $($script:CiChunkChars) tekens, meer dan de grens van $MaxChunks. Alleen de aantallen zijn opgehaald.")
+        $result.Notes.Add("De gebeurtenissen zijn $($header.Length) tekens lang: $chunkCount stukken van $chunkChars tekens, meer dan de grens van $MaxChunks. Alleen de aantallen zijn opgehaald.")
         return $result
     }
 
     $chunkScript = [System.IO.File]::ReadAllText($chunkFile)
+    if ($all) {
+        $chunkScript = "`$RiseChunkSize = $chunkChars`n" + $chunkScript
+    }
     $parts = [System.Collections.Generic.List[string]]::new()
     for ($index = 0; $index -lt $chunkCount; $index++) {
-        $expected = if ($index -lt $chunkCount - 1) { $script:CiChunkChars } else { $header.Length - ($index * $script:CiChunkChars) }
+        $expected = if ($index -lt $chunkCount - 1) { $chunkChars } else { $header.Length - ($index * $chunkChars) }
         $chunk = $null
         $lastProblem = ''
         for ($attempt = 1; $attempt -le 3 -and $null -eq $chunk -and [datetime]::UtcNow -lt $DeadlineUtc; $attempt++) {
@@ -2066,19 +2232,36 @@ function Invoke-ProofAvdCiEvidence {
     $folder = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-ci-' + [guid]::NewGuid().ToString('N'))
     [void] [System.IO.Directory]::CreateDirectory($folder)
     try {
-        $eventsFile = Join-Path $folder 'events.xml'
+        $eventsFile = Join-Path $folder 'code-integrity-events.xml'
         [System.IO.File]::WriteAllText($eventsFile, $xml, [System.Text.UTF8Encoding]::new($false))
-        $arguments = @{ Path = $eventsFile; Compress = $true }
-        if (Test-Path -LiteralPath $SignersFile -PathType Leaf) {
-            $arguments['ExistingSigners'] = $SignersFile
+        $exportFiles = [System.Collections.Generic.List[string]]::new()
+        $exportFiles.Add($eventsFile)
+        try {
+            $arguments = @{ Path = $eventsFile; Compress = $true }
+            if (Test-Path -LiteralPath $SignersFile -PathType Leaf) {
+                $arguments['ExistingSigners'] = $SignersFile
+            }
+            $output = @(& $ToolPath @arguments)
+            $result.Json = (($output | ForEach-Object { [string] $_ }) -join "`n")
+            $result.Status = 'ok'
+            $signersOutput = Join-Path $folder 'signers.json'
+            [System.IO.File]::WriteAllText($signersOutput, $result.Json, [System.Text.UTF8Encoding]::new($false))
+            $exportFiles.Add($signersOutput)
         }
-        $output = @(& $ToolPath @arguments)
-        $result.Json = (($output | ForEach-Object { [string] $_ }) -join "`n")
-        $result.Status = 'ok'
-    }
-    catch {
-        $result.Status = 'tool-failed'
-        $result.Notes.Add("De tool Get-AppControlAuditSigners.ps1 mislukte ($($_.Exception.GetType().Name)); de tekst van de fout wordt niet getoond.")
+        catch {
+            $result.Status = 'tool-failed'
+            $result.Notes.Add("De tool Get-AppControlAuditSigners.ps1 mislukte ($($_.Exception.GetType().Name)); de tekst van de fout wordt niet getoond.")
+        }
+        if ($all -and $ExportDirectory -and $ExportKey) {
+            try {
+                $sealed = Join-Path $ExportDirectory 'ci-export.sealed.json'
+                ConvertTo-ProofAvdSealedFiles -Path $exportFiles -PublicKey $ExportKey -OutFile $sealed
+                $result.SealedFile = $sealed
+            }
+            catch {
+                $result.Notes.Add("De gebeurtenissen zijn niet versleuteld klaargezet ($($_.Exception.GetType().Name)).")
+            }
+        }
     }
     finally {
         Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
@@ -2151,12 +2334,25 @@ function Invoke-ProofAvd {
         [ValidateSet('healthy', 'none')]
         [string] $RestartGate = 'healthy',
 
-        [ValidateRange(1, 60)]
+        [ValidateRange(1, 200)]
         [int] $CiMaxChunks = 40,
 
         [string] $CiToolPath = '',
 
-        [string] $CiSignersFile = ''
+        [string] $CiSignersFile = '',
+
+        # platform: the events about the AVD and Azure components only, as candidate signers. all: every event of the log, with
+        # the raw events in a sealed file for whoever writes the rules.
+        [ValidateSet('platform', 'all')]
+        [string] $CiScope = 'platform',
+
+        # Wait, before the events are fetched, until the host has been registered this long (0: do not wait).
+        [ValidateRange(0, 30)]
+        [int] $CiSoakMinutes = 0,
+
+        [string] $CiExportDirectory = '',
+
+        [string] $CiExportKey = ''
     )
 
     $api = Get-ProofAvdApiVersion
@@ -3283,10 +3479,38 @@ function Invoke-ProofAvd {
             $state.Phases['agent-gebeurtenissen'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
         }
 
-        # 10b. The audit events of App Control about the AVD components, from the host whose log was made bigger.
-        # Meant for the owner of the allow list of the image; never a reason to fail the proof: a problem is a note.
+        # 10b. The audit events of App Control, from the host whose log was made bigger (with scope platform only about the AVD
+        # and Azure components). Meant for the owner of the allow list of the image; never a reason to fail the proof: a problem
+        # is a note.
         if ($CollectCiSigners -and $ciHostName) {
             $ciItem = @($hosts | Where-Object { $_.VmName -eq $ciHostName -and $_.Stage -ne 'new' })[0]
+            if ($CiSoakMinutes -gt 0 -and $null -ne $ciItem) {
+                # What the agent and the extensions of AVD and Azure do after a while (health checks, updates) is in the log only
+                # later, so the host keeps running until it has been registered this long, as far as the time of the proof allows.
+                if ($ciItem.Registered -and $ciItem.ScriptDoneUtc -is [datetime] -and $null -ne $ciItem.RegisteredSeconds) {
+                    $phaseStart = [datetime]::UtcNow
+                    $registeredUtc = $ciItem.ScriptDoneUtc.AddSeconds($ciItem.RegisteredSeconds)
+                    $until = $registeredUtc.AddMinutes($CiSoakMinutes * $BudgetScale)
+                    $latest = $DeadlineUtc.AddMinutes(-12 * $BudgetScale)
+                    if ($until -gt $latest) {
+                        $until = $latest
+                    }
+                    $wait = [int] [math]::Ceiling(($until - [datetime]::UtcNow).TotalSeconds)
+                    if ($wait -gt 0) {
+                        Write-ProofAvdLog "Wachten voor de gebeurtenissen van Code Integrity, tot de host $CiSoakMinutes minuten geregistreerd is: nog $wait s."
+                        Start-Sleep -Seconds $wait
+                    }
+                    $state.CiSoak = [pscustomobject]@{
+                        Requested = $CiSoakMinutes
+                        Registered = [math]::Round(([datetime]::UtcNow - $registeredUtc).TotalMinutes, 1)
+                        SinceRestart = $(if ($ciItem.RestartDoneUtc -is [datetime]) { [math]::Round(([datetime]::UtcNow - $ciItem.RestartDoneUtc).TotalMinutes, 1) } else { $null })
+                    }
+                    $state.Phases['wachten-ci'] = ([datetime]::UtcNow - $phaseStart).TotalSeconds
+                }
+                else {
+                    $state.Notes.Add("Er is niet gewacht met de gebeurtenissen van Code Integrity: $($ciItem.ComputerName) registreerde niet.")
+                }
+            }
             if ($null -eq $ciItem -or [datetime]::UtcNow -ge $DeadlineUtc) {
                 $state.Notes.Add('De gebeurtenissen van Code Integrity zijn niet opgehaald: de host kwam niet zo ver, of de tijd van de hele proef was op.')
             }
@@ -3296,7 +3520,8 @@ function Invoke-ProofAvd {
                     $state.CiSigners = Invoke-ProofAvdCiEvidence `
                         -Item $ciItem -SubscriptionId $SubscriptionId -ProofDirectory $ProofDirectory -DeadlineUtc $DeadlineUtc `
                         -PollSeconds $PollSeconds -BudgetScale $BudgetScale -MaxChunks $CiMaxChunks `
-                        -ToolPath $CiToolPath -SignersFile $CiSignersFile
+                        -ToolPath $CiToolPath -SignersFile $CiSignersFile -Scope $CiScope `
+                        -ExportDirectory $CiExportDirectory -ExportKey $CiExportKey
                 }
                 catch {
                     $state.Notes.Add('De gebeurtenissen van Code Integrity zijn niet opgehaald: ' + (Protect-RiseText -Text $_.Exception.Message))
@@ -3389,6 +3614,8 @@ Export-ModuleMember -Function @(
     'ConvertFrom-ProofAvdEvidenceHeader',
     'Get-ProofAvdEvidenceChunk',
     'ConvertFrom-ProofAvdEvidencePayload',
+    'ConvertTo-ProofAvdSealedFiles',
+    'ConvertFrom-ProofAvdSealedFiles',
     'New-ProofAvdNames',
     'New-ProofAvdState',
     'Select-ProofAvdHosts',

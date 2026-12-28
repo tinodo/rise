@@ -851,10 +851,18 @@ Invoke-RiseTest -Name 'Proof: de workflow draait alleen na handmatige start, goe
             Assert-True -Condition ($stepCondition -match '^\$\{\{ always\(\) && steps\.login\.outcome == ''success''') `
                 -Message "de opruimstap '$stepName' draait na een annulering, zodra de eerste aanmelding gelukt is"
         }
+        elseif ($stepName -match '^Upload the sealed Code Integrity export') {
+            Assert-Equal '${{ !cancelled() && inputs.ci_scope == ''all'' }}' $stepCondition `
+                "de uploadstap '$stepName' draait ook na een mislukte proef, niet na een annulering, en alleen bij ci_scope all"
+        }
         else {
             Assert-Equal '' $stepCondition "de stap '$stepName' heeft geen eigen voorwaarde: een annulering stopt hem, en alleen de opruimstappen draaien daarna"
         }
     }
+    Assert-Equal 1 ([regex]::Matches($text, '(?m)^        uses: actions/upload-artifact@')).Count 'er is een artifact: de versleutelde export'
+    Assert-True -Condition ($text -match '(?m)^          path: \$\{\{ runner\.temp \}\}/rise-ci-export/ci-export\.sealed\.json\s*$' -and
+        $text -match '(?m)^          retention-days: 1\s*$') `
+        -Message 'het artifact bevat alleen het versleutelde bestand en blijft een dag'
     Assert-Equal 3 ([regex]::Matches($text, '(?m)^        uses: azure/login@')).Count `
         'drie aanmeldingen: een voor de proef, een nieuwe voor het opruimen en een tweede poging daarvan'
     Assert-True -Condition ($text -match '(?s)- name: Sign in to Azure again for the cleanup\s+id: login-again\s+if: \$\{\{ always\(\) && steps\.login\.outcome == ''success'' \}\}\s+continue-on-error: true') `

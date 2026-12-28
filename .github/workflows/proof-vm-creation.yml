@@ -81,6 +81,24 @@ on:
         required: true
         default: false
         type: boolean
+      ci_scope:
+        description: 'Met ci_signers: platform haalt alleen de gebeurtenissen over de AVD- en Azure-onderdelen op; all haalt alle gebeurtenissen 3076, 3077 en 3089 op, ook versleuteld in een artifact dat een dag blijft staan (vraagt ci_export_key).'
+        required: true
+        default: platform
+        type: choice
+        options:
+          - platform
+          - all
+      ci_soak_minutes:
+        description: Met ci_signers, wacht met het ophalen tot de host zoveel minuten geregistreerd is (0 tot 30).
+        required: true
+        default: '0'
+        type: string
+      ci_export_key:
+        description: 'Met ci_scope all: een openbare RSA-sleutel (SubjectPublicKeyInfo in base64, minstens 3072 bits). Alleen wie de privesleutel heeft, kan het artifact lezen.'
+        required: false
+        default: ''
+        type: string
       restart_gate:
         description: 'Met avd: healthy wacht voor de herstart tot de AVD-dienst de controle van de URL''s van de agent als geslaagd meldt, of tot 150 seconden voorbij zijn (hoogstens vier minuten); een herstart tijdens die eerste controle breekt haar af (fout 1223) en de dienst houdt dat resultaat meer dan tien minuten vast. none herstart direct na de registratie, zoals de proef eerder deed.'
         required: true
@@ -124,6 +142,9 @@ jobs:
           RISE_PROOF_AVD_REGION: ${{ inputs.avd_region }}
           RISE_PROOF_AGENT_INSTALL: ${{ inputs.agent_install }}
           RISE_PROOF_CI_SIGNERS: ${{ inputs.ci_signers }}
+          RISE_PROOF_CI_SCOPE: ${{ inputs.ci_scope }}
+          RISE_PROOF_CI_SOAK: ${{ inputs.ci_soak_minutes }}
+          RISE_PROOF_CI_KEY: ${{ inputs.ci_export_key }}
         run: |
           $vms = 0
           if (-not [int]::TryParse($env:RISE_PROOF_REQUIRED_VMS, [ref] $vms) -or $vms -lt 1 -or $vms -gt 14) {
@@ -154,6 +175,16 @@ jobs:
           }
           if ([bool]::Parse($env:RISE_PROOF_CI_SIGNERS) -and -not [bool]::Parse($env:RISE_PROOF_AVD)) {
             throw 'ci_signers hoort bij avd: zet ook avd aan.'
+          }
+          $soak = 0
+          if (-not [int]::TryParse($env:RISE_PROOF_CI_SOAK, [ref] $soak) -or $soak -lt 0 -or $soak -gt 30) {
+            throw 'ci_soak_minutes moet een geheel getal van 0 tot 30 zijn.'
+          }
+          if (($env:RISE_PROOF_CI_SCOPE -eq 'all' -or $soak -gt 0) -and -not [bool]::Parse($env:RISE_PROOF_CI_SIGNERS)) {
+            throw 'ci_scope all en ci_soak_minutes horen bij ci_signers: zet ook ci_signers aan.'
+          }
+          if ($env:RISE_PROOF_CI_SCOPE -eq 'all' -and $env:RISE_PROOF_CI_KEY -notmatch '^[A-Za-z0-9+/]{300,1200}={0,2}$') {
+            throw 'ci_scope all vraagt ci_export_key: een openbare RSA-sleutel van minstens 3072 bits in base64.'
           }
 
       - name: Set up .NET
@@ -233,6 +264,9 @@ jobs:
           RISE_PROOF_RISE_PROFILE: ${{ inputs.rise_profile }}
           RISE_PROOF_AGENT_INSTALL: ${{ inputs.agent_install }}
           RISE_PROOF_CI_SIGNERS: ${{ inputs.ci_signers }}
+          RISE_PROOF_CI_SCOPE: ${{ inputs.ci_scope }}
+          RISE_PROOF_CI_SOAK: ${{ inputs.ci_soak_minutes }}
+          RISE_PROOF_CI_KEY: ${{ inputs.ci_export_key }}
           RISE_PROOF_RESTART_GATE: ${{ inputs.restart_gate }}
         run: |
           ./deploy/proofs/Invoke-VmCreationProof.ps1 `
@@ -247,7 +281,11 @@ jobs:
             -RiseProfile:([bool]::Parse($env:RISE_PROOF_RISE_PROFILE)) `
             -AgentInstall $env:RISE_PROOF_AGENT_INSTALL `
             -RestartGate $env:RISE_PROOF_RESTART_GATE `
-            -CiSigners:([bool]::Parse($env:RISE_PROOF_CI_SIGNERS))
+            -CiSigners:([bool]::Parse($env:RISE_PROOF_CI_SIGNERS)) `
+            -CiScope $env:RISE_PROOF_CI_SCOPE `
+            -CiSoakMinutes ([int] $env:RISE_PROOF_CI_SOAK) `
+            -CiExportDirectory (Join-Path $env:RUNNER_TEMP 'rise-ci-export') `
+            -CiExportKey $env:RISE_PROOF_CI_KEY
 
       # Een tweede aanmelding: de OIDC-sessie van de eerste duurt ongeveer een uur, en de proef kan
       # langer lopen of zijn geannuleerd. Mislukt de aanmelding, dan volgt een tweede poging; mislukken
@@ -278,3 +316,15 @@ jobs:
         env:
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
         run: ./deploy/proofs/Invoke-VmCreationProof.ps1 -CleanupOnly
+
+      # Alleen bij ci_scope all: de versleutelde gebeurtenissen van Code Integrity, een dag. Ook na een mislukte proef; na een
+      # annulering niet. Alleen de houder van de privesleutel kan ze lezen: de repository is openbaar.
+      - name: Upload the sealed Code Integrity export
+        if: ${{ !cancelled() && inputs.ci_scope == 'all' }}
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rise-ci-export-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rise-ci-export/ci-export.sealed.json
+          retention-days: 1
+          if-no-files-found: warn

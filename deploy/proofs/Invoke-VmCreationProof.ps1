@@ -80,6 +80,21 @@ With AVD on a RISE image that runs the allow list of App Control in audit mode: 
 AVD components from one host and let image/tools/Get-AppControlAuditSigners.ps1 turn them into candidate signers for the
 allow list of the image. The result is a part of the summary; a problem here is a note, never a reason to fail.
 
+.PARAMETER CiScope
+With CiSigners. platform (the default): only the events about the AVD and Azure components. all: every event 3076, 3077
+and 3089 of the log, for whoever writes the rules of the allow list; needs CiExportKey, because the raw events only leave
+the runner encrypted (the repository is public).
+
+.PARAMETER CiSoakMinutes
+With CiSigners: wait, before the events are fetched, until the host has been registered this many minutes (0 to 30).
+
+.PARAMETER CiExportDirectory
+With CiScope all: the folder for the encrypted file with the events and the output of the tool.
+
+.PARAMETER CiExportKey
+With CiScope all: an RSA public key (SubjectPublicKeyInfo in base64, at least 3072 bits). Only the holder of the private
+key can read the export.
+
 .PARAMETER RestartGate
 With AVD: healthy (the default) lets the proof wait before the restart until the AVD service lists the check of the URLs of the
 agent as succeeded, or until 150 seconds have passed, at most four minutes. A restart that arrives while that first check runs
@@ -127,6 +142,21 @@ param(
 
     [Parameter(ParameterSetName = 'Run')]
     [switch] $CiSigners,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [ValidateSet('platform', 'all')]
+    [string] $CiScope = 'platform',
+
+    [Parameter(ParameterSetName = 'Run')]
+    [ValidateRange(0, 30)]
+    [int] $CiSoakMinutes = 0,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string] $CiExportDirectory = '',
+
+    [Parameter(ParameterSetName = 'Run')]
+    [ValidatePattern('^$|^[A-Za-z0-9+/]{300,1200}={0,2}$')]
+    [string] $CiExportKey = '',
 
     [Parameter(ParameterSetName = 'Run')]
     [ValidateSet('healthy', 'none')]
@@ -250,6 +280,12 @@ if ($Avd -and $agentInstallMode -eq 'image' -and -not $riseProfileId) {
 }
 if ($CiSigners -and -not $Avd) {
     throw 'CiSigners hoort bij de AVD-fase: zet ook Avd aan.'
+}
+if (($CiScope -eq 'all' -or $CiSoakMinutes -gt 0) -and -not $CiSigners) {
+    throw 'CiScope all en CiSoakMinutes horen bij CiSigners: zet ook CiSigners aan.'
+}
+if ($CiScope -eq 'all' -and (-not $CiExportKey -or -not $CiExportDirectory)) {
+    throw 'CiScope all vraagt CiExportKey en CiExportDirectory: de gebeurtenissen verlaten de runner alleen versleuteld.'
 }
 # P-13 tests the policy on locations, not the image: it always uses a Marketplace image,
 # so that a gallery image that is not replicated to the region cannot hide the policy.
@@ -499,7 +535,12 @@ try {
             -RiseProfileId $riseProfileId `
             -AgentInstall $agentInstallMode `
             -RestartGate $RestartGate `
-            -CollectCiSigners:$CiSigners
+            -CollectCiSigners:$CiSigners `
+            -CiScope $CiScope `
+            -CiSoakMinutes $CiSoakMinutes `
+            -CiExportDirectory $CiExportDirectory `
+            -CiExportKey $CiExportKey `
+            -CiMaxChunks $(if ($CiScope -eq 'all') { 80 } else { 40 })
         $state.Avd = $avdOutcome
         $avdPassed = [bool] $avdOutcome.Passed
         Write-ProofLog $avdOutcome.Verdict

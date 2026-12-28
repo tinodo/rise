@@ -402,6 +402,12 @@ function global:az {
                         default { $output = "rise.cisource=120`nrise.cifiles=90`nrise.cihits=3`nrise.ciazure=56`nrise.cimatched=$($evidence.Kept)`nrise.cimsi=2`nrise.cidira=60x-Windows-System32`nrise.cidirb=3x-Program-Files-Microsoft-RDInfra`nrise.cisigfound=250`nrise.cisigfiles=40`nrise.cisiga=38x-Valid`nrise.cisigia=Microsoft-Code-Signing-PCA-2011`nrise.cisigsa=Microsoft-Corporation`nrise.cisigfa=RDAgent`nrise.cisigb=2x-NotSigned`nrise.cisigfb=RDAgentBootLoader`nRISE-EVIDENCE read=$($evidence.Kept) groups=1 unique=1 kept=$($evidence.Kept) truncated=0 length=$($evidence.Length) sha256=$($evidence.Sha256)`n" }
                     }
                 }
+                elseif ($text -match '(?m)^\$RiseEvidenceMaxChars = \d+') {
+                    # The export of scope all: the whole log, with the fact lines of the script; the lines that the report
+                    # must not take over are one with a workflow command and one with other signs.
+                    $fake.Events.Add("ci-export-all:$vm")
+                    $output = "RISE-EVIDENCE-LOG records=131 oldest=1 size=1052672 max=67108864`nRISE-EVIDENCE-DIR id=3076 d1=1x-::add-mask::x`nRISE-EVIDENCE-DIR id=3076 d1=1x-Q:\rise-geheimpad`nRISE-EVIDENCE-READ source=log 3076=80 3077=20 3089=31`nRISE-EVIDENCE read=131 groups=3 unique=3 kept=131 truncated=0 length=$($evidence.Length) sha256=$($evidence.Sha256)`n"
+                }
                 elseif ($text -match '\$RiseChunkIndex = (?<k>\d+)') {
                     $k = [int] $Matches['k']
                     $fake.Events.Add("ci-chunk:${vm}:$k")
@@ -990,7 +996,15 @@ function Invoke-AvdFakeRun {
 
         [double] $BudgetScale = 0.002,
 
-        [switch] $CollectCiSigners
+        [switch] $CollectCiSigners,
+
+        [string] $CiScope = 'platform',
+
+        [int] $CiSoakMinutes = 0,
+
+        [string] $CiExportDirectory = '',
+
+        [string] $CiExportKey = ''
     )
 
     Reset-AvdFake
@@ -1025,7 +1039,11 @@ function Invoke-AvdFakeRun {
         -RiseProfileId $RiseProfileId `
         -AgentInstall $AgentInstall `
         -RestartGate $RestartGate `
-        -CollectCiSigners:$CollectCiSigners *>&1)
+        -CollectCiSigners:$CollectCiSigners `
+        -CiScope $CiScope `
+        -CiSoakMinutes $CiSoakMinutes `
+        -CiExportDirectory $CiExportDirectory `
+        -CiExportKey $CiExportKey *>&1)
     $isState = { $null -ne $_.PSObject.Properties['Verdict'] -and $null -ne $_.PSObject.Properties['Hosts'] }
     $state = @($everything | Where-Object $isState)[0]
     $log = @(
@@ -2382,6 +2400,8 @@ function New-CiFakeEvidence {
     # The result of Export-CodeIntegrityEvents.ps1 as the fake VM hands it out: gzip and base64 of <Events> with the events of
     # the fixture of the tool, and a comment of random text that does not compress (the tool skips comments), so that
     # more than one chunk is needed.
+    param([int] $ChunkSize = 3000)
+
     $fixture = [System.IO.File]::ReadAllText((Join-Path $script:Repository 'image\tests\fixtures\appcontrol-audit\platform.xml'))
     $random = [byte[]]::new(5000)
     [System.Random]::new(7).NextBytes($random)
@@ -2393,8 +2413,8 @@ function New-CiFakeEvidence {
     $gzip.Dispose()
     $base64 = [Convert]::ToBase64String($stream.ToArray())
     $chunks = [System.Collections.Generic.List[string]]::new()
-    for ($offset = 0; $offset -lt $base64.Length; $offset += 3000) {
-        $chunks.Add($base64.Substring($offset, [Math]::Min(3000, $base64.Length - $offset)))
+    for ($offset = 0; $offset -lt $base64.Length; $offset += $ChunkSize) {
+        $chunks.Add($base64.Substring($offset, [Math]::Min($ChunkSize, $base64.Length - $offset)))
     }
     $sha = [System.Security.Cryptography.SHA256]::Create()
     $hash = [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($base64))).Replace('-', '').ToLowerInvariant()
@@ -3385,6 +3405,68 @@ Invoke-RiseTest -Name 'AVD: een ontbrekende kopregel, te veel stukken, een kapot
     Assert-True -Condition (@($run.State.Notes | Where-Object { $_ -like 'De grootte van het logboek*' }).Count -eq 1) -Message 'het niet kunnen vergroten van het logboek staat als melding in de uitkomst'
 }
 
+Invoke-RiseTest -Name 'AVD: ci_scope all haalt alle gebeurtenissen na de wachttijd op, zet ze versleuteld klaar en toont in de run alleen aantallen' -Action {
+    $evidence = New-CiFakeEvidence -ChunkSize 3900
+    $rsa = [System.Security.Cryptography.RSA]::Create(3072)
+    $publicKey = [Convert]::ToBase64String($rsa.ExportSubjectPublicKeyInfo())
+    $privateKey = [Convert]::ToBase64String($rsa.ExportPkcs8PrivateKey())
+    $rsa.Dispose()
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-ci-all-' + [guid]::NewGuid().ToString('N'))
+    try {
+        $export = Join-Path $work 'export'
+        $run = Invoke-AvdFakeRun -Hosts 2 -RiseProfileId 'avd-proof' -AgentInstall image -CollectCiSigners -CiScope all -CiSoakMinutes 5 `
+            -CiExportDirectory $export -CiExportKey $publicKey -Scenario @{ CiEvidence = $evidence }
+        $state = $run.State
+        $fake = $global:AVD_FAKE
+        $ci = $state.CiSigners
+        Assert-True -Condition ($state.Passed -and $ci.Status -eq 'ok' -and $ci.Scope -eq 'all' -and $ci.ChunkChars -eq 3900 -and $ci.Chunks -eq $evidence.Chunks.Count) `
+            -Message "alle gebeurtenissen kwamen in stukken van 3900 tekens binnen (toestand $($ci.Status): $(@($ci.Notes) -join ' '))"
+        Assert-True -Condition ($state.CiSoak.Requested -eq 5 -and $state.CiSoak.Registered -ge 0 -and $null -ne $state.CiSoak.SinceRestart -and $state.Phases.Contains('wachten-ci')) `
+            -Message "de wachttijd staat in de uitkomst ($($state.CiSoak | ConvertTo-Json -Compress))"
+        Assert-True -Condition (@($fake.Events | Where-Object { $_ -like 'ci-export-all:*' }).Count -eq 1 -and @($fake.Events | Where-Object { $_ -like 'ci-export:*' }).Count -eq 0) `
+            -Message 'een export van het hele logboek, zonder het filter op AVD-mappen'
+        $bodies = @($fake.Bodies | Where-Object { $_.Path -like '*/runCommands/rise-avd-ci-*' -and $_.Method -eq 'put' })
+        Assert-True -Condition ($bodies[1].Json -match 'RiseEvidenceMaxChars = \d+' -and $bodies[1].Json -notmatch 'rise-ci-avd\.xml' -and $bodies[2].Json -match 'RiseChunkSize = 3900') `
+            -Message 'de export en elk stuk krijgen hun grootte mee'
+
+        $files = @(Get-ChildItem -LiteralPath $export -Recurse -File)
+        Assert-True -Condition ($files.Count -eq 1 -and $files[0].Name -eq 'ci-export.sealed.json' -and $files[0].FullName -eq $ci.SealedFile) -Message 'in de map staat alleen het versleutelde bestand'
+        Assert-True -Condition ([System.IO.File]::ReadAllText($files[0].FullName) -notmatch '<Events|candidates') -Message 'en daarin staat niets leesbaars'
+        $opened = @(ConvertFrom-ProofAvdSealedFiles -Path $ci.SealedFile -PrivateKey $privateKey -Destination (Join-Path $work 'opened'))
+        Assert-Equal 'code-integrity-events.xml,signers.json' (@($opened | ForEach-Object { Split-Path -Leaf $_ } | Sort-Object) -join ',') 'met de privesleutel komen de gebeurtenissen en de lijst van de tool eruit'
+        Assert-True -Condition ([System.IO.File]::ReadAllText((Join-Path $work 'opened\code-integrity-events.xml')).StartsWith('<Events>')) -Message 'de gebeurtenissen zijn heel'
+        Assert-True -Condition (@(([System.IO.File]::ReadAllText((Join-Path $work 'opened\signers.json')) | ConvertFrom-Json).candidates).Count -ge 1) -Message 'de lijst van de tool is heel'
+
+        $markdown = (Format-ProofAvdLines -Avd $state) -join "`n"
+        Assert-True -Condition ($markdown -match 'alle gebeurtenissen van de host' -and $markdown -match 'RISE-EVIDENCE-LOG records=131' -and $markdown -match 'RISE-EVIDENCE-READ source=log 3076=80' `
+                -and $markdown -match 'hoogstens 3900 tekens' -and $markdown -match 'kandidaat-ondertekenaar' -and $markdown -match 'versleuteld in het artifact' `
+                -and $markdown -match 'minuten geregistreerd \(gevraagd: 5\) en [\d,.]+ minuten na de herstart') `
+            -Message 'de samenvatting toont de aantallen, de wachttijd en waar de gebeurtenissen staan'
+        Assert-True -Condition ($markdown -notmatch '::add-mask|rise-geheimpad|De JSON van de tool|<Event |SystemTime') -Message 'geen workflowopdracht, geen pad, geen JSON van de tool en geen ruwe XML in de openbare samenvatting'
+        $cut = $ci.PSObject.Copy()
+        $cut.Header = [pscustomobject]@{ Kept = 100; Unique = 2; Truncated = $true }
+        Assert-True -Condition (((Format-ProofAvdCiLines -Ci $cut) -join "`n") -match 'ingekort: de oudste groepen zijn bewaard') -Message 'een ingekorte export staat in de samenvatting'
+
+        $short = [System.Security.Cryptography.RSA]::Create(2048)
+        $shortKey = [Convert]::ToBase64String($short.ExportSubjectPublicKeyInfo())
+        $short.Dispose()
+        $item = [pscustomobject]@{
+            VmName = 'riseproof-01'
+            Region = 'northeurope'
+            VmId = "/subscriptions/$script:Subscription/resourceGroups/rg-riseproof-test/providers/Microsoft.Compute/virtualMachines/riseproof-01"
+        }
+        Reset-AvdFake
+        $global:AVD_FAKE.Scenario.CiEvidence = $evidence
+        $refused = Invoke-ProofAvdCiEvidence -Item $item -SubscriptionId $script:Subscription -ProofDirectory $script:ProofDirectory `
+            -DeadlineUtc ([datetime]::UtcNow.AddMinutes(30)) -PollSeconds 0 -BudgetScale 0.002 -Scope all -ExportDirectory (Join-Path $work 'short') -ExportKey $shortKey
+        Assert-True -Condition ($refused.Status -eq 'ok' -and -not $refused.SealedFile -and ($refused.Notes -join ' ') -match 'niet versleuteld klaargezet' -and -not (Test-Path -LiteralPath (Join-Path $work 'short\ci-export.sealed.json'))) `
+            -Message 'een te korte sleutel: geen bestand, een melding, geen fout'
+    }
+    finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Invoke-RiseTest -Name 'AVD: het filter van de VM kiest de gebeurtenissen over de AVD- en Azure-mappen, ook als het pad in een ander veld of in het proces staat, en telt per map' -Action {
     # The real filter and the export script of the image run in a child process (Windows PowerShell, the shell of the VM, when
     # it is there), with a made-up Get-WinEvent and SystemRoot in a temp folder: nothing is read from the real log and nothing
@@ -3606,6 +3688,14 @@ Invoke-RiseTest -Name 'AVD: de workflow en het script hebben de invoer agent_ins
         -Message 'het script weigert image zonder RISE-profiel en CiSigners zonder AVD'
     Assert-True -Condition ($proofScript -match '(?s)\[ValidateSet\(''healthy'', ''none''\)\]\s*\r?\n\s*\[string\] \$RestartGate = ''healthy''' -and $proofScript -match '-RestartGate \$RestartGate') `
         -Message 'het script heeft RestartGate, standaard healthy, en geeft het door aan de AVD-fase'
+    Assert-True -Condition ($text -match '(?s)\n      ci_scope:\s*\r?\n.*?\n        default: platform\s*\r?\n        type: choice\s*\r?\n        options:\s*\r?\n          - platform\s*\r?\n          - all' `
+            -and $text -match '(?s)\n      ci_soak_minutes:\s*\r?\n.*?\n        default: ''0''\s*\r?\n' -and $text -match '(?s)\n      ci_export_key:\s*\r?\n') `
+        -Message 'ci_scope (standaard platform), ci_soak_minutes (standaard 0) en ci_export_key zijn invoer'
+    Assert-True -Condition ($text -match 'RISE_PROOF_CI_KEY: \$\{\{ inputs\.ci_export_key \}\}' -and $text -match '-CiScope \$env:RISE_PROOF_CI_SCOPE' -and $text -match '-CiSoakMinutes \(\[int\] \$env:RISE_PROOF_CI_SOAK\)' `
+            -and $text -match '-CiExportKey \$env:RISE_PROOF_CI_KEY' -and $text -match '(?s)\n  check:.*ci_scope all en ci_soak_minutes horen bij ci_signers.*ci_scope all vraagt ci_export_key.*\n  vm-creation:') `
+        -Message 'ze gaan via omgevingsvariabelen naar het script en onmogelijke combinaties stoppen vóór de goedkeuring'
+    Assert-True -Condition ($proofScript -match "\[ValidateSet\('platform', 'all'\)\]" -and $proofScript -match 'CiScope all vraagt CiExportKey en CiExportDirectory') `
+        -Message 'het script weigert all zonder sleutel en map'
 }
 
 Get-TestCounts | ConvertTo-Json -Compress

@@ -1444,7 +1444,7 @@ function Format-ProofAvdLines {
         }
         $lines.Add('')
     }
-    foreach ($ciLine in @(Format-ProofAvdCiLines -Ci (Get-ProofValue -InputObject $Avd -Name 'CiSigners'))) {
+    foreach ($ciLine in @(Format-ProofAvdCiLines -Ci (Get-ProofValue -InputObject $Avd -Name 'CiSigners') -Soak (Get-ProofValue -InputObject $Avd -Name 'CiSoak'))) {
         $lines.Add($ciLine)
     }
     $devices = @(Get-ProofValue -InputObject $Avd -Name 'LeftBehindDevices' -Default @())
@@ -1479,13 +1479,17 @@ function Format-ProofAvdCiLines {
     [CmdletBinding()]
     param(
         [AllowNull()]
-        [object] $Ci
+        [object] $Ci,
+
+        [AllowNull()]
+        [object] $Soak
     )
 
-    # The audit events of App Control about the platform components (AVD, the VM agent and the extension handlers), for the
-    # owner of the allow list of the image. What is shown is the JSON of image/tools/Get-AppControlAuditSigners.ps1
-    # (publishers, certificate authorities, TBS hashes, file names and versions; no path of the VM that is not under one of
-    # those folders, no computer name, no raw XML).
+    # The audit events of App Control, for the owner of the allow list of the image. With scope platform (the platform
+    # components AVD, the VM agent and the extension handlers) the JSON of image/tools/Get-AppControlAuditSigners.ps1 is
+    # shown (publishers, certificate authorities, TBS hashes, file names and versions; no path of the VM that is not under
+    # one of those folders, no computer name, no raw XML). With scope all the events and that JSON are only in the sealed
+    # artifact: the run of a public repository shows counts.
     if ($null -eq $Ci) {
         return @()
     }
@@ -1493,10 +1497,30 @@ function Format-ProofAvdCiLines {
     $status = [string] (Get-ProofValue -InputObject $Ci -Name 'Status' -Default 'not-run')
     $header = Get-ProofValue -InputObject $Ci -Name 'Header'
     $selected = Get-ProofValue -InputObject $Ci -Name 'Selected'
-    $lines.Add('### Code Integrity (audit): de onderdelen van AVD en Azure')
+    $all = ([string] (Get-ProofValue -InputObject $Ci -Name 'Scope' -Default 'platform') -eq 'all')
+    $lines.Add($(if ($all) { '### Code Integrity (audit): alle gebeurtenissen van de host' } else { '### Code Integrity (audit): de onderdelen van AVD en Azure' }))
     $lines.Add('')
+    if ($all) {
+        $factLines = @(Get-ProofValue -InputObject $Ci -Name 'FactLines' -Default @())
+        if ($factLines.Count -gt 0) {
+            $lines.Add('```text')
+            foreach ($factLine in $factLines) {
+                $lines.Add([string] $factLine)
+            }
+            $lines.Add('```')
+            $lines.Add('')
+        }
+    }
+    if ($null -ne $Soak) {
+        $sinceRestart = Get-ProofValue -InputObject $Soak -Name 'SinceRestart'
+        $lines.Add(
+            "De host was bij het ophalen $(Get-ProofValue -InputObject $Soak -Name 'Registered' -Default '?') minuten geregistreerd " +
+            "(gevraagd: $(Get-ProofValue -InputObject $Soak -Name 'Requested' -Default '?'))" +
+            $(if ($null -ne $sinceRestart) { " en $sinceRestart minuten na de herstart" } else { '' }) + '.')
+        $lines.Add('')
+    }
     $seen = ''
-    if ($null -ne $selected) {
+    if (-not $all -and $null -ne $selected) {
         $folders = @(Get-ProofValue -InputObject $selected -Name 'Directories' -Default @())
         $signatures = @(Get-ProofValue -InputObject $selected -Name 'Signatures' -Default @())
         $installers = [string] (Get-ProofValue -InputObject $selected -Name 'Installers' -Default '?')
@@ -1515,19 +1539,31 @@ function Format-ProofAvdCiLines {
     switch ($status) {
         'ok' {
             $chunks = [int] (Get-ProofValue -InputObject $Ci -Name 'Chunks' -Default 0)
+            $chunkChars = [int] (Get-ProofValue -InputObject $Ci -Name 'ChunkChars' -Default 3000)
             $lines.Add(
                 $seen + "Van een host zijn $(Get-ProofValue -InputObject $header -Name 'Kept' -Default '?') gebeurtenissen opgehaald " +
-                "(na groeperen en ontdubbelen: $(Get-ProofValue -InputObject $header -Name 'Unique' -Default '?') groepen; $chunks stuk(ken) van hoogstens 3000 tekens; lengte en SHA-256 gecontroleerd) " +
-                'en door image/tools/Get-AppControlAuditSigners.ps1 omgezet in kandidaat-ondertekenaars. Een mens kiest wat in platform-signers.json komt.')
+                "(na groeperen en ontdubbelen: $(Get-ProofValue -InputObject $header -Name 'Unique' -Default '?') groepen; $chunks stuk(ken) van hoogstens $chunkChars tekens; lengte en SHA-256 gecontroleerd) " +
+                'en door image/tools/Get-AppControlAuditSigners.ps1 omgezet in kandidaat-ondertekenaars. Een mens kiest wat in platform-signers.json komt.' +
+                $(if ($all -and [bool] (Get-ProofValue -InputObject $header -Name 'Truncated' -Default $false)) {
+                        ' De export paste niet in wat deze run kon ophalen en is ingekort: de oudste groepen zijn bewaard, de nieuwste ontbreken.'
+                    } else { '' }))
         }
         'empty' {
-            $lines.Add(
-                $seen + 'Geen enkele gebeurtenis ging over een onderdeel van AVD of Azure. Of de toegestane lijst liet die onderdelen al toe, ' +
-                'of de gebeurtenissen staan niet in het logboek (het logboek was te klein, of de lijst staat niet in auditmodus).')
+            $lines.Add($(if ($all) {
+                        'Het logboek had geen enkele gebeurtenis 3076, 3077 of 3089.'
+                    }
+                    else {
+                        $seen + 'Geen enkele gebeurtenis ging over een onderdeel van AVD of Azure. Of de toegestane lijst liet die onderdelen al toe, ' +
+                        'of de gebeurtenissen staan niet in het logboek (het logboek was te klein, of de lijst staat niet in auditmodus).'
+                    }))
         }
         default {
             $lines.Add($seen + "De gebeurtenissen zijn niet (helemaal) opgehaald (toestand: $status).")
         }
+    }
+    if ($all -and (Get-ProofValue -InputObject $Ci -Name 'SealedFile' -Default '')) {
+        $lines.Add('')
+        $lines.Add('De gebeurtenissen en, als de tool slaagde, haar JSON staan versleuteld in het artifact van deze run. Het blijft een dag staan en alleen de houder van de privesleutel kan het lezen.')
     }
     $lines.Add('')
     foreach ($note in @(Get-ProofValue -InputObject $Ci -Name 'Notes' -Default @())) {
@@ -1549,6 +1585,9 @@ function Format-ProofAvdCiLines {
         }
         catch {
             $pretty = $json
+        }
+        if ($all) {
+            return @($lines)
         }
         if ($pretty.Length -gt 400000) {
             $pretty = $pretty.Substring(0, 400000)
