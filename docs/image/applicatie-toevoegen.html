@@ -97,6 +97,45 @@
 <p><strong>Nog niet bekend.</strong> Vanaf MATLAB R2024a heeft elke installatie MathWorks Service Host nodig: achtergrondprocessen, en bij elke start van MATLAB komt er een eigen clientproces bij.<sup class="ref"><a href="#b-mathworks">[3]</a></sup> Die processen zijn kindprocessen en zijn ook netwerkclients. Of MATLAB werkt als naast de licentieserver niets bereikbaar is, is niet gemeten. Werkt het niet, dan voldoet MATLAB niet aan de regels hierboven. Dan is een andere werkwijze voor dat examen nodig, of een bewuste wijziging van de regel. Die wijziging is een besluit van de eigenaar van het examen en geen instelling van het pakket.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></p>
 </div>
 
+<h2 id="office">Voorbeeld: Office (Word, Excel en PowerPoint)</h2>
+<p>Office zit als pakket <code>rise-office</code> in de repository. Het installeert Microsoft 365 Apps for enterprise met de Office Deployment Tool, alleen Word, Excel en PowerPoint. OneDrive, Teams, Outlook, Publisher, Access, OneNote en Skype for Business worden niet geinstalleerd en de updates staan uit.<sup class="ref"><a href="#b-office-odt">[5]</a></sup> Het pakket is nog niet in Azure gebouwd: wat hieronder staat, volgt uit de documentatie van Microsoft en uit de code. Er is bewust geen Office op de ontwikkelcomputer geinstalleerd om de lijst uit te meten.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></p>
+
+<h3 id="office-blokkeert">Wat het pakket en het beleid blokkeren</h3>
+<ul>
+<li>De hoofdschakelaar voor verbonden ervaringen staat uit. Dat zet ook online opslag, samenwerken in een bestand en Copilot uit. Ervaringen die inhoud analyseren, online sjablonen en afbeeldingen, optionele ervaringen en diagnosegegevens staan ook uit.<sup class="ref"><a href="#b-office-privacy">[6]</a></sup></li>
+<li>Cloudlocaties zijn verborgen en aanmelden kan alleen met een organisatieaccount. Een getypt adres naar SharePoint kan Office daarmee nog niet tegenhouden: de grens is het netwerk, niet Office.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+<li>Macro's en VBA staan uit, er zijn geen vertrouwde locaties en geen vertrouwde documenten, en invoegtoepassingen zijn uit. Voor ingebedde programma's in een document is alleen de applicatiecontrole zeker; de andere maatregelen zijn extra en kunnen falen.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+<li>De updates staan uit en de knop om bij te werken is verborgen. Een nieuwe versie komt met de maandelijkse bouw van het image.<sup class="ref"><a href="#b-office-avd">[8]</a></sup></li>
+<li>Voor de applicatiecontrole maakt de bouw een aanvulling uit de bestanden die er echt staan, en AppLocker laat van dit pakket alleen Word, Excel en PowerPoint starten. Programma's die Office zelf start, krijgen pas een regel nadat een testronde heeft laten zien dat ze nodig zijn.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+</ul>
+
+<h3 id="office-licentie">Licentie en netwerk</h3>
+<ul>
+<li>De licentie is per gebruiker: de student meldt zich aan met zijn eigen organisatieaccount. Elke examen-VM is nieuw. Daarom staat gedeelde computeractivering aan: zonder die schakelaar telt elke VM als een van de vijf apparaten van de student.<sup class="ref"><a href="#b-office-sca">[4]</a></sup></li>
+<li>Gedeelde activering werkt niet voor elk abonnement. Het werkt met elk plan dat Microsoft 365 Apps for enterprise bevat (bijvoorbeeld Office 365 E3, Microsoft 365 E5 en de onderwijsplannen A3 en A5) en met Microsoft 365 Business Premium, maar niet met Microsoft 365 Business Standard. Controleer vooraf welk abonnement uw studenten hebben.<sup class="ref"><a href="#b-office-sca">[4]</a></sup></li>
+<li>Office moet de licentiedienst van Microsoft kunnen bereiken. Het pakket noemt daarvoor elf hosts (activering, de clientconfiguratie van de licentiedienst, aanmelden met Entra en de controle op ingetrokken certificaten) en geen host van OneDrive, SharePoint, Bing, Copilot of de telemetrie.<sup class="ref"><a href="#b-office-urls">[7]</a></sup></li>
+<li><strong>De firewall van de VM werkt op IP-adressen.</strong> Deze Microsoft-hosts delen adressen met andere Microsoft-diensten. De echte grens per host is de FQDN-regel van de netwerkbeheerder en het beleid van Office zelf. De regels van de VM zijn een tweede laag, geen vervanging.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></li>
+</ul>
+
+<h3 id="office-school">Wat een school mag aanpassen</h3>
+<ul>
+<li>De talen en het updatekanaal (standaard Monthly Enterprise, zonder vaste versie) in <code>configuration.xml</code>, en een vaste versie als de school dat wil.</li>
+<li>De versie van de Office Deployment Tool: de controlesom in <code>pack.json</code> hoort bij een bestand met een versie in de naam. Een nieuwe versie is een nieuw bestand en een nieuwe controlesom; de stappen staan in het <code>README.md</code> van het pakket.</li>
+<li>Meer Office-apps, of kindprocessen die een testronde nodig bleek te hebben. Dat is een wijziging van het pakket en hoort bij een pull request met een tweede lezer.</li>
+<li>Niet: de updates aanzetten, een andere bron dan de Office-CDN of de licentiehosts verbreden zonder dat de netwerkbeheerder meegaat.</li>
+</ul>
+
+<h3 id="office-bouwen">Een bouw met Office proberen</h3>
+<p>Er zijn twee configuraties voor de eerste bouw: <code>image/config/rise-smoke-office-audit.json</code> (applicatiecontrole in audit, de verbodsbasis gehandhaafd; deze eerst, want ze laat zien welke bestanden en kindprocessen nog een regel nodig hebben) en <code>image/config/rise-smoke-enforced-office.json</code> (alles gehandhaafd). Beide noemen <code>rise-testapp</code> en <code>rise-office</code> en hebben een bouwtijd van 180 minuten in plaats van 120, omdat de installatie van Office tot 80 minuten mag duren. Het testprofiel van de pijplijn neemt Word, Excel en PowerPoint over uit de startbestanden van het pakket.</p>
+
+<h3 id="office-onbekend">Wat nog niet gemeten is</h3>
+<ul>
+<li>Of de installatie op de build-VM slaagt en hoe lang die duurt. Welke diensten, taken en programma's Office neerzet, is uit documentatie afgeleid. De eerste bouw toont de volledige lijst die nog ontbreekt in een keer.</li>
+<li>Of Word, Excel en PowerPoint als student starten onder AppLocker en de applicatiecontrole, welke bestanden de aanvulling nog mist en hoe groot de aanvulling wordt.</li>
+<li>Of de stille aanmelding in een sessie met Entra onder de dichte firewall werkt, welke hosts Office echt nodig heeft en of de student bij de eerste start nog een dialoogvenster ziet. De kleinste lijst hosts die werkt, is niet vastgesteld.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup></li>
+<li>Of een student vanuit Word een adres van SharePoint of OneDrive kan bereiken.</li>
+</ul>
+
 <h2 id="meer">Meer lezen</h2>
 <ul>
 <li><a href="index.html">Het veilige examenimage</a>: wat een student kan, de lagen en de stand.</li>
@@ -104,11 +143,16 @@
 </ul>
 
 <h2 id="bronnen">Bronnen</h2>
-<p class="klein">De bronnen zijn bekeken op 21 december 2026. Wat niet uit een bron komt, hoort bij het ontwerp van het examenimage.</p>
+<p class="klein">De bronnen zijn bekeken op 21 december 2026, de bronnen van Office op 28 december 2026. Wat niet uit een bron komt, hoort bij het ontwerp van het examenimage.</p>
 <ol class="bronnen">
 <li id="b1"><a href="https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/applications-that-can-bypass-appcontrol">Applications that can bypass App Control and how to block them</a> (Microsoft Learn)</li>
 <li id="b2"><a href="https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/design/deploy-multiple-appcontrol-policies">Use multiple App Control for Business policies</a> (Microsoft Learn)</li>
 <li id="b-mathworks"><a href="https://www.mathworks.com/help/install/ug/what-is-mathworks-service-host.html">What Is MathWorks Service Host?</a> (MathWorks)</li>
+<li id="b-office-sca"><a href="https://learn.microsoft.com/en-us/microsoft-365-apps/licensing-activation/overview-shared-computer-activation">Overview of shared computer activation for Microsoft 365 Apps</a> (Microsoft Learn, bijgewerkt 30 november 2026)</li>
+<li id="b-office-odt"><a href="https://learn.microsoft.com/en-us/microsoft-365-apps/deploy/office-deployment-tool-configuration-options">Configuration options for the Office Deployment Tool</a> (Microsoft Learn, bijgewerkt 29 september 2026)</li>
+<li id="b-office-privacy"><a href="https://learn.microsoft.com/en-us/microsoft-365-apps/privacy/manage-privacy-controls">Use policy settings to manage privacy controls for Microsoft 365 Apps for enterprise</a> (Microsoft Learn, bijgewerkt 17 december 2026)</li>
+<li id="b-office-urls"><a href="https://learn.microsoft.com/en-us/microsoft-365/enterprise/urls-and-ip-address-ranges">Microsoft 365 URLs and IP address ranges</a> (Microsoft Learn; de lijst met eindpunten, versie 2026113000, gelezen op 28 december 2026)</li>
+<li id="b-office-avd"><a href="https://learn.microsoft.com/en-us/azure/virtual-desktop/install-office-on-wvd-master-image">Install Office on a custom VHD image</a> (Microsoft Learn, Azure Virtual Desktop, bijgewerkt 21 juni 2025)</li>
 </ol>
 
 <h3 id="projectbronnen">Ontwerp en code van het examenimage</h3>
@@ -120,7 +164,7 @@
 </main>
 
 <footer>
-<p>Laatst bijgewerkt op 26 december 2026.</p>
+<p>Laatst bijgewerkt op 28 december 2026.</p>
 </footer>
 </body>
 </html>

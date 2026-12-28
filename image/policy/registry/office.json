@@ -7,7 +7,7 @@
       "name": "disconnectedstate",
       "type": "DWord",
       "value": 2,
-      "note": "Hoofdschakelaar verbonden ervaringen uit: het beleid 'uitgeschakeld' schrijft 2 (omgekeerd). Zet ook online opslag, co-authoring en Copilot uit (Learn, besluit 8). Waarde uit ADMX-kopie; build controleert tegen de officiële ADMX [ANECDOTE]."
+      "note": "Hoofdschakelaar verbonden ervaringen uit: 2 = Disabled (1 = Enabled), dus omgekeerd. Zet ook online opslag, co-authoring en Copilot uit; de licentiedienst blijft werken. Naam en waarden: Learn 'manage-privacy-controls' (2026-12-17) [BRON]."
     },
     {
       "scope": "nonadmin",
@@ -15,7 +15,7 @@
       "name": "usercontentdisabled",
       "type": "DWord",
       "value": 2,
-      "note": "Ervaringen die inhoud analyseren uit (2 = uit, 1 = aan; omgekeerd). Naam: Learn [BRON]; waarde uit ADMX-kopie, build controleert tegen de officiële ADMX [ANECDOTE]."
+      "note": "Ervaringen die inhoud analyseren uit: 2 = Disabled (1 = Enabled). Naam en waarden: Learn 'manage-privacy-controls' (2026-12-17) [BRON]."
     },
     {
       "scope": "nonadmin",
@@ -23,7 +23,31 @@
       "name": "downloadcontentdisabled",
       "type": "DWord",
       "value": 2,
-      "note": "Ervaringen die online inhoud downloaden uit (2 = uit, 1 = aan; omgekeerd). Naam: Learn [BRON]; waarde uit ADMX-kopie, build controleert tegen de officiële ADMX [ANECDOTE]."
+      "note": "Ervaringen die online inhoud downloaden (sjablonen, afbeeldingen) uit: 2 = Disabled (1 = Enabled). Naam en waarden: Learn 'manage-privacy-controls' (2026-12-17) [BRON]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common\\privacy",
+      "name": "controllerconnectedservicesenabled",
+      "type": "DWord",
+      "value": 2,
+      "note": "Extra optionele verbonden ervaringen (Bing, 3D-kaarten) uit: 2 = Disabled (1 = Enabled). Zonder deze waarde zou de eerste start een dialoog over optionele ervaringen kunnen tonen. Learn 'manage-privacy-controls' (2026-12-17) [BRON]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\common\\clienttelemetry",
+      "name": "sendtelemetry",
+      "type": "DWord",
+      "value": 3,
+      "note": "Diagnosegegevens van Office: 3 = Neither (1 = Required, 2 = Optional). Verplichte servicegegevens blijven gaan; het netwerk blokkeert de telemetriehosts. Learn 'manage-privacy-controls' (2026-12-17) [BRON]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Policies\\Microsoft\\Office\\16.0\\common",
+      "name": "InsiderSlabBehavior",
+      "type": "DWord",
+      "value": 2,
+      "note": "Geen Office Insider-kanaal onder Bestand > Account kiezen. Waarde 2: Learn 'install-office-on-wvd-master-image' (Azure Virtual Desktop, 2025-06-21) [BRON]."
     },
     {
       "scope": "nonadmin",

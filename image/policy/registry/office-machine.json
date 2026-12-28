@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "settings": [
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Office\\16.0\\common\\officeupdate",
+      "name": "hideupdatenotifications",
+      "type": "DWord",
+      "value": 1,
+      "note": "Geen updatemeldingen van Office (de updates staan uit via de ODT, zie packs/rise-office). Learn 'install-office-on-wvd-master-image' (2025-06-21) [BRON]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Office\\16.0\\common\\officeupdate",
+      "name": "hideenabledisableupdates",
+      "type": "DWord",
+      "value": 1,
+      "note": "De knop Update-opties onder Bestand > Account verbergen: een student kan niet op Nu bijwerken drukken. Learn 'install-office-on-wvd-master-image' (2025-06-21) [BRON]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Office\\16.0\\common",
+      "name": "vbaoff",
+      "type": "DWord",
+      "value": 1,
+      "note": "VBA uit als beleid van de computer. Bronnen spreken elkaar tegen over HKCU of HKLM (ADMX-kopie 5568.1000: HKLM; een andere kopie: HKCU, zie office.json): daarom staan beide. Geen Learn-pagina [ANECDOTE]; de build controleert tegen de ADMX."
+    }
+  ]
+}

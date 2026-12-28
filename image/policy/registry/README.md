@@ -12,7 +12,8 @@ De code die de bestanden laadt en `Registry.pol` schrijft staat in [`RisePolicy.
 | `windows.json` | machine | AI, zoeken, consumentenfuncties, OneDrive, klembordgeschiedenis, updates uit, apps niet terug laten komen | besluit 8, 10, 11 en 14 |
 | `defender.json` | machine | ASR-regels in blokmodus, VBS, geheugenintegriteit, Credential Guard | besluit 3, 14 en 17, proef 9 |
 | `edge.json` | machine | vaste Edge-beleidsregels | besluit 9 en 10 |
-| `office.json` | nonadmin | Office: cloud uit, macro's en ingebedde programma's, vertrouwde locaties | besluit 8 |
+| `office.json` | nonadmin | Office: cloud uit, macro's en ingebedde programma's, vertrouwde locaties, privacy en diagnosegegevens | besluit 8 |
+| `office-machine.json` | machine | Office: updatemeldingen en de knop Update-opties verbergen, VBA uit voor de computer (de updates zelf gaan uit in het pakket `rise-office`) | besluit 8 |
 | `shell.json` | nonadmin | beperkingen van de shell en het startprogramma van de sessie | besluit 2, bijlage B |
 
 De websitelijst en de startpagina van Edge staan niet in `edge.json`. Ze komen uit het profiel en worden bij de eerste start gemaakt met `Get-RiseEdgeRegistrySettings`.
@@ -151,14 +152,15 @@ Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens 
 - PUA-bescherming en Network Protection: niet in de notities.
 - USB via RemoteFX (`fUsbRedirectionEnableMode`): niet in de notities. `fDisablePNPRedir` staat aan.
 - Richting van het klembord: alleen `fDisableClip` (beide richtingen uit) is gezet.
-- Office: expliciete waarden voor Protected View, `macroruntimescanscope`, `forceruntimeavscan` en `controllerconnectedservicesenabled`.
+- Office: expliciete waarden voor Protected View, `macroruntimescanscope` en `forceruntimeavscan`.
 - Edge: `DynamicCodeSettings`, SmartScreen, `AutofillSettings`, standaardrechten voor locatie, meldingen, USB en Bluetooth, `ProxySettings`, `CopilotBrowserUse*` en de Edge Update-waarden `InstallDefault` en `AutoUpdateCheckPeriodMinutes`.
-- Office-updates uit: dat gaat via de Office Deployment Tool (`<Updates Enabled="FALSE"/>` bij de installatie van het pakket), niet via het register.
+- Office-updates uit: dat gaat via de Office Deployment Tool (`<Updates Enabled="FALSE"/>` bij de installatie van het pakket `rise-office`). Het register verbergt alleen de meldingen en de knop Update-opties (`office-machine.json`); `enableautomaticupdates` staat er niet: alleen een kopie van een ADMX-bestand noemt hem.
+- Office, bekeken voor een examen (zie `image/packs/rise-office/README.md`, 'Beleid van Office'): de eerste-startdialogen (welkomstfilm, 'First things first') hebben geen beleid op Learn; de EULA gaat via de ODT (`AcceptEULA`). Of de student bij de eerste start nog een dialoog ziet, is niet gemeten (proef 6).
 
 ### Waarden die de build moet controleren
 
 - Het watermerk (`fEnableWatermarking` en vijf andere waarden): de namen en waarden komen uit een kopie van het AVD-beleidsbestand. Controleer ze tegen het officiële beleidsbestand.
-- Alle waarden van Office met de status `[ANECDOTE]`: controleer ze tegen de officiële ADMX van Office.
+- Alle waarden van Office met de status `[ANECDOTE]`: controleer ze tegen de officiële ADMX van Office. De privacywaarden (`disconnectedstate`, `usercontentdisabled`, `downloadcontentdisabled`, `controllerconnectedservicesenabled`, `sendtelemetry`) zijn sinds de beoordeling voor het pakket `rise-office` `[BRON]` (Learn, *manage-privacy-controls*, 2026-12-17). `vbaoff` staat zowel per gebruiker als per computer, omdat de bronnen elkaar tegenspreken.
 - De hoofdschakelaar `ExploitGuard_ASR_Rules` komt alleen uit het ADMX-bestand van Windows. Het registerpad van de ASR-regels is afgeleid. Controleer het na het toepassen met `Get-MpPreference`.
 - `PackagerPrompt`: de waarde is betwist (2 volgens ASD ISM-1542, 0 volgens een GitHub-gids). Proef 6 beslist. De waarde staat buiten een Policies-sleutel. Een student kan zo'n waarde wijzigen en de engine ruimt hem niet op (beide live gemeten, met een testwaarde).
 - `d1e49aac-...` (PSExec en WMI) staat in blokmodus. De baseline voor 25H2 adviseert audit. Proef 9 meet het.

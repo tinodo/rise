@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "description": "Mappen buiten installDir die bij een pakket horen en waarvan de bestanden in de aanvulling van dat pakket een regel krijgen (FilePublisher of hash, nooit de hele uitgever). Alleen onder Program Files, een echte map zonder jokerteken, minstens twee niveaus diep.",
+  "packs": [
+    {
+      "pack": "rise-office",
+      "directories": [
+        {
+          "path": "C:\\Program Files\\Common Files\\Microsoft Shared\\ClickToRun",
+          "reason": "De Click-to-Run-client van Office: de dienst ClickToRunSvc (OfficeClickToRun.exe) en de virtualisatiebibliotheken die elk Office-proces laadt. Ze staan buiten C:\\Program Files\\Microsoft Office en App Control beoordeelt elke geladen DLL.",
+          "evidence": "AFGELEID"
+        }
+      ]
+    }
+  ]
+}

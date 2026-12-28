@@ -1239,6 +1239,101 @@ function Test-RiseCoverage {
     }
 }
 
+function Test-RiseCompanionDirectory {
+    # Een map die bij een pakket hoort maar buiten installDir staat: alleen onder Program Files, een echte map (geen jokerteken, geen ..) en minstens twee niveaus
+    # diep, zodat 'Common Files' zelf niet kan. Geeft een korte code, of een lege tekst als de map goed is.
+    param([AllowNull()] [string] $Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return 'empty' }
+    if ($Path -match '[*?]') { return 'wildcard' }
+    if ($Path -match '(^|\\)\.\.(\\|$)') { return 'dotdot' }
+    if ($Path -cnotmatch '\A[A-Za-z0-9 _.()+\\:-]+\z') { return 'characters' }
+    $rest = $null
+    foreach ($root in @('C:\Program Files\', 'C:\Program Files (x86)\')) {
+        if ($Path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $rest = $Path.Substring($root.Length).TrimEnd('\'); break }
+    }
+    if ($null -eq $rest) { return 'outside-program-files' }
+    $segments = @($rest.Split('\'))
+    if (@($segments | Where-Object { $_ -ceq '' -or $_ -ceq '.' }).Count -gt 0) { return 'segments' }
+    if ($segments.Count -lt 2) { return 'too-shallow' }
+    return ''
+}
+
+function Get-RiseAppControlPackCompanions {
+    <#
+    .SYNOPSIS
+    Leest uit pack-companions.json de mappen buiten installDir die bij een pakket horen (voor het pakket -PackName). Een ongeldige regel is een fout.
+    .DESCRIPTION
+    Sommige programma's laden bestanden die buiten hun eigen map staan: Microsoft 365 Apps (Click-to-Run) heeft zijn client onder
+    C:\Program Files\Common Files\Microsoft Shared\ClickToRun. App Control beoordeelt elke geladen DLL, dus die bestanden hebben een regel nodig in
+    de aanvulling van het pakket. New-RisePackSupplemental scant de mappen die hier staan en voegt de regels toe (FilePublisher of hash, nooit de hele uitgever).
+    Zonder -Path geldt pack-companions.json naast de module; ontbreekt dat bestand, dan zijn er geen mappen.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string] $PackName,
+        [string] $Path
+    )
+    if ([string]::IsNullOrEmpty($Path)) {
+        $Path = Join-Path $script:ModuleDirectory 'pack-companions.json'
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    }
+    $data = Read-RiseJsonFile -Path $Path
+    if ([int] (Get-RiseOptionalProperty $data 'schemaVersion' 0) -ne 1) { throw 'pack-companions.json: onbekende schemaVersion.' }
+    $seen = @{}
+    foreach ($entry in @(Get-RiseOptionalProperty $data 'packs' @())) {
+        $name = [string] (Get-RiseOptionalProperty $entry 'pack' '')
+        if ($name -cnotmatch '\A[a-z][a-z0-9-]{1,38}[a-z0-9]\z') { throw "pack-companions.json: ongeldige pakketnaam '$name'." }
+        $directories = @(Get-RiseOptionalProperty $entry 'directories' @())
+        if ($directories.Count -gt 5) { throw "pack-companions.json: $name heeft meer dan 5 mappen." }
+        foreach ($directory in $directories) {
+            $text = [string] (Get-RiseOptionalProperty $directory 'path' '')
+            $problem = Test-RiseCompanionDirectory -Path $text
+            if ($problem) { throw "pack-companions.json: $name heeft een ongeldige map '$text' ($problem)." }
+            $key = $name + '|' + $text.TrimEnd('\').ToLowerInvariant()
+            if ($seen.ContainsKey($key)) { throw "pack-companions.json: de map '$text' staat dubbel bij $name." }
+            $seen[$key] = $true
+            if ($name -ceq $PackName) {
+                [pscustomobject]@{
+                    Pack = $name
+                    Path = $text.TrimEnd('\')
+                    Reason = [string] (Get-RiseOptionalProperty $directory 'reason' '')
+                    Evidence = [string] (Get-RiseOptionalProperty $directory 'evidence' '')
+                }
+            }
+        }
+    }
+}
+
+function ConvertTo-RiseCompanionInventory {
+    # Zet de bronnen (paden relatief aan de scanmap) van een inventaris om in 'companion<n>\<pad>', zodat een bestand uit een begeleidende map nooit een startbestand of
+    # kindproces van het pakket (een pad relatief aan installDir) kan dekken. De regels zelf (hash, uitgever en bestandsnaam) blijven gelijk.
+    param([Parameter(Mandatory)] [object] $Inventory, [Parameter(Mandatory)] [int] $Index)
+    $prefix = 'companion' + $Index + '\'
+    $hashes = @(@($Inventory.Hashes) | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Hash = $_.Hash; Source = $prefix + [string] $_.Source } })
+    $signers = @()
+    foreach ($signer in @($Inventory.Signers)) {
+        $files = @(@($signer.Files) | ForEach-Object {
+                [pscustomobject]@{
+                    FileName = $_.FileName
+                    MinimumFileVersion = $_.MinimumFileVersion
+                    ProductName = [string] (Get-RiseOptionalProperty $_ 'ProductName' '')
+                    Source = $prefix + [string] $_.Source
+                }
+            })
+        $signers += [pscustomobject]@{
+            Name = $signer.Name
+            RootType = $signer.RootType
+            RootValue = $signer.RootValue
+            Publisher = $signer.Publisher
+            Issuer = [string] (Get-RiseOptionalProperty $signer 'Issuer' '')
+            Ekus = @(Get-RiseOptionalProperty $signer 'Ekus' @())
+            Files = $files
+            Source = ''
+        }
+    }
+    return (New-RiseCiInventory -Hashes $hashes -Signers $signers -Notes @(Get-RiseOptionalProperty $Inventory 'Notes' @()))
+}
+
 function New-RisePackSupplemental {
     <#
     .SYNOPSIS
@@ -1249,6 +1344,9 @@ function New-RisePackSupplemental {
     van een applicatie krijgt een regel, want applicatiecontrole beoordeelt elke geladen DLL. De startbestanden
     en kindprocessen van het pakket moeten een regel hebben. De scan bewaart van gelijke bestanden maar een pad; met -ScanRoot
     (bij -InstallDir die map) telt daarom ook een identiek bestand elders in de scan (zelfde naam, zelfde SHA-256) als gedekt.
+    Staat het pakket in pack-companions.json, dan krijgen ook de bestanden van de daar genoemde mappen buiten installDir een regel
+    (-CompanionsPath wijst een ander bestand aan; -CompanionScanner vervangt de scan, voor tests). Een map die er niet is, wordt overgeslagen
+    en staat in Companions met Present false.
     COM alleen voor de objecten in pack.comObjects, en
     alleen als ze in de vaste lijst staan (-AllowedComObjects; zonder die parameter de lijst van de module, en die is
     leeg: een pakket met comObjects wordt dan geweigerd).
@@ -1265,7 +1363,9 @@ function New-RisePackSupplemental {
         [string] $ScanRoot = '',
         [string[]] $AllowedComObjects,
         [switch] $NoProductName,
-        [string] $Version = '1.0.0.0'
+        [string] $Version = '1.0.0.0',
+        [string] $CompanionsPath = '',
+        [scriptblock] $CompanionScanner
     )
     $packName = [string] (Get-RiseOptionalProperty $Pack 'name' '')
     if ($packName -notmatch '^[a-z][a-z0-9-]{1,38}[a-z0-9]$') { throw "Ongeldige pakketnaam: '$packName'" }
@@ -1277,6 +1377,20 @@ function New-RisePackSupplemental {
         'InstallDir' { $inventoryObject = Get-RiseCiFileInventory -Directory $InstallDir -Level FilePublisher -NoProductName:$NoProductName; $ScanRoot = $InstallDir }
         'Files' { $inventoryObject = Get-RiseCiFileInventory -Files $Files -Level FilePublisher -NoProductName:$NoProductName; $byLeaf = $true }
         'Inventory' { $inventoryObject = $Inventory }
+    }
+    $companionSummary = New-Object System.Collections.Generic.List[object]
+    $companionIndex = 0
+    foreach ($companion in @(Get-RiseAppControlPackCompanions -PackName $packName -Path $CompanionsPath)) {
+        $companionIndex++
+        if (-not (Test-Path -LiteralPath $companion.Path -PathType Container)) {
+            [void] $companionSummary.Add([pscustomobject]@{ Path = $companion.Path; Present = $false; HashRules = 0; SignerRules = 0 })
+            continue
+        }
+        if ($null -ne $CompanionScanner) { $extra = & $CompanionScanner $companion.Path }
+        else { $extra = Get-RiseCiFileInventory -Directory $companion.Path -Level FilePublisher -NoProductName:$NoProductName }
+        $extra = ConvertTo-RiseCompanionInventory -Inventory $extra -Index $companionIndex
+        $inventoryObject = Merge-RiseCiInventory -Inventory @($inventoryObject, $extra)
+        [void] $companionSummary.Add([pscustomobject]@{ Path = $companion.Path; Present = $true; HashRules = @($extra.Hashes).Count; SignerRules = @($extra.Signers).Count })
     }
     if (@($inventoryObject.Hashes).Count -eq 0 -and @($inventoryObject.Signers).Count -eq 0) { throw "Pakket ${packName}: geen enkel bestand kreeg een regel." }
     $missing = @(Test-RiseCoverage -Pack $Pack -Inventory $inventoryObject -ByLeafName $byLeaf -ScanRoot $ScanRoot)
@@ -1312,6 +1426,7 @@ function New-RisePackSupplemental {
         SignerRules = $summary.SignerRules
         FileRules = $summary.FileRules
         ComObjects = @($comObjects)
+        Companions = $companionSummary.ToArray()
         Warnings = @($lint.Warnings)
     }
 }
@@ -1771,6 +1886,7 @@ Export-ModuleMember -Function @(
     'New-RiseAppControlAllowPolicy',
     'New-RiseAppControlDenyPolicy',
     'New-RisePackSupplemental',
+    'Get-RiseAppControlPackCompanions',
     'Test-RiseAppControlSupplemental',
     'Test-RiseAppControlPolicyMode',
     'Test-RiseConfigCiAvailable',
