@@ -81,7 +81,7 @@ Invoke-ImageTest -Name 'Live: acceptance.ps1 -Apply met de echte providers en de
         Assert-True $parsed.cleanup 'alles is opgeruimd volgens het script zelf'
         Assert-Equal 'allowed' $parsed.results.'ctl-run' 'controle: hostname.exe start als de student en geeft 0'
         Assert-Equal 'allowed' $parsed.results.'ctl-write' 'controle: de student schrijft in zijn eigen map (robocopy)'
-        Assert-Equal 38 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
+        Assert-Equal 43 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
         foreach ($property in $parsed.results.PSObject.Properties) {
             Assert-True (@('blocked', 'allowed', 'absent', 'error') -contains [string] $property.Value) ('een uitkomst uit de vaste set voor ' + $property.Name)
         }

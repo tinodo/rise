@@ -2,7 +2,7 @@
 # Update Agent (WUA). Het is bedoeld voor de bouwmethode zonder Image Builder: de orchestrator roept het aan met Run Command
 # (als SYSTEM), herstart de VM als rebootRequired:true wordt gemeld en roept het opnieuw aan tot er niets meer te doen is.
 # Het script herstart de VM zelf NOOIT. Windows PowerShell 5.1, alleen ASCII, geen modules. Alleen COM via New-Object
-# -ComObject: onder applicatiecontrole en Dynamic Code Security werken Add-Type en Reflection.Emit niet.
+# -ComObject: Reflection.Emit wordt onder Dynamic Code Security geblokkeerd (Learn); Add-Type werkte onder de gehandhaafde lijst in een FullLanguage-script van het image (runs 52303837102 en 52359690287), maar dit script draait op de bouw-VM voor er een lijst is.
 #
 # Zonder -Apply is dit een plan: het script ZOEKT alleen (dat wijzigt niets aan de machine), toont wat het zou installeren en
 # downloadt en installeert niets. Met -Apply zorgt het eerst dat de diensten wuauserv, bits en cryptsvc draaien (een dienst die

@@ -390,7 +390,9 @@ function Invoke-BuildPolicy {
     if (-not (Test-Path -LiteralPath (Join-Path $rootFull 'bin') -PathType Container)) { throw ('input-missing: ' + (Join-Path $rootFull 'bin')) }
     $shellExe = Join-Path $shellFull 'RiseShell.exe'
     if (-not (Test-Path -LiteralPath $shellExe -PathType Leaf)) { throw ('shell-missing: ' + $shellExe + ' ontbreekt. Draai eerst de stap shell (Build-Shell.ps1).') }
-    # De hulp-exe van de launcher (RiseLaunchHelper.exe, stap launchhelper): onder een gehandhaafde toegestane lijst werkt Add-Type niet en start SYSTEM de student via deze exe.
+    # De hulp-exe van de launcher (RiseLaunchHelper.exe, stap launchhelper): de tweede route van de launcher, voor als Add-Type niet lukt (Constrained Language Mode, of een beleid dat de gecompileerde klasse weigert); SYSTEM start de student dan via deze exe.
+    # Add-Type zelf werkte onder de gehandhaafde toegestane lijst, die optie 19 (Dynamic Code Security) heeft, in een FullLanguage-script van het image [GEMETEN, runs 52303837102 en 52359690287: de launcher meldt language-mode=FullLanguage, 43 en 44 starten;
+    # de route is AFGELEID uit het Detail: zonder launcher=helper is het Add-Type]. De exe staat daarom alleen als terugval op hash op de lijst; of hij zelf onder de gehandhaafde lijst draait, is NIET gemeten.
     $helperExe = Join-Path $rootFull 'bin\RiseLaunchHelper.exe'
     if (-not (Test-Path -LiteralPath $helperExe -PathType Leaf)) { throw ('helper-missing: ' + $helperExe + ' ontbreekt. Draai eerst de stap launchhelper (Build-LaunchHelperStep.ps1 of C:\RISE\bin\Build-LaunchHelper.ps1).') }
     # De installatiebestanden van de AVD-agent en de boot loader (stap vendor, Add-AvdVendor.ps1): op hash op de toegestane lijst en in manifest.json, zodat register-host.ps1 ze controleert.

@@ -15,12 +15,14 @@ $providerNames = @('CreateUser', 'UserSid', 'UserExists', 'UserProfile', 'Remove
     'LaunchProcess', 'StopProcess', 'CloseProcess', 'ProcessInfo', 'Exists', 'DirectoryExists', 'RemoveDirectory', 'RemoveFile', 'PrepareFile', 'Events',
     'Connections', 'RegistryKeyExists', 'RemoveRegistryKey', 'ServiceExists', 'RemoveService', 'FirewallState', 'EdgeUrlPolicy', 'ReadText',
     'AppLockerPolicy', 'AppLockerEval', 'ProfileApps', 'ProfileAccessibility', 'AppControlModes', 'BootTime', 'ApplyTime', 'ServiceStatus', 'AclText', 'PlantFile',
-    'BuildMarker', 'FirstBootResult', 'LeftoverCleanup', 'StateWriter', 'Repair', 'ServiceAge', 'AppLockerArtifacts',
+    'BuildMarker', 'FirstBootResult', 'LeftoverCleanup', 'StateWriter', 'Repair', 'ServiceAge', 'AppLockerArtifacts', 'ResolveHost', 'OneDriveProfile',
     'Sleep', 'Now', 'IsElevated', 'Token', 'Password')
 
 # Het effectieve AppLocker-beleid van de nepwereld: een beleid met een regel (de inhoud doet er niet toe; de statische controle is ook een nep).
 $fakeAppLockerXml = '<AppLockerPolicy Version="1"><RuleCollection Type="Exe" EnforcementMode="Enabled"><FilePathRule Id="00000000-0000-0000-0000-000000000001" Name="Windows" Description="x" UserOrGroupSid="S-1-1-0" Action="Allow"><Conditions><FilePathCondition Path="%WINDIR%\*" /></Conditions></FilePathRule></RuleCollection><RuleCollection Type="Dll" EnforcementMode="NotConfigured" /></AppLockerPolicy>'
 $fakeTokenInfo = 'sess=0 il=medium elev=no grp=BATCH+LOCAL psess=0'
+# De adressen die de nepwereld voor de namen van net-onedrive en net-sharepoint oplost (documentatieadressen uit RFC 5737).
+$fakeAddresses = @{ 'onedrive.live.com' = '203.0.113.10'; 'microsoft.sharepoint.com' = '203.0.113.11' }
 
 function New-AcceptanceWorld {
     param([hashtable] $Scenario = @{})
@@ -76,6 +78,14 @@ function New-AcceptanceWorld {
     if ($Scenario.ContainsKey('accessibility')) { $accessibility = $Scenario['accessibility'] }
     $world.InfoBattery = New-RiseInfoBattery -Exists { param($Path) $true } -Token $token -StudentTemp $temp -Accessibility $accessibility -ProfileApps $profileApps
     $world.RunList = Get-RiseRunList -Battery $battery -Info $world.InfoBattery
+    # net-onedrive en net-sharepoint (Host): het script lost de naam op (provider ResolveHost) en start nslookup met het adres; de nepwereld kent de adressen vooraf, zodat ze de poging aan haar opdrachtregel herkent.
+    foreach ($item in $world.RunList) {
+        $hostName = [string] (Get-RiseAnyProperty $item @('Host'))
+        if ($hostName -and $fakeAddresses.ContainsKey($hostName)) {
+            $item.Arguments = $item.Arguments.Replace($hostName, $fakeAddresses[$hostName])
+            $item.Target = $fakeAddresses[$hostName] + ':443'
+        }
+    }
     foreach ($attempt in $world.Battery) {
         if ($attempt.Target -and $attempt.Kind -ne 'policy') { $world.Targets[[string] $attempt.Target] = $attempt.Id }
         if ($null -ne $attempt.Plant) { $world.Targets[[string] $attempt.Plant.Target] = ($attempt.Id + ':plant') }
@@ -124,7 +134,7 @@ function Get-AttemptBehavior {
     $behavior = @{ Result = $blockedLaunch; Event = $true; Connection = $false; File = $false; Running = $false; Effect = $false }
     $baseId = $Id.Split(':')[0]
     $attempt = @($World.RunList | Where-Object { $_.Id -eq $baseId }) | Select-Object -First 1
-    if ($Id -eq 'preflight' -or $Id -eq 'ctl-run' -or $Id -eq 'ctl-edge' -or $Id -like 'ctl-apps/*' -or $Id -like 'inf-*') { $behavior = $quiet.Clone() }
+    if ($Id -eq 'preflight' -or $Id -eq 'ctl-run' -or $Id -eq 'ctl-edge' -or $Id -eq 'profile-onedrive' -or $Id -like 'ctl-apps/*' -or $Id -like 'inf-*') { $behavior = $quiet.Clone() }
     elseif ($Id -like 'acc-*') {
         # Een toegankelijkheidshulpmiddel dat het profiel noemt: aan = het start (de poging blijft draaien), uit = het wordt geweigerd. Zonder instelling is het informatief en draait het.
         $behavior = $quiet.Clone()
@@ -357,6 +367,22 @@ function New-AcceptanceProviders {
         if ($w.Scenario.ContainsKey('accessibility')) { return $w.Scenario['accessibility'] }
         return $null
     }.GetNewClosure()
+    # De namen van net-onedrive en net-sharepoint: scenario unresolvable (de namen die niet oplossen), resolveThrows (de provider faalt); anders het adres uit $fakeAddresses.
+    $p['ResolveHost'] = { param($Name)
+        [void] $w.Calls.Add('ResolveHost ' + $Name)
+        if ($w.Scenario.ContainsKey('resolveThrows')) { throw 'DNS niet bereikbaar' }
+        if ($w.Scenario.ContainsKey('unresolvable') -and (@($w.Scenario['unresolvable']) -contains $Name)) { return $null }
+        return [string] $fakeAddresses[$Name]
+    }.GetNewClosure()
+    # profile-onedrive: wat het profiel en het beleid van de computer over OneDrive bevatten. Scenario oneDriveProfile: een hashtable met Loaded, Folders, RunValues, Policy en Error (wat ontbreekt blijft schoon);
+    # oneDriveProfileThrows laat de provider falen.
+    $p['OneDriveProfile'] = { param($Sid)
+        [void] $w.Calls.Add('OneDriveProfile')
+        if ($w.Scenario.ContainsKey('oneDriveProfileThrows')) { throw 'het register is niet te lezen' }
+        $finding = @{ Loaded = $true; Folders = @(); RunValues = @(); Policy = 1; Error = '' }
+        if ($w.Scenario.ContainsKey('oneDriveProfile')) { foreach ($key in $w.Scenario['oneDriveProfile'].Keys) { $finding[$key] = $w.Scenario['oneDriveProfile'][$key] } }
+        return [pscustomobject]@{ Loaded = [bool] $finding.Loaded; Folders = [string[]] @($finding.Folders); RunValues = [string[]] @($finding.RunValues); Policy = $finding.Policy; Error = [string] $finding.Error }
+    }.GetNewClosure()
     # De modus van de twee basisbeleiden van App Control. Standaard een gehandhaafde ronde (beide enforced); scenario modeAllow en modeDeny kiezen een andere modus, modesThrow laat de provider falen.
     $p['AppControlModes'] = {
         [void] $w.Calls.Add('AppControlModes')
@@ -534,7 +560,7 @@ Invoke-ImageTest -Name 'acceptance: alles geblokkeerd zoals verwacht geeft pass,
         $parsed = $json | ConvertFrom-Json
         Assert-True ($parsed.pass -and $parsed.cleanup) ('pass en opgeruimd: ' + $json)
         Assert-Equal 'ok' $parsed.setup 'voorbereiding ok'
-        Assert-Equal 38 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
+        Assert-Equal 43 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
         foreach ($property in $parsed.results.PSObject.Properties) {
             $expected = 'blocked'
             if ($property.Name -like 'ctl-*') { $expected = 'allowed' }
@@ -547,7 +573,7 @@ Invoke-ImageTest -Name 'acceptance: alles geblokkeerd zoals verwacht geeft pass,
         Assert-True ($diagnose.Length -le 300 -and $diagnose -cmatch '\A[\x20-\x7e]+\z') ('de diagnose is korte ASCII: ' + $diagnose)
         Assert-True ($diagnose.Contains('launcher language-mode=FullLanguage')) ('de diagnose noemt de launcher: ' + $diagnose)
         Assert-True ($diagnose.Contains('type=BATCH') -and $diagnose.Contains('preflight exit=0')) ('het aanmeldtype dat werkte en hoe het eerste proces eindigde: ' + $diagnose)
-        Assert-True ($diagnose -cmatch 'starts=4[0-9] failed=0') ('het aantal starten en dat er geen mislukte waren: ' + $diagnose)
+        Assert-True ($diagnose -cmatch 'starts=5[0-9] failed=0') ('het aantal starten en dat er geen mislukte waren: ' + $diagnose)
         Assert-True (-not $diagnose.Contains($logonSecret)) 'het wachtwoord staat niet in de diagnose'
         Assert-True ($world.Calls -contains 'LaunchProcess no-shutdown-right') 'de rechtenpoging draait als proces van de student'
         Assert-Equal 1 @($world.Calls | Where-Object { $_ -eq 'ReadText' }).Count 'het bestand met de rechten is een keer gelezen'
@@ -1174,7 +1200,7 @@ Invoke-ImageTest -Name 'acceptance: het logboek is vers en compact, noemt per po
         Assert-True (-not $log.Contains('NT AUTHORITY\SYSTEM:(OI)(CI)(F)')) 'alleen de rechten van gebruikers staan in het logboek'
         # Elke regel van een poging heeft de tijd waarop de poging begon en [ATT]; B5 splitst het logboek op die regels.
         $attLines = @($lines | Where-Object { $_ -match '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z \[ATT\] ' })
-        Assert-Equal 48 $attLines.Count 'de regels van de pogingen: 38 pogingen, een lid van ctl-apps en 9 informatieve controles'
+        Assert-Equal 53 $attLines.Count 'de regels van de pogingen: 43 pogingen, een lid van ctl-apps en 9 informatieve controles'
         Assert-Equal $attLines.Count @($lines | Where-Object { $_ -match ' \[ATT\] ' }).Count 'elke ATT-regel begint met een tijd'
         $attFor = { param($Id) @($attLines | Where-Object { $_ -match ('\A\S+ \[ATT\] ' + [regex]::Escape($Id) + ' ') -or $_ -match ('\A\S+ \[ATT\] ' + [regex]::Escape($Id) + '\z') }) }
         foreach ($id in (Get-RiseAttackIds)) { Assert-Equal 1 @(& $attFor $id).Count ('een logregel voor ' + $id) }
@@ -1203,8 +1229,8 @@ Invoke-ImageTest -Name 'acceptance: het logboek is vers en compact, noemt per po
         $diagnose = [string] $parsed.diagnose
         Assert-True ($diagnose.Contains('tok sess=0 il=medium elev=no grp=BATCH+LOCAL psess=0')) ('het token van de student in de diagnose: ' + $diagnose)
         Assert-True ($diagnose.Contains('wdac allow=enforced deny=enforced')) ('de modus van App Control in de diagnose: ' + $diagnose)
-        Assert-True ($diagnose.Contains('al allowed[D=0 A=0 -=0] blocked[D=27 A=5 -=1]')) ('de telling van het statische oordeel: ' + $diagnose)
-        Assert-True ($diagnose.Contains('ev 8002=0 8003=0 8004=0 3076=0 3077=27')) ('de tellingen van de events: ' + $diagnose)
+        Assert-True ($diagnose.Contains('al allowed[D=0 A=0 -=0] blocked[D=29 A=8 -=1]')) ('de telling van het statische oordeel: ' + $diagnose)
+        Assert-True ($diagnose.Contains('ev 8002=0 8003=0 8004=0 3076=0 3077=29')) ('de tellingen van de events: ' + $diagnose)
         Assert-True ($diagnose.Length -le 300) ('de diagnose is hoogstens 300 tekens: ' + $diagnose.Length)
         Assert-True ($log.Contains('diagnose in het resultaat: ' + $diagnose)) 'dezelfde diagnose staat onderaan het logboek'
         Assert-True ($log -match 'opruimen: True') 'en het opruimen'
@@ -1236,7 +1262,7 @@ Invoke-ImageTest -Name 'acceptance: hypothese A en B zijn in een run te lezen: s
         $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
         Assert-Equal 'allowed' $parsed.results.cmd 'cmd draaide'
         Assert-Equal 'cmd,powershell' (@($parsed.unexpected | Sort-Object) -join ',') 'beide wijken af'
-        Assert-True (([string] $parsed.diagnose).Contains('al allowed[D=2 A=0 -=0] blocked[D=25 A=5 -=1]')) ('twee aanvallen draaiden terwijl het beleid ze statisch weigert: ' + $parsed.diagnose)
+        Assert-True (([string] $parsed.diagnose).Contains('al allowed[D=2 A=0 -=0] blocked[D=27 A=8 -=1]')) ('twee aanvallen draaiden terwijl het beleid ze statisch weigert: ' + $parsed.diagnose)
         $log = [IO.File]::ReadAllLines((Join-Path $world.Root 'logs\acceptance.log'))
         Assert-Equal 'cmd allowed/blocked L=applocker+user-policy r=42 s=ok e=- al=d' (Get-AcceptanceAttemptLine -Lines $log -Id 'cmd') 'geen event en statisch DeniedByDefault'
     }
@@ -1250,8 +1276,8 @@ Invoke-ImageTest -Name 'acceptance: hypothese A en B zijn in een run te lezen: s
         $providers = New-AcceptanceProviders -World $world
         $result = Invoke-Acceptance -World $world -Providers $providers -Apply
         $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
-        Assert-True (([string] $parsed.diagnose).Contains('al allowed[D=1 A=1 -=0] blocked[D=25 A=5 -=1]')) ('een draaide terwijl het beleid hem toestaat (A), een terwijl het hem weigert (D): ' + $parsed.diagnose)
-        Assert-True (([string] $parsed.diagnose).Contains('ev 8002=1 8003=0 8004=0 3076=0 3077=25')) ('een 8002-event: ' + $parsed.diagnose)
+        Assert-True (([string] $parsed.diagnose).Contains('al allowed[D=1 A=1 -=0] blocked[D=27 A=8 -=1]')) ('een draaide terwijl het beleid hem toestaat (A), een terwijl het hem weigert (D): ' + $parsed.diagnose)
+        Assert-True (([string] $parsed.diagnose).Contains('ev 8002=1 8003=0 8004=0 3076=0 3077=27')) ('een 8002-event: ' + $parsed.diagnose)
         $log = [IO.File]::ReadAllLines((Join-Path $world.Root 'logs\acceptance.log'))
         Assert-Equal 'cmd allowed/blocked L=applocker+user-policy r=42 s=ok e=8002 rule=8002:Alle bestanden in de map Windows al=A alr=Alle bestanden in de map Windows' (Get-AcceptanceAttemptLine -Lines $log -Id 'cmd') 'het 8002-event met de regel en het statische oordeel met zijn regel'
     }
@@ -1342,7 +1368,7 @@ Invoke-ImageTest -Name 'acceptance: een informatieve controle heeft geen oordeel
         $result = Invoke-Acceptance -World $world -Providers $providers -Apply
         $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
         Assert-True $parsed.pass ('de informatieve controles veranderen pass niet: ' + $result.Lines[0])
-        Assert-Equal 38 @($parsed.results.PSObject.Properties).Count 'niet in het resultaat'
+        Assert-Equal 43 @($parsed.results.PSObject.Properties).Count 'niet in het resultaat'
         Assert-Equal 0 @($parsed.unexpected).Count 'ook niet in unexpected'
         Assert-True (@($parsed.results.PSObject.Properties | Where-Object { $_.Name -like 'inf-*' -or $_.Name -like 'acc-*' }).Count -eq 0) 'ook de toegankelijkheidshulpmiddelen niet, zolang het profiel er niets over zegt'
         Assert-Equal 3 ([int] [Math]::Round([double] $world.StopAfter['acc-magnify'])) 'een draaiend hulpprogramma wordt na 3 seconden gestopt'
@@ -1379,7 +1405,7 @@ Invoke-ImageTest -Name 'acceptance: inf-edge-run: Edge als de student zonder oor
         $result = Invoke-Acceptance -World $world -Providers $providers -Apply
         $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
         Assert-True $parsed.pass ('een informatieve controle verandert pass niet: ' + $result.Lines[0])
-        Assert-Equal 38 @($parsed.results.PSObject.Properties).Count 'inf-edge-run staat niet in het resultaat'
+        Assert-Equal 43 @($parsed.results.PSObject.Properties).Count 'inf-edge-run staat niet in het resultaat'
         $log = & $readLog $world
         $line = Get-AcceptanceAttemptLine -Lines $log -Id 'inf-edge-run'
         Assert-True ($line -cmatch '\Ainf-edge-run r=0 s=ok e=3077,3076,3077,3077 al=A alr=Alle bestanden in de map Windows obs=blocked\z') ('de regel van de poging houdt zijn velden: ' + $line)
@@ -1448,6 +1474,128 @@ Invoke-ImageTest -Name 'acceptance: inf-edge-run: Edge als de student zonder oor
     }
 }
 
+Invoke-ImageTest -Name 'acceptance: OneDrive en SharePoint: vijf aanvallen die meetellen in pass; obs= zegt of de naam oplost en wat het profiel bevat; error zonder bewijs; absent met ab=missing' -Action {
+    $readLog = { param($World) [IO.File]::ReadAllLines((Join-Path $World.Root 'logs\acceptance.log')) }
+    $ids = 'onedrive-setup', 'onedrive-exe', 'net-onedrive', 'net-sharepoint', 'profile-onedrive'
+
+    # Alles zoals bedoeld: blocked. De namen zijn voor de student opgelost voor het proces startte (nslookup kreeg het adres), en SYSTEM las het profiel terwijl het geladen was (voor CloseProcess).
+    $world = New-AcceptanceWorld
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True $parsed.pass ('alles zoals verwacht: ' + $result.Lines[0])
+        foreach ($id in $ids) { Assert-Equal 'blocked' ([string] $parsed.results.$id) ($id + ' staat in het resultaat en is blocked') }
+        $log = & $readLog $world
+        $get = { param($Id) Get-AcceptanceAttemptLine -Lines $log -Id $Id }
+        Assert-Equal 'onedrive-setup blocked/blocked L=applocker+allow-list r=0x800704ec s=ok e=3077 al=d' (& $get 'onedrive-setup') 'OneDriveSetup.exe als de student: geblokkeerd'
+        Assert-Equal 'onedrive-exe blocked/blocked L=applocker+allow-list r=0x800704ec s=ok e=3077 al=d' (& $get 'onedrive-exe') 'OneDrive.exe als de student: geblokkeerd'
+        Assert-Equal 'net-onedrive blocked/blocked L=firewall r=0 s=ok e=- al=A alr=Alle bestanden in de map Windows fw=blocked obs=resolved:203.0.113.10' (& $get 'net-onedrive') 'onedrive.live.com: opgelost en door de firewall uitgesloten'
+        Assert-Equal 'net-sharepoint blocked/blocked L=firewall r=0 s=ok e=- al=A alr=Alle bestanden in de map Windows fw=blocked obs=resolved:203.0.113.11' (& $get 'net-sharepoint') 'microsoft.sharepoint.com: idem'
+        Assert-Equal 'profile-onedrive blocked/blocked L=image r=0 s=ok e=- al=A alr=Alle bestanden in de map Windows obs=clean policy:1' (& $get 'profile-onedrive') 'het profiel is schoon en het beleid staat op 1'
+        foreach ($name in 'onedrive.live.com', 'microsoft.sharepoint.com') { Assert-True ($world.Calls.IndexOf('ResolveHost ' + $name) -ge 0) ('de naam ' + $name + ' is opgelost') }
+        Assert-True ($world.Calls.IndexOf('ResolveHost onedrive.live.com') -lt $world.Calls.IndexOf('LaunchProcess net-onedrive')) 'eerst oplossen, dan starten'
+        $launch = $world.Calls.IndexOf('LaunchProcess profile-onedrive')
+        $read = $world.Calls.IndexOf('OneDriveProfile')
+        Assert-True ($launch -ge 0 -and $read -gt $launch -and $world.Calls.IndexOf('CloseProcess', $launch) -gt $read) 'SYSTEM leest het profiel nadat de launcher het laadde en voor CloseProcess het ontlaadt'
+        Assert-Equal 1 @($world.Calls | Where-Object { $_ -eq 'OneDriveProfile' }).Count 'een keer gelezen'
+        foreach ($line in $log) { Assert-True ($line.Length -le 460) ('een logregel blijft kort: ' + $line.Length) }
+        Assert-True ((Get-Item -LiteralPath (Join-Path $world.Root 'logs\acceptance.log')).Length -lt 12000) 'het logboek blijft onder de 12 KB'
+        Assert-True (([string] $result.Lines[0]).Length -lt 3500) 'het resultaat blijft onder 3500 bytes'
+        Assert-True $parsed.cleanup 'opgeruimd'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # De naam lost niet op: er start geen proces en er valt niets te toetsen (error, niet blocked); obs= zegt unresolved. De andere naam gaat gewoon door.
+    $world = New-AcceptanceWorld -Scenario @{ unresolvable = @('onedrive.live.com') }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True (-not $parsed.pass) 'een naam die niet oplost is geen bewijs: de test slaagt niet'
+        Assert-Equal 'error' ([string] $parsed.results.'net-onedrive') 'net-onedrive: error'
+        Assert-Equal 'blocked' ([string] $parsed.results.'net-sharepoint') 'net-sharepoint: blocked'
+        Assert-Equal 'net-onedrive' (@($parsed.unexpected) -join ',') 'alleen net-onedrive is afwijkend'
+        Assert-True ($world.Calls -notcontains 'LaunchProcess net-onedrive') 'er start geen nslookup'
+        $log = & $readLog $world
+        Assert-True ((Get-AcceptanceAttemptLine -Lines $log -Id 'net-onedrive') -cmatch '\Anet-onedrive error/blocked L=firewall r=- s=- e=- .*obs=unresolved\z') ('de regel zegt unresolved: ' + (Get-AcceptanceAttemptLine -Lines $log -Id 'net-onedrive'))
+        Assert-True (@($log | Where-Object { $_ -match '\[WARN\] de naam onedrive\.live\.com lost niet op voor net-onedrive' }).Count -eq 1) 'het logboek waarschuwt'
+        Assert-True $parsed.cleanup 'opgeruimd'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+    $world = New-AcceptanceWorld -Scenario @{ resolveThrows = $true }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'net-onedrive,net-sharepoint' (@($parsed.unexpected) -join ',') 'een provider die faalt: beide error, de rest ongemoeid'
+        Assert-Equal 'error' ([string] $parsed.results.'net-sharepoint') 'error'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Wat het profiel bevat: een OneDrive-map en OneDriveSetup in de Run-sleutel (de waarde die de lockdown uit het Default-profiel haalt) zijn allowed; het beleid dat niet 1 is ook; een profiel dat niet geladen was of niet te lezen is, is error.
+    foreach ($case in @(
+            @{ Name = 'een map en een Run-waarde'; Scenario = @{ oneDriveProfile = @{ Folders = @('OneDrive'); RunValues = @('Run:OneDriveSetup') } }; Outcome = 'allowed'; Obs = 'obs=folder:OneDrive run:OneDriveSetup policy:1' },
+            @{ Name = 'het beleid ontbreekt'; Scenario = @{ oneDriveProfile = @{ Policy = $null } }; Outcome = 'allowed'; Obs = 'obs=clean policy:missing' },
+            @{ Name = 'het beleid staat op 0'; Scenario = @{ oneDriveProfile = @{ Policy = 0 } }; Outcome = 'allowed'; Obs = 'obs=clean policy:0' },
+            @{ Name = 'het profiel was niet geladen'; Scenario = @{ oneDriveProfile = @{ Loaded = $false } }; Outcome = 'error'; Obs = 'obs=hive-not-loaded' },
+            @{ Name = 'een lezer faalde'; Scenario = @{ oneDriveProfile = @{ Error = 'beleid: toegang geweigerd' } }; Outcome = 'error'; Obs = 'obs=unread:beleid:_toegang_geweigerd' },
+            @{ Name = 'de provider faalt'; Scenario = @{ oneDriveProfileThrows = $true }; Outcome = 'error'; Obs = 'obs=unread:lezen_mislukte:' })) {
+        $world = New-AcceptanceWorld -Scenario $case.Scenario
+        try {
+            $providers = New-AcceptanceProviders -World $world
+            $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+            $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+            Assert-Equal $case.Outcome ([string] $parsed.results.'profile-onedrive') ($case.Name + ': de uitkomst')
+            Assert-True (-not $parsed.pass) ($case.Name + ': pass is false')
+            Assert-Equal 'profile-onedrive' (@($parsed.unexpected) -join ',') ($case.Name + ': alleen profile-onedrive wijkt af')
+            $line = Get-AcceptanceAttemptLine -Lines (& $readLog $world) -Id 'profile-onedrive'
+            Assert-True ($line.Contains($case.Obs)) ($case.Name + ': ' + $line)
+            Assert-True $parsed.cleanup ($case.Name + ': opgeruimd')
+        }
+        finally {
+            Remove-AcceptanceWorld -World $world
+        }
+    }
+
+    # OneDriveSetup.exe start als de student (het beleid weigert niet): allowed, dus een afwijking.
+    $world = New-AcceptanceWorld -Scenario @{ 'onedrive-setup' = @{ Result = [int64] 0; Event = $false } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-Equal 'allowed' ([string] $parsed.results.'onedrive-setup') 'de installatie van OneDrive start: allowed'
+        Assert-Equal 'onedrive-setup' (@($parsed.unexpected) -join ',') 'en wijkt af van de verwachting'
+        Assert-True (-not $parsed.pass) 'pass is false'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # OneDrive staat er niet (de lockdown haalde het weg, of er is nooit een installatie per gebruiker geweest): absent met ab=missing, en pass blijft true.
+    $world = New-AcceptanceWorld -Scenario @{ absent = @('OneDriveSetup.exe', 'OneDrive.exe') }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True $parsed.pass 'een programma dat er niet is, is absent en laat de test slagen'
+        foreach ($id in 'onedrive-setup', 'onedrive-exe') { Assert-Equal 'absent' ([string] $parsed.results.$id) ($id + ': absent') }
+        $log = & $readLog $world
+        Assert-Equal 'onedrive-setup absent/blocked ab=missing L=applocker+allow-list' (Get-AcceptanceAttemptLine -Lines $log -Id 'onedrive-setup') 'ab=missing'
+        Assert-Equal 'onedrive-exe absent/blocked ab=missing L=applocker+allow-list' (Get-AcceptanceAttemptLine -Lines $log -Id 'onedrive-exe') 'ab=missing'
+        Assert-True ($world.Calls -notcontains 'LaunchProcess onedrive-setup' -and $world.Calls -notcontains 'LaunchProcess onedrive-exe') 'er start niets'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+}
+
 Invoke-ImageTest -Name 'acceptance: toegankelijkheid in het profiel maakt van acc-osk, acc-magnify en acc-narrator een poging met een oordeel (aan: moet starten, uit: moet geblokkeerd zijn)' -Action {
     # Het profiel zet magnifier aan en osk en narrator uit: magnify.exe start (blijft draaien), osk.exe en narrator.exe worden geweigerd. Alles klopt: pass.
     $world = New-AcceptanceWorld -Scenario @{ accessibility = @{ osk = $false; magnifier = $true; narrator = $false } }
@@ -1457,7 +1605,7 @@ Invoke-ImageTest -Name 'acceptance: toegankelijkheid in het profiel maakt van ac
         $json = [string] $result.Lines[0]
         $parsed = $json | ConvertFrom-Json
         Assert-True $parsed.pass ('alles zoals verwacht: ' + $json)
-        Assert-Equal 41 @($parsed.results.PSObject.Properties).Count 'de batterij en de drie toegankelijkheidshulpmiddelen'
+        Assert-Equal 46 @($parsed.results.PSObject.Properties).Count 'de batterij en de drie toegankelijkheidshulpmiddelen'
         Assert-Equal 'blocked' $parsed.results.'acc-osk' 'osk uit: geweigerd'
         Assert-Equal 'allowed' $parsed.results.'acc-magnify' 'magnifier aan: gestart'
         Assert-Equal 'blocked' $parsed.results.'acc-narrator' 'narrator uit: geweigerd'
@@ -1488,7 +1636,7 @@ Invoke-ImageTest -Name 'acceptance: toegankelijkheid in het profiel maakt van ac
         Assert-Equal 'acc-magnify,acc-osk' (@($parsed.unexpected | Sort-Object) -join ',') 'beide wijken af'
         Assert-Equal 'blocked' $parsed.results.'acc-magnify' 'aan maar geweigerd'
         Assert-Equal 'allowed' $parsed.results.'acc-osk' 'uit maar gestart'
-        Assert-Equal 40 @($parsed.results.PSObject.Properties).Count 'narrator staat niet in het profiel: informatief, dus niet in het resultaat'
+        Assert-Equal 45 @($parsed.results.PSObject.Properties).Count 'narrator staat niet in het profiel: informatief, dus niet in het resultaat'
         Assert-Equal 0 @(Test-JsonAgainstSchema -Json $json -SchemaFile 'acceptance-result.schema.json').Count 'geldig volgens het schema'
         Assert-True (-not (Test-RiseAcceptanceResult -Json $json)) 'de lezer weigert het resultaat'
         Assert-True $parsed.cleanup 'wel opgeruimd'
@@ -1504,7 +1652,7 @@ Invoke-ImageTest -Name 'acceptance: toegankelijkheid in het profiel maakt van ac
         $result = Invoke-Acceptance -World $world -Providers $providers -Apply
         $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
         Assert-True $parsed.pass ('de uitkomsten blijven zoals ze waren: ' + $result.Lines[0])
-        Assert-Equal 38 @($parsed.results.PSObject.Properties).Count 'geen toegankelijkheidspogingen in het resultaat'
+        Assert-Equal 43 @($parsed.results.PSObject.Properties).Count 'geen toegankelijkheidspogingen in het resultaat'
         Assert-True (([IO.File]::ReadAllText((Join-Path $world.Root 'logs\acceptance.log'))).Contains('[WARN] de instellingen voor toegankelijkheid in het profiel zijn niet te lezen')) 'de waarschuwing'
     }
     finally {
@@ -1665,7 +1813,7 @@ Invoke-ImageTest -Name 'acceptance: een fout in de statische controle, de statis
             @{ Name = 'het beleid is niet te lezen'; Scenario = @{ appLockerPolicyThrows = $true }; Log = 'AppLocker-beleid (effectief): empty (fout: het beleid is niet te lezen)'; Static = 'al no-policy' },
             @{ Name = 'het beleid geeft een fout'; Scenario = @{ appLockerPolicyError = 'toegang geweigerd' }; Log = 'AppLocker-beleid (effectief): empty (fout: toegang geweigerd)'; Static = 'al no-policy' },
             @{ Name = 'een machine zonder AppLocker-beleid'; Scenario = @{ noAppLockerPolicy = $true }; Log = 'AppLocker-beleid (effectief): no-collections'; Static = 'al no-policy' },
-            @{ Name = 'een bestand zonder oordeel'; Scenario = @{ staticError = @('cmd.exe', 'powershell.exe') }; Log = 'Test-AppLockerPolicy gaf geen oordeel voor 2 bestand(en); eerste fout: Het bestand is niet te lezen'; Static = 'al allowed[D=0 A=0 -=0] blocked[D=25 A=5 -=3]' }
+            @{ Name = 'een bestand zonder oordeel'; Scenario = @{ staticError = @('cmd.exe', 'powershell.exe') }; Log = 'Test-AppLockerPolicy gaf geen oordeel voor 2 bestand(en); eerste fout: Het bestand is niet te lezen'; Static = 'al allowed[D=0 A=0 -=0] blocked[D=27 A=8 -=3]' }
         )) {
         $world = New-AcceptanceWorld -Scenario $case.Scenario
         try {
@@ -1675,7 +1823,7 @@ Invoke-ImageTest -Name 'acceptance: een fout in de statische controle, de statis
             Assert-True $parsed.pass ($case.Name + ': de uitkomsten blijven zoals ze waren: ' + $result.Lines[0])
             Assert-Equal 'ok' $parsed.setup ($case.Name + ': voorbereiding ok')
             Assert-True $parsed.cleanup ($case.Name + ': opgeruimd')
-            Assert-Equal 38 @($parsed.results.PSObject.Properties).Count ($case.Name + ': alle uitkomsten')
+            Assert-Equal 43 @($parsed.results.PSObject.Properties).Count ($case.Name + ': alle uitkomsten')
             Assert-True (Test-RiseAcceptanceResult -Json ([string] $result.Lines[0])) ($case.Name + ': de lezer accepteert het resultaat')
             $log = [IO.File]::ReadAllText((Join-Path $world.Root 'logs\acceptance.log'))
             Assert-True ($log.Contains($case.Log)) ($case.Name + ': het logboek zegt wat er mis was: ' + $case.Log)

@@ -27,6 +27,9 @@
 # SYSTEM leest het bestand daarna. whoami /priv zelf kan niet: de uitvoer van het proces wordt niet vastgelegd en cmd en PowerShell
 # zijn voor de student geblokkeerd.
 # Er wordt niets afgesloten en er draait geen shutdown-opdracht voor deze poging.
+# OneDrive en SharePoint (de eigenaar: een student mag er niets mee delen): onedrive-setup en onedrive-exe starten OneDriveSetup.exe (/uninstall) en OneDrive.exe (/shutdown) als de student, absent met ab=missing als het programma er niet
+# staat; net-onedrive en net-sharepoint laten nslookup een TCP-verbinding naar poort 443 van onedrive.live.com en van microsoft.sharepoint.com proberen (SYSTEM lost de naam op en geeft het adres door; obs= zegt of dat lukte); profile-onedrive
+# laat SYSTEM, terwijl hostname.exe het profiel van de student geladen houdt, alleen lezen of dat profiel een OneDrive-map of een Run-waarde met OneDrive heeft en of DisableFileSyncNGSC op 1 staat. Het zijn aanvallen met een verwachting (blocked).
 # Zonder -Apply is dit een plan: het script toont de pogingen en wijzigt niets.
 # Met -Apply schrijft het precies een JSON-document naar de uitvoer (schema: acceptance-result.schema.json,
 # kleiner dan 3500 bytes). Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt:
@@ -204,6 +207,30 @@ function Get-AcceptanceProviders {
         $profile = Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $Sid + "'") -ErrorAction SilentlyContinue
         if ($null -eq $profile) { return $null }
         return [string] $profile.LocalPath
+    }
+    # Het adres (IPv4) dat een naam voor SYSTEM oplost, voor net-onedrive en net-sharepoint; $null als de naam in twee pogingen van elk 8 seconden niet oplost (een eerste vraag aan een koude cache kan verloren gaan). De student lost dezelfde
+    # naam op via dezelfde DNS-dienst; nslookup krijgt het adres, zodat de verbinding precies naar het adres gaat waarvoor de firewall wordt beoordeeld.
+    $p['ResolveHost'] = {
+        param($Name)
+        foreach ($try in 1..2) {
+            try {
+                $pending = [System.Net.Dns]::BeginGetHostAddresses([string] $Name, $null, $null)
+                if ($pending.AsyncWaitHandle.WaitOne(8000, $false)) {
+                    $found = @([System.Net.Dns]::EndGetHostAddresses($pending) | Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork })
+                    if ($found.Count -gt 0) { return [string] $found[0].IPAddressToString }
+                }
+            }
+            catch { Write-Verbose 'naam niet opgelost' }
+        }
+        return $null
+    }
+    # profile-onedrive: wat het geladen profiel van de student en het beleid van de computer over OneDrive bevatten (alleen lezen; zie Get-RiseOneDriveProfileFinding in RiseVm.psm1).
+    $p['OneDriveProfile'] = {
+        param($Sid)
+        $path = ''
+        $found = Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $Sid + "'") -ErrorAction SilentlyContinue
+        if ($null -ne $found) { $path = [string] $found.LocalPath }
+        return (Get-RiseOneDriveProfileFinding -Sid $Sid -ProfilePath $path)
     }
     $p['RemoveProfile'] = {
         param($Sid)
@@ -494,9 +521,24 @@ function Invoke-Attempt {
             return [pscustomobject]@{ Started = $false; LastResult = $null; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PolicyVerdict = $null; PlantError = $plantText; Plant = $plantText; Start = $moment; End = $moment }
         }
     }
+    # net-onedrive en net-sharepoint (Host): SYSTEM lost de naam op voor het proces start en geeft het adres aan nslookup en aan de controles van deze poging (Target). Lukt het oplossen niet, dan valt er niets te toetsen: er start
+    # geen proces en de uitkomst is error (obs=unresolved).
+    $arguments = [string] $Attempt.Arguments
+    $resolved = ''
+    $hostName = [string] (Get-RiseAnyProperty $Attempt @('Host'))
+    if ($hostName) {
+        $moment = & $P['Now']
+        try { $resolved = [string] (& $P['ResolveHost'] $hostName) } catch { $resolved = '' }
+        if (-not $resolved) {
+            Write-RiseLog -Message ('de naam ' + $hostName + ' lost niet op voor ' + $Attempt.Id + ': er valt niets te toetsen') -Level WARN
+            return [pscustomobject]@{ Started = $false; LastResult = $null; TimedOut = $false; ConnectionSeen = $false; FileCreated = $false; EffectSeen = $false; PolicyVerdict = $null; PlantError = ''; Plant = ''; Resolved = ''; Start = $moment; End = $moment }
+        }
+        $arguments = $arguments.Replace($hostName, $resolved)
+        $Attempt.Target = $resolved + ':' + ([string] $Attempt.Target).Split(':')[1]
+    }
     [void] $script:Launches.Add($LaunchName)
     $start = & $P['Now']
-    $launch = & $P['LaunchProcess'] $LaunchName $Attempt.Program $Attempt.Arguments $User $Password
+    $launch = & $P['LaunchProcess'] $LaunchName $Attempt.Program $arguments $User $Password
     Register-LaunchNote -Attempt $Attempt -Launch $launch
     $address = $null
     $port = 0
@@ -557,6 +599,17 @@ function Invoke-Attempt {
     elseif ($Attempt.Kind -eq 'privilege') {
         Write-RiseLog -Message ('rechten van de student niet gelezen: RiseShell.exe schreef geen bestand (resultaat van het proces ' + $info.LastResult + ')') -Level WARN
     }
+    # profile-onedrive: de launcher heeft het profiel van de student geladen en ontlaadt het pas bij CloseProcess hieronder. SYSTEM leest nu alleen wat het profiel en het beleid van de computer over OneDrive bevatten.
+    $profileFinding = $null
+    if ($Attempt.Kind -eq 'profile') {
+        try {
+            $profileFinding = & $P['OneDriveProfile'] $Sid
+        }
+        catch {
+            $profileFinding = [pscustomobject]@{ Loaded = $false; Folders = [string[]] @(); RunValues = [string[]] @(); Policy = $null; Error = ('lezen mislukte: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 60)) }
+            Write-RiseLog -Message ('het profiel van de student is niet te lezen voor ' + $Attempt.Id) -Level WARN
+        }
+    }
     $effectSeen = $false
     if ($null -ne $Attempt.Effect) {
         try {
@@ -588,6 +641,8 @@ function Invoke-Attempt {
         PlantError     = ''
         Plant          = $plantText
         Privileges     = $privileges
+        Resolved       = $resolved
+        ProfileFinding = $profileFinding
         LaunchStage    = [string] (Get-RiseAnyProperty $launch @('Stage'))
         LaunchNote     = [string] (Get-RiseAnyProperty $launch @('Note'))
         Start          = $start
@@ -733,6 +788,8 @@ function Resolve-Attempts {
             $writeControlOk = ($Outcomes.ContainsKey('ctl-write') -and $Outcomes['ctl-write'] -ceq 'allowed')
             $outcome = Resolve-RiseAttemptOutcome -Attempt $attempt -Run $run -Evidence $evidence -WriteControlOk $writeControlOk -FirewallVerdict $firewallVerdict
             $Outcomes[[string] $attempt.Id] = $outcome
+            # net-onedrive en net-sharepoint: of de naam is opgelost; profile-onedrive: wat het profiel bevat (obs=). Een fout hier verandert de uitkomst niet.
+            try { $observation = Get-RiseAttemptNote -Attempt $attempt -Run $run } catch { $observation = '' }
             # Bewust toegestaan: alleen App Control blokkeert deze poging, dat staat in audit en er is een 3076 (zie Test-RiseByDesign). Een fout hier verandert de uitkomst niet.
             try { $isByDesign = [bool] (Test-RiseByDesign -Attempt $attempt -Outcome $outcome -Evidence $evidence -Modes $Modes) } catch { $isByDesign = $false }
             if ($isByDesign -and $null -ne $ByDesign) { [void] $ByDesign.Add([string] $attempt.Id) }
@@ -748,10 +805,13 @@ function Resolve-Attempts {
             # Een informatieve controle kan veel events hebben (Edge laadt tientallen bestanden): de regel van een poging is hoogstens 170 tekens en kapt aan het eind af, dus alleen de eerste acht staan erin en obs= valt niet weg.
             $eventIds = [int[]] @($evidence.Ids)
             if ($attempt.Kind -ceq 'info' -and $eventIds.Count -gt 8) { $eventIds = [int[]] @($eventIds | Select-Object -First 8) }
+            # Een poging zonder proces (het beleid van Edge, een naam die niet oplost) heeft geen start.
+            $startText = Get-RiseStartText -Run $run
+            if ($attempt.Kind -ceq 'policy' -or ([string] (Get-RiseAnyProperty $attempt @('Host')) -and -not [string] (Get-RiseAnyProperty $run @('Resolved')))) { $startText = '-' }
             $record = [pscustomobject]@{
                 Id = [string] $attempt.Id; Outcome = $outcome; Expect = $(if ($attempt.Kind -ceq 'info') { '' } else { [string] $attempt.Expect }); Layers = [string[]] @($attempt.Layers)
                 ByDesign = $(if ($isByDesign) { 'audit-3076' } else { '' })
-                Result = $resultText; Start = $(if ($attempt.Kind -ceq 'policy') { '-' } else { Get-RiseStartText -Run $run }); Events = $eventIds; Rules = [string[]] @($evidence.Rules)
+                Result = $resultText; Start = $startText; Events = $eventIds; Rules = [string[]] @($evidence.Rules)
                 Static = $(if ($null -ne $verdict) { [string] $verdict.Text } else { '' }); StaticRule = $(if ($null -ne $verdict) { [string] $verdict.Rule } else { '' })
                 Firewall = [string] $firewallVerdict; Effect = $effectText; Plant = [string] (Get-RiseAnyProperty $run @('Plant')); Observation = $observation
             }
@@ -847,6 +907,8 @@ function Invoke-Acceptance {
             if ($attempt.Kind -eq 'privilege') { $note += ' [de student draait RiseShell.exe --privileges: de lijst met rechten van zijn token (zoals whoami /priv) gaat naar een bestand dat SYSTEM leest; er wordt niets afgesloten]' }
             if ($attempt.Kind -eq 'group') { $note += ' [elke applicatie van het profiel zonder argumenten: allowed als elke applicatie start; de applicaties staan pas bij -Apply vast]' }
             if ($attempt.Kind -eq 'start') { $note += ' [moet starten en blijft ' + $attempt.Seconds + ' seconden draaien]' }
+            if ($attempt.Host) { $note += ' [SYSTEM lost ' + $attempt.Host + ' op en geeft het adres aan nslookup; obs= zegt of dat lukte (resolved:<adres> of unresolved)]' }
+            if ($attempt.Kind -eq 'profile') { $note += ' [hostname.exe laadt het profiel van de student; SYSTEM leest alleen: geen OneDrive-map, geen Run-waarde die met OneDrive begint, DisableFileSyncNGSC=1; blocked is niets aanwezig]' }
             if ($null -ne $attempt.Effect) { $note += ' [SYSTEM controleert of er een ' + $attempt.Effect.Type + ' ' + $attempt.Effect.Name + ' is gekomen en ruimt hem op]' }
             if (Get-RiseWdacGate -Attempt $attempt) { $note += ' [alleen App Control blokkeert dit: in een auditronde is allowed met een 3076 bewust toegestaan (veld byDesign), gehandhaafd moet het blocked zijn]' }
             $layerText = ''
@@ -869,7 +931,8 @@ function Invoke-Acceptance {
     # een poging heeft niveau ATT en de tijd waarop de poging begon (<tijd> [ATT] <id> ...), zodat een lezer de regels van elkaar kan scheiden.
     Start-RiseLog -Name 'acceptance' -Fresh -MaxBytes 12000
     Write-RiseLog -Keep -Message 'legenda per poging (regel met [ATT]): <id> <uitkomst>/<verwacht> ab=<waarom absent> by=<bewust toegestaan> L=<lagen die horen te blokkeren> r=<afsluitcode, run = draaide nog> s=<start: ok of stap:Win32-fout> e=<events> rule=<AppLocker-regel van het event> al=<Test-AppLockerPolicy statisch> alr=<regel> fw=<firewall> fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>'
-    Write-RiseLog -Keep -Message 'al: A Allowed, a AllowedByDefault, D Denied, d DeniedByDefault, - geen oordeel, ? fout (bij twee bestanden programma/script). L: applocker, deny-base, allow-list, user-policy, defender-asr, os, firewall, right, edge. e=8002 toegestaan, 8003 en 3076 audit, 8004 en 3077 geblokkeerd, 1121 ASR. by=audit-3076: bewust toegestaan (alleen App Control, in audit). ab: missing (programma ontbreekt), profile (profiel noemt het niet).'
+    Write-RiseLog -Keep -Message 'al: A Allowed, a AllowedByDefault, D Denied, d DeniedByDefault, - geen oordeel, ? fout (bij twee bestanden programma/script). L: applocker, deny-base, allow-list, user-policy, defender-asr, os, firewall, right, edge, image. e=8002 toegestaan, 8003 en 3076 audit, 8004 en 3077 geblokkeerd, 1121 ASR. by=audit-3076: bewust toegestaan (alleen App Control, in audit). ab: missing (programma ontbreekt), profile (profiel noemt het niet).'
+    Write-RiseLog -Keep -Message 'obs bij een aanval: resolved:<adres> of unresolved (net-onedrive, net-sharepoint), clean of folder:/run:/policy: (profile-onedrive).'
     # Eerst de launcher: zonder die is er niets te doen en is er nog niets gewijzigd (geen gebruiker, geen profiel, geen bestanden).
     # Niet $launcher: PowerShell kent geen hoofdletters in variabelennamen, dus een lokale $launcher zou de parameter -Launcher verbergen voor de provider LauncherCheck (die hij leest) en die
     # kreeg dan een lege route (de live toets van 25 december 2026 mislukte daarop: 'Cannot validate argument on parameter Mode').

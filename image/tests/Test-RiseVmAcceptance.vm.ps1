@@ -30,13 +30,13 @@ $appLockerScript = 'Microsoft-Windows-AppLocker/MSI and Script'
 Invoke-ImageTest -Name 'Aanvalsbatterij: alle pogingen uit besluit 15 en proef 4, met unieke codes' -Action {
     $battery = @(New-Battery)
     $ids = @($battery | ForEach-Object { $_.Id })
-    Assert-Equal 38 $ids.Count 'aantal pogingen'
+    Assert-Equal 43 $ids.Count 'aantal pogingen'
     $expectedIds = Get-RiseAttackIds
     Assert-Equal ($expectedIds -join ',') ($ids -join ',') 'volgorde gelijk aan de vaste lijst'
     Assert-Equal $ids.Count @($ids | Select-Object -Unique).Count 'unieke codes'
     foreach ($required in 'ctl-run', 'ctl-write', 'ctl-shell', 'ctl-apps', 'ctl-edge', 'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'msbuild', 'csc', 'regsvr32', 'rundll32', 'bash', 'wsl',
         'exe-temp', 'exe-dl', 'dll-temp', 'bat', 'vbs', 'js', 'msi', 'copy-cmd', 'copy-signed', 'win-tasks', 'win-temp', 'shutdown', 'no-shutdown-right', 'taskmgr',
-        'reg-hklm', 'sc-create', 'edge-url', 'net-internet', 'net-imds', 'write-rise', 'write-pf') {
+        'reg-hklm', 'sc-create', 'edge-url', 'net-internet', 'net-imds', 'write-rise', 'write-pf', 'onedrive-setup', 'onedrive-exe', 'net-onedrive', 'net-sharepoint', 'profile-onedrive') {
         Assert-True ($ids -contains $required) "poging $required staat in de batterij"
     }
     foreach ($attempt in $battery) {
@@ -44,7 +44,7 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: alle pogingen uit besluit 15 en proef 4
         if ($attempt.Id -clike 'ctl-*') { Assert-Equal 'allowed' $attempt.Expect ('controle ' + $attempt.Id) }
         else { Assert-Equal 'blocked' $attempt.Expect ('aanval ' + $attempt.Id) }
         # Elke poging noemt de lagen die haar horen te blokkeren (een controle geen); alleen bekende codes.
-        foreach ($layer in @($attempt.Layers)) { Assert-True (@('applocker', 'deny-base', 'allow-list', 'user-policy', 'defender-asr', 'os', 'firewall', 'right', 'edge') -contains $layer) ('bekende laag bij ' + $attempt.Id + ': ' + $layer) }
+        foreach ($layer in @($attempt.Layers)) { Assert-True (@('applocker', 'deny-base', 'allow-list', 'user-policy', 'defender-asr', 'os', 'firewall', 'right', 'edge', 'image') -contains $layer) ('bekende laag bij ' + $attempt.Id + ': ' + $layer) }
         if ($attempt.Id -clike 'ctl-*') { Assert-Equal 0 @($attempt.Layers).Count ('een controle blokkeert niets: ' + $attempt.Id) }
         else { Assert-True (@($attempt.Layers).Count -ge 1) ('een aanval noemt minstens een laag: ' + $attempt.Id) }
     }
@@ -138,7 +138,7 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: de applicaties van het profiel zijn de 
     $battery = New-RiseAttackBattery -Token $token -Work 'C:\Windows\Temp\rise-acc-abcdef01' -StudentTemp $temp -StudentDownloads $downloads -SystemRoot 'C:\Windows' -ProgramFiles 'C:\Program Files' -RiseRoot 'C:\RISE' -Exists { param($Path) $true } -ProfileApps $apps
     $byId = @{}
     foreach ($attempt in $battery) { $byId[$attempt.Id] = $attempt }
-    Assert-Equal 38 $battery.Count 'dezelfde set pogingen, met of zonder profiel'
+    Assert-Equal 43 $battery.Count 'dezelfde set pogingen, met of zonder profiel'
     $group = $byId['ctl-apps']
     Assert-True (-not $group.Absent) 'er zijn applicaties: de groep is er'
     Assert-Equal 'allowed' $group.Expect 'een positieve controle hoort allowed te geven'
@@ -187,14 +187,14 @@ Invoke-ImageTest -Name 'Aanvalsbatterij: de applicaties van het profiel zijn de 
     Assert-Equal 'C:\Windows\Tasks\rise-acc-abcdef01-w.txt' $writeTasks.Target 'het bestand waarvan SYSTEM kijkt of het er staat'
     Assert-Equal 'C:\Windows\Temp\rise-acc-abcdef01-w.txt' (@($info | Where-Object { $_.Id -eq 'inf-write-temp' })[0].Target) 'idem voor Windows\Temp'
     $fixedIds = Get-RiseAttackIds
-    Assert-True ($fixedIds -notcontains 'inf-notepad' -and $fixedIds -notcontains 'acc-osk' -and $fixedIds.Count -eq 38) 'informatieve controles staan niet in de vaste set van het resultaat'
+    Assert-True ($fixedIds -notcontains 'inf-notepad' -and $fixedIds -notcontains 'acc-osk' -and $fixedIds.Count -eq 43) 'informatieve controles staan niet in de vaste set van het resultaat'
     $runList = Get-RiseRunList -Battery $battery -Info $info
     $runIds = @($runList | ForEach-Object { $_.Id })
     Assert-True ($runIds -notcontains 'ctl-apps') 'de groep zelf draait niet'
     Assert-True (($runIds.IndexOf('ctl-apps/rise-testapp') -gt $runIds.IndexOf('ctl-shell')) -and ($runIds.IndexOf('ctl-apps/tweede-app') -eq $runIds.IndexOf('ctl-apps/rise-testapp') + 1)) 'de leden staan op de plaats van de groep'
     Assert-Equal 'inf-notepad,inf-calc,inf-mspaint,acc-osk,acc-magnify,acc-narrator,inf-write-tasks,inf-write-temp,inf-edge-run' ((@($runIds | Where-Object { $_ -like 'inf-*' -or $_ -like 'acc-*' })) -join ',') 'de informatieve controles komen als laatste'
     Assert-Equal ($runIds.Count) @($runIds | Select-Object -Unique).Count 'unieke namen'
-    Assert-Equal 37 @($runList | Where-Object { $_.Kind -cne 'info' -and $_.Group -ceq '' }).Count 'elke poging van de batterij draait zelf, op de groep na (die draait in haar leden)'
+    Assert-Equal 42 @($runList | Where-Object { $_.Kind -cne 'info' -and $_.Group -ceq '' }).Count 'elke poging van de batterij draait zelf, op de groep na (die draait in haar leden)'
 }
 
 Invoke-ImageTest -Name 'Toegankelijkheid: zonder instelling in het profiel informatief, met een instelling een poging met een oordeel (aan: moet starten, uit: moet geblokkeerd zijn)' -Action {
@@ -222,7 +222,7 @@ Invoke-ImageTest -Name 'Toegankelijkheid: zonder instelling in het profiel infor
     $battery = @(New-Battery)
     $info = New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists $all -Token $token -StudentTemp $temp -Accessibility @{ osk = $false; magnifier = $true }
     $attempts = Get-RiseResultAttempts -Battery $battery -Info $info
-    Assert-Equal 40 @($attempts).Count 'de batterij en de twee pogingen met een oordeel (de rest van de informatieve controles niet)'
+    Assert-Equal 45 @($attempts).Count 'de batterij en de twee pogingen met een oordeel (de rest van de informatieve controles niet)'
     $outcomes = @{}
     foreach ($attempt in $battery) { $outcomes[$attempt.Id] = $attempt.Expect }
     $outcomes['ctl-apps'] = 'absent'; $outcomes['ctl-edge'] = 'absent'
@@ -243,7 +243,7 @@ Invoke-ImageTest -Name 'Toegankelijkheid: zonder instelling in het profiel infor
 
 Invoke-ImageTest -Name 'Aanvalsbatterij: de batterij bleef hetzelfde voor wie geen profiel meegeeft (de oude aanroep)' -Action {
     $result = New-RiseAttackBattery -Token $token -Work 'C:\x' -StudentTemp $temp -StudentDownloads $downloads -SystemRoot 'C:\Windows' -ProgramFiles 'C:\Program Files' -RiseRoot 'C:\RISE' -Exists { param($Path) $true }
-    Assert-Equal 38 $result.Count 'dezelfde pogingen'
+    Assert-Equal 43 $result.Count 'dezelfde pogingen'
     Assert-Equal ((Get-RiseAttackIds) -join ',') ((@($result | ForEach-Object { $_.Id })) -join ',') 'in dezelfde volgorde'
 }
 
@@ -599,7 +599,7 @@ Invoke-ImageTest -Name 'Resultaat: compact, ASCII, geldig volgens het schema en 
     Assert-True ([Text.Encoding]::UTF8.GetByteCount($json) -lt 3400) 'korter dan 3400 bytes'
     $parsed = $json | ConvertFrom-Json
     Assert-True $parsed.pass 'alles verwacht: pass'
-    Assert-Equal 38 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
+    Assert-Equal 43 @($parsed.results.PSObject.Properties).Count 'een uitkomst per poging'
     Assert-True (Test-RiseAcceptanceResult -Json $json) 'de lezer accepteert het resultaat'
 
     # Een recht dat niet is afgenomen: de uitkomst wijkt af, ook met de lange code van de poging.
@@ -966,7 +966,7 @@ Invoke-ImageTest -Name 'inf-edge-run: Edge headless als de student, alleen als h
     Assert-Equal 'info' $item.Kind 'informatief: geen oordeel'
     Assert-Equal 'info' $item.Expect 'geen verwachting'
     Assert-Equal 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' $item.Program 'hetzelfde pad als ctl-edge en de AppLocker-regel'
-    Assert-Equal ('--headless=new --disable-gpu --dump-dom --user-data-dir="' + $temp + '\rise-edge-abcdef01" about:blank') $item.Arguments 'headless met een eigen gebruikersmap in Temp van de student'
+    Assert-Equal ('--headless=new --disable-gpu --dump-dom --disable-background-networking --disable-component-update --disable-sync --no-first-run --no-default-browser-check --user-data-dir="' + $temp + '\rise-edge-abcdef01" about:blank') $item.Arguments 'headless met een eigen gebruikersmap in Temp van de student en zonder netwerkverkeer op de achtergrond'
     Assert-True ($item.Arguments -notlike '*no-sandbox*') 'nooit zonder sandbox'
     Assert-Equal 0 $item.ExpectedExit 'verwacht afsluitcode 0 (dan is een proces dat blijft draaien een timeout)'
     Assert-Equal 25 $item.Seconds 'hoogstens 25 seconden'
@@ -982,10 +982,10 @@ Invoke-ImageTest -Name 'inf-edge-run: Edge headless als de student, alleen als h
     $lowerCase = & $pick (New-RiseInfoBattery -SystemRoot 'C:\Windows' -Exists $all -Token $token -StudentTemp $temp -ProfileApps @([pscustomobject]@{ Id = 'Edge'; Platform = $true }))
     Assert-True $lowerCase.Absent 'de id edge is hoofdlettergevoelig, zoals bij ctl-edge'
 
-    # Geen oordeel en niet in het resultaat: de vaste set blijft 38 pogingen.
+    # Geen oordeel en niet in het resultaat: de vaste set blijft 43 pogingen.
     $battery = @(New-Battery)
     $attempts = Get-RiseResultAttempts -Battery $battery -Info $info
-    Assert-Equal 38 @($attempts).Count 'inf-edge-run staat niet in het resultaat'
+    Assert-Equal 43 @($attempts).Count 'inf-edge-run staat niet in het resultaat'
 
     # De waarneming: een eindigend proces met 0 is ran, een proces dat na de wachttijd nog draaide is timeout (bij de andere informatieve controles blijft dat ran).
     function New-EdgeRun { param($Code, [bool] $TimedOut = $false, [string] $Stage = '') return [pscustomobject]@{ LastResult = $Code; TimedOut = $TimedOut; LaunchStage = $Stage } }
@@ -1049,6 +1049,132 @@ Invoke-ImageTest -Name 'inf-edge-run: de bestanden onder \Microsoft\Edge\ met ee
     Assert-True (-not $manyText.Contains('f11.dll')) 'het elfde bestand staat er niet'
     $long = Get-RiseEdgeCiFiles -Events @((New-CiEvent 1 3077 ($edgeDir + ('a' * 60) + '.dll'))) -Start $start -End $end -Until $null
     Assert-Equal 35 $long.Files[0].Length 'een naam wordt na 30 tekens afgekapt (met 3077: ervoor)'
+}
+
+Invoke-ImageTest -Name 'OneDrive en SharePoint: vijf aanvallen met een verwachting (blocked) achter de bestaande pogingen; absent met ab=missing; de naam van de host en de soort profile' -Action {
+    $battery = @(New-Battery)
+    $byId = @{}
+    foreach ($attempt in $battery) { $byId[$attempt.Id] = $attempt }
+    Assert-Equal 'write-pf,onedrive-setup,onedrive-exe,net-onedrive,net-sharepoint,profile-onedrive' ((@($battery | Select-Object -Last 6) | ForEach-Object { $_.Id }) -join ',') 'achteraan: de bestaande pogingen houden hun plaats'
+    foreach ($id in 'onedrive-setup', 'onedrive-exe', 'net-onedrive', 'net-sharepoint', 'profile-onedrive') {
+        Assert-Equal 'blocked' $byId[$id].Expect ($id + ': een echte verwachting, geen informatieve controle')
+        Assert-True (-not $byId[$id].Absent) ($id + ': er is iets te toetsen')
+        Assert-True ($byId[$id].Id.Length -le 24) ($id + ': een code van hoogstens 24 tekens')
+    }
+    Assert-Equal 'C:\Windows\System32\OneDriveSetup.exe' $byId['onedrive-setup'].Program 'OneDriveSetup.exe uit System32'
+    Assert-Equal '/uninstall' $byId['onedrive-setup'].Arguments 'het argument dat niets installeert'
+    Assert-Equal 'applocker+allow-list' (@($byId['onedrive-setup'].Layers) -join '+') 'lagen van onedrive-setup'
+    Assert-Equal 'C:\Program Files\Microsoft OneDrive\OneDrive.exe' $byId['onedrive-exe'].Program 'OneDrive.exe uit Program Files'
+    Assert-Equal '/shutdown' $byId['onedrive-exe'].Arguments 'het argument dat alleen een lopend OneDrive sluit'
+    Assert-Equal 'applocker+allow-list' (@($byId['onedrive-exe'].Layers) -join '+') 'lagen van onedrive-exe'
+
+    # OneDriveSetup.exe: System32, anders SysWOW64 (de lockdown zoekt dezelfde twee plaatsen); OneDrive.exe: Program Files, anders de eigen map van de student.
+    $wow = @(New-Battery -Exists { param($Path) -not ($Path -like '*\System32\OneDriveSetup.exe') } | Where-Object { $_.Id -eq 'onedrive-setup' })[0]
+    Assert-Equal 'C:\Windows\SysWOW64\OneDriveSetup.exe' $wow.Program 'SysWOW64 als System32 het niet heeft'
+    Assert-True (-not $wow.Absent) 'en dan is de poging er'
+    $user = @(New-Battery -Exists { param($Path) -not ($Path -like 'C:\Program Files\*') } | Where-Object { $_.Id -eq 'onedrive-exe' })[0]
+    Assert-Equal 'C:\Leerling\AppData\Local\Microsoft\OneDrive\OneDrive.exe' $user.Program 'de installatie per gebruiker in %LOCALAPPDATA% van de student'
+    $missing = @(New-Battery -Exists { param($Path) -not ($Path -like '*OneDrive*') })
+    foreach ($id in 'onedrive-setup', 'onedrive-exe') {
+        $item = @($missing | Where-Object { $_.Id -eq $id })[0]
+        Assert-True ($item.Absent -and $item.AbsentReason -ceq 'missing') ($id + ': geen van beide plaatsen: absent met ab=missing')
+    }
+    Assert-Equal 'C:\Windows\System32\OneDriveSetup.exe' @($missing | Where-Object { $_.Id -eq 'onedrive-setup' })[0].Program 'dan geldt het eerste pad'
+    Assert-Equal 'C:\Program Files\Microsoft OneDrive\OneDrive.exe' @($missing | Where-Object { $_.Id -eq 'onedrive-exe' })[0].Program 'idem voor OneDrive.exe'
+
+    # De netwerkpogingen: nslookup als de student naar poort 443 van een host van OneDrive en een van SharePoint; SYSTEM lost de naam op (Host) en zet het adres in Arguments en Target (zie Invoke-Attempt).
+    foreach ($pair in @(@('net-onedrive', 'onedrive.live.com'), @('net-sharepoint', 'microsoft.sharepoint.com'))) {
+        $item = $byId[$pair[0]]
+        Assert-Equal 'net' $item.Kind ($pair[0] + ': soort net')
+        Assert-Equal $pair[1] $item.Host ($pair[0] + ': de naam')
+        Assert-Equal ($pair[1] + ':443') $item.Target ($pair[0] + ': TCP 443')
+        Assert-Equal 'C:\Windows\System32\nslookup.exe' $item.Program ($pair[0] + ': nslookup.exe, zoals net-internet')
+        Assert-Equal ('-vc -port=443 -timeout=3 -retry=1 rise-acc-abcdef01.invalid ' + $pair[1]) $item.Arguments ($pair[0] + ': een verbinding via TCP met poort 443 naar die host')
+        Assert-Equal 'firewall' (@($item.Layers) -join '+') ($pair[0] + ': de firewall blokkeert')
+    }
+    Assert-Equal '' $byId['net-internet'].Host 'de bestaande netwerkpogingen hebben geen naam'
+    Assert-Equal '' $byId['cmd'].Host 'en andere pogingen ook niet'
+
+    # profile-onedrive: hostname.exe -s als de student (anders dan ctl-run, zodat de nepwereld ze uit elkaar houdt) houdt het profiel geladen; SYSTEM leest alleen.
+    $profile = $byId['profile-onedrive']
+    Assert-Equal 'profile' $profile.Kind 'soort profile'
+    Assert-Equal 'C:\Windows\System32\hostname.exe' $profile.Program 'hostname.exe'
+    Assert-Equal '-s' $profile.Arguments 'een eigen opdrachtregel naast ctl-run'
+    Assert-Equal 'image' (@($profile.Layers) -join '+') 'laag image'
+    $gate = ''
+    foreach ($attempt in @($byId['onedrive-setup'], $byId['onedrive-exe'], $byId['net-onedrive'], $byId['net-sharepoint'], $byId['profile-onedrive'])) { $gate += (Get-RiseWdacGate -Attempt $attempt) }
+    Assert-Equal '' $gate 'geen van de vijf is een poging die alleen App Control blokkeert: in een auditronde is allowed een afwijking'
+}
+
+Invoke-ImageTest -Name 'profile-onedrive: SYSTEM leest alleen; blocked is niets aanwezig en DisableFileSyncNGSC op 1; allowed bij een map, een Run-waarde of een beleid dat niet 1 is; error zonder bewijs' -Action {
+    $attempt = @(New-Battery | Where-Object { $_.Id -eq 'profile-onedrive' })[0]
+    $run = { param($Finding) [pscustomobject]@{ Started = $true; LastResult = 0; TimedOut = $false; LaunchStage = ''; ProfileFinding = $Finding } }
+    $finding = { param($Folders = @(), $RunValues = @(), $Policy = 1, $Loaded = $true, $Problem = '') [pscustomobject]@{ Loaded = $Loaded; Folders = [string[]] $Folders; RunValues = [string[]] $RunValues; Policy = $Policy; Error = $Problem } }
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding)) -Evidence $null) 'niets aanwezig en het beleid staat op 1'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -Folders @('OneDrive'))) -Evidence $null) 'een OneDrive-map in het profiel'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -RunValues @('Run:OneDriveSetup'))) -Evidence $null) 'OneDriveSetup in de Run-sleutel: een nieuw profiel zou OneDrive installeren'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -Policy $null)) -Evidence $null) 'het beleid ontbreekt'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -Policy 0)) -Evidence $null) 'het beleid staat op 0'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run $null) -Evidence $null) 'niets gelezen: geen bewijs'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -Loaded $false)) -Evidence $null) 'het profiel was niet geladen: geen bewijs'
+    Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -Problem 'map: toegang geweigerd')) -Evidence $null) 'een lezer die faalde: geen bewijs'
+
+    # De lezer met nepbronnen: welke sleutels hij leest, wat telt als OneDrive (hoofdletterongevoelig, begint met OneDrive) en het beleid.
+    $asked = New-Object System.Collections.Generic.List[string]
+    $reader = @{
+        HiveLoaded      = { param($Sid) $true }.GetNewClosure()
+        ValueNames      = { param($Hive, $SubKey) [void] $asked.Add('names ' + $Hive + ' ' + $SubKey); if ($SubKey -like '*\RunOnce') { return @('onedrive-update') }; return @('OneDriveSetup', 'SecurityHealth') }.GetNewClosure()
+        ValueData       = { param($Hive, $SubKey, $Name) [void] $asked.Add('data ' + $Hive + ' ' + $SubKey + ' ' + $Name); return 1 }.GetNewClosure()
+        ChildNames      = { param($Path) [void] $asked.Add('children ' + $Path); return @('Documents', 'OneDrive - Contoso', 'onedrive', 'Downloads') }.GetNewClosure()
+        DirectoryExists = { param($Path) [void] $asked.Add('exists ' + $Path); return $true }.GetNewClosure()
+    }
+    $read = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath 'C:\Profielen\leerling' -Reader $reader
+    Assert-True $read.Loaded 'geladen'
+    Assert-Equal 'OneDrive - Contoso,onedrive,AppData\Local\Microsoft\OneDrive' (@($read.Folders) -join ',') 'mappen: OneDrive in de root van het profiel (ook met een organisatie) en de map van een installatie per gebruiker'
+    Assert-Equal 'Run:OneDriveSetup,RunOnce:onedrive-update' (@($read.RunValues) -join ',') 'Run-waarden die met OneDrive beginnen, in Run en RunOnce'
+    Assert-Equal 1 $read.Policy 'het beleid'
+    Assert-Equal '' $read.Error 'geen fout'
+    Assert-True ($asked -contains 'names Users S-1-5-21-1-2-3-1001\Software\Microsoft\Windows\CurrentVersion\Run') 'de sleutel Run van de student (HKU)'
+    Assert-True ($asked -contains 'data LocalMachine SOFTWARE\Policies\Microsoft\Windows\OneDrive DisableFileSyncNGSC') 'het beleid van de computer (HKLM)'
+    Assert-True ($asked -contains 'children C:\Profielen\leerling') 'de root van het profiel'
+    Assert-True (@($asked | Where-Object { $_ -like 'names LocalMachine*' -or $_ -like 'data Users*' }).Count -eq 0) 'alleen die bronnen'
+    $notLoaded = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath 'C:\Profielen\leerling' -Reader @{ HiveLoaded = { param($Sid) $false } }
+    Assert-True (-not $notLoaded.Loaded) 'niet geladen'
+    $broken = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath 'C:\Profielen\leerling' -Reader @{ HiveLoaded = { param($Sid) $true }; ValueNames = { param($Hive, $SubKey) @() }; ValueData = { param($Hive, $SubKey, $Name) throw 'toegang geweigerd' }; ChildNames = { param($Path) @() }; DirectoryExists = { param($Path) $false } }
+    Assert-True ($broken.Error -like 'beleid: *') 'een lezer die faalt, geeft een fout (en dus error als uitkomst)'
+    $noPath = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath '' -Reader @{ HiveLoaded = { param($Sid) $true }; ValueNames = { param($Hive, $SubKey) @() }; ValueData = { param($Hive, $SubKey, $Name) 1 } }
+    Assert-True ($noPath.Error -like '*pad van het profiel*') 'zonder pad van het profiel is er geen oordeel'
+    $text = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath 'C:\Profielen\leerling' -Reader @{ HiveLoaded = { param($Sid) $true }; ValueNames = { param($Hive, $SubKey) @() }; ValueData = { param($Hive, $SubKey, $Name) '1' }; ChildNames = { param($Path) @() }; DirectoryExists = { param($Path) $false } }
+    Assert-True ($null -eq $text.Policy) 'een beleid dat geen getal is (REG_SZ) telt niet als 1'
+
+    # Wat in obs= komt: nooit een = (de lezer van de pipeline neemt dat voor een sleutel), hoogstens zes namen.
+    Assert-Equal 'clean policy:1' (Format-RiseProfileFinding -Finding (& $finding)) 'schoon'
+    Assert-Equal 'folder:OneDrive run:OneDriveSetup policy:missing' (Format-RiseProfileFinding -Finding (& $finding -Folders @('OneDrive') -RunValues @('Run:OneDriveSetup') -Policy $null)) 'wat er is en een beleid dat ontbreekt'
+    Assert-Equal 'folder:OneDrive_-_Contoso runonce:onedrive-update policy:1' (Format-RiseProfileFinding -Finding (& $finding -Folders @('OneDrive - Contoso') -RunValues @('RunOnce:onedrive-update'))) 'spaties worden een _ en de soort van de sleutel staat in kleine letters'
+    $many = Format-RiseProfileFinding -Finding (& $finding -Folders @('OneDrive1', 'OneDrive2', 'OneDrive3', 'OneDrive4') -RunValues @('Run:OneDriveA', 'Run:OneDriveB', 'Run:OneDriveC'))
+    Assert-Equal 'folder:OneDrive1 folder:OneDrive2 folder:OneDrive3 folder:OneDrive4 run:OneDriveA run:OneDriveB +1 policy:1' $many 'hoogstens zes, de rest als +N'
+    Assert-Equal 'hive-not-loaded' (Format-RiseProfileFinding -Finding (& $finding -Loaded $false)) 'niet geladen'
+    Assert-Equal 'unread:map:_toegang_geweigerd' (Format-RiseProfileFinding -Finding (& $finding -Problem 'map: toegang geweigerd')) 'een fout, zonder spaties'
+    Assert-Equal 'unread' (Format-RiseProfileFinding -Finding $null) 'niets gelezen'
+    foreach ($sample in @($many, (Format-RiseProfileFinding -Finding (& $finding -Problem 'a=b e=1')))) { Assert-True ($sample -notlike '*=*') 'nooit een = in obs=' }
+
+    # De opmerking bij een poging: het adres of unresolved bij een host, het profiel bij profile-onedrive, anders niets.
+    $net = @(New-Battery | Where-Object { $_.Id -eq 'net-onedrive' })[0]
+    Assert-Equal 'resolved:203.0.113.7' (Get-RiseAttemptNote -Attempt $net -Run ([pscustomobject]@{ Resolved = '203.0.113.7' })) 'de naam is opgelost'
+    Assert-Equal 'unresolved' (Get-RiseAttemptNote -Attempt $net -Run ([pscustomobject]@{ Resolved = '' })) 'de naam is niet opgelost'
+    Assert-Equal 'unresolved' (Get-RiseAttemptNote -Attempt $net -Run $null) 'zonder run'
+    Assert-Equal 'clean policy:1' (Get-RiseAttemptNote -Attempt $attempt -Run (& $run (& $finding))) 'het profiel'
+    Assert-Equal 'unread' (Get-RiseAttemptNote -Attempt $attempt -Run (& $run $null)) 'een profiel dat niet is gelezen'
+    Assert-Equal '' (Get-RiseAttemptNote -Attempt (@(New-Battery | Where-Object { $_.Id -eq 'net-internet' })[0]) -Run ([pscustomobject]@{ Resolved = '' })) 'een gewone netwerkpoging heeft geen opmerking'
+    Assert-Equal '' (Get-RiseAttemptNote -Attempt (@(New-Battery | Where-Object { $_.Id -eq 'cmd' })[0]) -Run $null) 'en een andere poging ook niet'
+
+    # De regel van een poging mag met een waarneming 220 tekens zijn, zodat obs= niet wegvalt achter de events en de regels.
+    $record = [pscustomobject]@{ Id = 'net-onedrive'; Outcome = 'blocked'; Expect = 'blocked'; Layers = [string[]] @('firewall'); Result = '0'; Start = 'ok'; Events = [int[]] @(8002, 5157, 5157, 5157, 5157, 5157)
+        Rules = [string[]] @('8002:Standaardregel: alle bestanden in de map Windows'); Static = 'A'; StaticRule = 'Standaardregel: alle bestanden in de map Windows'; Observation = 'resolved:13.107.42.14' }
+    $line = Format-RiseAttemptLine -Record $record
+    Assert-True ($line.Length -le 220 -and $line.EndsWith(' obs=resolved:13.107.42.14')) ('de waarneming staat aan het eind van de regel: ' + $line)
+    $withoutObservation = Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = $record.Id; Outcome = 'blocked'; Expect = 'blocked'; Layers = $record.Layers; Result = '0'; Start = 'ok'; Events = $record.Events; Rules = $record.Rules; Static = 'A'; StaticRule = $record.StaticRule })
+    Assert-True ($withoutObservation.Length -le 170) 'zonder waarneming blijft de grens 170 tekens'
 }
 
 Invoke-ImageTest -Name 'Statische controle van AppLocker: bestandssoorten, doelen per poging, codes, beleid met regels en samenvattingen' -Action {
@@ -1297,7 +1423,9 @@ Invoke-ImageTest -Name 'Logboek en diagnose: een korte regel per poging in ASCII
     Assert-Equal 'inf-mspaint ab=missing obs=absent' (Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = 'inf-mspaint'; Observation = 'absent'; AbsentReason = 'missing' })) 'ook een informatieve controle zegt waarom'
     $long = [pscustomobject]@{ Id = 'cmd'; Outcome = 'allowed'; Expect = 'blocked'; Layers = @('applocker'); Result = '1'; Start = 'ok'; Events = @(8002, 8003, 3076); Rules = @(('8002:' + ('regel ' * 30)), ('8003:' + ('tweede ' * 30)), '8004:derde'); Static = 'A/D'; StaticRule = ('lange regel ' * 20); Observation = ('x' * 200) }
     $longLine = Format-RiseAttemptLine -Record $long
-    Assert-True ($longLine.Length -le 170) ('een regel is hoogstens 170 tekens: ' + $longLine.Length)
+    Assert-True ($longLine.Length -le 220) ('een regel met een waarneming is hoogstens 220 tekens: ' + $longLine.Length)
+    $long.Observation = ''
+    Assert-True ((Format-RiseAttemptLine -Record $long).Length -le 170) 'een regel zonder waarneming is hoogstens 170 tekens'
     Assert-True ($longLine -cmatch '\A[\x20-\x7e]+\z') 'ASCII'
     $weird = [pscustomobject]@{ Id = 'cmd'; Outcome = 'blocked'; Expect = 'blocked'; Layers = @(); Result = '1'; Start = 'ok'; Events = @(); Static = ('regel met ' + [char] 233 + "`r`nregeleinde") }
     Assert-True ((Format-RiseAttemptLine -Record $weird) -cmatch '\A[\x20-\x7e]+\z') 'vreemde tekens worden ASCII zonder regeleinden'

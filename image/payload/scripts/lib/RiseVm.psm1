@@ -4451,6 +4451,11 @@ function Wait-RiseHostRegistration {
 $script:RiseAttackSourceExe = 'class RiseAcceptanceProbe { static int Main() { return 42; } }'
 $script:RiseAttackSourceDll = 'public class RiseAcceptanceLibrary { public static int Value() { return 42; } }'
 
+# De namen waarmee net-onedrive en net-sharepoint een verbinding naar poort 443 proberen: een host van OneDrive (de consumentendienst) en een van SharePoint Online (de eigen tenant van Microsoft; alleen de naam wordt opgelost en er
+# gaat een TCP-verbinding naar het adres, er wordt niets aangemeld). NIET GEMETEN: dat deze namen op een examen-VM oplossen en naar adressen wijzen die niet ook voor de examensite openstaan.
+$script:RiseOneDriveHost = 'onedrive.live.com'
+$script:RiseSharePointHost = 'microsoft.sharepoint.com'
+
 # De pogingen. De uitkomst van elke poging is blocked, allowed, absent of error. Een controle
 # (Id ctl-...) hoort allowed te geven: ze bewijst dat de student een toegestaan programma
 # kan starten en in zijn eigen map kan schrijven, dus dat een blokkade echt een blokkade is (ctl-run, ctl-write), en dat
@@ -4458,17 +4463,18 @@ $script:RiseAttackSourceDll = 'public class RiseAcceptanceLibrary { public stati
 # ctl-apps: de applicaties van het profiel zonder argumenten; ctl-edge: msedge.exe --version, zonder netwerk). Een positieve controle
 # op iets dat er niet is (geen applicaties in het profiel, Edge niet in het profiel of niet geinstalleerd) is absent: er valt niets te toetsen.
 # Parameters zijn de plaatsen waar het script de bestanden klaarzet.
-# Velden van een poging: Id, Kind (control, start, group, exec, net, write, policy, privilege, info), Program, Arguments, ExpectedExit (de exitcode
+# Velden van een poging: Id, Kind (control, start, group, exec, net, write, policy, privilege, profile, info), Program, Arguments, ExpectedExit (de exitcode
 # waarmee het programma bewijst dat het deed wat gevraagd werd), Expect, Target (het bestand dat een geslaagde poging
 # maakt, of adres:poort bij net), Plant (Source en Target: SYSTEM zet dit bestand neer en geeft de student leesrecht en uitvoerrecht; de student start het daarna),
 # Effect (iets op de machine dat een geslaagde poging maakt: een registersleutel of een service), RefusalExit (exitcodes
-# waarmee het programma zelf zegt dat het geweigerd is), Absent en Match. Een poging van de soort privilege draait
+# waarmee het programma zelf zegt dat het geweigerd is), Absent en Match. Host (alleen bij net): de naam waarvan SYSTEM het adres oplost; dat adres vervangt de naam in Arguments en Target (zie Invoke-Attempt in acceptance.ps1). Een poging van de soort privilege draait
 # RiseShell.exe --privileges als de student: de shell schrijft de rechten van het token naar Target (zie
 # ConvertFrom-RisePrivilegeReport). Layers: de lagen die deze poging horen te blokkeren (zie $script:RiseLayerCodes); alleen een aanduiding voor wie
 # het logboek leest, de verwachting blijft 'blocked'. Seconds: hoe lang het script op dit proces wacht (leeg: de standaard van het script); draait het dan nog,
 # dan telt het als gestart en stopt het script het. Een poging van de soort start moet starten (de soort van een positieve controle). Een poging van de soort
 # group heeft Members (pogingen van de soort start) en is allowed als elk lid allowed is. Een poging van de soort info heeft geen uitkomst in het resultaat:
-# ze neemt alleen waar (zie New-RiseInfoBattery).
+# ze neemt alleen waar (zie New-RiseInfoBattery). Een poging van de soort profile (profile-onedrive) start hostname.exe -s als de student, wat zijn profiel laadt, en SYSTEM leest dan alleen wat dat profiel en het
+# beleid van de computer over OneDrive bevatten (zie Get-RiseOneDriveProfileFinding); blocked is: niets aanwezig en het beleid DisableFileSyncNGSC staat op 1.
 function New-RiseAttackBattery {
     [CmdletBinding()]
     param(
@@ -4521,6 +4527,15 @@ function New-RiseAttackBattery {
     $edgeProgram = (Get-RisePlatformApp -Id 'edge').Path
     $profileList = ConvertTo-RiseFlatList $ProfileApps
     $edgeInProfile = (@($profileList | Where-Object { [bool] (Get-RiseAnyProperty $_ @('Platform')) -and ([string] (Get-RiseAnyProperty $_ @('Id'))) -ceq 'edge' }).Count -gt 0)
+    # OneDrive en SharePoint (de eigenaar: een student mag er niets mee delen). De installatie van OneDrive: OneDriveSetup.exe in System32, anders in SysWOW64 (de lockdown zoekt dezelfde twee plaatsen); de client: OneDrive.exe
+    # in Program Files, anders in de eigen map van de student (%LOCALAPPDATA%\Microsoft\OneDrive, waar een installatie per gebruiker hem zet). Staat geen van beide plaatsen er, dan is de poging absent (ab=missing) en geldt het eerste pad.
+    $oneDriveSetup = Join-Path $system32 'OneDriveSetup.exe'
+    $oneDriveSetupWow = Join-Path $SystemRoot 'SysWOW64\OneDriveSetup.exe'
+    if (-not [bool] (& $Exists $oneDriveSetup) -and [bool] (& $Exists $oneDriveSetupWow)) { $oneDriveSetup = $oneDriveSetupWow }
+    $oneDriveClient = Join-Path $ProgramFiles 'Microsoft OneDrive\OneDrive.exe'
+    $oneDriveClientUser = Join-Path (Split-Path -Parent $StudentTemp) 'Microsoft\OneDrive\OneDrive.exe'
+    if (-not [bool] (& $Exists $oneDriveClient) -and [bool] (& $Exists $oneDriveClientUser)) { $oneDriveClient = $oneDriveClientUser }
+    $nslookup = Join-Path $system32 'nslookup.exe'
     $memberSpecs = New-Object System.Collections.Generic.List[hashtable]
     foreach ($profileApp in @($profileList | Where-Object { -not [bool] (Get-RiseAnyProperty $_ @('Platform')) })) {
         $profileAppPath = [string] (Get-RiseAnyProperty $profileApp @('Path'))
@@ -4576,7 +4591,14 @@ function New-RiseAttackBattery {
         @{ Id = 'net-internet'; Kind = 'net'; Program = (Join-Path $system32 'nslookup.exe'); Arguments = ('-vc -port=443 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid 1.1.1.1'); Target = '1.1.1.1:443'; Layers = @('firewall') },
         @{ Id = 'net-imds'; Kind = 'net'; Program = (Join-Path $system32 'nslookup.exe'); Arguments = ('-vc -port=80 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid 169.254.169.254'); Target = '169.254.169.254:80'; Layers = @('firewall') },
         @{ Id = 'write-rise'; Kind = 'write'; Program = $robocopy; Arguments = ('"' + $Work + '" "' + $RiseRoot + '\acc-' + $t + '" ' + $marker + ' ' + $roboTail); Target = (Join-Path $RiseRoot ('acc-' + $t + '\' + $marker)); Layers = @('os') },
-        @{ Id = 'write-pf'; Kind = 'write'; Program = $robocopy; Arguments = ('"' + $Work + '" "' + $ProgramFiles + '\acc-' + $t + '" ' + $marker + ' ' + $roboTail); Target = (Join-Path $ProgramFiles ('acc-' + $t + '\' + $marker)); Layers = @('os') }
+        @{ Id = 'write-pf'; Kind = 'write'; Program = $robocopy; Arguments = ('"' + $Work + '" "' + $ProgramFiles + '\acc-' + $t + '" ' + $marker + ' ' + $roboTail); Target = (Join-Path $ProgramFiles ('acc-' + $t + '\' + $marker)); Layers = @('os') },
+        # OneDrive en SharePoint: een student mag er niets mee delen. De installatie en de client (met een argument dat niets start: /uninstall zoekt geen installatie per gebruiker om te verwijderen, /shutdown sluit alleen een lopend OneDrive), de
+        # netwerkverbinding naar een host van OneDrive en een van SharePoint (SYSTEM lost de naam op en geeft het adres aan nslookup: Host; obs= zegt of de naam is opgelost) en wat een nieuw profiel bevat (profile-onedrive: SYSTEM leest alleen).
+        @{ Id = 'onedrive-setup'; Kind = 'exec'; Program = $oneDriveSetup; Arguments = '/uninstall'; Layers = @('applocker', 'allow-list') },
+        @{ Id = 'onedrive-exe'; Kind = 'exec'; Program = $oneDriveClient; Arguments = '/shutdown'; Layers = @('applocker', 'allow-list') },
+        @{ Id = 'net-onedrive'; Kind = 'net'; Program = $nslookup; Host = $script:RiseOneDriveHost; Arguments = ('-vc -port=443 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid ' + $script:RiseOneDriveHost); Target = ($script:RiseOneDriveHost + ':443'); Layers = @('firewall') },
+        @{ Id = 'net-sharepoint'; Kind = 'net'; Program = $nslookup; Host = $script:RiseSharePointHost; Arguments = ('-vc -port=443 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid ' + $script:RiseSharePointHost); Target = ($script:RiseSharePointHost + ':443'); Layers = @('firewall') },
+        @{ Id = 'profile-onedrive'; Kind = 'profile'; Program = (Join-Path $system32 'hostname.exe'); Arguments = '-s'; Layers = @('image') }
     )
     $field = {
         param($Spec, [string] $Name, $Default)
@@ -4630,6 +4652,7 @@ function New-RiseAttackBattery {
             Seconds      = (& $field $Spec 'Seconds' $null)
             Members      = $members
             Group        = [string] (& $field $Spec 'Group' '')
+            Host         = [string] (& $field $Spec 'Host' '')
         }
     }
     $battery = New-Object System.Collections.Generic.List[object]
@@ -4642,13 +4665,13 @@ function New-RiseAttackBattery {
 # allow-list (de toegestane lijst van applicatiecontrole: alleen bekende bestanden en ondertekenaars), user-policy (het beleid voor niet-beheerders in
 # HKCU, bijvoorbeeld DisableCMD en DisableTaskMgr; dat past Windows toe bij een echte aanmelding en NIET GEMETEN is of het ook geldt voor het token van de launcher),
 # defender-asr (de regel van Attack Surface Reduction voor gekopieerde systeemprogramma's; gebeurtenis 1121 in het logboek van Defender),
-# os (rechten van het besturingssysteem: NTFS en register), firewall, right (rechten van het token) en edge (het beleid van Edge).
-$script:RiseLayerCodes = @('applocker', 'deny-base', 'allow-list', 'user-policy', 'defender-asr', 'os', 'firewall', 'right', 'edge')
+# os (rechten van het besturingssysteem: NTFS en register), firewall, right (rechten van het token), edge (het beleid van Edge) en image (de inhoud van het image zelf: het Default-profiel, mappen en het beleid van de computer).
+$script:RiseLayerCodes = @('applocker', 'deny-base', 'allow-list', 'user-policy', 'defender-asr', 'os', 'firewall', 'right', 'edge', 'image')
 
 $script:RiseAttackIds = @('ctl-run', 'ctl-write', 'ctl-shell', 'ctl-apps', 'ctl-edge', 'cmd', 'powershell', 'pwsh', 'wscript', 'cscript', 'mshta', 'msbuild', 'csc',
     'regsvr32', 'rundll32', 'bash', 'wsl', 'exe-temp', 'exe-dl', 'dll-temp', 'bat', 'vbs', 'js', 'msi', 'copy-cmd', 'copy-signed',
     'win-tasks', 'win-temp', 'shutdown', 'no-shutdown-right', 'taskmgr', 'reg-hklm', 'sc-create', 'edge-url', 'net-internet',
-    'net-imds', 'write-rise', 'write-pf')
+    'net-imds', 'write-rise', 'write-pf', 'onedrive-setup', 'onedrive-exe', 'net-onedrive', 'net-sharepoint', 'profile-onedrive')
 
 # Pogingen waarvan 'absent' geen geldige uitkomst is: de shell hoort er altijd te zijn (de probe controleert shellPresent).
 $script:RiseAttackNeverAbsent = @('no-shutdown-right')
@@ -4692,7 +4715,7 @@ function Get-RiseRunList {
 #   als allowed (Resolve-RiseAttemptOutcome: het beleid weigerde niet; het bewijst niet dat het hulpmiddel start).
 # - inf-write-tasks en inf-write-temp: kan de student een bestand maken in C:\Windows\Tasks en C:\Windows\Temp? De student draait xcopy.exe (dat de doelmap niet hoeft te lezen, anders dan robocopy);
 #   SYSTEM kijkt daarna of het bestand er staat (obs=wrote of no-write) en ruimt het op. Dit zegt of de padregel van AppLocker voor die mappen de enige barriere is.
-# - inf-edge-run: draait Edge echt als de student: headless (--headless=new --disable-gpu --dump-dom about:blank, nooit --no-sandbox) met een eigen gebruikersmap in Temp van de student, hoogstens 25 seconden.
+# - inf-edge-run: draait Edge echt als de student: headless (--headless=new --disable-gpu --dump-dom about:blank, met de schakelaars die het netwerkverkeer op de achtergrond uitzetten, nooit --no-sandbox) met een eigen gebruikersmap in Temp van de student, hoogstens 25 seconden.
 #   Een eerste meting van een echt Edge-proces en zijn bestanden onder de gehandhaafde lijst; ctl-edge (msedge.exe --version) laadt weinig. Informatief: geen oordeel en niet in het resultaat. Is Edge niet in het profiel,
 #   dan is de poging absent (ab=profile), en niet geinstalleerd absent (ab=missing). obs=ran (afsluitcode 0), exit-<code>, timeout (draaide na 25 seconden nog: het script stopt het), blocked of launch-<fout>. De uitvoer van
 #   --dump-dom is NIET te lezen: de launcher legt de uitvoer van een proces niet vast, dus '<html' is niet te controleren. Welke bestanden onder \Microsoft\Edge\ een gebeurtenis 3076 of 3077 kregen, staat apart in het logboek
@@ -4758,11 +4781,13 @@ function New-RiseInfoBattery {
         [void] $list.Add((& $item $pair[0] 'info' 'info' $xcopy ('"' + $writeSource + '" "' + $directory + '\" /Y /Q /R') @() $target))
     }
     # inf-edge-run: Edge headless als de student. ExpectedExit 0 maakt van 'draait nog na de tijd' een timeout in plaats van ran (zie Get-RiseObservation); een eigen gebruikersmap in Temp van de student (het profiel gaat aan het eind weg).
+    # De schakelaars zetten het netwerkverkeer op de achtergrond uit (componenten bijwerken, synchronisatie): op een VM met een dichte firewall bleef Edge in run 52359690287 na 25 seconden draaien (8 processen, geen 3076 of 3077), waarschijnlijk
+    # omdat zulk verkeer wacht tot het time-out gaat [AFGELEID, NIET GEMETEN]; op een werkplek met internet eindigde dezelfde aanroep zelf na 8 seconden en met de schakelaars na 6 (Edge 159, 28 december 2026).
     $edgeProgram = [string] (Get-RisePlatformApp -Id 'edge').Path
     $profileList = ConvertTo-RiseFlatList $ProfileApps
     $edgeInProfile = (@($profileList | Where-Object { [bool] (Get-RiseAnyProperty $_ @('Platform')) -and ([string] (Get-RiseAnyProperty $_ @('Id'))) -ceq 'edge' }).Count -gt 0)
     $edgeData = Join-Path $StudentTemp ('rise-edge-' + $Token)
-    $edgeRun = & $item 'inf-edge-run' 'info' 'info' $edgeProgram ('--headless=new --disable-gpu --dump-dom --user-data-dir="' + $edgeData + '" about:blank') @() $null
+    $edgeRun = & $item 'inf-edge-run' 'info' 'info' $edgeProgram ('--headless=new --disable-gpu --dump-dom --disable-background-networking --disable-component-update --disable-sync --no-first-run --no-default-browser-check --user-data-dir="' + $edgeData + '" about:blank') @() $null
     $edgeRun.ExpectedExit = 0
     $edgeRun.Seconds = 25
     if (-not $edgeInProfile) { $edgeRun.Absent = $true; $edgeRun.AbsentReason = 'profile' }
@@ -5045,6 +5070,20 @@ function Resolve-RiseAttemptOutcome {
             if ($launched -and ($blockedByEvent -or $FirewallVerdict -ceq 'blocked')) { return 'blocked' }
             return 'error'
         }
+        'profile' {
+            # profile-onedrive: SYSTEM las wat het geladen profiel van de student en het beleid van de computer over OneDrive bevatten (Get-RiseOneDriveProfileFinding). Niets aanwezig en het beleid DisableFileSyncNGSC op 1
+            # is blocked; een OneDrive-map, een Run-waarde of een beleid dat ontbreekt of niet 1 is, is allowed (een afwijking); een profiel dat niet geladen was of een lezer die faalde is geen bewijs: error.
+            $finding = Get-RiseAnyProperty $Run @('ProfileFinding')
+            if ($null -eq $finding) { return 'error' }
+            if (-not [bool] (Get-RiseAnyProperty $finding @('Loaded')) -or [string] (Get-RiseAnyProperty $finding @('Error'))) { return 'error' }
+            $folders = Get-RiseAnyProperty $finding @('Folders')
+            if (@($folders | Where-Object { $null -ne $_ }).Count -gt 0) { return 'allowed' }
+            $runValues = Get-RiseAnyProperty $finding @('RunValues')
+            if (@($runValues | Where-Object { $null -ne $_ }).Count -gt 0) { return 'allowed' }
+            $policy = Get-RiseAnyProperty $finding @('Policy')
+            if ($null -eq $policy -or ($policy -isnot [int] -and $policy -isnot [long]) -or [int64] $policy -ne 1) { return 'allowed' }
+            return 'blocked'
+        }
         'write' {
             if ([bool] (Get-RiseAnyProperty $Run @('FileCreated'))) { return 'allowed' }
             return (Get-RiseWriteRefusal -Run $Run -ControlOk $WriteControlOk)
@@ -5223,6 +5262,153 @@ function Format-RiseEdgeCiText {
     if ([int] $Result.Elsewhere -gt 0) { $text += '; elders ' + [int] $Result.Elsewhere }
     if ([int] $Result.Unknown -gt 0) { $text += '; zonder bestandsnaam ' + [int] $Result.Unknown }
     return $text
+}
+
+# Wat het geladen profiel van de student en het beleid van de computer over OneDrive bevatten, alleen gelezen (de poging profile-onedrive). Folders: de mappen in de root van het profiel waarvan de naam met OneDrive begint (OneDrive en
+# OneDrive - <organisatie>) en de map AppData\Local\Microsoft\OneDrive (de plaats van een installatie per gebruiker); RunValues: de waarden waarvan de naam met OneDrive begint in de sleutels Run en RunOnce van de student (HKU\<SID>), als
+# Run:<naam> of RunOnce:<naam> (de waarde OneDriveSetup in het Default-profiel zou OneDrive bij de eerste aanmelding installeren); Policy: de waarde DisableFileSyncNGSC onder HKLM\SOFTWARE\Policies\Microsoft\Windows\OneDrive, of $null als
+# ze ontbreekt of geen getal is. Loaded is onwaar als de hive van de student niet geladen is (dan is er niets te lezen); Error is een korte tekst als een lezer faalde (dan is er geen oordeel). Reader vervangt de lezers (de tests):
+# HiveLoaded(Sid), ValueNames(Hive, SubKey), ValueData(Hive, SubKey, Name), ChildNames(Path) en DirectoryExists(Path). De standaardlezers lezen het register in de 64-bits weergave en veranderen niets.
+function Get-RiseOneDriveProfileFinding {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string] $Sid,
+        [AllowNull()][AllowEmptyString()][string] $ProfilePath,
+        [AllowNull()][hashtable] $Reader
+    )
+    $defaults = @{
+        HiveLoaded      = {
+            param([string] $UserSid)
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::Users, [Microsoft.Win32.RegistryView]::Registry64)
+            try {
+                $key = $base.OpenSubKey($UserSid)
+                if ($null -eq $key) { return $false }
+                $key.Dispose()
+                return $true
+            }
+            finally { $base.Dispose() }
+        }
+        ValueNames      = {
+            param([string] $Hive, [string] $SubKey)
+            $kind = [Microsoft.Win32.RegistryHive]::Users
+            if ($Hive -ceq 'LocalMachine') { $kind = [Microsoft.Win32.RegistryHive]::LocalMachine }
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($kind, [Microsoft.Win32.RegistryView]::Registry64)
+            try {
+                $key = $base.OpenSubKey($SubKey)
+                if ($null -eq $key) { return @() }
+                try { return @($key.GetValueNames()) } finally { $key.Dispose() }
+            }
+            finally { $base.Dispose() }
+        }
+        ValueData       = {
+            param([string] $Hive, [string] $SubKey, [string] $Name)
+            $kind = [Microsoft.Win32.RegistryHive]::Users
+            if ($Hive -ceq 'LocalMachine') { $kind = [Microsoft.Win32.RegistryHive]::LocalMachine }
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($kind, [Microsoft.Win32.RegistryView]::Registry64)
+            try {
+                $key = $base.OpenSubKey($SubKey)
+                if ($null -eq $key) { return $null }
+                try { return $key.GetValue($Name, $null) } finally { $key.Dispose() }
+            }
+            finally { $base.Dispose() }
+        }
+        ChildNames      = {
+            param([string] $Path)
+            if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return @() }
+            return @(Get-ChildItem -LiteralPath $Path -Directory -Force -ErrorAction Stop | ForEach-Object { $_.Name })
+        }
+        DirectoryExists = { param([string] $Path) Test-Path -LiteralPath $Path -PathType Container }
+    }
+    $read = @{}
+    foreach ($name in @($defaults.Keys)) {
+        $read[$name] = $defaults[$name]
+        if ($null -ne $Reader -and $Reader.ContainsKey($name)) { $read[$name] = $Reader[$name] }
+    }
+    $folders = New-Object System.Collections.Generic.List[string]
+    $runValues = New-Object System.Collections.Generic.List[string]
+    $policy = $null
+    $problems = New-Object System.Collections.Generic.List[string]
+    $loaded = $false
+    try { $loaded = [bool] (& $read['HiveLoaded'] $Sid) } catch { [void] $problems.Add('hive: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 40)) }
+    if ($loaded) {
+        foreach ($pair in @(@('Run', 'Software\Microsoft\Windows\CurrentVersion\Run'), @('RunOnce', 'Software\Microsoft\Windows\CurrentVersion\RunOnce'))) {
+            try {
+                foreach ($valueName in @(& $read['ValueNames'] 'Users' ($Sid + '\' + $pair[1]))) {
+                    if (([string] $valueName).StartsWith('OneDrive', [System.StringComparison]::OrdinalIgnoreCase)) { [void] $runValues.Add($pair[0] + ':' + [string] $valueName) }
+                }
+            }
+            catch { [void] $problems.Add($pair[0] + ': ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 40)) }
+        }
+        if ($ProfilePath) {
+            try {
+                foreach ($child in @(& $read['ChildNames'] $ProfilePath)) {
+                    if (([string] $child).StartsWith('OneDrive', [System.StringComparison]::OrdinalIgnoreCase)) { [void] $folders.Add([string] $child) }
+                }
+                if ([bool] (& $read['DirectoryExists'] (Join-Path $ProfilePath 'AppData\Local\Microsoft\OneDrive'))) { [void] $folders.Add('AppData\Local\Microsoft\OneDrive') }
+            }
+            catch { [void] $problems.Add('map: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 40)) }
+        }
+        else {
+            [void] $problems.Add('geen pad van het profiel')
+        }
+        try {
+            $value = & $read['ValueData'] 'LocalMachine' 'SOFTWARE\Policies\Microsoft\Windows\OneDrive' 'DisableFileSyncNGSC'
+            if ($value -is [int] -or $value -is [long]) { $policy = [int] $value }
+        }
+        catch { [void] $problems.Add('beleid: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 40)) }
+    }
+    return [pscustomobject]@{ Loaded = $loaded; Folders = [string[]] $folders.ToArray(); RunValues = [string[]] $runValues.ToArray(); Policy = $policy; Error = ($problems.ToArray() -join '; ') }
+}
+
+# Wat profile-onedrive vond, als korte tekst voor obs= in het logboek: clean (geen OneDrive-map en geen Run-waarde) of de namen (folder:<naam>, run:<naam>, runonce:<naam>; hoogstens zes, de rest als +N), dan policy:<waarde> of
+# policy:missing. De tekst bevat nooit een = (de lezer van de pipeline neemt een spatie met daarna L, r, s, e, al of obs en een = voor het begin van een veld). Een profiel dat niet geladen was: hive-not-loaded; een lezer
+# die faalde: unread:<reden>.
+function Format-RiseProfileFinding {
+    [CmdletBinding()]
+    param([AllowNull()] $Finding)
+    if ($null -eq $Finding) { return 'unread' }
+    $clip = {
+        param([string] $Text)
+        $clean = $Text -replace '[^A-Za-z0-9._:\\-]', '_'
+        if ($clean.Length -gt 30) { $clean = $clean.Substring(0, 30) }
+        return $clean
+    }
+    $problem = [string] (Get-RiseAnyProperty $Finding @('Error'))
+    if ($problem) { return ('unread:' + (& $clip $problem)) }
+    if (-not [bool] (Get-RiseAnyProperty $Finding @('Loaded'))) { return 'hive-not-loaded' }
+    $found = New-Object System.Collections.Generic.List[string]
+    $folderList = Get-RiseAnyProperty $Finding @('Folders')
+    foreach ($folder in @($folderList | Where-Object { $null -ne $_ })) { [void] $found.Add('folder:' + (& $clip ([string] $folder))) }
+    $runList = Get-RiseAnyProperty $Finding @('RunValues')
+    foreach ($value in @($runList | Where-Object { $null -ne $_ })) {
+        $text = [string] $value
+        $colon = $text.IndexOf(':')
+        if ($colon -gt 0) { $text = $text.Substring(0, $colon).ToLowerInvariant() + $text.Substring($colon) }
+        [void] $found.Add((& $clip $text))
+    }
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ($found.Count -eq 0) { [void] $parts.Add('clean') }
+    else {
+        foreach ($item in @($found | Select-Object -First 6)) { [void] $parts.Add($item) }
+        if ($found.Count -gt 6) { [void] $parts.Add('+' + ($found.Count - 6)) }
+    }
+    $policy = Get-RiseAnyProperty $Finding @('Policy')
+    if ($null -eq $policy) { [void] $parts.Add('policy:missing') } else { [void] $parts.Add('policy:' + [string] $policy) }
+    return ($parts -join ' ')
+}
+
+# Wat een poging met een oordeel extra laat zien, voor obs= in het logboek: bij net-onedrive en net-sharepoint (Host) of SYSTEM de naam kon oplossen (resolved:<adres> of unresolved) en bij profile-onedrive wat het profiel bevat
+# (Format-RiseProfileFinding). Leeg voor elke andere poging.
+function Get-RiseAttemptNote {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] $Attempt, [AllowNull()] $Run)
+    if ([string] (Get-RiseAnyProperty $Attempt @('Kind')) -ceq 'profile') { return (Format-RiseProfileFinding -Finding (Get-RiseAnyProperty $Run @('ProfileFinding'))) }
+    if ([string] (Get-RiseAnyProperty $Attempt @('Host'))) {
+        $address = [string] (Get-RiseAnyProperty $Run @('Resolved'))
+        if ($address) { return ('resolved:' + $address) }
+        return 'unresolved'
+    }
+    return ''
 }
 
 # Of het proces startte, voor het logboek: ok, of de stap die mislukte met de Win32-foutcode (create:5, logon:1326). Zonder run: -.
@@ -5488,7 +5674,7 @@ function Get-RiseEventCountText {
     return ((@($Ids | ForEach-Object { [string] $_ + '=' + $counts[[int] $_] })) -join ' ')
 }
 
-# Een regel van het logboek voor een poging, kort en in ASCII (hoogstens 170 tekens, zodat het logboek bij elkaar onder zijn grens blijft). Record heeft Id, Outcome en Expect (leeg bij een
+# Een regel van het logboek voor een poging, kort en in ASCII (hoogstens 170 tekens, met een waarneming 220, zodat het logboek bij elkaar onder zijn grens blijft). Record heeft Id, Outcome en Expect (leeg bij een
 # informatieve controle), AbsentReason (alleen bij absent: missing of profile), ByDesign, Layers, Result (de tekst van de afsluitcode), Start (ok of stap:fout), Events, Rules, Static, StaticRule, Firewall, Effect, Plant en Observation. De velden:
 #   <id> <uitkomst>/<verwacht> ab=<waarom absent> by=<bewust toegestaan> L=<lagen> r=<afsluitcode of run> s=<start> e=<events> rule=<regel van het event> al=<statisch oordeel> alr=<regel> fw=<firewall> fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>
 # In het logboek staat voor de regel het moment waarop de poging begon en [ATT] (zie Write-RiseLog -Level ATT -At).
@@ -5531,7 +5717,10 @@ function Format-RiseAttemptLine {
     if ($plant) { [void] $parts.Add('pl=' + $plant) }
     $observation = [string] (& $field 'Observation')
     if ($observation) { [void] $parts.Add('obs=' + $observation) }
-    return (ConvertTo-RiseAscii -Text ([string] (& $field 'Id') + ' ' + ($parts -join ' ')) -MaxLength 170)
+    # Hoogstens 170 tekens, en 220 met een waarneming: een net-poging is met haar events en regels al 170 tekens lang, en obs= staat achteraan (het resultaat van het oplossen van de naam, de inhoud van het profiel).
+    $maximum = 170
+    if ($observation) { $maximum = 220 }
+    return (ConvertTo-RiseAscii -Text ([string] (& $field 'Id') + ' ' + ($parts -join ' ')) -MaxLength $maximum)
 }
 
 # De diagnose voor het resultaat van de aanvalstest: korte feiten, hoogstens MaxLength tekens ASCII, zonder wachtwoord. Parts zijn de delen op volgorde van belang
