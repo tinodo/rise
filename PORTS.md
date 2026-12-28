@@ -223,6 +223,24 @@ niet aan.
   verwijderen.
 - `RemoveAsync` verwijdert de opdracht; ook 404 telt als geslaagd.
 
+## `IVmLifecycleGateway`
+
+De twee Azure-acties tussen het maken van de VM en het eerste gebruik: de
+extensie `AADLoginForWindows` en een herstart. `AzureVmLifecycleGateway`
+implementeert de poort. De runner roept de poort nog niet aan.
+
+- `AddLoginExtensionAsync` leest eerst: bestaat de extensie al, dan geeft het de
+  toestand terug zonder PUT. Anders volgt één PUT met dezelfde body als in de
+  proefruns.
+- `ReadLoginExtensionAsync`: `NotFound`, `InProgress`, `Succeeded` of `Failed`
+  met de eerste foutmelding (maximaal 500 tekens).
+- `RestartAsync` stuurt precies één POST en geeft de bewerking-URI terug, als
+  Azure die meegeeft. Bij een time-out (408) is onbekend of de herstart is
+  aangenomen.
+- `ObserveRestartAsync` leest die bewerking: `InProgress`, `Succeeded` of
+  `Failed` met foutcode. Een geslaagde bewerking bewijst niet dat Windows opnieuw
+  is opgestart; dat bewijs is de opstarttijd die de VM zelf meldt.
+
 ## `IProbeGateway`
 
 ### `ObserveAsync`

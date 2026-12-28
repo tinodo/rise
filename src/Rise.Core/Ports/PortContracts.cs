@@ -405,6 +405,120 @@ public interface IComputeGateway
 }
 
 /// <summary>
+/// Verzoek om een VM te herstarten.
+/// </summary>
+public sealed record RestartVmRequest(
+    /// <summary>Examen van de plek.</summary>
+    string ExamId,
+    /// <summary>Plek; de VM-naam komt uit de opgeslagen resources.</summary>
+    Seat Seat,
+    /// <summary>De boot die deze herstart moet opleveren; de eerste herstart is 1.</summary>
+    int BootGeneration);
+
+/// <summary>
+/// Uitkomst van een aangenomen herstart.
+/// </summary>
+public sealed record RestartVmResult(
+    /// <summary>De bewerking om te volgen; leeg als Azure meteen klaar was.</summary>
+    OperationReference? Operation);
+
+/// <summary>
+/// Stand van een lopende VM-bewerking.
+/// </summary>
+public enum VmOperationState
+{
+    /// <summary>De bewerking loopt nog.</summary>
+    InProgress,
+    /// <summary>Azure voerde de bewerking uit.</summary>
+    Succeeded,
+    /// <summary>De bewerking is mislukt of geannuleerd.</summary>
+    Failed,
+}
+
+/// <summary>
+/// Waarneming van een VM-bewerking.
+/// </summary>
+public sealed record VmOperationObservation(
+    /// <summary>Stand.</summary>
+    VmOperationState State,
+    /// <summary>UTC-moment van de waarneming.</summary>
+    DateTimeOffset ObservedAtUtc,
+    /// <summary>Foutcode van Azure bij <see cref="VmOperationState.Failed"/>.</summary>
+    string? ErrorCode = null,
+    /// <summary>Foutmelding van Azure bij <see cref="VmOperationState.Failed"/>.</summary>
+    string? ErrorMessage = null);
+
+/// <summary>
+/// Verzoek om de Entra-login-extensie van een VM.
+/// </summary>
+public sealed record LoginExtensionRequest(
+    /// <summary>Examen van de plek.</summary>
+    string ExamId,
+    /// <summary>Plek; de VM-naam komt uit de opgeslagen resources.</summary>
+    Seat Seat);
+
+/// <summary>
+/// Stand van de Entra-login-extensie.
+/// </summary>
+public enum LoginExtensionState
+{
+    /// <summary>De extensie staat niet op de VM.</summary>
+    NotFound,
+    /// <summary>Azure zet de extensie nog neer of heeft nog geen eindstand.</summary>
+    InProgress,
+    /// <summary>De extensie meldt succes.</summary>
+    Succeeded,
+    /// <summary>De extensie is mislukt of geannuleerd.</summary>
+    Failed,
+}
+
+/// <summary>
+/// Waarneming van de Entra-login-extensie.
+/// </summary>
+public sealed record LoginExtensionObservation(
+    /// <summary>Stand.</summary>
+    LoginExtensionState State,
+    /// <summary>UTC-moment van de waarneming.</summary>
+    DateTimeOffset ObservedAtUtc,
+    /// <summary>De melding van de extensie bij <see cref="LoginExtensionState.Failed"/>, voor de mens.</summary>
+    string? ErrorMessage = null);
+
+/// <summary>
+/// De VM-stappen tussen aanmaken en registreren die geen script in de VM zijn:
+/// de Entra-login-extensie en de herstart.
+/// </summary>
+public interface IVmLifecycleGateway
+{
+    /// <summary>
+    /// Zet de Entra-login-extensie op de VM als zij er nog niet staat en geeft haar
+    /// stand terug; een bestaande extensie wordt niet gewijzigd.
+    /// </summary>
+    Task<PortCallResult<LoginExtensionObservation>> AddLoginExtensionAsync(
+        LoginExtensionRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>Leest de stand van de extensie; wijzigt niets.</summary>
+    Task<PortCallResult<LoginExtensionObservation>> ReadLoginExtensionAsync(
+        LoginExtensionRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Vraagt een herstart. Azure dedupliceert dit niet: de aanroeper claimt de
+    /// herstart eerst, en na een onbekende uitkomst (bijvoorbeeld HTTP 408) bepaalt
+    /// de opstarttijd in de VM of zij herstartte. Geslaagd is alleen aangenomen, niet
+    /// dat Windows weer draait.
+    /// </summary>
+    Task<PortCallResult<RestartVmResult>> RestartAsync(
+        RestartVmRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>Leest de stand van een aangenomen herstart.</summary>
+    Task<PortCallResult<VmOperationObservation>> ObserveRestartAsync(
+        OperationReference operation,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
 /// Verzocht K1-antwoord voor alle pools van één examen.
 /// </summary>
 public sealed record CapacityRequest(

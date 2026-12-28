@@ -797,7 +797,8 @@ outbox loop. No such API change was made in this checkpoint.
   existing VM). The default factory has a random seed for the process; a
   durable host must keep the seed and hand it to the constructor. The
   password is never logged; sign-in is by Entra.
-- **Not in this step:** the `AADLoginForWindows` extension, restart, the
+- **Not in this step:** the `AADLoginForWindows` extension and restart (see
+  `# Login extension and restart`), the
   in-guest steps (first start, canary, registration, probe) and everything
   in AVD. They need the host lifecycle design (explicit governed actions,
   deadlines that do not depend on observations) and a durable intent store.
@@ -881,3 +882,18 @@ outbox loop. No such API change was made in this checkpoint.
   succeed with `appLockerProof` `pending-after-restart`, so restarting only on
   reboot-pending, as the engine design says, is not enough.
 - **Not wired in.** Nothing calls the port yet.
+
+# Login extension and restart
+
+- **A separate port, `IVmLifecycleGateway`.** The engine design puts these two
+  calls on `IComputeGateway`. That port has many implementers (simulator, runner
+  wrapper, fuzz wrapper, test doubles) that would need stubs before the
+  reconciler uses the calls, so they live in their own port, as `IGuestGateway`
+  does.
+- **The extension is added once.** A read comes first; a failed extension is not
+  repaired here, the lifecycle replaces the host.
+- **A restart is one POST.** A timeout means the outcome is unknown, so the
+  caller must treat the VM as possibly restarted. A restart counts only when the
+  guest reports a boot time later than the request.
+- **Not proven live, not wired in.** The body matches the one of the proof runs;
+  no run has used the C# adapter against Azure.
