@@ -451,7 +451,9 @@ public sealed record AvdObservation(
     /// <summary>Sessionhostobject-ID; kan leeg zijn zolang registratie nog niet is gevonden.</summary>
     string? SessionHostObjectId = null,
     /// <summary>Werkelijke teruggelezen drainstand; true betekent dat nieuwe sessies zijn geblokkeerd.</summary>
-    bool? DrainModeEnabled = null);
+    bool? DrainModeEnabled = null,
+    /// <summary>Laatste hartslag die AVD noemt; leeg als er geen is gemeld.</summary>
+    DateTimeOffset? LastHeartbeatUtc = null);
 
 /// <summary>
 /// Leest de AVD-registratie en drainstatus zonder een AVD-schrijfactie uit te voeren.

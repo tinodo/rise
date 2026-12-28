@@ -25,4 +25,8 @@ public static class ArmApiVersions
     // Microsoft Learn, 20 December 2026:
     // Resource Management Subscriptions Get.
     public const string Subscriptions = "2022-12-01";
+
+    // az provider show, 24 December 2026: the newest stable
+    // Microsoft.DesktopVirtualization version, also used by deploy/proofs.
+    public const string DesktopVirtualization = "2026-04-16";
 }
