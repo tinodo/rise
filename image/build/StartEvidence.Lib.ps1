@@ -41,6 +41,8 @@ $script:StartEvidenceRetrySeconds = 10
 $script:StartEvidenceTimeoutSeconds = 300
 # De evidentie begint alleen als er in de stap nog zoveel minuten over zijn: zeven Run Commands van elk ongeveer een halve minuut, en daarna moeten de controle van het image, de aanvalstest en de eindstand nog kunnen.
 $script:StartEvidenceMinimumMinutes = 25
+# Een gehandhaafde bouw leest alleen het deel enforcement (een Run Command) en bij een staat die niet blocked is de twee logboeken: dat past in veel minder tijd.
+$script:ImageCanaryMinimumMinutes = 8
 $script:StartEvidenceLineLength = 260
 $script:StartEvidenceLongLineLength = 700
 $script:StartEvidenceMaxRows = 60
@@ -225,16 +227,19 @@ function Invoke-StartEvidenceRead {
         [Parameter(Mandatory)]
         [object] $Session,
 
-        [string[]] $Parts = @()
+        [string[]] $Parts = @(),
+
+        # Hoeveel minuten er in de stap minstens over moeten zijn om te beginnen (standaard genoeg voor alle delen).
+        [int] $MinimumMinutes = $script:StartEvidenceMinimumMinutes
     )
 
     $names = $(if (@($Parts).Count -gt 0) { @($Parts) } else { @($script:StartEvidenceParts) })
-    $evidence = [pscustomobject]@{ Attempted = $true; Skipped = $false; Detail = ''; Parts = @(); Ok = $false }
+    $evidence = [pscustomobject]@{ Attempted = $true; Skipped = $false; Detail = ''; Parts = @(); Ok = $false; Subset = (@($names).Count -lt @($script:StartEvidenceParts).Count) }
     try {
         $remaining = Get-RunRemainingMinutes -Clock $Session.Clock
-        if ($null -ne $remaining -and $remaining -lt $script:StartEvidenceMinimumMinutes) {
+        if ($null -ne $remaining -and $remaining -lt $MinimumMinutes) {
             $evidence.Skipped = $true
-            $evidence.Detail = "er zijn nog maar $([int] [math]::Floor([math]::Max(0, $remaining))) minuten over in deze stap en de evidentie begint pas bij minstens $($script:StartEvidenceMinimumMinutes)"
+            $evidence.Detail = "er zijn nog maar $([int] [math]::Floor([math]::Max(0, $remaining))) minuten over in deze stap en de evidentie begint pas bij minstens $MinimumMinutes"
             return $evidence
         }
         $read = [System.Collections.Generic.List[object]]::new()
@@ -582,21 +587,27 @@ function Get-StartEvidenceSectionLine {
     if ($null -eq $evidence) { return @() }
     $pattern = Get-StartPattern -Result $Result
     $reference = Get-StartEvidenceReference -Evidence $evidence
+    $subset = ((Get-OptionalProperty -InputObject $evidence -Name 'Subset' -Default $false) -eq $true)
+    # Een gehandhaafde bouw leest alleen de delen van de kanarie van het image (Read-ImageCanaryEvidence): een deel dat niet is aangevraagd, krijgt geen sectie met NIET gelezen.
+    $has = { param([string] $Name) (-not $subset) -or ($null -ne (Get-StartEvidencePart -Evidence $evidence -Name $Name)) }
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add("#### Test-VM $($Result.Index) (gallery $($Result.Gallery), regio $($Result.Region))")
     $lines.Add('')
     $lines.Add('- Alleen gelezen op de VM (runcommand\Read-StartEvidence.ps1, runcommand\Read-EnforcementEvidence.ps1 en, voor de twee logboeken op volle breedte, runcommand\Read-LogPage.ps1: een Run Command per deel, voor de logboeken per pagina, na de herstart en de probe, voor de controle van het image) en op dezelfde VM als de kanarie en de aanvalstest. De pipeline beoordeelt hier niets en stelt geen oorzaak vast: dit is bewijs voor de vraag waarom AppLocker op sommige test-VM''s niet handhaaft en op andere wel. De werkhypothese van de eigenaar (een trage of koude schijf of host laat AppIDSvc het beleid niet oppikken) is NIET gemeten.')
+    if ($subset) {
+        $lines.Add("- GEHANDHAAFDE BOUW: de pipeline leest hier alleen wat de kanarie van het IMAGE zelf bij het opstarten bewees (het deel enforcement: state\enforcement.json en de stappen van first-boot.json; bij een staat die niet blocked is ook de twee logboeken). De delen scm, applocker, host en boot (de tijden van AppIDSvc, de bestanden van AppLocker, de host en de opstartprestatie) zijn voor de auditronde en zijn hier niet gelezen. De pipeline start de taak RISE Boot Canary niet opnieuw: de staat van deze opstart is het bewijs en een tweede start zou hem overschrijven.")
+    }
     $lines.Add("- Het patroon van deze VM: $(Get-StartPatternText -Pattern $pattern)$(if ($pattern.FactSource) { " (de 8001 uit de momentopname $($pattern.FactSource))" } else { '' }).")
     $lines.Add("- $(Get-StartEvidenceStatusText -Evidence $evidence).$(if ($evidence.Detail -and -not $evidence.Skipped) { " $($evidence.Detail)" } else { '' })")
     $lines.Add('')
 
-    foreach ($line in @(Get-StartEvidenceScmSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'scm'))) { $lines.Add($line) }
-    foreach ($line in @(Get-StartEvidenceAppLockerSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'applocker') -Reference $reference)) { $lines.Add($line) }
-    foreach ($line in @(Get-StartEvidenceEnforcementSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'enforcement') -Reference $reference)) { $lines.Add($line) }
-    foreach ($line in @(Get-StartEvidenceLogSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'canary-log') -Reference $reference -Kind 'canary')) { $lines.Add($line) }
-    foreach ($line in @(Get-StartEvidenceLogSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'first-boot-log') -Reference $reference -Kind 'first-boot')) { $lines.Add($line) }
-    foreach ($line in @(Get-StartEvidenceHostSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'host') -Pattern $pattern)) { $lines.Add($line) }
-    foreach ($line in @(Get-StartEvidenceBlockSection -Title 'Opstartprestatie van Windows (eerste en tweede opstart)' -Part (Get-StartEvidencePart -Evidence $evidence -Name 'boot') -Skip @('TIJD ', 'OPSTART ', 'EERSTESTART '))) { $lines.Add($line) }
+    if (& $has 'scm') { foreach ($line in @(Get-StartEvidenceScmSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'scm'))) { $lines.Add($line) } }
+    if (& $has 'applocker') { foreach ($line in @(Get-StartEvidenceAppLockerSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'applocker') -Reference $reference)) { $lines.Add($line) } }
+    if (& $has 'enforcement') { foreach ($line in @(Get-StartEvidenceEnforcementSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'enforcement') -Reference $reference)) { $lines.Add($line) } }
+    if (& $has 'canary-log') { foreach ($line in @(Get-StartEvidenceLogSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'canary-log') -Reference $reference -Kind 'canary')) { $lines.Add($line) } }
+    if (& $has 'first-boot-log') { foreach ($line in @(Get-StartEvidenceLogSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'first-boot-log') -Reference $reference -Kind 'first-boot')) { $lines.Add($line) } }
+    if (& $has 'host') { foreach ($line in @(Get-StartEvidenceHostSection -Part (Get-StartEvidencePart -Evidence $evidence -Name 'host') -Pattern $pattern)) { $lines.Add($line) } }
+    if (& $has 'boot') { foreach ($line in @(Get-StartEvidenceBlockSection -Title 'Opstartprestatie van Windows (eerste en tweede opstart)' -Part (Get-StartEvidencePart -Evidence $evidence -Name 'boot') -Skip @('TIJD ', 'OPSTART ', 'EERSTESTART '))) { $lines.Add($line) } }
     return @($lines)
 }
 
@@ -899,6 +910,83 @@ function Get-StartImageCanaryText {
     if ($null -ne $repaired -and $repaired -cne 'null' -and $repaired -cne '(leeg)') { $parts.Add("hersteld na stap $(ConvertTo-RoundCell $repaired 40)") }
     if ((Get-StartEvidenceStateCurrent -State $state -Reference (Get-StartEvidenceReference -Evidence $Evidence)) -eq $false) { $parts.Add('NIET van deze opstart') }
     return ($parts -join ', ')
+}
+
+# Wat de kanarie van het image zelf bewees, als object voor het oordeel van een gehandhaafde bouw: Read (het deel enforcement is gelezen), State (het veld state van state\enforcement.json: blocked, never, running, error), Blocked (State is
+# precies blocked), Current (de staat geldt voor de huidige opstart: bootTime op 5 seconden gelijk aan de start van Windows; $null als een van beide tijden ontbreekt), Phase en Detail (waarom niet gelezen). Gooit niet.
+function Get-ImageCanaryState {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Evidence
+    )
+
+    $result = [pscustomobject]@{ Read = $false; State = ''; Blocked = $false; Current = $null; Phase = ''; Seconds = ''; Detail = 'de kanarie van het image is niet gelezen' }
+    if ($null -eq $Evidence) { return $result }
+    $part = Get-StartEvidencePart -Evidence $Evidence -Name 'enforcement'
+    if ($null -ne $part -and (Get-OptionalProperty -InputObject $part -Name 'Ok' -Default $false) -ne $true) {
+        $result.Detail = [string] (Get-OptionalProperty -InputObject $part -Name 'Detail' -Default 'het deel enforcement is niet gelezen')
+        return $result
+    }
+    $state = ConvertFrom-StartEvidenceEnforcement -Part $part
+    if (-not $state.Read) { return $result }
+    $name = Get-StartEvidenceStateField -State $state -Name 'state'
+    if ($null -eq $name) {
+        $result.Detail = "state\enforcement.json heeft het veld state niet$(if (@($state.Unread).Count -gt 0) { " ($(@($state.Unread) -join '; '))" } else { '' })"
+        return $result
+    }
+    $result.Read = $true
+    $result.Detail = ''
+    $result.State = [string] $name
+    $result.Blocked = ($name -ceq 'blocked')
+    $result.Current = Get-StartEvidenceStateCurrent -State $state -Reference (Get-StartEvidenceReference -Evidence $Evidence)
+    $phase = Get-StartEvidenceStateField -State $state -Name 'phase'
+    if ($null -ne $phase) { $result.Phase = [string] $phase }
+    $seconds = Get-StartEvidenceStateField -State $state -Name 'blockedAfterSeconds'
+    if ($null -ne $seconds) { $result.Seconds = [string] $seconds }
+    return $result
+}
+
+# De fouten voor het oordeel van een gehandhaafde bouw over de kanarie van het image (Get-ImageCanaryState): niet gelezen, een staat die niet blocked is, of een staat van een andere opstart. Leeg als de kanarie blocked zei voor
+# deze opstart. De probe heeft dezelfde eis (enforcementProven), maar deze regel leest het bestand zelf: zonder bewijs van de VM zelf is er geen oordeel.
+function Get-ImageCanaryProblem {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Canary
+    )
+
+    if ($null -eq $Canary -or -not $Canary.Read) {
+        return @("De kanarie van het image (de taak RISE Boot Canary, state\enforcement.json) is niet gelezen ($(if ($null -ne $Canary) { $Canary.Detail } else { 'geen gegevens' })): dat AppLocker in deze opstart een student weigerde, is door de pipeline niet vastgesteld.")
+    }
+    if (-not $Canary.Blocked) {
+        return @("De kanarie van het image (de taak RISE Boot Canary) staat op '$($Canary.State)' in plaats van blocked: in deze opstart is niet bewezen dat AppLocker een student weigert. Zie de sectie 'Opstart en AppLocker' voor state\enforcement.json en de logboeken.")
+    }
+    if ($Canary.Current -eq $false) {
+        return @("De staat van de kanarie van het image (blocked) geldt niet voor deze opstart van Windows (bootTime in state\enforcement.json wijkt meer dan 5 seconden af van de start van Windows): het is het bewijs van een eerdere opstart.")
+    }
+    return @()
+}
+
+# Een gehandhaafde bouw: de kanarie van het image zelf lezen (deel enforcement: state\enforcement.json en de stappen van first-boot.json; een Run Command met Read-EnforcementEvidence.ps1, dat in Constrained Language Mode
+# draait). Is de staat niet blocked (of niet te lezen), dan ook de twee logboeken (canary-log en first-boot-log, op volle breedte) voor de post-mortem. De delen scm, applocker, host en boot zijn voor de auditronde en worden
+# hier niet gelezen. Geeft hetzelfde object als Invoke-StartEvidenceRead (Subset waar). Gooit niet.
+function Read-ImageCanaryEvidence {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Session
+    )
+
+    $evidence = Invoke-StartEvidenceRead -Session $Session -Parts @('enforcement') -MinimumMinutes $script:ImageCanaryMinimumMinutes
+    if ($evidence.Skipped) { return $evidence }
+    $canary = Get-ImageCanaryState -Evidence $evidence
+    if ($canary.Read -and $canary.Blocked -and $canary.Current -ne $false) { return $evidence }
+    $logs = Invoke-StartEvidenceRead -Session $Session -Parts @('canary-log', 'first-boot-log') -MinimumMinutes $script:ImageCanaryMinimumMinutes
+    $evidence.Parts = @($evidence.Parts) + @($logs.Parts)
+    $evidence.Ok = ($evidence.Ok -and $logs.Ok)
+    if ($logs.Skipped) { $evidence.Detail = "de logboeken zijn niet gelezen: $($logs.Detail)" }
+    return $evidence
 }
 
 # De sectie met de staat van de kanarie van het image (state\enforcement.json): elk veld in een tabel, de lijsten (de ladder met de herstelstappen), de metadata van de bestanden en de stappen van first-boot.json met de

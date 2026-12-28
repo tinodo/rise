@@ -785,4 +785,53 @@ Invoke-ImageTest -Name 'De sectie Opstart en AppLocker: wat een e-mailadres, een
     Assert-True ($text.Contains('0 2026-12-25 09:46:00Z [opstart +60 s] regel met een pijp | en <upn> en ' + $usersRoot + '<user>\y')) "een | in de regel van het logboek blijft staan en de rest is gemaskeerd (het is een codeblok, geen tabel)`n$text"
 }
 
+Invoke-ImageTest -Name 'De kanarie van het image in een gehandhaafde bouw (Read-ImageCanaryEvidence, Get-ImageCanaryState, Get-ImageCanaryProblem): alleen het deel enforcement bij een staat blocked van deze opstart, anders ook de twee logboeken; never, een andere opstart en een deel dat niet gelezen is zijn een probleem; de sectie toont alleen wat gelezen is en zegt waarom de rest ontbreekt' -Action {
+    # Goed: blocked, van deze opstart (bootTime gelijk aan de start van Windows).
+    Reset-Fake
+    $good = Read-ImageCanaryEvidence -Session (New-Session)
+    Assert-Equal 1 $script:FakeCalls.Count 'een Run Command: alleen het deel enforcement'
+    Assert-True ($good.Subset -eq $true -and $good.Ok -and @($good.Parts).Count -eq 1 -and $good.Parts[0].Part -eq 'enforcement') 'een deelverzameling met alleen dat deel'
+    $state = Get-ImageCanaryState -Evidence $good
+    Assert-True ($state.Read -and $state.Blocked -and $state.Current -eq $true -and $state.State -eq 'blocked' -and $state.Seconds -eq '414') "blocked, van deze opstart, 414 seconden na het opstarten ($($state | ConvertTo-Json -Compress))"
+    Assert-Equal 0 @(Get-ImageCanaryProblem -Canary $state).Count 'dan is er geen probleem'
+    $result = New-PatternResult
+    $result.StartEvidence = $good
+    $text = @(Get-StartEvidenceSectionLine -Result $result) -join "`n"
+    Assert-True ($text.Contains('GEHANDHAAFDE BOUW: de pipeline leest hier alleen wat de kanarie van het IMAGE zelf bij het opstarten bewees') -and $text.Contains('##### De kanarie van het image bij het opstarten') -and -not $text.Contains('Meldingen over AppIDSvc') -and -not $text.Contains('Host-vingerafdruk') -and -not $text.Contains('AppLocker op schijf en in het register') -and -not $text.Contains('Opstartprestatie van Windows')) "de sectie toont alleen het gelezen deel en laat de delen van de auditronde weg (geen sectie met NIET gelezen)`n$text"
+    Assert-True ((Get-StartEvidenceStatusText -Evidence $good) -eq '1 van 1 delen gelezen') 'de status telt alleen wat is gevraagd'
+
+    # never: de staat is niet blocked; de twee logboeken worden erbij gelezen (de Run Command voor elk een pagina).
+    $never = New-AllStartParts
+    $neverLines = @($enforcementLines | Where-Object { $_ -notmatch '^STAAT (state|blockedAfterSeconds|repairedBy)=' }) + 'STAAT state=never'
+    $never['enforcement'] = New-StartPartText -Part 'enforcement' -Lines $neverLines
+    Reset-Fake -Parts $never
+    $bad = Read-ImageCanaryEvidence -Session (New-Session)
+    Assert-Equal 3 $script:FakeCalls.Count 'drie Run Commands: het deel enforcement en de twee logboeken'
+    Assert-Equal 'enforcement,canary-log,first-boot-log' (@($bad.Parts | ForEach-Object { $_.Part }) -join ',') 'de delen in volgorde'
+    $badState = Get-ImageCanaryState -Evidence $bad
+    Assert-True ($badState.Read -and -not $badState.Blocked -and $badState.State -eq 'never') 'de staat is never'
+    $problem = @(Get-ImageCanaryProblem -Canary $badState)
+    Assert-True ($problem.Count -eq 1 -and $problem[0].StartsWith("De kanarie van het image (de taak RISE Boot Canary) staat op 'never' in plaats van blocked")) "een probleem met de staat: $($problem -join ' | ')"
+
+    # Een staat van een andere opstart: blocked, maar bootTime wijkt meer dan 5 seconden af van de start van Windows.
+    $stale = New-AllStartParts
+    $stale['enforcement'] = New-StartPartText -Part 'enforcement' -Lines @($enforcementLines | ForEach-Object { $_ -replace '^STAAT bootTime=.*$', 'STAAT bootTime=2026-12-25T08:00:00Z' })
+    Reset-Fake -Parts $stale
+    $old = Read-ImageCanaryEvidence -Session (New-Session)
+    Assert-Equal 3 $script:FakeCalls.Count 'ook dan de twee logboeken erbij'
+    $oldState = Get-ImageCanaryState -Evidence $old
+    Assert-True ($oldState.Blocked -and $oldState.Current -eq $false) 'blocked maar niet van deze opstart'
+    Assert-True (@(Get-ImageCanaryProblem -Canary $oldState)[0].StartsWith('De staat van de kanarie van het image (blocked) geldt niet voor deze opstart van Windows')) 'een probleem met de reden'
+
+    # Niet gelezen: het deel enforcement gaf geen geldig antwoord, of er is geen evidentie.
+    $missing = New-AllStartParts
+    $missing['enforcement'] = 'geen resultaatregel'
+    Reset-Fake -Parts $missing
+    $unread = Read-ImageCanaryEvidence -Session (New-Session)
+    $unreadState = Get-ImageCanaryState -Evidence $unread
+    Assert-True (-not $unreadState.Read -and $unreadState.Detail) 'niet gelezen, met de reden'
+    Assert-True (@(Get-ImageCanaryProblem -Canary $unreadState)[0].Contains('is niet gelezen')) 'een probleem: niet gelezen'
+    Assert-True (@(Get-ImageCanaryProblem -Canary (Get-ImageCanaryState -Evidence $null))[0].Contains('is niet gelezen (de kanarie van het image is niet gelezen)')) 'zonder evidentie ook'
+}
+
 Write-TestSummary

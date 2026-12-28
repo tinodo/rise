@@ -204,7 +204,22 @@ function Add-VariantTime {
 # --- Het pakket met de bronnen ---
 
 # Het pakket: RiseAppControlPolicy.psm1 en per gevraagd beleid zijn bestand (block-list.json voor de verbodsbasis, platform-signers.json voor de toegestane lijst) uit image\policy\appcontrol, elk naar LF, gzip en
-# base64 ('naam|sha256|bytes|base64', met ~ ertussen) in stukken. BlockNames zijn de namen uit de verbodslijst (alleen als de verbodsbasis erbij zit).
+# base64 ('naam|sha256|bytes|base64', met ~ ertussen) in stukken. BlockNames zijn de namen uit block-list.json van de checkout: ALTIJD, ook als het pakket de verbodsbasis niet meestuurt (Get-VariantBlockName).
+function Get-VariantBlockName {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $RepositoryRoot
+    )
+
+    # Is de verbodsbasis van het image zelf gehandhaafd (de variant vervangt dan alleen de toegestane lijst), dan blokkeert die en moeten de gebeurtenissen 3077 voor die namen als verwacht tellen: in run 52303837102
+    # stonden wscript, cscript, mshta en wsl onterecht als onverwacht, omdat de lijst alleen gevuld werd als het pakket block-list.json meestuurde. Een image van een andere commit kan een andere lijst hebben.
+    $path = Join-Path (Join-Path $RepositoryRoot 'image\policy\appcontrol') 'block-list.json'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return @() }
+    try { $document = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json } catch { return @() }
+    return @(@(Get-OptionalProperty -InputObject $document -Name 'entries' -Default @()) | ForEach-Object { ([string] (Get-OptionalProperty -InputObject $_ -Name 'fileName' -Default '')).ToLowerInvariant() } | Where-Object { $_ })
+}
+
 function New-AppControlVariantPackage {
     [CmdletBinding()]
     param(
@@ -219,7 +234,6 @@ function New-AppControlVariantPackage {
     $folder = Join-Path $RepositoryRoot 'image\policy\appcontrol'
     $lines = [System.Collections.Generic.List[string]]::new()
     $files = [System.Collections.Generic.List[object]]::new()
-    $blockNames = @()
     $names = @($script:VariantModuleFile)
     foreach ($role in @(Get-VariantRole -Policies $Policies)) { $names += [string] $script:VariantRoleFile[$role] }
     foreach ($name in $names) {
@@ -238,10 +252,6 @@ function New-AppControlVariantPackage {
         $compressed = $memory.ToArray()
         $lines.Add($name + '|' + $sha + '|' + $bytes.Length + '|' + [Convert]::ToBase64String($compressed))
         $files.Add([pscustomobject]@{ Name = $name; Bytes = $bytes.Length; Sha256 = $sha; CompressedBytes = $compressed.Length })
-        if ($name -eq 'block-list.json') {
-            $document = [System.Text.Encoding]::ASCII.GetString($bytes) | ConvertFrom-Json
-            $blockNames = @(@(Get-OptionalProperty -InputObject $document -Name 'entries' -Default @()) | ForEach-Object { ([string] (Get-OptionalProperty -InputObject $_ -Name 'fileName' -Default '')).ToLowerInvariant() } | Where-Object { $_ })
-        }
     }
     $text = $lines -join '~'
     $chunks = [System.Collections.Generic.List[string]]::new()
@@ -255,7 +265,7 @@ function New-AppControlVariantPackage {
         Sha256 = (Get-BytesSha256Hex -Bytes ([System.Text.Encoding]::ASCII.GetBytes($text)))
         Chunks = @($chunks)
         TotalBytes = [int] (@($files | Measure-Object -Property Bytes -Sum).Sum)
-        BlockNames = @($blockNames)
+        BlockNames = @(Get-VariantBlockName -RepositoryRoot $RepositoryRoot)
     }
 }
 
@@ -375,7 +385,7 @@ function Invoke-VariantControl {
         [object] $Session,
 
         [Parameter(Mandatory)]
-        [ValidateSet('state', 'activate', 'task', 'remove', 'window', 'history', 'knob')]
+        [ValidateSet('state', 'activate', 'task', 'remove', 'window', 'history', 'knob', 'helper')]
         [string] $Part,
 
         [System.Collections.IDictionary] $Extra = @{},
@@ -1189,11 +1199,15 @@ function Stop-VariantGuard {
     if ($null -ne $Guard) { Clear-VmGuardVariant -Guard $Guard }
 }
 
-# De haak voor de launcher-helper (RiseLaunch.exe) van de eigenaar van de payload. Onder een gehandhaafde toegestane lijst werkt Add-Type niet meer, dus de launcher van de aanvalstest en de kanarie hebben een helper nodig
-# die bij de bouw met csc.exe is gecompileerd. Die helper moet op de test-VM staan VOORDAT de variant wordt gebouwd, want de VM draait dan nog in FullLanguage. Het VM-kant script (Build-LaunchHelper.ps1, een plan-modus
-# en -Apply, als SYSTEM) is er nog niet: deze functie is de PLAATSHOUDER en doet niets. Zodra de interface bekend is, zet een volgende commit in $script:VariantLaunchHelperHook een scriptblock
-# { param($Session, $State, $Settings) } dat het script draait en { Ran; Ok; Detail } teruggeeft; zonder codewijziging in de keten zelf. Ok onwaar stopt de variant voor er iets is gebouwd of geactiveerd.
+# De launcher-helper van het image (RiseLaunchHelper.exe): een hulp-exe die bij de bouw van het IMAGE is gecompileerd (de stap launchhelper van de bouw: image/build/vm/Build-LaunchHelperStep.ps1 roept
+# C:\RISE\bin\Build-LaunchHelper.ps1 van de payload aan, dat de exe met csc.exe maakt; de stap policy zet hem op hash op de lijst). De launcher van de aanvalstest en de kanarie kiezen hun route zelf (Test-RiseLauncherAvailable, auto:
+# Add-Type, en lukt dat niet en bestaat de exe en slaagt zijn zelftest, dan de exe). De test-VM IS dat image, dus de pipeline bouwt niets: ze LEEST of C:\RISE\bin\RiseLaunchHelper.exe er is (deel helper van het controlescript,
+# voor de variant: de VM draait dan nog in FullLanguage) en meldt de grootte en de SHA-256. Een ontbrekende helper is een melding en geen reden om te stoppen: Add-Type werkte in run 52303837102 onder de gehandhaafde lijst in een
+# FullLanguage-script van het image (de launcher van acceptance.ps1: 43 starten, 24 geblokkeerd met 1260), dus de exe is geen bewezen voorwaarde voor de lijst; of de exe zelf onder een gehandhaafde lijst draait, is NIET gemeten.
+# $script:VariantLaunchHelperHook vervangt de lezing (een scriptblock { param($Session, $State, $Settings) } dat { Ran; Ok; Detail } teruggeeft; voor de toetsen: alleen een haak kan de variant hier laten stoppen, uitkomst
+# launcher-helper-mislukt).
 $script:VariantLaunchHelperHook = $null
+$script:VariantLaunchHelperFile = 'C:\RISE\bin\RiseLaunchHelper.exe'
 
 function Invoke-VariantLaunchHelper {
     [CmdletBinding()]
@@ -1208,11 +1222,39 @@ function Invoke-VariantLaunchHelper {
         [object] $Settings
     )
 
-    if ($null -eq $script:VariantLaunchHelperHook) {
-        return [pscustomobject]@{ Ran = $false; Ok = $true; Detail = 'plaatshouder: Build-LaunchHelper.ps1 van de eigenaar van de payload is er nog niet, dus de stap doet niets' }
+    if ($null -ne $script:VariantLaunchHelperHook) {
+        $result = & $script:VariantLaunchHelperHook $Session $State $Settings
+        $ok = ((Get-OptionalProperty -InputObject $result -Name 'Ok' -Default $false) -eq $true)
+        $ran = ((Get-OptionalProperty -InputObject $result -Name 'Ran' -Default $false) -eq $true)
+        return [pscustomobject]@{ Ran = $ran; Ok = $ok; Present = $(if ($ran) { $ok } else { $null }); Detail = [string] (Get-OptionalProperty -InputObject $result -Name 'Detail' -Default '') }
     }
-    $result = & $script:VariantLaunchHelperHook $Session $State $Settings
-    return [pscustomobject]@{ Ran = ((Get-OptionalProperty -InputObject $result -Name 'Ran' -Default $false) -eq $true); Ok = ((Get-OptionalProperty -InputObject $result -Name 'Ok' -Default $false) -eq $true); Detail = [string] (Get-OptionalProperty -InputObject $result -Name 'Detail' -Default '') }
+    $run = Invoke-VariantControl -Session $Session -Part 'helper'
+    $json = $run.Json
+    $exists = $(if ($run.Ok -and $null -ne $json) { [string] (Get-OptionalProperty -InputObject $json -Name 'exists' -Default 'unknown') } else { 'unknown' })
+    if ($exists -ceq 'true') {
+        $size = ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $json -Name 'size' -Default '')
+        $sha = ConvertTo-VariantFieldText -Value (Get-OptionalProperty -InputObject $json -Name 'sha256' -Default '')
+        return [pscustomobject]@{ Ran = $true; Ok = $true; Present = $true; Detail = "RiseLaunchHelper.exe staat in het image: $($script:VariantLaunchHelperFile), $size bytes$(if ($sha) { ", SHA-256 $sha" } else { ', SHA-256 niet te berekenen' })" }
+    }
+    if ($exists -ceq 'false') {
+        return [pscustomobject]@{ Ran = $true; Ok = $true; Present = $false; Detail = "RiseLaunchHelper.exe staat niet in dit image ($($script:VariantLaunchHelperFile)): de stap launchhelper van de bouw heeft hem niet gemaakt (een versie van voor die stap); de launcher gebruikt dan Add-Type" }
+    }
+    return [pscustomobject]@{ Ran = $false; Ok = $true; Present = $null; Detail = "niet gelezen: de Run Command voor de launcher-helper gaf geen antwoord ($($run.Detail))" }
+}
+
+# Draait de tekst van een Run Command na de variant in Constrained Language Mode? Alleen als de variant gehandhaafd is en de taalmodus die de pipeline na de herstart mat, niet FullLanguage is. Zonder variant: onwaar.
+function Test-VariantConstrainedWindow {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $State
+    )
+
+    if ($null -eq $State) { return $false }
+    if ((Get-OptionalProperty -InputObject $State -Name 'Enforced' -Default $false) -ne $true) { return $false }
+    $after = Get-OptionalProperty -InputObject $State -Name 'After' -Default $null
+    $language = [string] (Get-OptionalProperty -InputObject $after -Name 'Language' -Default '')
+    return [bool] ($language -and $language -cne 'FullLanguage')
 }
 
 # De start van de variant, tussen het bewijs en de aanvalstest: bouwen, de herstelknop plaatsen, activeren, herstarten, wachten op de agent, de staat controleren en in het gehandhaafde venster de probe en de
@@ -1258,6 +1300,7 @@ function Invoke-AppControlVariantStart {
             $notes.Add("de launcher-helper kon niet worden gebouwd: $($helper.Detail); er is niets geactiveerd")
             return
         }
+        if ($helper.Present -ne $true) { $notes.Add("de launcher-helper: $($helper.Detail)") }
         $State.Phase = 'pakket'
         try {
             $package = New-AppControlVariantPackage -RepositoryRoot ([string] $Context.RepositoryRoot) -Policies $State.Policies
@@ -1610,8 +1653,9 @@ function Get-AppControlVariantSectionLine {
     $lines.Add("- Variant: verbodsbasis $($state.DenyBase), toegestane lijst $($state.AllowList) in de configuratie; vervangen op deze test-VM: $names (de auditversie van het image wordt vervangen door een gehandhaafde versie met dezelfde beleids-ID; wat niet genoemd is, blijft zoals het image het heeft). Herstelknop: $($state.RecoveryMinutes) minuten.")
     $helper = Get-OptionalProperty -InputObject $state -Name 'LaunchHelper' -Default $null
     if ($null -ne $helper) {
-        $helperText = $(if ($helper.Ran -and $helper.Ok) { 'gebouwd op de test-VM voor de variant' } elseif ($helper.Ran) { 'NIET gebouwd' } else { 'niet gebouwd' })
-        $lines.Add("- Launcher-helper (RiseLaunch.exe, bij de bouw met csc.exe gecompileerd, nodig omdat Add-Type onder een gehandhaafde toegestane lijst niet werkt): $helperText$(if ($helper.Detail) { " ($($helper.Detail))" } else { '' }). De verbodsbasis heeft hem naar verwachting niet nodig voor het beleid zelf, de toegestane lijst wel voor de launcher; of de launcher van de kanarie en de aanvalstest in het gehandhaafde venster werkt, is NIET gemeten (draait Run Command dan in Constrained Language Mode, dan melden ze launcher-unavailable).")
+        $present = Get-OptionalProperty -InputObject $helper -Name 'Present' -Default $null
+        $helperText = $(if ($present -eq $true) { 'aanwezig in het image' } elseif ($present -eq $false) { 'ONTBREEKT in het image' } else { 'niet gelezen' })
+        $lines.Add("- Launcher-helper (RiseLaunchHelper.exe: de stap launchhelper van de bouw van het image compileert hem met csc.exe en het beleid zet hem op hash op de lijst; de launcher kiest zelf zijn route: Add-Type, en alleen als dat niet lukt de exe; de pipeline bouwt hem niet op de test-VM maar LEEST voor de variant of hij er is): $helperText$(if ($helper.Detail) { " ($($helper.Detail))" } else { '' }). Een ontbrekende helper is een melding en geen reden om te stoppen: Add-Type werkte in run 52303837102 onder de gehandhaafde lijst in een FullLanguage-script van het image (acceptance.ps1, versie 2026.12.9: 31 geblokkeerd, 5 toegestaan, 2 afwezig, 0 afwijkend). NIET gemeten: of de exe zelf onder een gehandhaafde lijst draait. De kanarie van de pipeline heeft FullLanguage nodig en meldt in een Run Command in Constrained Language Mode launcher-unavailable; een gehandhaafde bouw leest daarom de kanarie van het image (state\enforcement.json).")
     }
     $lines.Add("- Uitkomst: $(Get-AppControlVariantOutcomeText -State $state).")
     $build = $state.Build

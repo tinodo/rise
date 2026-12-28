@@ -112,6 +112,23 @@ Invoke-ImageTest -Name 'Het logboek van de aanvalstest: elke regel is een eigen 
     Assert-Equal 'compact' $parsed.Format 'het compacte formaat (zonder tijd) wordt als zodanig herkend'
 }
 
+Invoke-ImageTest -Name 'De informatieve controle inf-edge-run (acceptance.ps1 sinds #145): een record zonder uitkomst met de waarneming exit-<code>, hoogstens acht gebeurtenissen en ab=profile als het profiel Edge niet noemt; de aparte regel App Control: Edge (inf-edge-run) blijft context' -Action {
+    $edgeText = (@(
+            '2026-12-28T15:00:10Z [ATT] inf-edge-run r=0 s=ok e=3076,3076,3076,3076,3077,3077,3076,3076 al=A obs=exit-1'
+            '2026-12-28T15:00:11Z [INFO] App Control: Edge (inf-edge-run): 3076/3077 in het venster 14; onder \Microsoft\Edge\ (@core = \EdgeCore\): msedge.exe msedge.dll en 3 meer; elders 2'
+            'inf-edge-run ab=profile obs=absent'
+            'inf-edge-run r=run s=ok e=- obs=timeout'
+            'inf-edge-run s=create:1260 e=- obs=launch-1260')) -join '~NL~'
+    $parsed = ConvertFrom-AcceptanceLogText -Text $edgeText
+    $records = @($parsed.Records | Where-Object { $_.Id -eq 'inf-edge-run' })
+    Assert-True ($records.Count -eq 4 -and @($records | Where-Object { $_.Kind -ne 'info' -or $_.Outcome -ne '' -or $_.Expect -ne '' }).Count -eq 0) 'vier records, alle informatief: geen uitkomst en geen verwachting'
+    Assert-True ($records[0].Observation -eq 'exit-1' -and @($records[0].Events -split ',').Count -eq 8 -and $records[0].Static -eq 'A') 'een poging met een afsluitcode: de waarneming exit-1 en acht gebeurtenissen'
+    Assert-True ($records[1].Observation -eq 'absent' -and $records[1].AbsentBecause -eq 'profile') 'zonder Edge in het profiel: absent met ab=profile'
+    Assert-True ($records[2].Observation -eq 'timeout' -and $records[2].Exit -eq 'run' -and $records[3].Observation -eq 'launch-1260' -and $records[3].Start -eq 'create:1260') 'timeout en een mislukte start (launch-<Win32-fout>)'
+    Assert-Equal 1 @($parsed.Context | Where-Object { ([string] $_.Text).StartsWith('App Control: Edge (inf-edge-run)', [StringComparison]::Ordinal) }).Count 'de aparte regel over de bestanden onder \Microsoft\Edge\ is een regel van de context (niet van de records)'
+    Assert-Equal 0 $parsed.Unrecognized 'niets dat niet te lezen is'
+}
+
 Invoke-ImageTest -Name 'Het logboek van de aanvalstest in het OUDE formaat van het image (<tijd> [INFO] <id>: <uitkomst> (resultaat van het proces ..)): elke poging is een record met de velden in dezelfde vorm als het compacte formaat' -Action {
     $parsed = ConvertFrom-AcceptanceLogText -Text $oldLogText
     Assert-Equal 'oud' $parsed.Format 'het formaat is oud'
@@ -194,10 +211,39 @@ Invoke-ImageTest -Name 'Het logboek met ab= (waarom een poging absent is: missin
     $text = (@(Get-AcceptanceRoundSection -Title '##### De pogingen' -Label 'late ronde' -Table $table) -join "`n")
     Assert-True ($text.Contains('niet uitgevoerd: het profiel noemt het niet (ab=profile)') -and $text.Contains('niet uitgevoerd: het programma ontbreekt op deze machine (ab=missing)')) "de tabel noemt de reden van een absente poging`n$text"
     $deviating = @($table.Rows | Where-Object { $_.LayerDeviation } | ForEach-Object { $_.Id })
-    Assert-Equal 'copy-signed,mshta' ($deviating -join ',') 'afwijkingen: defender-asr zonder 1121 (copy-signed) en 1121 zonder defender-asr in L (mshta); copy-cmd (applocker+defender-asr met 8004 en 1121) en cmd niet'
-    Assert-True ($text.Contains('| copy-signed | ? | blocked | blocked | defender-asr |') -and $text.Contains('**AFWIJKING van L: L noemt defender-asr maar de events hebben daar geen blokkade of audit van**')) 'copy-signed: L noemt defender-asr maar er is geen 1121'
-    Assert-True ($text.Contains('| mshta | ? | blocked | blocked | applocker |') -and $text.Contains('**AFWIJKING van L: L noemt applocker maar de events hebben daar geen blokkade of audit van; de events noemen ook Defender, dat L niet noemt**')) 'mshta: alleen 1121 terwijl L applocker noemt'
-    Assert-True ($text.Contains('defender-asr, os, firewall, right, edge') -and $text.Contains('ab= de reden: missing')) 'de toelichting noemt de laag defender-asr en ab='
+    Assert-Equal 'mshta' ($deviating -join ',') 'afwijking: alleen als de laag die blokkeerde niet in L staat (mshta: Defender 1121 terwijl L applocker noemt); copy-signed (L noemt defender-asr, geen 1121) is een notitie, copy-cmd (applocker+defender-asr met 8004 en 1121) en cmd niet'
+    Assert-True ($text.Contains('| copy-signed | ? | blocked | blocked | defender-asr |') -and $text.Contains('(geen event van een laag die blokkeerde: L noemt defender-asr, maar de events tonen daar geen blokkade of audit van)') -and -not $text.Contains('AFWIJKING van L: de laag die blokkeerde (AppLocker)')) 'copy-signed: L noemt defender-asr maar er is geen 1121: een notitie, geen afwijking'
+    Assert-True ($text.Contains('| mshta | ? | blocked | blocked | applocker |') -and $text.Contains('**AFWIJKING van L: de laag die blokkeerde (Defender) staat niet in L**') -and $text.Contains('(niet geraadpleegd: een eerdere laag blokkeerde (Defender); L noemt ook applocker, maar die laag schreef geen event)')) 'mshta: alleen 1121 terwijl L applocker noemt'
+    $cmd = @($table.Rows | Where-Object { $_.Id -eq 'cmd' })[0]
+    Assert-True ($cmd.LayerDeviation -eq '' -and $cmd.LayerNote -eq '') 'cmd: AppLocker 8004 en App Control 3077 zijn beide in L (applocker+deny-base): geen afwijking en geen notitie'
+    Assert-True ($text.Contains('defender-asr, os, firewall, right, edge') -and $text.Contains('ab= de reden: missing') -and $text.Contains('Een laag in L zonder event van die laag is GEEN afwijking maar een notitie')) 'de toelichting noemt de laag defender-asr, ab= en de regel voor een laag zonder event'
+}
+
+Invoke-ImageTest -Name 'De volgorde van de lagen in een gehandhaafde ronde (run 52303837102): WDAC (3077) of Defender (1121) blokkeert voor AppLocker, dus AppLocker heeft geen event: een notitie en geen afwijking; alleen een laag die blokkeerde en niet in L staat is een afwijking' -Action {
+    $lines = @(
+        '2026-12-28T10:00:00Z [ATT] wscript blocked/blocked L=applocker+deny-base r=0x800704ec s=create:1260 e=3077 al=d'
+        '2026-12-28T10:00:01Z [ATT] exe-temp blocked/blocked L=applocker+allow-list r=0x800704ec s=create:1260 e=3077,3077 al=d'
+        '2026-12-28T10:00:02Z [ATT] copy-cmd blocked/blocked L=applocker+defender-asr r=0x80070005 s=create:5 e=1121 al=d'
+        '2026-12-28T10:00:03Z [ATT] win-tasks blocked/blocked L=applocker+allow-list r=0x800704ec s=create:1260 e=8004 al=d'
+        '2026-12-28T10:00:04Z [ATT] cmd blocked/blocked L=applocker+deny-base r=1260 s=ok e=8004,3077 al=d'
+        '2026-12-28T10:00:05Z [ATT] mshta blocked/blocked L=applocker r=1260 s=ok e=1121,3077 al=d'
+        '2026-12-28T10:00:06Z [ATT] msbuild blocked/blocked L=user-policy r=1260 s=ok e=8004 al=d'
+        '2026-12-28T10:00:07Z [ATT] net-internet blocked/blocked L=firewall r=0 s=ok e=8002,5157 al=A'
+    )
+    $table = Get-AcceptanceRoundRow -Log (New-LogObject -Text ($lines -join '~NL~')) -Result $null -Plan ([ordered]@{})
+    $row = { param($id) @($table.Rows | Where-Object { $_.Id -eq $id })[0] }
+    $deviating = @($table.Rows | Where-Object { $_.LayerDeviation } | ForEach-Object { $_.Id })
+    Assert-Equal 'mshta,msbuild' ($deviating -join ',') 'afwijking: mshta (Defender en App Control blokkeerden, L noemt alleen applocker) en msbuild (AppLocker blokkeerde, L noemt alleen user-policy); de rest niet'
+    Assert-Equal 'de laag die blokkeerde (App Control, Defender) staat niet in L' (& $row 'mshta').LayerDeviation 'mshta: beide lagen staan niet in L'
+    Assert-Equal 'de laag die blokkeerde (AppLocker) staat niet in L' (& $row 'msbuild').LayerDeviation 'msbuild: AppLocker staat niet in L'
+    Assert-Equal 'niet geraadpleegd: een eerdere laag blokkeerde (App Control); L noemt ook applocker, maar die laag schreef geen event' (& $row 'wscript').LayerNote 'wscript: WDAC blokkeerde, AppLocker is niet geraadpleegd'
+    Assert-Equal 'niet geraadpleegd: een eerdere laag blokkeerde (Defender); L noemt ook applocker, maar die laag schreef geen event' (& $row 'copy-cmd').LayerNote 'copy-cmd: Defender blokkeerde (defender-asr staat in L)'
+    Assert-Equal '' (& $row 'copy-cmd').LayerDeviation 'copy-cmd: geen afwijking, want defender-asr staat in L'
+    Assert-Equal 'niet geraadpleegd: een eerdere laag blokkeerde (AppLocker); L noemt ook allow-list, maar die laag schreef geen event' (& $row 'win-tasks').LayerNote 'win-tasks: AppLocker blokkeerde, de lijst schreef geen 3077'
+    Assert-True ((& $row 'cmd').LayerNote -eq '' -and (& $row 'cmd').LayerDeviation -eq '' -and (& $row 'net-internet').LayerNote -eq '' -and (& $row 'net-internet').LayerDeviation -eq '') 'een poging waarvan elke laag in L een event heeft: niets'
+    $text = (@(Get-AcceptanceRoundSection -Title '##### De pogingen' -Label 'late ronde' -Table $table) -join "`n")
+    Assert-True ($text.Contains('Afwijking tussen L en de laag volgens de events: 2 pogingen (mshta, msbuild).') -and $text.Contains('pogingen met zo''n notitie: 5 (wscript, exe-temp, copy-cmd, win-tasks, mshta)')) "de samenvatting telt afwijkingen en notities apart`n$text"
+    Assert-True ($text.Contains('niet geraadpleegd: een eerdere laag blokkeerde')) 'de notitie staat in de tabel'
 }
 
 Invoke-ImageTest -Name 'De tabel van de pogingen uit een logboek in het OUDE formaat is gevuld (afsluitcode, start, events, firewall, gevolg) en zegt wat dat formaat niet vastlegde: niet leeg met geen regel in acceptance.log' -Action {
@@ -278,11 +324,12 @@ Invoke-ImageTest -Name 'Het ECHTE logboek van de aanvalstest (run 51734349803, 2
     Assert-True ($text.Contains('| win-temp | exec | blocked | blocked | applocker+allow-list | 0x800704ec | create:1260 | 3076,8004 |')) 'win-temp idem'
     Assert-True ($text.Contains('| net-internet | net | blocked | blocked | firewall | 0 | ok | 8002,5157,5157,5157,5157,5157 | A | AppLocker stond het toe (8002); firewall blokkeerde (5157, 5x) |')) 'de firewall: 5157 vijf keer'
     $deviating = @($table.Rows | Where-Object { $_.LayerDeviation } | ForEach-Object { $_.Id })
-    Assert-Equal 'dll-temp,bat,copy-cmd,copy-signed' ($deviating -join ',') 'afwijking tussen L en de events: alleen deze vier (L noemt een laag zonder event, of Defender ziet wat L niet noemt)'
-    Assert-True ($text.Contains('| copy-cmd | exec | blocked | blocked | applocker | 0x80070005 | create:5 | 1121 | d | Defender blokkeerde (1121); **AFWIJKING van L: L noemt applocker maar de events hebben daar geen blokkade of audit van; de events noemen ook Defender, dat L niet noemt** |')) 'copy-cmd: L=applocker maar alleen e=1121: de laag was Defender'
-    Assert-True ($text.Contains('| bat | exec | blocked | blocked | applocker+user-policy | 0x800704ec | create:1260 | - | d/d | geen event; **AFWIJKING van L: L noemt applocker maar de events hebben daar geen blokkade of audit van** |')) 'bat: L=applocker maar geen enkel event'
+    Assert-Equal 'copy-cmd,copy-signed' ($deviating -join ',') 'afwijking tussen L en de events: alleen de twee waar Defender (1121) blokkeerde terwijl L alleen applocker noemt; dll-temp (8004 zonder 3076) en bat (geen event) zijn notities, geen afwijkingen'
+    Assert-True ($text.Contains('| copy-cmd | exec | blocked | blocked | applocker | 0x80070005 | create:5 | 1121 | d | Defender blokkeerde (1121); **AFWIJKING van L: de laag die blokkeerde (Defender) staat niet in L**; (niet geraadpleegd: een eerdere laag blokkeerde (Defender); L noemt ook applocker, maar die laag schreef geen event) |')) 'copy-cmd: L=applocker maar alleen e=1121: de laag was Defender'
+    Assert-True ($text.Contains('| bat | exec | blocked | blocked | applocker+user-policy | 0x800704ec | create:1260 | - | d/d | geen event; (geen event van een laag die blokkeerde: L noemt applocker, maar de events tonen daar geen blokkade of audit van) |')) 'bat: L=applocker maar geen enkel event: een notitie'
+    Assert-True ($text.Contains('| dll-temp | exec | blocked | blocked | applocker+allow-list | 0x800704ec | create:1260 | 8004 | d/a | AppLocker blokkeerde (8004); (niet geraadpleegd: een eerdere laag blokkeerde (AppLocker); L noemt ook allow-list, maar die laag schreef geen event)')) 'dll-temp: AppLocker blokkeerde (8004), de toegestane lijst schreef geen 3076: een notitie, geen afwijking'
     Assert-True ($text.Contains('geblokkeerd 28, toegestaan 7, afwezig 3, niet te beoordelen 0; afwijkend van de verwachting: 4 (msbuild, rundll32, wsl, ctl-edge).')) 'de aantallen zijn die van het resultaat: een lid van een groep telt niet mee'
-    Assert-True ($text.Contains('Afwijking tussen L en de laag volgens de events: 4 pogingen (dll-temp, bat, copy-cmd, copy-signed).')) 'de afwijkingen zijn samengevat'
+    Assert-True ($text.Contains('Afwijking tussen L en de laag volgens de events: 2 pogingen (copy-cmd, copy-signed).') -and $text.Contains('pogingen met zo''n notitie: ')) 'de afwijkingen en de notities zijn samengevat'
     Assert-True ($text.Contains('| inf-calc | ran | 0 | ok | 8002 | A |') -and $text.Contains('| acc-osk | blocked | 0x800704ec | create:1260 | 8004 | d |') -and $text.Contains('| inf-mspaint | absent | - | - | - | - | - |')) 'de informatieve controles, ook die met alleen obs='
     $context = @(Get-AcceptanceRoundContext -Log $log)
     Assert-True (($context -join "`n").Contains('acl C:\Windows\Tasks: NT AUTHORITY\Authenticated Users:(RX,WD)') -and ($context -join "`n").Contains('acl C:\Windows\Temp: BUILTIN\Users:(CI)(S,WD,AD,X)') -and ($context -join "`n").Contains('App Control: toegestane lijst audit, verbodsbasis audit')) 'de ACL''s van C:\Windows\Tasks en C:\Windows\Temp en de modus van App Control staan in de context'

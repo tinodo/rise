@@ -410,16 +410,38 @@ function Get-AcceptanceRoundRow {
             Deviates = $deviates
             Reading = $reading
             LayerDeviation = $(if ($hasLine -and $seen -ne 'absent') { Get-RoundLayerDeviation -Layers @($record.Layers) -Reading $reading -Firewall $record.Firewall } else { '' })
+            LayerNote = $(if ($hasLine -and $seen -ne 'absent') { Get-RoundLayerNote -Layers @($record.Layers) -Reading $reading -Firewall $record.Firewall } else { '' })
         }
         $rows.Add($row)
     }
     return [pscustomobject]@{ Rows = @($rows); Info = @($info); LogOk = $logOk; LogFormat = $(if ($logOk) { [string] (Get-OptionalProperty -InputObject $Log -Name 'Format' -Default '') } else { '' }); HasResult = ($observed.Count -gt 0) }
 }
 
-# Wijkt de laag die de events van een poging noemen af van de lagen die de poging horen te blokkeren (L in het logboek van acceptance.ps1)? Alleen voor de lagen waarvan een event te verwachten is: applocker
-# (8003, 8004, 8006 of 8007), deny-base en allow-list (3076 of 3077), defender-asr (1121 of 1122) en firewall (5157 of een firewalloordeel). De lagen user-policy, os, right en edge hebben geen event. Events van een
-# laag die L niet noemt (Defender 1121 of 1122 zonder defender-asr in L, of App Control of AppLocker zonder dat L die laag noemt) worden ook gemeld: ze zeggen dat een andere laag de poging zag of blokkeerde dan
-# de bedoelde. Leeg als er niets afwijkt of L leeg is.
+# Welke lagen blokkeerden volgens de event-ID's van een poging (AFGELEID van de ID's, geen meting): applocker (8004 en 8007; in audit 8003 en 8006), appcontrol (3077; in audit 3076: deny-base en allow-list zijn in de events niet te
+# onderscheiden), defender-asr (1121; in audit 1122) en firewall (5157 of een firewalloordeel). AppLocker dat het toestond (8002 en 8005) blokkeerde niet. Lege lijst: geen enkel event noemt een laag die blokkeerde.
+function Get-RoundBlockingLayer {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Reading,
+
+        [AllowNull()]
+        [string] $Firewall = ''
+    )
+
+    $categories = @($Reading.Categories)
+    $layers = [System.Collections.Generic.List[string]]::new()
+    if (($categories -contains 'applocker-block') -or ($categories -contains 'applocker-audit')) { $layers.Add('applocker') }
+    if (($categories -contains 'appcontrol-block') -or ($categories -contains 'appcontrol-audit')) { $layers.Add('appcontrol') }
+    if ($categories -contains 'defender') { $layers.Add('defender-asr') }
+    if (($categories -contains 'firewall') -or ([string] $Firewall -match '(?i)block')) { $layers.Add('firewall') }
+    return @($layers)
+}
+
+# Wijkt de laag die blokkeerde af van de lagen die de poging horen te blokkeren (L in het logboek van acceptance.ps1)? De laag die blokkeerde, volgt uit de event-ID's van de poging zelf (Get-RoundBlockingLayer). Een AFWIJKING is
+# ALLEEN: die laag staat NIET in L (bijvoorbeeld Defender 1121 terwijl L alleen applocker noemt, of App Control 3077 zonder deny-base of allow-list in L). Een laag in L zonder event is GEEN afwijking: de lagen werken in volgorde (WDAC en
+# Defender ASR komen voor AppLocker: een bestand dat WDAC blokkeert, bereikt AppLocker niet en AppLocker schrijft dan geen event; run 52303837102: 14 pogingen stonden zo ten onrechte als afwijking), dus dat is een notitie
+# (Get-RoundLayerNote). De lagen user-policy, os, right en edge hebben geen event en vallen buiten de vergelijking. Leeg als er niets afwijkt of L leeg is.
 function Get-RoundLayerDeviation {
     [CmdletBinding()]
     param(
@@ -436,26 +458,48 @@ function Get-RoundLayerDeviation {
 
     $expected = @($Layers | Where-Object { $_ })
     if ($expected.Count -eq 0) { return '' }
-    $categories = @($Reading.Categories)
-    $appLocker = ($categories -contains 'applocker-block') -or ($categories -contains 'applocker-audit')
-    $appControl = ($categories -contains 'appcontrol-block') -or ($categories -contains 'appcontrol-audit')
-    $defender = ($categories -contains 'defender')
-    $firewallSeen = ($categories -contains 'firewall') -or ($Firewall -and $Firewall -ne '-')
+    $names = @{ 'applocker' = 'AppLocker'; 'appcontrol' = 'App Control'; 'defender-asr' = 'Defender'; 'firewall' = 'de firewall' }
+    $outside = [System.Collections.Generic.List[string]]::new()
+    foreach ($layer in @(Get-RoundBlockingLayer -Reading $Reading -Firewall $Firewall)) {
+        $named = $(if ($layer -ceq 'appcontrol') { ($expected -contains 'deny-base') -or ($expected -contains 'allow-list') } else { $expected -contains $layer })
+        if (-not $named) { $outside.Add($names[$layer]) }
+    }
+    if ($outside.Count -eq 0) { return '' }
+    return "de laag die blokkeerde ($($outside -join ', ')) staat niet in L"
+}
+
+# De notitie bij een poging waarvan L een laag noemt die geen event schreef (geen afwijking, zie Get-RoundLayerDeviation): is er een andere laag die blokkeerde, dan 'niet geraadpleegd: een eerdere laag blokkeerde'; is er geen enkel
+# event van een laag die blokkeerde, dan zegt de notitie dat de blokkade aan geen laag toe te schrijven is. Alleen voor de lagen waarvan een event te verwachten is (applocker, deny-base, allow-list, defender-asr, firewall). Leeg
+# als elke laag in L een event heeft of L leeg is.
+function Get-RoundLayerNote {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [AllowEmptyCollection()]
+        [string[]] $Layers = @(),
+
+        [Parameter(Mandatory)]
+        [object] $Reading,
+
+        [AllowNull()]
+        [string] $Firewall = ''
+    )
+
+    $expected = @($Layers | Where-Object { $_ })
+    if ($expected.Count -eq 0) { return '' }
+    $names = @{ 'applocker' = 'AppLocker'; 'appcontrol' = 'App Control'; 'defender-asr' = 'Defender'; 'firewall' = 'de firewall' }
+    $actual = @(Get-RoundBlockingLayer -Reading $Reading -Firewall $Firewall)
     $missing = [System.Collections.Generic.List[string]]::new()
-    if ($expected -contains 'applocker' -and -not $appLocker) { $missing.Add('applocker') }
-    if ($expected -contains 'deny-base' -and -not $appControl) { $missing.Add('deny-base') }
-    if ($expected -contains 'allow-list' -and -not $appControl) { $missing.Add('allow-list') }
-    if ($expected -contains 'defender-asr' -and -not $defender) { $missing.Add('defender-asr') }
-    if ($expected -contains 'firewall' -and -not $firewallSeen) { $missing.Add('firewall') }
-    $extra = [System.Collections.Generic.List[string]]::new()
-    if ($defender -and $expected -notcontains 'defender-asr') { $extra.Add('Defender') }
-    if ($appControl -and $expected -notcontains 'deny-base' -and $expected -notcontains 'allow-list') { $extra.Add('App Control') }
-    if ($appLocker -and $expected -notcontains 'applocker') { $extra.Add('AppLocker') }
-    if ($categories -contains 'firewall' -and $expected -notcontains 'firewall') { $extra.Add('firewall') }
-    $notes = [System.Collections.Generic.List[string]]::new()
-    if ($missing.Count -gt 0) { $notes.Add("L noemt $($missing -join '+') maar de events hebben daar geen blokkade of audit van") }
-    if ($extra.Count -gt 0) { $notes.Add("de events noemen ook $($extra -join ', '), dat L niet noemt") }
-    return ($notes -join '; ')
+    if ($expected -contains 'applocker' -and $actual -notcontains 'applocker') { $missing.Add('applocker') }
+    if ($expected -contains 'deny-base' -and $actual -notcontains 'appcontrol') { $missing.Add('deny-base') }
+    if ($expected -contains 'allow-list' -and $actual -notcontains 'appcontrol') { $missing.Add('allow-list') }
+    if ($expected -contains 'defender-asr' -and $actual -notcontains 'defender-asr') { $missing.Add('defender-asr') }
+    if ($expected -contains 'firewall' -and $actual -notcontains 'firewall') { $missing.Add('firewall') }
+    if ($missing.Count -eq 0) { return '' }
+    if ($actual.Count -gt 0) {
+        return "niet geraadpleegd: een eerdere laag blokkeerde ($(@($actual | ForEach-Object { $names[$_] }) -join ', ')); L noemt ook $($missing -join '+'), maar die laag schreef geen event"
+    }
+    return "geen event van een laag die blokkeerde: L noemt $($missing -join '+'), maar de events tonen daar geen blokkade of audit van"
 }
 
 # De overige cellen van een rij: de lagen die horen te blokkeren, de regel van het event, de statische regel, het firewalloordeel, het gevolg, de schrijfstap en de waarneming.
@@ -542,9 +586,11 @@ function Get-AcceptanceRoundSection {
         $layer = $(if ($row.HasLog) { $row.Reading.Text } else { 'niet te zeggen' })
         $layerDeviation = [string] (Get-OptionalProperty -InputObject $row -Name 'LayerDeviation' -Default '')
         if ($layerDeviation) { $layer = "$layer; **AFWIJKING van L: $layerDeviation**" }
+        $layerNote = [string] (Get-OptionalProperty -InputObject $row -Name 'LayerNote' -Default '')
+        if ($layerNote) { $layer = "$layer; ($layerNote)" }
         $layers = $(if (@($row.Layers).Count -gt 0) { @($row.Layers) -join '+' } else { '-' })
         $remark = Get-RoundRowRemark -Row $row -LogOk $Table.LogOk
-        $lines.Add("| $(ConvertTo-RoundCell $row.Id 40) | $(ConvertTo-RoundCell $row.Kind 24) | $(ConvertTo-RoundCell $row.Expect 20) | $(ConvertTo-RoundCell $seen 30) | $(ConvertTo-RoundCell $layers 50) | $(ConvertTo-RoundCell $row.Exit 24) | $(ConvertTo-RoundCell $row.Start 30) | $(ConvertTo-RoundCell $row.Events 40) | $(ConvertTo-RoundCell $row.Static 16) | $(ConvertTo-RoundCell $layer 260) | $(ConvertTo-RoundCell $remark 240) |")
+        $lines.Add("| $(ConvertTo-RoundCell $row.Id 40) | $(ConvertTo-RoundCell $row.Kind 24) | $(ConvertTo-RoundCell $row.Expect 20) | $(ConvertTo-RoundCell $seen 30) | $(ConvertTo-RoundCell $layers 50) | $(ConvertTo-RoundCell $row.Exit 24) | $(ConvertTo-RoundCell $row.Start 30) | $(ConvertTo-RoundCell $row.Events 40) | $(ConvertTo-RoundCell $row.Static 16) | $(ConvertTo-RoundCell $layer 400) | $(ConvertTo-RoundCell $remark 240) |")
     }
     if ($Table.Rows.Count -gt $shown) { $lines.Add("- Nog $($Table.Rows.Count - $shown) pogingen zijn niet getoond.") }
     $lines.Add('')
@@ -558,8 +604,9 @@ function Get-AcceptanceRoundSection {
     $deviating = @($countable | Where-Object { $_.Deviates -eq $true })
     $lines.Add("- Waargenomen in de ${Label}: geblokkeerd $($counts.blocked), toegestaan $($counts.allowed), afwezig $($counts.absent), niet te beoordelen $($counts.error)$(if ($counts.other -gt 0) { ", niet gelezen $($counts.other)" } else { '' }); afwijkend van de verwachting: $($deviating.Count)$(if ($deviating.Count -gt 0) { " ($((@($deviating | ForEach-Object { $_.Id }) -join ', ')))" } else { '' }).")
     $layerDeviating = @($countable | Where-Object { [string] (Get-OptionalProperty -InputObject $_ -Name 'LayerDeviation' -Default '') })
+    $layerNoted = @($countable | Where-Object { [string] (Get-OptionalProperty -InputObject $_ -Name 'LayerNote' -Default '') })
     if ($Table.LogOk) {
-        $lines.Add("- L is de lijst met lagen die de poging volgens acceptance.ps1 horen te blokkeren (applocker, deny-base, allow-list, user-policy, defender-asr, os, firewall, right, edge). De laag volgens de events is AFGELEID van de event-ID's van de regel van de poging zelf (8004 en 8007 AppLocker blokkeerde, 8003 en 8006 AppLocker audit, 3077 App Control blokkeerde, 3076 App Control audit, 1121 Defender blokkeerde (ASR), 5157 firewall, 8002 en 8005 AppLocker stond het toe); een laag zonder event (user-policy, os, right, edge) valt buiten de vergelijking. Afwijking tussen L en de laag volgens de events: $($layerDeviating.Count) pogingen$(if ($layerDeviating.Count -gt 0) { " ($((@($layerDeviating | ForEach-Object { $_.Id }) -join ', ')))" } else { '' }). Een afwijking zegt dat een andere laag de poging zag of blokkeerde dan de bedoelde, of dat de bedoelde laag er geen event van heeft; ze verandert niets aan de uitkomst van de test. Bij een poging die afwezig is, noemt ab= de reden: missing (het programma ontbreekt op deze machine) of profile (het profiel noemt het niet).")
+        $lines.Add("- L is de lijst met lagen die de poging volgens acceptance.ps1 horen te blokkeren (applocker, deny-base, allow-list, user-policy, defender-asr, os, firewall, right, edge). De laag volgens de events is AFGELEID van de event-ID's van de regel van de poging zelf (8004 en 8007 AppLocker blokkeerde, 8003 en 8006 AppLocker audit, 3077 App Control blokkeerde, 3076 App Control audit, 1121 Defender blokkeerde (ASR), 5157 firewall, 8002 en 8005 AppLocker stond het toe); een laag zonder event (user-policy, os, right, edge) valt buiten de vergelijking. Afwijking tussen L en de laag volgens de events: $($layerDeviating.Count) pogingen$(if ($layerDeviating.Count -gt 0) { " ($((@($layerDeviating | ForEach-Object { $_.Id }) -join ', ')))" } else { '' }). Een afwijking is alleen dit: de laag die blokkeerde (volgens de events) staat NIET in L. Een laag in L zonder event van die laag is GEEN afwijking maar een notitie ('niet geraadpleegd: een eerdere laag blokkeerde'): de lagen werken in volgorde, WDAC (3077) en Defender ASR (1121) komen voor AppLocker en een bestand dat zij blokkeren, bereikt AppLocker niet, dus AppLocker schrijft er geen event voor (gemeten in run 52303837102, waar 14 pogingen zo ten onrechte als afwijking stonden); pogingen met zo'n notitie: $($layerNoted.Count)$(if ($layerNoted.Count -gt 0) { " ($((@($layerNoted | ForEach-Object { $_.Id }) -join ', ')))" } else { '' }). Een afwijking verandert niets aan de uitkomst van de test. Bij een poging die afwezig is, noemt ab= de reden: missing (het programma ontbreekt op deze machine) of profile (het profiel noemt het niet).")
     }
     $errorRows = @($countable | Where-Object { $_.Seen -eq 'error' })
     if ($errorRows.Count -gt 0) {

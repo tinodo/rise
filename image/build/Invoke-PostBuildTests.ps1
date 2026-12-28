@@ -356,6 +356,22 @@ function Invoke-TestVmCycle {
             }
             foreach ($warning in @(Get-StartEvidenceWarning -Evidence $result.StartEvidence)) { $warnings.Add($warning) }
         }
+        elseif ($Mode -eq 'enforced') {
+            # Een gehandhaafde bouw: de kanarie van de pipeline (Run-EnforcementCanary.ps1) draait niet (ze heeft FullLanguage nodig en de tekst van een Run Command draait onder de gehandhaafde lijst in Constrained Language Mode). In plaats
+            # daarvan leest de pipeline wat de kanarie van het IMAGE zelf bij het opstarten bewees: state\enforcement.json (de taak RISE Boot Canary; alleen lezen, een Run Command met Read-EnforcementEvidence.ps1). De staat moet blocked zijn
+            # en van deze opstart (Get-ImageCanaryState); zo niet, dan leest de pipeline ook de twee logboeken voor de post-mortem. De pipeline start de taak RISE Boot Canary niet opnieuw: de staat van deze opstart is het bewijs en een tweede
+            # start zou hem overschrijven.
+            $result.Stage = 'kanarie-image'
+            try {
+                $result.StartEvidence = Invoke-TimedStep -Steps $steps -Name 'kanarie-image' -Clock $clock -Action {
+                    Read-ImageCanaryEvidence -Session $session
+                }
+            }
+            catch {
+                $warnings.Add("De kanarie van het image is niet gelezen: $(Get-ShortText -Text $_.Exception.Message -MaxLength 300)")
+            }
+            foreach ($warning in @(Get-StartEvidenceWarning -Evidence $result.StartEvidence)) { $warnings.Add($warning) }
+        }
 
         # De controle van het image (computernaam, bouwaccounts, extensies, cdrom, de resten van het vastleggen: geen map rise-* onder Users, geen
         # markering van de bouw-VM en de probe-checks captureLeftoverProfile en buildMarkerAbsent, en de XAML-pakketten van Windows: de probe-check
@@ -375,30 +391,43 @@ function Invoke-TestVmCycle {
             $warnings.Add('Een deel van de controle van het image is niet gemeten; zie de punten in de samenvatting.')
         }
 
-        if ($Mode -eq 'audit' -or $appControlInfo.Mixed) {
+        if ($Mode -eq 'audit' -or $appControlInfo.Mixed -or $Mode -eq 'enforced') {
             $result.Stage = 'bewijs'
+            # Een gehandhaafde bouw draait de tekst van een Run Command in Constrained Language Mode: dan leest Read-CodeIntegrityBlocks.ps1 (compact formaat, zonder de tool voor de ondertekenaars).
+            $enforcedRun = ($Mode -eq 'enforced')
+            $eventLabel = $(if ($enforcedRun) { '3077' } else { '3076' })
             # De patronen van de pad-regels in platform-signers.json van de commit: voor de sectie met de blokkades (welke gebeurtenissen een pad-regel dekt) en voor de ACL-meting hierna.
             $platformPatterns = @((Get-PlatformAclPatterns -RepositoryRoot $Context.RepositoryRoot).Patterns)
             try {
                 $result.Evidence = Invoke-TimedStep -Steps $steps -Name 'bewijs' -Clock $clock -Action {
                     $evidenceFile = Join-Path $Context.WorkDirectory "evidence\$($Plan.VmName)\codeintegrity-events.xml"
-                    $received = Receive-VmEvidence -Session $session -OutputFile $evidenceFile
+                    $received = Receive-VmEvidence -Session $session -OutputFile $evidenceFile -Clm:$enforcedRun
                     # De feiten van de VM over het logboek zelf, wat de export las en de bestanden per map (zie ConvertFrom-EvidenceFacts): ze staan in de samenvatting ook als er geen gebeurtenissen zijn.
                     $factLines = @(Get-EvidenceFactLine -Facts $received.Facts)
-                    if ($received.Events -eq 0) {
-                        [pscustomobject]@{ Summary = 'de VM heeft geen gebeurtenissen 3076, 3077 of 3089. Het beleid in auditmodus is dan niet actief of het logboek is leeg.'; Lines = @($factLines); Blocks = (Get-CiBlockSummary -EventsFile '' -PathPatterns $platformPatterns); Truncated = $false }
+                    $compactRead = ($received.Format -ceq 'compact')
+                    if ($received.Events -eq 0 -and -not $compactRead) {
+                        [pscustomobject]@{ Summary = 'de VM heeft geen gebeurtenissen 3076, 3077 of 3089. Het beleid in auditmodus is dan niet actief of het logboek is leeg.'; Lines = @($factLines); Blocks = (Get-CiBlockSummary -EventsFile '' -PathPatterns $platformPatterns -EventLabel $eventLabel); Truncated = $false; Format = 'gzip-base64' }
                     }
                     else {
-                        $signers = Invoke-SignerTool -RepositoryRoot $Context.RepositoryRoot -EventsFile $received.File `
-                            -OutputFile (Join-Path $Context.WorkDirectory "evidence\$($Plan.VmName)\signers.json")
+                        $signerLines = @()
+                        if ($compactRead) {
+                            $signerLines = @('De lijst met kandidaat-ondertekenaars (image/tools/Get-AppControlAuditSigners.ps1) is niet gemaakt: de lezing in Constrained Language Mode levert een compact formaat (een regel per bestand met het aantal, de ondertekenaar uit de gebeurtenis 3089) zonder de volledige gebeurtenissen die die tool nodig heeft. De tabel van de gebeurtenissen per map, bestand en ondertekenaar staat in de sectie Platformonderdelen onder de toegestane lijst.')
+                        }
+                        else {
+                            $signers = Invoke-SignerTool -RepositoryRoot $Context.RepositoryRoot -EventsFile $received.File `
+                                -OutputFile (Join-Path $Context.WorkDirectory "evidence\$($Plan.VmName)\signers.json")
+                            $signerLines = @($signers.Lines)
+                        }
                         # Wat de lijst nog blokkeert (CodeIntegrityBlocks.Lib.ps1): per gebeurtenis map, bestand, ondertekenaar en UserWriteable, voor de sectie Platformonderdelen onder de toegestane lijst. Gooit niet.
-                        $blocks = Get-CiBlockSummary -EventsFile $received.File -PathPatterns $platformPatterns
+                        $blocks = Get-CiBlockSummary -EventsFile $received.File -PathPatterns $platformPatterns -EventLabel $eventLabel
                         $cut = if ($received.Header.Truncated) { ' Het bewijs is ingekort tot wat in de grens past.' } else { '' }
+                        $kept = $(if ($compactRead) { "$($received.Events) regels (een per bestand, met het aantal; het compacte formaat van Constrained Language Mode)" } else { "$($received.Events) bewaard" })
                         [pscustomobject]@{
-                            Summary = "$($received.Header.Read) gebeurtenissen gelezen, $($received.Events) bewaard in $($received.Chunks) stukken van hoogstens $($script:EvidenceChunkChars) tekens; alleen in de werkmap van de run, nooit als artifact.$cut"
-                            Lines = @($factLines) + @($signers.Lines)
+                            Summary = "$($received.Header.Read) gebeurtenissen gelezen, $kept in $($received.Chunks) stukken van hoogstens $($script:EvidenceChunkChars) tekens; alleen in de werkmap van de run, nooit als artifact.$cut"
+                            Lines = @($factLines) + @($signerLines)
                             Blocks = $blocks
                             Truncated = [bool] $received.Header.Truncated
+                            Format = [string] $received.Format
                         }
                     }
                 }
@@ -408,12 +437,15 @@ function Invoke-TestVmCycle {
             }
             # De ACL-meting van de platformpaden (PlatformAcl.Lib.ps1, runcommand\Run-PlatformAclMeasurement.ps1 van de eigenaar van de payload; alleen lezen): kan een niet-beheerder schrijven op een pad waarvoor de
             # toegestane lijst een pad-regel heeft? Hier, in het venster van het bewijs, want de sessie van Run Command draait dan nog in FullLanguage (het script laadt RiseVm.psm1). De stap gooit nooit een fout en laat
-            # de test niet mislukken: een schrijfrecht of een meting die niet draaide is een waarschuwing, en een image van voor #122 (zonder Test-RisePlatformPaths) een uitkomst.
-            $result.Stage = 'platformpaden'
-            $result.PlatformAcl = Invoke-TimedStep -Steps $steps -Name 'platformpaden' -Clock $clock -Action {
-                Invoke-PlatformAclMeasurement -Session $session -RepositoryRoot $Context.RepositoryRoot
+            # de test niet mislukken: een schrijfrecht of een meting die niet draaide is een waarschuwing, en een image van voor #122 (zonder Test-RisePlatformPaths) een uitkomst. In een gehandhaafde bouw draait de
+            # meting niet: de tekst van een Run Command is daar Constrained Language Mode (het script heeft FullLanguage nodig); de 3077 met UserWriteable uit het bewijs is daar het bewijs voor de pad-regels.
+            if (-not $enforcedRun) {
+                $result.Stage = 'platformpaden'
+                $result.PlatformAcl = Invoke-TimedStep -Steps $steps -Name 'platformpaden' -Clock $clock -Action {
+                    Invoke-PlatformAclMeasurement -Session $session -RepositoryRoot $Context.RepositoryRoot
+                }
+                foreach ($warning in @(Get-PlatformAclWarning -State $result.PlatformAcl)) { $warnings.Add($warning) }
             }
-            foreach ($warning in @(Get-PlatformAclWarning -State $result.PlatformAcl)) { $warnings.Add($warning) }
         }
 
         # De gehandhaafde variant (AppControlVariant.Lib.ps1; alleen mode test met postBuild.appControlVariant, alleen op deze test-VM, alleen op een image in auditmodus): na het bewijs en voor de
@@ -464,11 +496,14 @@ function Invoke-TestVmCycle {
         # De tweede lezing van het bewijs (CodeIntegrityBlocks.Lib.ps1, Invoke-CiAfterRead; alleen lezen; alleen waar het bewijs van de auditronde is gelezen): na de aanvalstest en na de lagen, voor de eindstand. Het bewijs
         # van voor de aanvalstest kan niet laten zien of de basis van Windows (DefaultWindows) Edge dekt, want Edge start pas in de aanvalstest. De stap toont alleen de gebeurtenissen die nieuw zijn ten opzichte van de eerste
         # lezing en onder Program Files, Program Files (x86), ProgramData of Windows\Installer staan. Hij gooit nooit een fout en laat de test niet mislukken (een lezing die niet lukte is een waarschuwing).
-        if ($Mode -eq 'audit' -or $appControlInfo.Mixed) {
+        if ($Mode -eq 'audit' -or $appControlInfo.Mixed -or $Mode -eq 'enforced') {
             $result.Stage = 'bewijs-na-aanvalstest'
             $afterFile = Join-Path $Context.WorkDirectory "evidence\$($Plan.VmName)\codeintegrity-events-after.xml"
+            # De tekst van een Run Command draait in Constrained Language Mode in een gehandhaafde bouw en, in een auditronde met de gehandhaafde variant, nadat de variant de toegestane lijst heeft gehandhaafd (de taalmodus
+            # die de variant na de herstart mat). Dan leest Read-CodeIntegrityBlocks.ps1; een ander geval dat toch Constrained Language Mode blijkt, vangt Receive-VmEvidence op.
+            $afterClm = ($Mode -eq 'enforced') -or (Test-VariantConstrainedWindow -State $result.Variant)
             $result.PlatformAfter = Invoke-TimedStep -Steps $steps -Name 'bewijs-na-aanvalstest' -Clock $clock -Action {
-                Invoke-CiAfterRead -Session $session -Evidence $result.Evidence -OutputFile $afterFile
+                Invoke-CiAfterRead -Session $session -Evidence $result.Evidence -OutputFile $afterFile -Clm:$afterClm -Enforced:($Mode -eq 'enforced')
             }
             foreach ($warning in @(Get-CiAfterWarning -State $result.PlatformAfter)) { $warnings.Add($warning) }
         }
@@ -517,7 +552,12 @@ function Invoke-TestVmCycle {
             }
             foreach ($warning in @(Get-ExperimentWarning -Experiment $result.Experiment)) { $warnings.Add($warning) }
         }
-        $verdict = Get-TestVmVerdict -Mode $Mode -Probe $final.Probe -Acceptance $result.Acceptance -ImageVersion $ImageVersion -AppControl $appControlInfo
+        # Een gehandhaafde bouw: de kanarie van het image (state\enforcement.json) en het bewijs van Code Integrity over de platformonderdelen horen bij het oordeel (Get-TestVmVerdict).
+        $enforcedProof = $null
+        if ($Mode -eq 'enforced') {
+            $enforcedProof = [pscustomobject]@{ Canary = (Get-ImageCanaryState -Evidence $result.StartEvidence); Blocks = (Get-OptionalProperty -InputObject $result.Evidence -Name 'Blocks' -Default $null) }
+        }
+        $verdict = Get-TestVmVerdict -Mode $Mode -Probe $final.Probe -Acceptance $result.Acceptance -ImageVersion $ImageVersion -AppControl $appControlInfo -EnforcedProof $enforcedProof
         foreach ($problem in @($verdict.Problems)) { $problems.Add($problem) }
         foreach ($warning in @($verdict.Warnings)) { $warnings.Add($warning) }
         # Een kanarie die in het hele venster nooit blokkeerde: AppLocker handhaaft niet. AppLocker staat in elke configuratie op Enabled (appControl.mode audit gaat alleen over App Control (WDAC)), dus dit is in elke

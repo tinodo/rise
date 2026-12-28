@@ -38,7 +38,10 @@ $script:EvidenceChunkChars = 3000
 $script:EvidenceMaxChars = 180000
 $script:EvidenceMaxXmlChars = 64000000
 $script:EvidenceRetries = 3
-
+# De twee scripts die het bewijs van Code Integrity op de VM lezen: de volledige gebeurtenissen met gzip en base64 (FullLanguage: de auditronde) en het compacte formaat dat ook in Constrained Language Mode werkt
+# (een gehandhaafde toegestane lijst, zie Receive-VmEvidence).
+$script:EvidenceScriptName = 'Export-CodeIntegrityEvents.ps1'
+$script:EvidenceClmScriptName = 'Read-CodeIntegrityBlocks.ps1'
 $script:ReplicationTimeoutMinutes = 30
 $script:AgentTimeoutMinutes = 20
 $script:ProbeIntervalSeconds = 30
@@ -780,6 +783,14 @@ function ConvertFrom-EvidenceHeader {
     if (-not $fields.ContainsKey('sha256') -or $fields['sha256'] -notmatch '^[0-9a-f]{64}$' -or $fields['truncated'] -notin '0', '1') {
         return $null
     }
+    # format=compact: de lezing van Read-CodeIntegrityBlocks.ps1 (Constrained Language Mode: platte tekst, geen gzip en base64). Zonder het veld is het bewijs gzip en base64 (Export-CodeIntegrityEvents.ps1).
+    $format = 'gzip-base64'
+    if ($fields.ContainsKey('format')) {
+        if ($fields['format'] -cne 'compact') {
+            return $null
+        }
+        $format = 'compact'
+    }
     return [pscustomobject]@{
         Read = $numbers['read']
         Groups = $numbers['groups']
@@ -788,6 +799,7 @@ function ConvertFrom-EvidenceHeader {
         Truncated = ($fields['truncated'] -eq '1')
         Length = $numbers['length']
         Sha256 = $fields['sha256']
+        Format = $format
     }
 }
 
@@ -1080,6 +1092,32 @@ function ConvertFrom-EvidencePayload {
     return $builder.ToString()
 }
 
+# Het compacte bewijs (format=compact, Read-CodeIntegrityBlocks.ps1): platte tekst zonder compressie. Controleert lengte, controlesom en het begin van de tekst en geeft de tekst terug.
+function ConvertFrom-EvidenceCompact {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Text,
+
+        [Parameter(Mandatory)]
+        [string] $ExpectedSha256,
+
+        [Parameter(Mandatory)]
+        [int] $ExpectedLength
+    )
+
+    if ($Text.Length -ne $ExpectedLength) {
+        throw "De lengte van het bewijs ($($Text.Length)) is niet de lengte die de VM meldde ($ExpectedLength)."
+    }
+    if ((Get-BytesSha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($Text))) -ne $ExpectedSha256.ToLowerInvariant()) {
+        throw 'De controlesom van het bewijs klopt niet. Een stuk is verloren gegaan of veranderd.'
+    }
+    if (-not $Text.StartsWith('RISE-CI-COMPACT/1<', [StringComparison]::Ordinal)) {
+        throw 'Het bewijs heeft het compacte formaat (RISE-CI-COMPACT/1) niet.'
+    }
+    return $Text
+}
+
 function Test-XmlWellFormed {
     [CmdletBinding()]
     param(
@@ -1108,6 +1146,9 @@ function Test-XmlWellFormed {
 # Exporteert de gebeurtenissen op de VM, haalt ze in stukken van hoogstens 3000 tekens op (elk stuk een eigen Run Command-aanroep)
 # en voegt ze samen in een bestand in de werkmap. Het bestand wordt nooit als artifact geüpload: de repository is publiek.
 # ScriptPrefix: regels met variabelen die vooraf op de VM worden gezet (de tweede lezing na de aanvalstest: RiseEvidenceAfterRecordId en RiseEvidencePathPrefixes); Purpose staat achter de omschrijving van elke aanroep.
+# Clm: de VM draait de tekst van een Run Command in Constrained Language Mode (een gehandhaafde toegestane lijst): dan Read-CodeIntegrityBlocks.ps1 (compact formaat: een regel per bestand met het aantal, platte tekst, het
+# bestand in de werkmap krijgt de extensie .txt) in plaats van Export-CodeIntegrityEvents.ps1 (de volledige gebeurtenissen met gzip en base64). Zonder Clm en zonder kopregel van de VM, met in de foutuitvoer een melding over de
+# taalmodus, probeert de functie het een keer met het script voor Constrained Language Mode: de pipeline kent de taalmodus van de VM op dat moment niet altijd.
 function Receive-VmEvidence {
     [CmdletBinding()]
     param(
@@ -1119,16 +1160,28 @@ function Receive-VmEvidence {
 
         [string] $ScriptPrefix = '',
 
-        [string] $Purpose = ''
+        [string] $Purpose = '',
+
+        [switch] $Clm
     )
 
     $suffix = $(if ($Purpose) { " ($Purpose)" } else { '' })
+    $scriptName = $(if ($Clm) { $script:EvidenceClmScriptName } else { $script:EvidenceScriptName })
     $export = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
-        -ScriptText ($ScriptPrefix + (Get-RunCommandScriptText -Name 'Export-CodeIntegrityEvents.ps1')) -Description "gebeurtenissen van Code Integrity exporteren$suffix"
+        -ScriptText ($ScriptPrefix + (Get-RunCommandScriptText -Name $scriptName)) -Description "gebeurtenissen van Code Integrity exporteren$suffix"
     if (-not $export.Success) {
         throw "Het exporteren van de gebeurtenissen op de VM is mislukt: $($export.Detail)"
     }
     $header = ConvertFrom-EvidenceHeader -Text $export.StdOut
+    if ($null -eq $header -and -not $Clm -and ([string] $export.StdErr) -match '(?i)language mode|core types') {
+        # De VM draait in Constrained Language Mode: het script met gzip en base64 kan er niet draaien. Een keer met het compacte script.
+        $export = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
+            -ScriptText ($ScriptPrefix + (Get-RunCommandScriptText -Name $script:EvidenceClmScriptName)) -Description "gebeurtenissen van Code Integrity lezen (Constrained Language Mode)$suffix"
+        if (-not $export.Success) {
+            throw "Het lezen van de gebeurtenissen op de VM (Constrained Language Mode) is mislukt: $($export.Detail)"
+        }
+        $header = ConvertFrom-EvidenceHeader -Text $export.StdOut
+    }
     if ($null -eq $header) {
         throw "De VM gaf geen kopregel van het bewijs terug (uitvoer: $(Get-OutputShape -Text $export.StdOut); foutuitvoer: $(Get-OutputShape -Text $export.StdErr); de tekst zelf wordt niet getoond)."
     }
@@ -1137,9 +1190,10 @@ function Receive-VmEvidence {
         throw "Het bewijs is $($header.Length) tekens lang. De grens is $($script:EvidenceMaxChars)."
     }
     if ($header.Length -eq 0) {
-        return [pscustomobject]@{ Header = $header; Chunks = 0; File = $null; Events = 0; Facts = $facts }
+        return [pscustomobject]@{ Header = $header; Chunks = 0; File = $null; Events = 0; Facts = $facts; Format = $header.Format }
     }
 
+    $compact = ($header.Format -ceq 'compact')
     $chunkCount = [int] [math]::Ceiling($header.Length / [double] $script:EvidenceChunkChars)
     $parts = [System.Collections.Generic.List[string]]::new()
     for ($index = 0; $index -lt $chunkCount; $index++) {
@@ -1149,7 +1203,8 @@ function Receive-VmEvidence {
             $text = "`$RiseChunkIndex = $index`n" + (Get-RunCommandScriptText -Name 'Read-EvidenceChunk.ps1')
             $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
                 -ScriptText $text -Description "stuk $($index + 1) van het bewijs ophalen$suffix"
-            if ($run.Success -and $run.StdOut.Length -eq $expected -and $run.StdOut -match '^[A-Za-z0-9+/=]+$') {
+            $shape = $(if ($compact) { '^[\x21-\x7E]+$' } else { '^[A-Za-z0-9+/=]+$' })
+            if ($run.Success -and $run.StdOut.Length -eq $expected -and $run.StdOut -match $shape) {
                 $chunk = $run.StdOut
             }
             elseif ($attempt -lt $script:EvidenceRetries) {
@@ -1161,13 +1216,20 @@ function Receive-VmEvidence {
         }
         $parts.Add($chunk)
     }
+    if ($compact) {
+        $content = ConvertFrom-EvidenceCompact -Text ($parts -join '') -ExpectedSha256 $header.Sha256 -ExpectedLength $header.Length
+        $target = [IO.Path]::ChangeExtension($OutputFile, '.txt')
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        [IO.File]::WriteAllText($target, $content, [Text.UTF8Encoding]::new($false))
+        return [pscustomobject]@{ Header = $header; Chunks = $chunkCount; File = $target; Events = $header.Kept; Facts = $facts; Format = 'compact' }
+    }
     $xml = ConvertFrom-EvidencePayload -Base64 ($parts -join '') -ExpectedSha256 $header.Sha256 -ExpectedLength $header.Length
     if (-not (Test-XmlWellFormed -Xml $xml)) {
         throw 'Het bewijs is na het uitpakken geen geldige XML.'
     }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutputFile) | Out-Null
     [IO.File]::WriteAllText($OutputFile, $xml, [Text.UTF8Encoding]::new($false))
-    return [pscustomobject]@{ Header = $header; Chunks = $chunkCount; File = $OutputFile; Events = $header.Kept; Facts = $facts }
+    return [pscustomobject]@{ Header = $header; Chunks = $chunkCount; File = $OutputFile; Events = $header.Kept; Facts = $facts; Format = 'gzip-base64' }
 }
 
 # Een naam uit de gegevens van de test-VM die de samenvatting toont (uitgever, bestandsnaam): alleen letters, cijfers en gewone leestekens.
@@ -2078,7 +2140,13 @@ function Get-TestVmVerdict {
         # De uitkomst van Get-AppControlMode: bij een gemengde ronde (appControl.denyBase of appControl.allowList wijkt af van mode, bijvoorbeeld de verbodsbasis gehandhaafd en de toegestane
         # lijst audit) tellen alleen de redenen van het beleid in audit als verwacht en is elke andere reden een fout. De aanvalstest moet in elke modus slagen.
         [AllowNull()]
-        [object] $AppControl = $null
+        [object] $AppControl = $null,
+
+        # Een gehandhaafde bouw (Mode enforced): wat de kanarie van het image zelf bewees (Canary, Get-ImageCanaryState: state\enforcement.json moet blocked zeggen voor deze opstart) en wat het bewijs van Code Integrity zegt over
+        # de platformonderdelen (Blocks, Get-CiBlockSummary: geen gebeurtenis 3077 voor een onderdeel van het platform). Samen met de probe (ready, geen redenen) en de aanvalstest zijn dat de vier voorwaarden: faalt er een, dan
+        # noemt het probleem welke. Zonder dit object (een aanroep die ze niet vraagt) gelden alleen de probe en de aanvalstest.
+        [AllowNull()]
+        [object] $EnforcedProof = $null
     )
 
     $problems = [System.Collections.Generic.List[string]]::new()
@@ -2154,6 +2222,12 @@ function Get-TestVmVerdict {
             $warnings.Add('De aanvalstest meldt dat het opruimen op de VM niet gelukt is.')
         }
     }
+    # Een gehandhaafde bouw heeft vier voorwaarden: de probe is ready zonder redenen (hierboven), de aanvalstest slaagt (hierboven), de kanarie van het image zegt blocked voor deze opstart en er is geen 3077 voor een onderdeel
+    # van het platform. De laatste twee komen van de VM zelf (state\enforcement.json en het logboek van Code Integrity); zonder die lezing zijn ze niet vastgesteld en slaagt de test niet.
+    if ($Mode -eq 'enforced' -and -not $mixed -and $null -ne $EnforcedProof) {
+        foreach ($problem in @(Get-ImageCanaryProblem -Canary (Get-OptionalProperty -InputObject $EnforcedProof -Name 'Canary' -Default $null))) { $problems.Add($problem) }
+        foreach ($problem in @(Get-CiBlockProblem -Summary (Get-OptionalProperty -InputObject $EnforcedProof -Name 'Blocks' -Default $null))) { $problems.Add($problem) }
+    }
     return [pscustomobject]@{ Passed = ($problems.Count -eq 0); Problems = @($problems); Warnings = @($warnings) }
 }
 
@@ -2180,6 +2254,30 @@ function Get-PostBuildFailureReason {
         $parts.Add(("Test-VM $([string] (Get-OptionalProperty -InputObject $item -Name 'Index' -Default '?')) (gallery $([string] (Get-OptionalProperty -InputObject $item -Name 'Gallery' -Default '?'))): $(Get-ShortText -Text $main -MaxLength 500)$more").Replace('|', '/'))
     }
     return ($parts -join ' ')
+}
+
+# De vier voorwaarden van een gehandhaafde bouw naast elkaar voor de regels van de test-VM (alleen mode enforced): probe, kanarie van het image, aanvalstest en 3077 voor het platform, elk met ja, NEE of NIET gemeten.
+function Get-EnforcedConditionLine {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Result
+    )
+
+    $probe = Get-OptionalProperty -InputObject $Result -Name 'Probe' -Default $null
+    $probeText = $(if ($null -eq $probe) { 'NIET gemeten' } elseif ($probe.ready -eq $true -and @($probe.reasons).Count -eq 0) { 'ja' } else { "NEE (ready=$(([string] $probe.ready).ToLowerInvariant()), redenen: $(if (@($probe.reasons).Count -gt 0) { @($probe.reasons) -join ', ' } else { 'geen' }))" })
+    $canary = Get-ImageCanaryState -Evidence (Get-OptionalProperty -InputObject $Result -Name 'StartEvidence' -Default $null)
+    $canaryText = $(if (-not $canary.Read) { 'NIET gemeten' } elseif (@(Get-ImageCanaryProblem -Canary $canary).Count -eq 0) { "ja (blocked$(if ($canary.Seconds -match '^-?[0-9]+$') { ", eerste blokkade $(if ($canary.Seconds -notmatch '^-') { '+' })$($canary.Seconds) s na het opstarten" }))" } else { "NEE (staat: $(ConvertTo-RoundCell $canary.State 30))" })
+    $acceptance = Get-OptionalProperty -InputObject $Result -Name 'Acceptance' -Default $null
+    $acceptanceText = $(if ($null -eq $acceptance) { 'NIET gemeten' } elseif ($acceptance.pass -eq $true -and $acceptance.setup -eq 'ok') { 'ja' } else { "NEE (pass=$(([string] $acceptance.pass).ToLowerInvariant()), voorbereiding $($acceptance.setup))" })
+    $evidence = Get-OptionalProperty -InputObject $Result -Name 'Evidence' -Default $null
+    $blocks = Get-OptionalProperty -InputObject $evidence -Name 'Blocks' -Default $null
+    $blocksText = 'NIET gemeten'
+    if ($null -ne $blocks -and $blocks.Ok) {
+        $bad = @(@($blocks.Expectations) | Where-Object { $_.Count -gt 0 })
+        $blocksText = $(if ($bad.Count -eq 0 -and $blocks.PathRuleWriteable -eq 0) { "ja ($($blocks.Counts['3077']) gebeurtenissen 3077 in totaal, geen voor een platformonderdeel)" } else { "NEE ($($bad.Count) verwachtingen met een gebeurtenis$(if ($blocks.PathRuleWriteable -gt 0) { ', en UserWriteable true bij een pad-regel' }))" })
+    }
+    return "  - Voorwaarden van een gehandhaafde bouw (alle vier moeten kloppen, anders is de test van deze VM mislukt): (1) probe ready=true zonder redenen: $probeText; (2) de kanarie van het image (state\enforcement.json) zegt blocked voor deze opstart: $canaryText; (3) de aanvalstest slaagt: $acceptanceText; (4) geen 3077 voor een onderdeel van het platform: $blocksText."
 }
 
 # De regels voor de samenvatting van een test-VM, zonder ID's.
@@ -2285,6 +2383,9 @@ function Format-TestVmLine {
         if ($mixed) {
             $lines.Add("  - Gemengde ronde (appControl.denyBase $($AppControl.DenyBase), appControl.allowList $($AppControl.AllowList)): de aanvalstest moet slagen. Een poging die alleen het beleid in audit blokkeert, telt als bewust toegestaan als er een 3076 voor is (veld byDesign); elke andere poging die draait, is een afwijking. Dit is een auditversie: nooit bruikbaar voor een examen.")
         }
+    }
+    if ($Mode -eq 'enforced' -and -not $mixed) {
+        $lines.Add((Get-EnforcedConditionLine -Result $Result))
     }
     if ($null -ne (Get-OptionalProperty -InputObject $Result -Name 'Hygiene')) {
         $lines.Add("  - Controle van het image op de test-VM (gemeten of niet gemeten, per punt):")

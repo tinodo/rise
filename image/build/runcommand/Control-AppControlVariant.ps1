@@ -13,6 +13,7 @@
 #             de code en de taak (herstel of herstart), plus wat de pipeline nodig heeft: wanneer de taak begon, hoeveel acties begonnen, klaar waren of mislukten, en de afsluitcode van CiTool (ciExits: bij meer dan
 #             een actie met een dubbele punt ertussen, in volgorde) en van de actie die de VM herstart (rebootExit). Alleen lezen; de XML komt van wevtutil qe.
 #   knob      knob.log onder de map van de variant (geschreven door de waarnemer RISE-Variant-Observer): per regel een tijd en wat de waarnemer zag, de laatste regels. Alleen lezen.
+#   helper    de launcher-helper van het image (C:\RISE\bin\RiseLaunchHelper.exe, bij de bouw van het image met csc.exe gecompileerd): bestaat hij, hoeveel bytes en de SHA-256. Alleen lezen.
 # De uitvoer is korter dan 4096 tekens (de grens van Run Command), gemaskeerd (GUID's, SID's, gebruikersmappen, namen van e-mailadressen) en eindigt met
 # RISE-VCONTROL {"ok":true,"part":"state",...}. De tests zetten $RiseVariantProviders (nepbronnen) en $RiseVariantRoot.
 $ErrorActionPreference = 'Continue'
@@ -208,6 +209,13 @@ $script:Default['KnobLog'] = {
     param($Path, $Tail)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @{ Exists = $false; Lines = @() } }
     @{ Exists = $true; Lines = @(Get-Content -LiteralPath $Path -Tail $Tail -ErrorAction Stop | ForEach-Object { [string] $_ }) }
+}
+# De launcher-helper van het image: bestaat het bestand en hoeveel bytes heeft het (de SHA-256 komt van de bron Sha256).
+$script:Default['HelperFile'] = {
+    param($Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @{ Exists = $false; Size = 0 } }
+    $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+    @{ Exists = $true; Size = [long] $item.Length }
 }
 
 function Get-Data {
@@ -590,6 +598,29 @@ function Invoke-KnobPart {
     return (',"exists":"true","lines":' + $lines.Count)
 }
 
+function Invoke-HelperPart {
+    $helperPath = 'C:\RISE\bin\RiseLaunchHelper.exe'
+    if (Test-Path variable:RiseVariantHelperPath) { $helperPath = [string] $RiseVariantHelperPath }
+    $read = Get-Data -Name 'HelperFile' -Arguments @($helperPath)
+    if (-not $read.Ok) {
+        Add-Line ('HELPER RiseLaunchHelper.exe niet gelezen (' + $read.Error + ')')
+        $script:stats['ok'] = 'false'
+        return ',"exists":"unknown","size":0,"sha256":""'
+    }
+    if ((Get-Scalar $read.Value 'Exists') -ne 'True') {
+        Add-Line 'HELPER RiseLaunchHelper.exe bestaat niet op deze VM (de stap launchhelper van de bouw van het image heeft hem niet gemaakt)'
+        return ',"exists":"false","size":0,"sha256":""'
+    }
+    $size = Get-Scalar $read.Value 'Size'
+    if (-not [regex]::IsMatch($size, '^[0-9]{1,12}$')) { $size = '0' }
+    $hash = Get-Data -Name 'Sha256' -Arguments @($helperPath)
+    $sha = ''
+    if ($hash.Ok) { $sha = [string] $hash.Value }
+    if (-not [regex]::IsMatch($sha, '^[0-9a-f]{64}$')) { $sha = '' }
+    Add-Line ('HELPER RiseLaunchHelper.exe aanwezig, ' + $size + ' bytes, sha256 ' + $(if ($sha) { $sha } else { 'niet te berekenen' }))
+    return (',"exists":"true","size":' + $size + ',"sha256":"' + $sha + '"')
+}
+
 $tail = ''
 $known = $true
 if ($part -eq 'state') { $tail = Invoke-StatePart }
@@ -599,6 +630,7 @@ elseif ($part -eq 'remove') { $tail = Invoke-RemovePart }
 elseif ($part -eq 'window') { $tail = Invoke-WindowPart }
 elseif ($part -eq 'history') { $tail = Invoke-HistoryPart }
 elseif ($part -eq 'knob') { $tail = Invoke-KnobPart }
+elseif ($part -eq 'helper') { $tail = Invoke-HelperPart }
 else { $known = $false }
 
 Write-Output ('VARIANT-CONTROL begin ' + (ConvertTo-Token $part 20))

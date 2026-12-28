@@ -709,6 +709,107 @@ $RiseAcceptanceMaxChars = 100
             Assert-True ($evilBody.Contains('teken ?')) 'evil: een teken buiten ASCII is een vraagteken'
             Assert-True ($normal.StdOut -cmatch '\A[\x20-\x7e\r\n]+\z') 'alle uitvoer van de VM is ASCII'
         }
+
+        Invoke-ImageTest -Name 'Bewijs in Constrained Language Mode: Read-CodeIntegrityBlocks.ps1 geeft in een sessie in Constrained Language Mode dezelfde uitvoer en hetzelfde bestand als in FullLanguage (een regel per bestand met het aantal, de ondertekenaar per ActivityID, het hoogste recordnummer; de tweede lezing filtert op recordnummer en pad; te weinig ruimte kort in) en Read-EvidenceChunk.ps1 leest er in beide modi dezelfde stukken van' -Action {
+            $folder = Join-Path $work 'clm'
+            New-Item -ItemType Directory -Force -Path $folder | Out-Null
+            $clmScript = Join-Path (Get-ImageRoot) 'build\runcommand\Read-CodeIntegrityBlocks.ps1'
+            $volume = '\Device\HarddiskVolume3\'
+            $agentA = (New-EventText -Id 3077 -Activity '000000000401' -Record 10 -Data "<Data Name='File Name'>${volume}WindowsAzure\GuestAgent_2.7.0_1\WaAppAgent.exe</Data><Data Name='PolicyName'>RISE-AppControl-Allow</Data><Data Name='UserWriteable'>false</Data>") +
+                (New-EventText -Id 3089 -Activity '000000000401' -Record 11 -Data "<Data Name='SignatureType'>1</Data><Data Name='PublisherName'>Microsoft Corporation</Data>")
+            $agentB = (New-EventText -Id 3077 -Activity '000000000402' -Record 20 -Data "<Data Name='File Name'>${volume}WindowsAzure\GuestAgent_2.7.0_1\WaAppAgent.exe</Data><Data Name='PolicyName'>RISE-AppControl-Allow</Data><Data Name='UserWriteable'>false</Data>")
+            $edge = (New-EventText -Id 3077 -Activity '000000000403' -Record 30 -Data "<Data Name='File Name'>${volume}Program Files (x86)\Microsoft\Edge\Application\msedge.exe</Data><Data Name='PolicyName'>RISE-AppControl-Allow</Data><Data Name='UserWriteable'>true</Data>") +
+                (New-EventText -Id 3089 -Activity '000000000403' -Record 31 -Data "<Data Name='SignatureType'>0</Data><Data Name='PublisherName'>Unknown</Data>")
+            $odd = New-EventText -Id 3076 -Activity '' -Record 40 -Data ("<Data Name='File Name'>${volume}Users\jan\caf" + [char] 233 + " a&amp;b|c.dll</Data><Data Name='PolicyName'>Beleid met spaties</Data>")
+            $source = Join-Path $folder 'bron.xml'
+            [IO.File]::WriteAllText($source, "<Events>$agentA$agentB$edge$odd</Events>", [Text.UTF8Encoding]::new($false))
+            $empty = Join-Path $folder 'leeg.xml'
+            [IO.File]::WriteAllText($empty, '<Events/>')
+            $many = Join-Path $folder 'veel.xml'
+            [IO.File]::WriteAllText($many, '<Events>' + ((1..120 | ForEach-Object { New-EventText -Id 3077 -Activity ('{0:D12}' -f (500 + $_)) -Record (100 + $_) -Data "<Data Name='File Name'>${volume}Windows\System32\bestand-$_.dll</Data><Data Name='UserWriteable'>false</Data>" }) -join '') + '</Events>', [Text.UTF8Encoding]::new($false))
+            $info = "@('name: Microsoft-Windows-CodeIntegrity/Operational', 'creationTime: 2026-12-10T01:19:53.6485450Z', 'fileSize: 1118208', 'numberOfLogRecords: 203', 'oldestRecordNumber: 1', 'logging:', '  maxSize: 67108864')"
+            $prefixes = "'program files\','program files (x86)\'"
+            $driverFor = {
+                param([string] $Mode)
+                $out = { param($name) Join-Path $folder "$Mode-$name.txt" }
+                $cases = @(
+                    @{ Name = 'alles'; Source = $source; Extra = @() }
+                    @{ Name = 'nieuw'; Source = $source; Extra = @('$RiseEvidenceAfterRecordId = 15') }
+                    @{ Name = 'pad'; Source = $source; Extra = @("`$RiseEvidencePathPrefixes = @($prefixes)") }
+                    @{ Name = 'beide'; Source = $source; Extra = @('$RiseEvidenceAfterRecordId = 15', "`$RiseEvidencePathPrefixes = @($prefixes)") }
+                    @{ Name = 'leeg'; Source = $empty; Extra = @() }
+                    @{ Name = 'kort'; Source = $many; Extra = @('$RiseEvidenceMaxChars = 1500') }
+                    @{ Name = 'geentelling'; Source = $source; Extra = @('$RiseEvidenceCountSeconds = 0') }
+                )
+                $text = [System.Collections.Generic.List[string]]::new()
+                if ($Mode -eq 'clm') { $text.Add('$ExecutionContext.SessionState.LanguageMode = ''ConstrainedLanguage''') }
+                foreach ($case in $cases) {
+                    $text.Add('Remove-Variable RiseEvidenceSource, RiseEvidenceOutput, RiseEvidenceMaxChars, RiseEvidenceAfterRecordId, RiseEvidencePathPrefixes, RiseEvidenceLogInfo, RiseEvidenceLogCounts, RiseEvidenceCountSeconds -ErrorAction SilentlyContinue')
+                    $text.Add("`$RiseEvidenceSource = '$($case.Source)'")
+                    $text.Add("`$RiseEvidenceOutput = '$(& $out $case.Name)'")
+                    $text.Add("`$RiseEvidenceLogInfo = $info")
+                    if ($case.Name -ne 'geentelling') { $text.Add('$RiseEvidenceLogCounts = @{ 3076 = 1; 3077 = 4; 3089 = 2 }') }
+                    foreach ($extra in $case.Extra) { $text.Add($extra) }
+                    $text.Add("foreach (`$caseLine in @(& '$clmScript')) { Write-Output ('CASE $($case.Name) ' + `$caseLine) }")
+                }
+                $text.Add("`$RiseChunkFile = '$(& $out 'alles')'")
+                $text.Add('$RiseChunkSize = 100')
+                $text.Add("foreach (`$RiseChunkIndex in 0..8) { Write-Output ('CHUNK ' + `$RiseChunkIndex + ' ' + (& '$chunkScript')) }")
+                return ($text -join "`n")
+            }
+            $normal = Invoke-WindowsPowerShell -ScriptText (& $driverFor 'full') -Folder $folder
+            Assert-Equal 0 $normal.ExitCode "het script draait: $($normal.StdErr)"
+            $constrained = Invoke-WindowsPowerShell -ScriptText (& $driverFor 'clm') -Folder $folder
+            Assert-Equal 0 $constrained.ExitCode "in Constrained Language Mode: $($constrained.StdErr)"
+            Assert-Equal '' $constrained.StdErr 'in Constrained Language Mode geen foutuitvoer (geen blokkade van een type of een methode)'
+            Assert-Equal $normal.StdOut $constrained.StdOut 'dezelfde uitvoer in Constrained Language Mode'
+            foreach ($name in 'alles', 'nieuw', 'pad', 'beide', 'leeg', 'kort', 'geentelling') {
+                Assert-Equal ([IO.File]::ReadAllText((Join-Path $folder "full-$name.txt"))) ([IO.File]::ReadAllText((Join-Path $folder "clm-$name.txt"))) "het bestand van het geval $name is in beide modi gelijk"
+            }
+
+            $cases = @{}
+            foreach ($line in ($constrained.StdOut -split "`r?`n")) { if ($line -match '^CASE (\w+) (.*)$') { $cases[$Matches[1]] = $(if ($cases.ContainsKey($Matches[1])) { $cases[$Matches[1]] + "`n" } else { '' }) + $Matches[2] } }
+            $all = ConvertFrom-EvidenceHeader -Text $cases['alles']
+            Assert-True ($null -ne $all -and $all.Format -eq 'compact' -and $all.Read -eq 6 -and $all.Groups -eq 3 -and $all.Unique -eq 3 -and $all.Kept -eq 3 -and -not $all.Truncated) "de kopregel: format=compact, zes gebeurtenissen gelezen, drie bestanden (de gastagent twee keer: een record met aantal 2)`n$($cases['alles'])"
+            $content = [IO.File]::ReadAllText((Join-Path $folder 'clm-alles.txt'))
+            Assert-Equal $all.Length $content.Length 'de lengte in de kopregel is die van het bestand'
+            Assert-Equal $all.Sha256 (Get-BytesSha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($content))) 'de controlesom in de kopregel is die van het bestand (Get-FileHash of certutil, ook in Constrained Language Mode)'
+            Assert-True ($content.StartsWith('RISE-CI-COMPACT/1<M|40|2<') -and $content -notmatch '\s') 'de kop, het hoogste recordnummer en het aantal 3089; geen enkele spatie of regeleinde in het bestand'
+            Assert-True ($content.Contains("<E|3077|20|00000000-0000-0000-0000-000000000401|false|RISE-AppControl-Allow|2|${volume}WindowsAzure\GuestAgent_2.7.0_1\WaAppAgent.exe<")) 'de gastagent: een record met aantal 2, het hoogste recordnummer (20) en de ActivityID die een 3089 heeft'
+            Assert-True ($content.Contains('\Program>Files>(x86)\Microsoft\Edge\Application\msedge.exe') -and $content -match '\|Beleid>met>spaties\|1\|\\Device\\HarddiskVolume3\\Users\\jan\\caf\?{1,2}>a&b\?c\.dll') "een spatie is >, een teken buiten ASCII en een | in een naam zijn een vraagteken`n$content"
+            Assert-True ($content.Contains('<S|00000000-0000-0000-0000-000000000401|Microsoft>Corporation') -and $content.Contains('<S|00000000-0000-0000-0000-000000000403|<')) 'de uitgever per ActivityID, een lege uitgever voor ongetekend'
+            Assert-True ($cases['alles'] -match 'RISE-EVIDENCE-READ source=file 3076=1 3077=3 3089=2' -and $cases['alles'] -match 'RISE-EVIDENCE-IDS counted=7 partial=0 3076=1 3077=4 3089=2' -and $cases['alles'] -match 'RISE-EVIDENCE-DIR id=3077 events=3 paths=3 azure=2 avd=0 folders=2 d1=2x-WindowsAzure-GuestAgent_2.7.0_1 d2=1x-Program-Files--x86--Microsoft') "de feitenregels zijn die van het script voor FullLanguage`n$($cases['alles'])"
+            $facts = ConvertFrom-EvidenceFacts -Text $cases['alles']
+            Assert-True ($null -ne $facts -and $facts.Log.Records -eq 203 -and $facts.Read.Counts['3077'] -eq 3) 'de pipeline leest de feitenregels'
+
+            $after = ConvertFrom-EvidenceHeader -Text $cases['nieuw']
+            Assert-True ($after.Read -eq 4 -and $after.Unique -eq 3) 'de tweede lezing: alleen recordnummers boven 15 (de gastagent record 20, Edge 30 en 31, de bibliotheek 40)'
+            $path = ConvertFrom-EvidenceHeader -Text $cases['pad']
+            Assert-True ($path.Read -eq 6 -and $path.Unique -eq 1) 'het filter op het pad: alleen Edge valt onder Program Files (x86); wat de VM las, blijft zes'
+            $both = ConvertFrom-EvidenceHeader -Text $cases['beide']
+            Assert-True ($both.Unique -eq 1 -and $both.Read -eq 4) 'beide filters samen'
+            $none = ConvertFrom-EvidenceHeader -Text $cases['leeg']
+            Assert-True ($none.Read -eq 0 -and $none.Kept -eq 0 -and $none.Length -gt 0 -and [IO.File]::ReadAllText((Join-Path $folder 'clm-leeg.txt')) -eq 'RISE-CI-COMPACT/1<M|0|0') 'zonder gebeurtenissen blijft er een kop en een record M over (een bestand van lengte 0 kan certutil niet hashen)'
+            $short = ConvertFrom-EvidenceHeader -Text $cases['kort']
+            Assert-True ($short.Truncated -and $short.Unique -eq 120 -and $short.Kept -lt 120 -and $short.Kept -gt 5 -and $short.Length -le 1500) "een te klein budget kort in tot hele records ($($short.Kept) van 120, $($short.Length) tekens)"
+            Assert-True ($cases['geentelling'] -match 'RISE-EVIDENCE-IDS counted=0 partial=1') 'RiseEvidenceCountSeconds 0 slaat de telling van het hele logboek over'
+
+            $chunks = @{}
+            foreach ($line in ($constrained.StdOut -split "`r?`n")) { if ($line -match '^CHUNK (\d+) ?(.*)$') { $chunks[[int] $Matches[1]] = $Matches[2] } }
+            $expectedChunks = [int] [math]::Ceiling($content.Length / 100.0)
+            Assert-True ($expectedChunks -ge 3 -and $expectedChunks -le 8) "het bestand past in meer dan een stuk van 100 tekens ($expectedChunks)"
+            $joined = (@(0..($expectedChunks - 1) | ForEach-Object { $chunks[$_] }) -join '')
+            Assert-Equal $content $joined 'de stukken voegen samen tot het bestand (Read-EvidenceChunk.ps1 in Constrained Language Mode)'
+            Assert-Equal '' $chunks[$expectedChunks] 'een stuk voorbij het einde is leeg'
+            $decoded = ConvertFrom-EvidenceCompact -Text $joined -ExpectedSha256 $all.Sha256 -ExpectedLength $all.Length
+            Assert-Equal $content $decoded 'de pipeline controleert lengte en controlesom en geeft de tekst terug'
+            Assert-Throws { ConvertFrom-EvidenceCompact -Text ($joined + 'x') -ExpectedSha256 $all.Sha256 -ExpectedLength $all.Length } 'lengte' 'een verkeerde lengte'
+            Assert-Throws { ConvertFrom-EvidenceCompact -Text ($joined.Substring(0, $joined.Length - 1) + 'x') -ExpectedSha256 $all.Sha256 -ExpectedLength $all.Length } 'controlesom' 'een verkeerde controlesom'
+
+            # De pipeline leest het bestand zoals het van de VM kwam.
+            $read = Read-CiBlockEvent -EventsFile (Join-Path $folder 'clm-alles.txt')
+            Assert-True ($read.Problem -eq '' -and $read.Counts['3077'] -eq 3 -and $read.Counts['3076'] -eq 1 -and $read.MaxRecordId -eq 40 -and @($read.Blocks | Where-Object { $_.Relative -eq 'Program Files (x86)\Microsoft\Edge\Application\msedge.exe' }).Count -eq 1) 'Read-CiBlockEvent leest het echte bestand van het script'
+        }
     }
 }
 finally {

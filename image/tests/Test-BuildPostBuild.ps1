@@ -188,6 +188,17 @@ function New-EventsXml {
     return '<Events>' + ($events -join '') + '</Events>'
 }
 
+# Het bewijs zoals Read-CodeIntegrityBlocks.ps1 het maakt (het compacte formaat van de lezing in Constrained Language Mode): platte tekst zonder compressie met < tussen de records, en een kopregel met format=compact.
+# Records zijn de regels E| en S| van het script (zie de kop van Read-CodeIntegrityBlocks.ps1); zonder records is het een lezing zonder gebeurtenissen.
+function New-CompactEvidenceFixture {
+    param([string[]] $Records = @(), [int] $Read = 0, [bool] $Truncated = $false, [string[]] $Facts = @())
+    $encoded = (@('RISE-CI-COMPACT/1', 'M|0|0') + @($Records)) -join '<'
+    $sha = Get-BytesSha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($encoded))
+    $kept = @($Records | Where-Object { $_ -like 'E|*' }).Count
+    $header = "RISE-EVIDENCE read=$Read groups=$kept unique=$kept kept=$kept truncated=$([int] $Truncated) length=$($encoded.Length) sha256=$sha format=compact"
+    return [pscustomobject]@{ Xml = $null; Encoded = $encoded; Header = $header; Length = $encoded.Length; Output = ((@($Facts) + $header) -join "`n") }
+}
+
 # De uitvoer van Read-EndState.ps1 zoals de VM hem geeft, met de velden van de resultaatregel uit Fields (standaard: geen veiligheidsnet, dus de controle op mislukte verbindingen
 # staat uit, en een gezonde agent). Zet Lines om de ruwe regels te vervangen.
 function New-EndStateFakeText {
@@ -288,12 +299,17 @@ function New-PlatformAclFake {
 
 # De uitvoer van Read-StartEvidence.ps1 en Read-EnforcementEvidence.ps1 zoals de VM hem geeft, per deel (met een paar echte regels, zonder echte metingen).
 function New-StartEvidenceFakeText {
-    param([string] $Part)
+    param([string] $Part, [string] $EnforcementState = 'blocked', [string] $EnforcementBootTime = '')
     $lines = switch ($Part) {
         'scm' { @('TIJD nu=2026-12-21T20:50:00Z', 'OPSTART tijd=2026-12-21T20:40:00Z', 'SCM tijd=2026-12-21T20:40:40Z id=7036 bron=dienst toestand=running', 'SCMTEL dienst:7036=1') }
         'applocker' { @('MAP C:\Windows\System32\AppLocker aantal=0') }
         'host' { @('CPU naam=Fake logisch=2 sockets=1') }
-        'enforcement' { @('TIJD nu=2026-12-21T20:50:00Z', 'OPSTART tijd=2026-12-21T20:40:00Z', 'STAAT state=blocked', 'STAAT blockedAfterSeconds=61', 'BESTAND naam=enforcement.json map=state grootte=300 tijd=2026-12-21T20:41:10Z') }
+        'enforcement' {
+            @('TIJD nu=2026-12-21T20:50:00Z', 'OPSTART tijd=2026-12-21T20:40:00Z', "STAAT state=$EnforcementState") +
+            $(if ($EnforcementState -eq 'blocked') { @('STAAT blockedAfterSeconds=61') } else { @() }) +
+            $(if ($EnforcementBootTime) { @("STAAT bootTime=$EnforcementBootTime") } else { @() }) +
+            @('BESTAND naam=enforcement.json map=state grootte=300 tijd=2026-12-21T20:41:10Z')
+        }
         default { @('PRESTATIE gelezen: opstarttijden=1 degradaties=0 scm-timeouts=0 (de nieuwste, zonder venster)') }
     }
     $json = switch ($Part) {
@@ -350,6 +366,9 @@ function Set-FakeAz {
         PlatformAcl = $null
         EvidenceAfter = $null
         AfterExportFails = $false
+        EvidenceLanguageMode = $false
+        EnforcementState = ''
+        EnforcementBootTime = ''
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
     Clear-AzDeploymentValidation
@@ -389,6 +408,8 @@ function Set-FakeAz {
         AfterChunkReads = 0
         CurrentEvidence = $null
         CurrentIsAfter = $false
+        BeforeEvidence = $null
+        EvidenceScripts = [System.Collections.Generic.List[string]]::new()
         MeasurementTimelineReads = 0
         MeasurementCalls = [System.Collections.Generic.List[object]]::new()
         CanaryRuns = 0
@@ -651,7 +672,7 @@ function Invoke-VmFakeCommand {
                     if ($startOption -eq 'ERROR') { return New-Answer -ExitCode 1 -Error 'ERROR: (VMAgentStatusCommunicationError) de VM-agent antwoordt niet' }
                     return New-RunCommandAnswer -StdOut $startOption
                 }
-                return New-RunCommandAnswer -StdOut (New-StartEvidenceFakeText -Part $startPart)
+                return New-RunCommandAnswer -StdOut (New-StartEvidenceFakeText -Part $startPart -EnforcementState $(if ($options.EnforcementState) { [string] $options.EnforcementState } else { 'blocked' }) -EnforcementBootTime ([string] $options.EnforcementBootTime))
             }
             if ($text -match '(?m)^# Read-LogPage\.ps1 - ') {
                 # De echte uitvoer van het script is getest in Test-BuildLogPageScript.vm.ps1 en Test-BuildLogPages.ps1; hier antwoordt de nep-VM met tekst in dezelfde vorm.
@@ -700,17 +721,23 @@ function Invoke-VmFakeCommand {
                 return New-RunCommandAnswer -StdOut ('RISE-HYGIENE ' + ($values | ConvertTo-Json -Depth 6 -Compress))
             }
             if ($text -match 'RISE-EVIDENCE') {
+                # Het script voor de lezing in Constrained Language Mode (compact formaat) of het script met gzip; zonder eigen bewijs in de opties geeft de nep-VM een lezing zonder gebeurtenissen.
+                $compactScript = ($text -match '(?m)^# Read-CodeIntegrityBlocks\.ps1 - ')
+                $fake.EvidenceScripts.Add($(if ($compactScript) { 'compact' } else { 'gzip' }))
                 # De tweede lezing (na de aanvalstest) zet RiseEvidenceAfterRecordId vooraf; ze krijgt een eigen bewijs (Evidence na, standaard leeg: lengte 0).
                 if ($text -match '(?m)^\$RiseEvidenceAfterRecordId = ') {
                     $fake.AfterExports.Add((@($text -split "`n") | Select-Object -First 3) -join "`n")
                     if ($options.AfterExportFails) { return New-RunCommandAnswer -StdOut '' -StdErr 'Get-WinEvent : er is geen logboek met die naam' }
+                    if ($options.EvidenceLanguageMode -and -not $compactScript) { return New-RunCommandAnswer -StdOut '' -StdErr 'Cannot invoke method. Method invocation is supported only on core types in this language mode.' }
                     $fake.CurrentIsAfter = $true
-                    $fake.CurrentEvidence = $(if ($null -ne $options.EvidenceAfter) { $options.EvidenceAfter } else { [pscustomobject]@{ Encoded = ''; Output = ('RISE-EVIDENCE read=0 groups=0 unique=0 kept=0 truncated=0 length=0 sha256=' + ('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')) } })
+                    $fake.CurrentEvidence = $(if ($null -ne $options.EvidenceAfter) { $options.EvidenceAfter } elseif ($compactScript) { New-CompactEvidenceFixture } else { [pscustomobject]@{ Encoded = ''; Output = ('RISE-EVIDENCE read=0 groups=0 unique=0 kept=0 truncated=0 length=0 sha256=' + ('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')) } })
                     return New-RunCommandAnswer -StdOut $fake.CurrentEvidence.Output
                 }
                 $fake.CurrentIsAfter = $false
                 if ($options.ExportFails) { return New-RunCommandAnswer -StdOut '' -StdErr 'Get-WinEvent : er is geen logboek met die naam' }
-                return New-RunCommandAnswer -StdOut $options.Evidence.Output
+                if ($options.EvidenceLanguageMode -and -not $compactScript) { return New-RunCommandAnswer -StdOut '' -StdErr 'Cannot invoke method. Method invocation is supported only on core types in this language mode.' }
+                $fake.BeforeEvidence = $(if ($null -ne $options.Evidence) { $options.Evidence } elseif ($compactScript) { New-CompactEvidenceFixture } else { $null })
+                return New-RunCommandAnswer -StdOut $fake.BeforeEvidence.Output
             }
             if ($text -match '\$RiseChunkIndex = (\d+)' -and $fake.CurrentIsAfter) {
                 $index = [int] $Matches[1]
@@ -720,7 +747,7 @@ function Invoke-VmFakeCommand {
             }
             if ($text -match '\$RiseChunkIndex = (\d+)') {
                 $index = [int] $Matches[1]
-                $encoded = $options.Evidence.Encoded
+                $encoded = $fake.BeforeEvidence.Encoded
                 $attempts = 1
                 if ($fake.ChunkAttempts.ContainsKey($index)) { $attempts = $fake.ChunkAttempts[$index] + 1 }
                 $fake.ChunkAttempts[$index] = $attempts
@@ -1593,24 +1620,29 @@ try {
         Assert-Equal 1 $script:VmFake.Deleted 'de VM is verwijderd'
         Assert-True (-not $script:VmFake.VmExists) 'en bestaat niet meer'
         $all = $script:VmFake.ScriptTexts
-        Assert-True ($all[$all.Count - 1] -match '(?m)^# Read-EndState\.ps1 - ') 'de eindstand is de laatste Run Command-aanroep, na de aanvalstest en na de lagen'
-        Assert-True (@(2..9 | Where-Object { $all[$all.Count - $_] -match '(?m)^# Read-AppControlLayers\.ps1 - ' }).Count -eq 8) 'daarvoor de acht delen van Welke laag deed wat'
-        Assert-True ($all[$all.Count - 10] -match '(?m)^# Read-BootTimeline\.ps1 - ' -and $all[$all.Count - 10] -match "(?m)^\`$RiseTimelinePart = 'userdata'" -and $all[$all.Count - 11] -match "(?m)^\`$RiseTimelinePart = 'timeline'") 'en daarvoor de tijden en de ruwe UserData (Read-BootTimeline.ps1)'
-        Assert-True ($all[$all.Count - 12] -match '(?m)^# Read-AcceptanceChunk\.ps1 - ') 'daarvoor het laatste stuk van de aanvalstest'
-        Assert-Equal 0 $script:VmFake.CanaryRuns 'in de gehandhaafde ronde draait de kanarie niet: ze heeft FullLanguage nodig (de launcher)'
+        $tail = @($all | Select-Object -Last 16 | ForEach-Object { $name = [regex]::Match($_, '(?m)^# ([A-Za-z-]+)\.ps1 - ').Groups[1].Value; $(if ($name) { $name } else { 'andere' }) + $(if ($_ -match '(?m)^\$RiseEvidenceAfterRecordId = ') { '(na)' } else { '' }) })
+        Assert-True ($all[$all.Count - 1] -match '(?m)^# Read-EndState\.ps1 - ') "de eindstand is de laatste Run Command-aanroep, na de aanvalstest, na de lagen en na de tweede lezing van het bewijs (laatste 16: $($tail -join ', '))"
+        Assert-True ($all[$all.Count - 2] -match '(?m)^# Read-EvidenceChunk\.ps1 - ' -and $all[$all.Count - 3] -match '(?m)^# Read-CodeIntegrityBlocks\.ps1 - ' -and $all[$all.Count - 3] -match '(?m)^\$RiseEvidenceAfterRecordId = ') "daarvoor de tweede lezing van het bewijs (compact formaat voor Constrained Language Mode, een stuk; laatste 16: $($tail -join ', '))"
+        Assert-True (@(4..11 | Where-Object { $all[$all.Count - $_] -match '(?m)^# Read-AppControlLayers\.ps1 - ' }).Count -eq 8) 'daarvoor de acht delen van Welke laag deed wat'
+        Assert-True ($all[$all.Count - 12] -match '(?m)^# Read-BootTimeline\.ps1 - ' -and $all[$all.Count - 12] -match "(?m)^\`$RiseTimelinePart = 'userdata'" -and $all[$all.Count - 13] -match "(?m)^\`$RiseTimelinePart = 'timeline'") 'en daarvoor de tijden en de ruwe UserData (Read-BootTimeline.ps1)'
+        Assert-True ($all[$all.Count - 14] -match '(?m)^# Read-AcceptanceChunk\.ps1 - ') 'daarvoor het laatste stuk van de aanvalstest'
+        Assert-Equal 0 $script:VmFake.CanaryRuns 'in de gehandhaafde ronde draait de kanarie van de pipeline niet: ze heeft FullLanguage nodig (de launcher)'
         Assert-Equal 0 @($all | Where-Object { $_ -match '(?m)^# Run-EnforcementCanary\.ps1 - ' }).Count 'er is geen kanarie en geen vroege ronde van de aanvalstest in de gehandhaafde ronde'
-        Assert-Equal 0 @($all | Where-Object { $_ -match '(?m)^# Read-(Start|Enforcement)Evidence\.ps1 - ' }).Count 'en ook geen evidentie van de start (noch van de kanarie en het bewijs van de eerste start): die draait alleen in de auditronde'
-        Assert-Equal 0 $script:VmFake.AfterExports.Count 'en geen tweede lezing van het bewijs na de aanvalstest: die draait alleen in de auditronde'
+        Assert-Equal 'enforcement' ($script:VmFake.StartEvidenceParts -join ',') 'van de start leest de pipeline alleen de staat van de kanarie van het image (state\enforcement.json: blocked en van deze opstart), geen logboeken'
+        Assert-Equal 0 $script:VmFake.LogPageFiles.Count 'en geen logboek van het image: de kanarie bewees dat de lijst handhaaft'
+        Assert-Equal 1 $script:VmFake.AfterExports.Count 'een tweede lezing van het bewijs na de aanvalstest (voor de eindstand)'
+        Assert-Equal 'compact,compact' ($script:VmFake.EvidenceScripts -join ',') 'beide lezingen van het bewijs met het script voor Constrained Language Mode (Read-CodeIntegrityBlocks.ps1), nooit met het script dat gzip en .NET gebruikt'
         Assert-Equal 1 $script:VmFake.EndStateReads 'de eindstand is een keer gelezen'
         Assert-Equal 1 $script:VmFake.AcceptanceRuns 'de aanvalstest draaide een keer (Run-Acceptance.ps1, met -Apply)'
         Assert-True ($script:VmFake.AcceptanceChunkReads -ge 1) 'en het resultaat is in stukken gelezen'
         Assert-Equal 1 $script:VmFake.FirewallReads 'de firewall van de eerste start is een keer gelezen'
+        Assert-Equal 0 $script:VmFake.PlatformAclRuns 'de ACL-meting van de platformpaden draait niet in een gehandhaafde bouw (ze heeft FullLanguage nodig)'
 
         $texts = @($script:VmFake.ScriptTexts | ForEach-Object { $_.Trim() })
-        $clmSafe = 'RISE-HYGIENE|^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall|Read-EndState|Read-AppControlLayers|Read-BootTimeline)\.ps1 - '
+        $clmSafe = 'RISE-HYGIENE|^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall|Read-EndState|Read-AppControlLayers|Read-BootTimeline|Read-StartEvidence|Read-EnforcementEvidence|Read-LogPage|Read-CodeIntegrityBlocks|Read-EvidenceChunk)\.ps1 - '
         $outsiders = @($texts | Where-Object { $_ -ne 'C:\RISE\probe.ps1' -and $_ -notmatch $clmSafe })
-        Assert-Equal 0 $outsiders.Count "in de gehandhaafde ronde draait alleen wat in het image staat, op de scripts na die voor Constrained Language Mode zijn geschreven (de controle van het image, de aanvalstest met haar stukken, het lezen van de firewall, de lagen en de eindstand): $(@($outsiders | ForEach-Object { $_.Substring(0, [math]::Min(60, $_.Length)) }) -join ' | ')"
-        foreach ($name in 'Run-Acceptance', 'Read-AcceptanceChunk', 'Read-FirstBootFirewall', 'Read-EndState', 'Read-AppControlLayers', 'Read-BootTimeline') {
+        Assert-Equal 0 $outsiders.Count "in de gehandhaafde ronde draait alleen wat in het image staat, op de scripts na die voor Constrained Language Mode zijn geschreven (de controle van het image, de aanvalstest met haar stukken, het lezen van de firewall, de lagen, de eindstand, de staat van de kanarie en het bewijs van Code Integrity): $(@($outsiders | ForEach-Object { $_.Substring(0, [math]::Min(60, $_.Length)) }) -join ' | ')"
+        foreach ($name in 'Run-Acceptance', 'Read-AcceptanceChunk', 'Read-FirstBootFirewall', 'Read-EndState', 'Read-AppControlLayers', 'Read-BootTimeline', 'Read-EnforcementEvidence', 'Read-CodeIntegrityBlocks', 'Read-EvidenceChunk') {
             $own = @($texts | Where-Object { $_ -match "(?m)^# $name\.ps1 - " })
             Assert-True ($own.Count -ge 1 -and @($own | Where-Object { $_ -match '\[(?!regex\]|string\])[A-Za-z.]+\]::' }).Count -eq 0) "$name.ps1 gebruikt alleen [regex] en [string] als .NET-aanroep (Constrained Language Mode)"
         }
@@ -1661,7 +1693,10 @@ try {
         Assert-True ($text -match 'Probe: ready=true') 'de probe'
         Assert-True ($text -match 'Aanvalstest: pass=true') 'de aanvalstest'
         Assert-True ($text -match 'Test-VM verwijderd: ja') 'verwijderd'
-        Assert-True ($text -notmatch 'Bewijs voor de ondertekenaars') 'in de gehandhaafde ronde wordt geen bewijs verzameld'
+        Assert-True ($text -match 'Voorwaarden van een gehandhaafde bouw \(alle vier moeten kloppen, anders is de test van deze VM mislukt\): \(1\) probe ready=true zonder redenen: ja; \(2\) de kanarie van het image \(state\\enforcement\.json\) zegt blocked voor deze opstart: ja \(blocked, eerste blokkade \+61 s na het opstarten\); \(3\) de aanvalstest slaagt: ja; \(4\) geen 3077 voor een onderdeel van het platform: ja \(0 gebeurtenissen 3077 in totaal, geen voor een platformonderdeel\)') "de vier voorwaarden van een gehandhaafde bouw staan naast elkaar, alle vier ja`n$text"
+        Assert-True ($text -notmatch '(?i)auditversie') 'een gehandhaafde bouw draagt de tekst van de auditversie niet'
+        Assert-True ($text -match 'Bewijs voor de ondertekenaars: 0 gebeurtenissen gelezen, 0 regels \(een per bestand, met het aantal; het compacte formaat van Constrained Language Mode\) in 1 stukken' -and $text -match 'De lijst met kandidaat-ondertekenaars \(image/tools/Get-AppControlAuditSigners\.ps1\) is niet gemaakt: de lezing in Constrained Language Mode') 'het bewijs van Code Integrity is gelezen in het compacte formaat; de tool voor de ondertekenaars draait dan niet (en dat staat erbij)'
+        Assert-Equal 0 @($result.Results[0].Problems).Count 'geen problemen'
         $validations = @(Get-AzDeploymentValidation)
         Assert-Equal 'rise-testvm-1-1234567890,rise-testvm-1-entra-1234567890' (@($validations | ForEach-Object { $_.Name }) -join ',') 'de VM en de Entra-extensie zijn gevalideerd'
         Assert-Equal 0 @($validations | Where-Object { $_.State -ne 'geslaagd' }).Count 'beide validaties slaagden'
@@ -1671,6 +1706,66 @@ try {
         Assert-True ($vmDeploy -lt $validateEntra -and $validateEntra -lt $entraDeploy) 'de Entra-extensie wordt gevalideerd voordat hij wordt uitgerold'
         Assert-NoPasswordFile -Context $context
         Assert-NoSecrets -Text ($captured.Output + "`n" + $text) -Where 'het log en de samenvatting'
+    }
+
+    Invoke-ImageTest -Name 'Enforced, voorwaarden van het oordeel: een kanarie van het image die niet blocked zegt (never) of van een andere opstart is laat de test mislukken terwijl de probe en de aanvalstest slagen; de logboeken van het image zijn dan erbij gelezen en de regel noemt NEE' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); EnforcementState = 'never' }
+        $context = New-HookContext -Name 's1e' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        Assert-Equal '' $captured.Error 'geen onverwachte fout'
+        Assert-True (-not $result.Passed) 'de test slaagt niet: de kanarie van het image zei niet blocked'
+        $vm = $result.Results[0]
+        Assert-Equal 1 @($vm.Problems).Count "precies een probleem: de probe en de aanvalstest slaagden ($(@($vm.Problems) -join ' | '))"
+        Assert-True ($vm.Problems[0].StartsWith("De kanarie van het image (de taak RISE Boot Canary) staat op 'never' in plaats van blocked")) 'het probleem noemt de voorwaarde en de staat'
+        Assert-Equal 'enforcement' ($script:VmFake.StartEvidenceParts -join ',') 'van de start leest de pipeline alleen het deel enforcement via Read-EnforcementEvidence.ps1'
+        Assert-Equal 'boot-canary.log,first-boot.log' ($script:VmFake.LogPageFiles -join ',') 'en omdat de staat niet blocked is ook de twee logboeken van het image (voor de post-mortem)'
+        $text = ($result.Lines -join "`n")
+        Assert-True ($text.Contains('(2) de kanarie van het image (state\enforcement.json) zegt blocked voor deze opstart: NEE (staat: never)') -and $text.Contains('(3) de aanvalstest slaagt: ja')) "de regel van de test-VM noemt welke voorwaarde faalt`n$text"
+        Assert-True ($text -notmatch '(?i)auditversie') 'ook een mislukte gehandhaafde bouw draagt de tekst van de auditversie niet'
+        Assert-True ($text.Contains('Test-VM 1 (gallery rise_exam_primary, regio westeurope): MISLUKT') -and (Get-PostBuildFailureReason -Results @($vm)).Contains("staat op 'never' in plaats van blocked")) 'MISLUKT met de reden bovenaan'
+
+        # Een staat die blocked zegt, maar van een andere opstart (bootTime wijkt meer dan 5 seconden af van de start van Windows): ook een fout.
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); EnforcementBootTime = '2026-12-21T19:00:00Z' }
+        $context = New-HookContext -Name 's1f' -AppControlMode 'enforced'
+        $stale = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $stale.Passed -and @($stale.Results[0].Problems | Where-Object { $_.StartsWith('De staat van de kanarie van het image (blocked) geldt niet voor deze opstart van Windows') }).Count -eq 1) "een staat van een eerdere opstart is een fout: $(@($stale.Results[0].Problems) -join ' | ')"
+        Assert-Equal 'boot-canary.log,first-boot.log' ($script:VmFake.LogPageFiles -join ',') 'ook dan staan de logboeken van het image erbij'
+    }
+
+    Invoke-ImageTest -Name 'Enforced, voorwaarden van het oordeel: een gebeurtenis 3077 voor een onderdeel van het platform laat de test mislukken terwijl de probe, de kanarie en de aanvalstest slagen; de tabel per map, bestand en ondertekenaar blijft (de invoer voor platform-signers.json) en alleen aantallen staan in de samenvatting' -Action {
+        $guid = '00000000-0000-0000-0000-000000000301'
+        $records = @(
+            "E|3077|40|$guid|false|RISE-AppControl-Allow|2|\Device\HarddiskVolume3\WindowsAzure\GuestAgent_2.7.0_1\WaAppAgent.exe",
+            "S|$guid|Microsoft>Corporation")
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Evidence = (New-CompactEvidenceFixture -Read 3 -Records $records) }
+        $context = New-HookContext -Name 's1g' -AppControlMode 'enforced'
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        Assert-Equal '' $captured.Error 'geen onverwachte fout'
+        Assert-True (-not $result.Passed) 'de test slaagt niet: de lijst blokkeert een onderdeel van het platform'
+        $vm = $result.Results[0]
+        Assert-Equal 1 @($vm.Problems).Count "precies een probleem: de andere voorwaarden kloppen ($(@($vm.Problems) -join ' | '))"
+        Assert-True ($vm.Problems[0].StartsWith('De gehandhaafde lijst blokkeert onderdelen van het platform (gebeurtenis 3077): ') -and $vm.Problems[0].Contains('GuestAgent') -and $vm.Problems[0].Contains('platform-signers.json')) "het probleem noemt de gebeurtenis en waar de invoer staat: $($vm.Problems[0])"
+        Assert-Equal 'compact,compact' ($script:VmFake.EvidenceScripts -join ',') 'het bewijs is met het script voor Constrained Language Mode gelezen'
+        $text = ($result.Lines -join "`n")
+        Assert-True ($text.Contains('(2) de kanarie van het image (state\enforcement.json) zegt blocked voor deze opstart: ja (blocked') -and $text.Contains('(3) de aanvalstest slaagt: ja') -and $text.Contains('(4) geen 3077 voor een onderdeel van het platform: NEE (')) "alleen voorwaarde 4 faalt`n$text"
+        Assert-True ($text -notmatch '(?i)auditversie') 'geen tekst van de auditversie'
+        $platform = ($result.PlatformLines -join "`n")
+        Assert-True ($platform.Contains('GEHANDHAAFDE BOUW') -and $platform.Contains('WaAppAgent.exe') -and $platform.Contains('Microsoft Corporation') -and $platform.Contains('3077')) "de sectie blijft: het bestand en de ondertekenaar uit het bewijs, met 3077`n$platform"
+        Assert-True (-not $text.Contains($guid) -and -not $platform.Contains($guid)) 'de ActivityID uit het bewijs staat nergens in de samenvatting'
+    }
+
+    Invoke-ImageTest -Name 'Audit: een VM waarvan Run Command in Constrained Language Mode draait (het script met gzip en .NET geeft geen kopregel en meldt de taalmodus): de pipeline valt een keer terug op het compacte script, bij de eerste en bij de tweede lezing, en meldt het' -Action {
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') }); EvidenceLanguageMode = $true }
+        $context = New-HookContext -Name 's7g' -NoAppControl
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        Assert-Equal '' $captured.Error 'geen onverwachte fout'
+        Assert-Equal 'gzip,compact,gzip,compact' ($script:VmFake.EvidenceScripts -join ',') 'eerst het script met gzip, dan (omdat de VM de taalmodus meldde) een keer het compacte script, in beide lezingen'
+        $text = ($result.Lines -join "`n")
+        Assert-True ($text.Contains('Bewijs voor de ondertekenaars: 0 gebeurtenissen gelezen, 0 regels (een per bestand, met het aantal; het compacte formaat van Constrained Language Mode)')) "het bewijs is in het compacte formaat gelezen`n$text"
+        Assert-Equal 0 @($result.Results[0].Problems | Where-Object { $_ -match 'bewijs' }).Count 'en dat is geen probleem'
     }
 
     Invoke-ImageTest -Name 'Validatie van de test-VM: een sjabloonfout stopt de test voordat er een VM is, en telt geen VM mee' -Action {
@@ -2736,7 +2831,7 @@ try {
         Assert-Equal 2 $script:VmFake.Deleted 'beide zijn verwijderd'
         $text = $result.Lines -join "`n"
         Assert-True ($text -match 'Test-VM 2 \(gallery rise_exam_standby, regio swedencentral\): GESLAAGD') 'de tweede VM in de samenvatting'
-        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -ne 'C:\RISE\probe.ps1' -and $_ -notmatch 'RISE-HYGIENE|^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall|Read-EndState|Read-AppControlLayers|Read-BootTimeline)\.ps1 - ' }).Count 'alleen scripts uit het image, op de scripts na die voor Constrained Language Mode zijn geschreven'
+        Assert-Equal 0 @($script:VmFake.ScriptTexts | Where-Object { $_.Trim() -ne 'C:\RISE\probe.ps1' -and $_ -notmatch 'RISE-HYGIENE|^# Draait met Run Command op de test-VM als hulp bij een mislukte eerste start|(?m)^# (Run-Acceptance|Read-AcceptanceChunk|Read-FirstBootFirewall|Read-EndState|Read-AppControlLayers|Read-BootTimeline|Read-StartEvidence|Read-EnforcementEvidence|Read-LogPage|Read-CodeIntegrityBlocks|Read-EvidenceChunk)\.ps1 - ' }).Count 'alleen scripts uit het image, op de scripts na die voor Constrained Language Mode zijn geschreven'
     }
 
     Invoke-ImageTest -Name 'Meer galleries: mislukt de eerste VM, dan wordt de tweede toch getest en blijft de run rood' -Action {
