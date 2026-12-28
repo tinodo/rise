@@ -15,6 +15,10 @@
 #                        Users) en hoeveel onder de Azure- en de AVD-mappen staan; de 8 grootste mappen
 #   RISE-EVIDENCE-POLICY per ID (3076 en 3077): het beleid (PolicyName) dat de gebeurtenis schreef; de 6 grootste
 # Een fout bij het lezen van het logboek zelf laat het bewijs niet mislukken: de regel meldt dan error=.
+#
+# Een TWEEDE lezing (na de aanvalstest; CodeIntegrityBlocks.Lib.ps1, Invoke-CiAfterRead) vraagt de pipeline met twee variabelen vooraf: RiseEvidenceAfterRecordId (alleen gebeurtenissen met een recordnummer
+# BOVEN dat van de eerste lezing) en RiseEvidencePathPrefixes (alleen groepen met een 3076 of 3077 voor een bestand waarvan het pad zonder volume met een van deze voorvoegsels begint, in kleine letters; de
+# gebeurtenissen 3089 van zo'n groep blijven mee). Zonder die variabelen is dit de eerste lezing: alles.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -26,7 +30,11 @@ $sourceFile = ''
 $logInfoLines = $null
 $logCounts = $null
 $countSeconds = 120
-# De tests zetten deze variabelen vooraf. Op de VM bestaan ze niet en gelden de waarden hierboven.
+$afterRecordId = -1
+$pathPrefixes = @()
+# De tests (en voor de tweede lezing de pipeline) zetten deze variabelen vooraf. Op de VM bestaan ze anders niet en gelden de waarden hierboven.
+if (Test-Path variable:RiseEvidenceAfterRecordId) { $afterRecordId = [long] $RiseEvidenceAfterRecordId }
+if (Test-Path variable:RiseEvidencePathPrefixes) { $pathPrefixes = @($RiseEvidencePathPrefixes | ForEach-Object { ([string] $_).ToLowerInvariant() } | Where-Object { $_ -ne '' }) }
 if (Test-Path variable:RiseEvidenceOutput) { $outputFile = [string] $RiseEvidenceOutput }
 if (Test-Path variable:RiseEvidenceMaxChars) { $maxChars = [int] $RiseEvidenceMaxChars }
 if (Test-Path variable:RiseEvidenceSource) { $sourceFile = [string] $RiseEvidenceSource }
@@ -121,6 +129,13 @@ function Get-TopEntries {
 }
 
 $texts = @(Get-EventXmlText)
+# De tweede lezing: alleen wat na de eerste lezing is geschreven (een hoger recordnummer). Een gebeurtenis zonder leesbaar recordnummer valt weg: dan is niet te bewijzen dat ze nieuw is.
+if ($afterRecordId -ge 0) {
+    $texts = @($texts | Where-Object {
+            $recordMatch = [regex]::Match([string] $_, '<EventRecordID>([0-9]{1,18})</EventRecordID>')
+            $recordMatch.Success -and ([long] $recordMatch.Groups[1].Value) -gt $afterRecordId
+        })
+}
 
 # Wat de export las, per ID, en van de gebeurtenissen over een bestand (3076 en 3077): de mappen, de Azure- en AVD-mappen en het beleid.
 $readCounts = @{}
@@ -132,6 +147,7 @@ foreach ($fileId in '3076', '3077') {
 # Groepeer op Correlation ActivityID. Een gebeurtenis zonder ActivityID is een groep op zich.
 $groupOrder = New-Object System.Collections.Generic.List[string]
 $groups = @{}
+$pathHits = @{}
 $counter = 0
 foreach ($text in $texts) {
     $document = New-Object System.Xml.XmlDocument
@@ -178,6 +194,13 @@ foreach ($text in $texts) {
     $counter++
     $groupKey = $activity
     if ($groupKey -eq '') { $groupKey = 'zonder-' + $counter }
+    # Het filter op het pad (alleen met voorvoegsels): een groep telt mee als een van haar gebeurtenissen 3076 of 3077 een bestand onder een van de voorvoegsels noemt.
+    if ($pathPrefixes.Count -gt 0 -and $fileName -ne '' -and ($identifier -eq '3076' -or $identifier -eq '3077')) {
+        $relativeLower = ([regex]::Replace($fileName, '^(\\\?\?\\)?([A-Za-z]:|\\Device\\HarddiskVolume[0-9]+)', '')).TrimStart([char] 92).ToLowerInvariant()
+        foreach ($prefix in $pathPrefixes) {
+            if ($relativeLower.StartsWith($prefix, [System.StringComparison]::Ordinal)) { $pathHits[$groupKey] = $true; break }
+        }
+    }
     if (-not $groups.ContainsKey($groupKey)) {
         $groups[$groupKey] = New-Object System.Collections.Generic.List[object]
         $groupOrder.Add($groupKey)
@@ -188,6 +211,7 @@ foreach ($text in $texts) {
 $unique = New-Object System.Collections.Generic.List[object]
 $seen = @{}
 foreach ($groupKey in $groupOrder) {
+    if ($pathPrefixes.Count -gt 0 -and -not $pathHits.ContainsKey($groupKey)) { continue }
     $keys = @($groups[$groupKey] | ForEach-Object { $_.Key })
     $signature = Get-Sha256Hex -Text ($keys -join "`n")
     if ($seen.ContainsKey($signature)) { continue }
