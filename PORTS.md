@@ -146,6 +146,11 @@ betekent `Available` zonder fatale healthwaarschuwing.
 `DrainModeEnabled=true` blokkeert nieuwe sessies; `false` laat ze toe.
 Registratie vraagt `true`, Ready vraagt `false`. Een ontbrekende host betekent alleen nog geen
 bewijs. `SessionHostObjectId` wordt opgeslagen voor later beheer.
+`LastHeartbeatUtc` is de laatste hartslag die AVD noemt.
+
+`AzureAvdGateway` leest de sessionhosts van de host pool van het examen. Ready
+vraagt status `Available`, geen mislukte controle en een verse hartslag; met
+`AcceptNeedsAssistance` telt ook `NeedsAssistance`. De adapter schrijft niets.
 
 B1c-ii-0 voegt geen AVD-schrijfactie toe voor drain-inschakeling; die action
 wordt pas afzonderlijk ontworpen als de reconciler haar produceert.

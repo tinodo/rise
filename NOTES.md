@@ -806,3 +806,20 @@ outbox loop. No such API change was made in this checkpoint.
   is `HyperVGenerations` containing `V2` (`SupportsGeneration2`); the
   `TrustedLaunchDisabled` capability is checked by the selection layer, not
   by the gateway.
+
+# AVD session host observation
+
+- **`AzureAvdGateway` only reads.** It lists the session hosts of the exam's
+  host pool (all pages) and matches them to the seats by the VM resource ID
+  that the agent reports; the computer name counts only while a host names no
+  VM. A host that names another VM is not ours.
+- **Ready means `Available`, no failed health check and a fresh heartbeat.**
+  The option `AcceptNeedsAssistance` is the design's fatal-only setting.
+  Microsoft does not document the heartbeat interval and no run has measured
+  it, so `MaximumHeartbeatAge` is a setting with the design's 10 minutes of
+  silence as default. The heartbeat after boot that the lifecycle design asks
+  for is not checked here; `AvdObservation.LastHeartbeatUtc` carries the time
+  for that rule.
+- **Not wired into the runner.** The runner keeps `avdEnabled: false`.
+  Registration token, drain, session host removal and the per-exam AVD
+  objects are later steps.
