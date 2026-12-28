@@ -173,6 +173,30 @@ zonder automatische herhaling. De runner roept de poort nog niet aan.
 - `RevokeRegistrationTokenAsync` trekt het token in. Dat Azure daarna het oude
   token weigert, heeft geen run aangetoond.
 
+## `IAvdExamObjectsGateway`
+
+De AVD-objecten per examen: een gepoolde host pool met één sessie per VM, een
+desktop-app-groep en een workspace. `AzureAvdExamObjectsGateway` maakt, herstelt
+en verwijdert ze; `AzureAvdExamObjects` geeft de drie ID's, de regio van de
+metadata en eventuele extra tags. De runner roept de poort nog niet aan, en de
+toewijzing van de studentgroep hoort er niet bij.
+
+- De objecten dragen de tag `rise-exam`. Zonder die tag van dit examen wijzigt of
+  verwijdert de adapter niets (`AvdObjectNotOwned`).
+- `EnsureAsync` maakt wat ontbreekt en leest alles terug. Een ander type, een
+  andere regio of een app-groep van een andere pool is `AvdObjectConflict`; een
+  afwijkende naam, workspacekoppeling of omleiding wordt met PATCH hersteld.
+  Een bestaande host pool wordt nooit opnieuw met PUT geschreven.
+- Omleidingen (`AvdExamRedirection`) staan standaard dicht: klembord, schijven,
+  printers, USB-, PnP- en COM-apparaten, camera, microfoon,
+  beveiligingssleutels en locatie. Elke instelling staat uitgeschreven, omdat
+  Azure een deel standaard openzet. Toestaan werkt alleen als het beleid in de
+  VM (het image) het ook toestaat. Het geluid uit het examen blijft op de
+  standaard van AVD.
+- `DeleteAsync` verwijdert workspace, app-groep en host pool in die volgorde en
+  is pas klaar als een GET op elk 404 geeft. `Force` geldt alleen voor de host
+  pool, voor als er nog session hosts in staan.
+
 ## `IProbeGateway`
 
 ### `ObserveAsync`
