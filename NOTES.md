@@ -927,3 +927,18 @@ outbox loop. No such API change was made in this checkpoint.
   failed in the guest, also while its VM still runs.
 - **Still not wired in.** The reconciler handles such a failure when a caller
   records it on a seat; no caller does yet.
+
+# Host steps (state)
+
+- **One state machine.** A running host has a `HostProgress` on its seat:
+  `LoginExtension`, `FirstStart`, `Restart`, `Enforcement`, `Register`,
+  `SessionHost`, `Probe`. `EnterHostStep` allows only the listed moves and moves
+  the seat state with them (`Registering`, `Probing`). A seat with host steps
+  cannot skip to `Registering`, `Probing` or `Ready` through `Transition`.
+- **Two restarts per attempt.** Entering `Restart` forgets the known boot time, and
+  a report from the boot before it is refused.
+- **Calls are stored before they leave.** `PlanHostCall` records the call as
+  `Intended`, and no second call of that kind is planned while one is `Intended` or
+  `Uncertain`: the engine first reads what Azure has.
+- **Cleared with the attempt.** A failure, a new attempt or a new pool drops it.
+- **Storage is still in memory.** Nothing calls these methods yet.
