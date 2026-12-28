@@ -789,10 +789,10 @@ function global:az {
                         "rise.langmode=$languageMode`nrise.auditset=on`nrise.firstboot=success`nrise.aadjoined=YES`nrise.signatureagent=valid`nrise.signaturebootloader=valid`n" +
                         "rise.regexit=0`nrise.result=ok`n"
                     $facts = $facts + $(if ($vm -in @($fake.Scenario.NoGate)) {
-                        "rise.regate=no`nrise.regseconds=61`n"
+                        "rise.vendor=no`nrise.regate=no`nrise.regseconds=61`n"
                     }
                     else {
-                        "rise.regate=yes`nrise.regseconds=118`nrise.enfstate=blocked`nrise.enfafter=52`n"
+                        "rise.vendor=yes`nrise.regate=yes`nrise.regseconds=118`nrise.enfstate=blocked`nrise.enfafter=52`n"
                     })
                 }
                 if ($vm -in @($fake.Scenario.AuditFails)) {
@@ -2436,7 +2436,7 @@ Invoke-RiseTest -Name 'AVD: met -AgentInstall image gaat het token naar het scri
             -Message 'dat run command wacht alleen op de eerste start: geen token, geen installatie'
     }
     foreach ($item in $state.Hosts) {
-        Assert-True -Condition ($item.FirstSeconds -eq '74' -and $item.FirstPending -eq '2' -and $null -ne $item.FirstRestartSeconds -and $item.RegisterGate -eq 'yes' -and
+        Assert-True -Condition ($item.FirstSeconds -eq '74' -and $item.FirstPending -eq '2' -and $null -ne $item.FirstRestartSeconds -and $item.RegisterGate -eq 'yes' -and $item.Vendor -eq 'yes' -and
             $item.RegisterSeconds -eq '118' -and $item.EnforceState -eq 'blocked' -and $item.EnforceAfter -eq '52') `
             -Message "$($item.VmName): de eerste start, de herstart, de registratie en het bewijs van de kanarie staan bij de host"
     }
@@ -2462,7 +2462,7 @@ Invoke-RiseTest -Name 'AVD: met -AgentInstall image gaat het token naar het scri
     $markdown = (Format-ProofAvdLines -Avd $state) -join "`n"
     Assert-True -Condition ($markdown -match 'geinstalleerd door C:\\RISE\\bin\\register-host\.ps1 van het image') -Message 'de samenvatting zegt dat het image de agent installeerde'
     Assert-True -Condition ($markdown -match 'De volgorde van de engine op een RISE-image' -and
-        $markdown -match 'rp\d{6}-03: eerste start 74 s \(2 onderdeel/onderdelen van het beleid wachten op een herstart\); herstart \d+ s; wachten op de kanarie, poging 1: het Run Command begon toen de VM 71 s draaide, taalmodus FullLanguage; bewijs van de kanarie na 214 s \(de VM draaide 285 s\); kanarie: blocked na 49 s, hersteld door service-restart; tijdlijn tijdens het wachten \(22 metingen, 3 veranderingen\): 71 F ok - R; 128 C dot ok R; 236 F ok - R; register-host\.ps1 118 s \(exitcode 0; het script van het image kent de registratiepoort\); kanarie: blocked na 52 s\.') `
+        $markdown -match 'rp\d{6}-03: eerste start 74 s \(2 onderdeel/onderdelen van het beleid wachten op een herstart\); herstart \d+ s; wachten op de kanarie, poging 1: het Run Command begon toen de VM 71 s draaide, taalmodus FullLanguage; bewijs van de kanarie na 214 s \(de VM draaide 285 s\); kanarie: blocked na 49 s, hersteld door service-restart; tijdlijn tijdens het wachten \(22 metingen, 3 veranderingen\): 71 F ok - R; 128 C dot ok R; 236 F ok - R; register-host\.ps1 118 s \(exitcode 0; het script van het image kent de registratiepoort; installatiebestanden uit C:\\RISE\\vendor van het image\); kanarie: blocked na 52 s\.') `
         -Message 'de samenvatting toont per host de eerste start, de herstart, het wachten op de kanarie met zijn tijdlijn, de registratie en het bewijs van de kanarie'
     Assert-True -Condition ($markdown -match 'Taalmodus van PowerShell in het Run Command van de registratie: ConstrainedLanguage \(1x\), FullLanguage \(1x\)\.') -Message 'de samenvatting toont de taalmodus per soort, met aantallen'
     $language03 = @($state.Hosts | Where-Object { $_.VmName -eq 'riseproof-03' })[0].Language
@@ -2518,8 +2518,8 @@ Invoke-RiseTest -Name 'AVD: een host waarvan de eerste start mislukt of niet kla
 
     $run = Invoke-AvdFakeRun -Hosts 3 -RiseProfileId 'avd-proof' -AgentInstall image -Scenario @{ NoGate = @('riseproof-03') }
     $text = (Format-ProofAvdLines -Avd $run.State) -join "`n"
-    Assert-True -Condition ($run.State.Passed -and $text -match 'rp\d{6}-03: .*register-host\.ps1 61 s \(exitcode 0; dit image kent de registratiepoort niet\)\.') `
-        -Message 'een image zonder registratiepoort registreert zoals voorheen, en de samenvatting zegt dat de poort ontbrak'
+    Assert-True -Condition ($run.State.Passed -and $text -match 'rp\d{6}-03: .*register-host\.ps1 61 s \(exitcode 0; dit image kent de registratiepoort niet; installatiebestanden door de proef bij Microsoft opgehaald \(C:\\RISE\\vendor had niet precies een agent- en een boot loader-installer met de verwachte naam\)\)\.') `
+        -Message 'een image zonder registratiepoort registreert zoals voorheen, en de samenvatting zegt dat de poort ontbrak en dat de installatiebestanden niet uit het image kwamen'
 }
 
 Invoke-RiseTest -Name 'AVD: zonder image blijft de volgorde zoals ze was: geen eerste start apart en geen extra herstart' -Action {
