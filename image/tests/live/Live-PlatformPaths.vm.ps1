@@ -119,12 +119,12 @@ Invoke-ImageTest -Name 'Live: echte rechten op een tijdelijke boom: schoon met a
 
 Invoke-ImageTest -Name 'Live (METING): de echte mappen WindowsAzure en Packages\Plugins van de runner met de patronen uit platform-signers.json, en het Run Command-script van de pipeline met de echte bronnen' -Action {
     $paths = @(Get-RiseAppControlPlatformPaths -Path (Join-Path $imageRoot 'policy\appcontrol\platform-signers.json'))
-    Assert-Equal 3 $paths.Count 'de drie pad-regels'
+    Assert-Equal 6 $paths.Count 'de zes pad-regels'
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $result = Test-RisePlatformPaths -Paths $paths
     $watch.Stop()
     ('METING: Test-RisePlatformPaths op de runner duurde ' + [int] $watch.Elapsed.TotalMilliseconds + ' ms; Ok=' + $result.Ok + ' volledig=' + $result.Complete) | Out-Host
-    Assert-Equal 3 @($result.Entries).Count 'een uitkomst per patroon'
+    Assert-Equal $paths.Count @($result.Entries).Count 'een uitkomst per patroon'
     foreach ($entry in $result.Entries) {
         ('METING: ' + $entry.Pattern + ': ' + $entry.Folders + ' mappen, ' + $entry.Files + ' bestanden, ' + $entry.Reparse + ' koppelingen, volledig ' + $entry.Complete + ', problemen ' + @($entry.Violations).Count + ', waarschuwingen ' + @($entry.Warnings).Count) | Out-Host
         foreach ($problem in @($entry.Violations | Select-Object -First 10)) { ('METING:   ' + $problem) | Out-Host }
@@ -141,7 +141,7 @@ Invoke-ImageTest -Name 'Live (METING): de echte mappen WindowsAzure en Packages\
         $last = [string] $output[$output.Count - 1]
         Assert-True ($last -match '^RISE-PLATFORMACL \{"ok":true,"action":"platform-acl"') "de kopregel: $last"
         $header = ($last -replace '^RISE-PLATFORMACL ', '') | ConvertFrom-Json
-        Assert-Equal 3 $header.patterns 'drie patronen'
+        Assert-Equal $paths.Count $header.patterns 'een patroon per pad-regel in de kopregel'
         Assert-True (Test-Path -LiteralPath $resultFile) 'het resultaatbestand'
         $text = [IO.File]::ReadAllText($resultFile)
         Assert-Equal $header.length $text.Length 'de lengte in de kopregel'
