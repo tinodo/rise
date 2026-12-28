@@ -32,6 +32,10 @@ internal sealed class ArmCalls(ArmHttpClient client)
         return response;
     }
 
+    /// <summary>Een extra governorlimiet die dezelfde aanroep ook raakt.</summary>
+    public void AddCost(GovernorCallKind kind) =>
+        costs.Add(new GovernorCallCost(kind, 1));
+
     public PortCallResult<T> Success<T>(T value) =>
         new(
             true,
