@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Rise.Core;
 using Rise.Core.Ports;
 
@@ -23,12 +24,14 @@ public sealed class AzureComputeGateway :
         new()
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         };
 
     private readonly ArmHttpClient client;
     private readonly IReadOnlyDictionary<string, AzureDeploymentScope> scopes;
     private readonly AzureSkuProfileStore profiles;
     private readonly OpenSshPublicKeyFactory keys;
+    private readonly WindowsAdminPasswordFactory passwords;
     private readonly TimeProvider timeProvider;
 
     public AzureComputeGateway(
@@ -36,7 +39,8 @@ public sealed class AzureComputeGateway :
         IEnumerable<AzureDeploymentScope> scopes,
         AzureSkuProfileStore profiles,
         OpenSshPublicKeyFactory? keys = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        WindowsAdminPasswordFactory? passwords = null)
     {
         this.client = client
             ?? throw new ArgumentNullException(nameof(client));
@@ -48,6 +52,8 @@ public sealed class AzureComputeGateway :
                 StringComparer.Ordinal)
             ?? throw new ArgumentNullException(nameof(scopes));
         this.keys = keys ?? new OpenSshPublicKeyFactory();
+        this.passwords = passwords
+            ?? WindowsAdminPasswordFactory.CreateRandom();
         this.timeProvider = timeProvider ?? TimeProvider.System;
     }
 
@@ -129,10 +135,16 @@ public sealed class AzureComputeGateway :
                 HttpMethod.Put,
                 vmUri,
                 JsonSerializer.Serialize(
-                    CreateVmBody(
-                        request.Seat,
-                        scope,
-                        profile.SupportsGeneration2),
+                    scope.ExamVm is { } exam
+                        ? CreateWindowsVmBody(
+                            request.Seat,
+                            scope,
+                            exam,
+                            profile)
+                        : CreateVmBody(
+                            request.Seat,
+                            scope,
+                            profile.SupportsGeneration2),
                     JsonOptions),
                 cancellationToken: cancellationToken)
             .ConfigureAwait(false);
@@ -653,6 +665,97 @@ public sealed class AzureComputeGateway :
                         {
                             storageAccountType = "Standard_LRS",
                         },
+                    },
+                },
+            },
+        };
+    }
+
+    private object CreateWindowsVmBody(
+        Seat seat,
+        AzureDeploymentScope scope,
+        AzureExamVmProfile exam,
+        AzureSkuProfile size)
+    {
+        if (!size.SupportsGeneration2)
+        {
+            throw new InvalidOperationException(
+                $"VM size '{seat.Pool.VmSize}' has no generation 2 support, which Trusted Launch needs.");
+        }
+
+        var nicId = ResourceId(
+            scope,
+            "Microsoft.Network",
+            "networkInterfaces",
+            seat.Resources.NicName);
+        return new
+        {
+            location = scope.Region,
+            zones = new[] { seat.Pool.Zone },
+            tags = TagsFor(scope, seat),
+            identity = exam.SystemAssignedIdentity
+                ? new { type = "SystemAssigned" }
+                : null,
+            properties = new
+            {
+                hardwareProfile = new
+                {
+                    vmSize = AzureVmSizeNames.ToArmName(
+                        seat.Pool.VmSize),
+                },
+                licenseType = "Windows_Client",
+                userData = exam.UserDataBase64,
+                osProfile = new
+                {
+                    computerName = seat.Resources.ComputerName,
+                    adminUsername = exam.AdminUsername,
+                    adminPassword = passwords.For(
+                        $"{scope.StableId}|{seat.Resources.VmName}"),
+                    windowsConfiguration = new
+                    {
+                        provisionVMAgent = true,
+                        enableAutomaticUpdates = false,
+                    },
+                },
+                storageProfile = new
+                {
+                    imageReference = exam.Image.ToBody(),
+                    diskControllerType = exam.DiskControllerFor(size),
+                    osDisk = new
+                    {
+                        name = seat.Resources.OsDiskName,
+                        createOption = "FromImage",
+                        deleteOption = "Delete",
+                        managedDisk = new
+                        {
+                            storageAccountType = "Premium_LRS",
+                        },
+                    },
+                },
+                networkProfile = new
+                {
+                    networkInterfaces = new[]
+                    {
+                        new
+                        {
+                            id = ArmResourceId.RequireRelative(
+                                nicId,
+                                nameof(nicId)),
+                            properties = new
+                            {
+                                primary = true,
+                                deleteOption = "Delete",
+                            },
+                        },
+                    },
+                },
+                securityProfile = new
+                {
+                    securityType = "TrustedLaunch",
+                    uefiSettings = new
+                    {
+                        secureBootEnabled = true,
+                        vTpmEnabled = true,
                     },
                 },
             },

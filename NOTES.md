@@ -762,3 +762,43 @@ The proposed fix is **intent first**:
 This likely requires a small additive port/store capability to atomically
 write Seat state plus pending intent/blocked-pool state, and a TickRunner
 outbox loop. No such API change was made in this checkpoint.
+
+# Windows exam VM in the compute gateway
+
+- **`AzureDeploymentScope.ExamVm` switches the VM body.** Without a profile
+  the gateway still builds the Linux test VM. With an `AzureExamVmProfile` it
+  builds the Windows 11 exam VM that proof P-16 creates
+  (`deploy/proofs/vm.template.json`): licence type `Windows_Client`, Trusted
+  Launch with Secure Boot and vTPM, `provisionVMAgent` on and automatic
+  updates off, `Premium_LRS` OS disk and NIC with `deleteOption=Delete`, no
+  public address, an optional system-assigned identity without roles and an
+  optional `userData` (base64, at most 65,535 bytes decoded) that carries the
+  RISE profile.
+- **The proof template is the oracle.** A test reads the template from the
+  repository and fails when the body drops or changes a fixed value of the
+  template or adds a property that neither the template nor the short list of
+  engine-only additions (disk name, `primary` on the NIC reference) names.
+- **The image is a fixed version.** `AzureVmImageReference.Gallery` accepts
+  only a gallery image version (`major.minor.patch`), `Marketplace` takes the
+  four parts, and neither accepts `latest`: a retry must not start another
+  image than the plan chose.
+- **The disk controller follows the planner rule.** SCSI when image and size
+  both support it, else NVMe when both support it, else the create is refused.
+  `AzureSkuProfile` now carries `SupportsScsi` and `SupportsNvme`, read from
+  the `DiskControllerTypes` capability like `SkuCatalogParser` does; a test
+  compares the result with `ImageInfo.ControllerFor` for every combination.
+- **The administrator password is derived, not stored.** An HMAC over the
+  scope and VM name with a secret seed gives the same password on every
+  retry of the same VM PUT (Azure refuses another `adminPassword` on an
+  existing VM). The default factory has a random seed for the process; a
+  durable host must keep the seed and hand it to the constructor. The
+  password is never logged; sign-in is by Entra.
+- **Not in this step:** the `AADLoginForWindows` extension, restart, the
+  in-guest steps (first start, canary, registration, probe) and everything
+  in AVD. They need the host lifecycle design (explicit governed actions,
+  deadlines that do not depend on observations) and a durable intent store.
+- **Not proven live.** The body matches the template that ran in runs 15-20;
+  no run has used the C# gateway for it yet. The Trusted Launch size check
+  is `HyperVGenerations` containing `V2` (`SupportsGeneration2`); the
+  `TrustedLaunchDisabled` capability is checked by the selection layer, not
+  by the gateway.
