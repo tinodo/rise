@@ -197,6 +197,32 @@ toewijzing van de studentgroep hoort er niet bij.
   is pas klaar als een GET op elk 404 geeft. `Force` geldt alleen voor de host
   pool, voor als er nog session hosts in staan.
 
+## `IGuestGateway`
+
+Wat in de VM gebeurt, per stap: `FirstStart` (eerste start en Entra-join),
+`Enforcement` (de kanarie bij het opstarten heeft AppLocker voor deze opstart
+bewezen), `Register` (`register-host.ps1` registreert de VM in de host pool) en
+`Probe`. `AzureGuestGateway` zet per aanroep één Run Command met een dun
+startscript op de VM; het wachten gebeurt in de VM. De runner roept de poort nog
+niet aan.
+
+- `StartAsync` leest eerst: bestaat de opdracht al, dan `AlreadyExists` zonder
+  PUT. Elke stap, poging, opstart en aanroep heeft een eigen naam
+  (`rise-<stap>-a<poging>-b<opstart>-c<aanroep>`); na verwijderen geeft de
+  aanroeper een nieuw volgnummer.
+- Alleen `Register` neemt een token aan en stuurt het uitsluitend als protected
+  parameter. Een verlopen token geeft `RegistrationTokenExpired` zonder
+  Azure-aanroep.
+- `GuestWait` is 0 tot 60 minuten; standaard: eerste start 25, AppLocker 14,
+  registratie 5 (wachten op de kanarie). De probe wacht niet.
+- `ReadAsync` leest alleen: `NotFound`, `Running`, `NeverStarted` (het script
+  begon niet), `NoReport`, `InvalidReport` of `Reported`.
+- Het rapport is de laatste regel `RISE-REPORT {json}`: vast formaat, kleiner dan
+  3500 bytes, zonder vrije tekst. `ok` telt alleen met afsluitcode 0 en de
+  bijbehorende geslaagde feiten. Een gemelde device-ID is nooit een grond om te
+  verwijderen.
+- `RemoveAsync` verwijdert de opdracht; ook 404 telt als geslaagd.
+
 ## `IProbeGateway`
 
 ### `ObserveAsync`

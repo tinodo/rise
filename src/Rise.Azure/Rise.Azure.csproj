@@ -11,4 +11,8 @@
   <ItemGroup>
     <ProjectReference Include="..\Rise.Core\Rise.Core.csproj" />
   </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Guest\*.ps1" LogicalName="Rise.Azure.Guest.%(Filename)%(Extension)" />
+  </ItemGroup>
 </Project>

@@ -677,6 +677,199 @@ public interface IProbeGateway
 }
 
 /// <summary>
+/// De stappen die in de VM worden uitgevoerd. Elke stap is één Run Command die
+/// binnen de VM wacht en een klein vast rapport teruggeeft.
+/// </summary>
+public enum GuestStep
+{
+    /// <summary>Wacht op de uitkomst van de eerste start en de Entra-join.</summary>
+    FirstStart,
+    /// <summary>Wacht op het bewijs dat de allow list deze boot afdwingt.</summary>
+    Enforcement,
+    /// <summary>Registreert de VM in de host pool met register-host.ps1 uit het image.</summary>
+    Register,
+    /// <summary>Voert probe.ps1 uit het image uit.</summary>
+    Probe,
+}
+
+/// <summary>
+/// Eén aanroep van een stap. Poging, stap, boot en volgnummer bepalen samen de naam
+/// van de Run Command; na <see cref="IGuestGateway.RemoveAsync"/> gebruikt de
+/// aanroeper een nieuw volgnummer.
+/// </summary>
+public sealed record GuestStepRequest(
+    /// <summary>Examen van de plek.</summary>
+    string ExamId,
+    /// <summary>Plek; de VM-naam en het pogingnummer komen uit de opgeslagen resources.</summary>
+    Seat Seat,
+    /// <summary>Stap.</summary>
+    GuestStep Step,
+    /// <summary>Aantal herstarts binnen deze poging; begint bij 0.</summary>
+    int BootGeneration,
+    /// <summary>Volgnummer van de aanroep van deze stap in deze boot; begint bij 1.</summary>
+    int Call = 1);
+
+/// <summary>
+/// Verzoek om een stap te starten.
+/// </summary>
+public sealed record GuestStartRequest(
+    /// <summary>Welke aanroep.</summary>
+    GuestStepRequest Key,
+    /// <summary>
+    /// Hoe lang de stap binnen de VM op haar uitkomst wacht; null is de standaard van
+    /// de stap. De probe wacht niet.
+    /// </summary>
+    TimeSpan? GuestWait = null,
+    /// <summary>Alleen voor <see cref="GuestStep.Register"/>: het token van de host pool.</summary>
+    AvdRegistrationToken? RegistrationToken = null);
+
+/// <summary>
+/// Uitkomst van het starten van een stap.
+/// </summary>
+public enum GuestStartOutcome
+{
+    /// <summary>Azure nam de Run Command aan.</summary>
+    Submitted,
+    /// <summary>De Run Command van deze aanroep bestond al; er is niets gewijzigd.</summary>
+    AlreadyExists,
+}
+
+/// <summary>
+/// Wat er over een stap te lezen is.
+/// </summary>
+public enum GuestReadState
+{
+    /// <summary>De Run Command bestaat niet.</summary>
+    NotFound,
+    /// <summary>De stap loopt nog of Azure meldt nog geen eindstand.</summary>
+    Running,
+    /// <summary>De Run Command eindigde zonder dat het script is begonnen.</summary>
+    NeverStarted,
+    /// <summary>Het script is begonnen maar schreef geen rapport.</summary>
+    NoReport,
+    /// <summary>Er is een rapport dat niet aan het vaste formaat voldoet; het telt niet.</summary>
+    InvalidReport,
+    /// <summary>Er is een geldig rapport.</summary>
+    Reported,
+}
+
+/// <summary>
+/// Uitslag die de stap zelf meldt.
+/// </summary>
+public enum GuestStepStatus
+{
+    /// <summary>De stap is geslaagd.</summary>
+    Ok,
+    /// <summary>De uitkomst staat nog niet vast; later opnieuw vragen kan helpen.</summary>
+    Pending,
+    /// <summary>De stap is mislukt; <see cref="GuestReport.Reason"/> noemt de code.</summary>
+    Failed,
+}
+
+/// <summary>
+/// Vaste feiten per stap; alleen codes, tijden en ID's, nooit vrije tekst of geheimen.
+/// </summary>
+public abstract record GuestFacts;
+
+/// <summary>Feiten van <see cref="GuestStep.FirstStart"/>.</summary>
+public sealed record FirstStartFacts(
+    /// <summary>Uitslag van de eerste start: success, failed, running of missing.</summary>
+    string FirstBoot,
+    /// <summary>Waar als dsregcmd de VM als Entra-joined meldt.</summary>
+    bool EntraJoined,
+    /// <summary>Tenant-ID volgens dsregcmd; leeg zonder join.</summary>
+    string TenantId,
+    /// <summary>Device-ID volgens dsregcmd; een melding, geen grond om te verwijderen.</summary>
+    string DeviceId,
+    /// <summary>Waar als een deel van het beleid pas na een herstart actief wordt.</summary>
+    bool PendingReboot) : GuestFacts;
+
+/// <summary>Feiten van <see cref="GuestStep.Enforcement"/>.</summary>
+public sealed record EnforcementFacts(
+    /// <summary>Bewijs voor deze boot: proven, never, error, pending of absent.</summary>
+    string Proof,
+    /// <summary>Seconden na de opstart tot de eerste blokkade, als die er was.</summary>
+    int? BlockedAfterSeconds,
+    /// <summary>Herstelstap die de blokkade opleverde, als die nodig was.</summary>
+    string? RepairedBy) : GuestFacts;
+
+/// <summary>Feiten van <see cref="GuestStep.Register"/>.</summary>
+public sealed record RegisterFacts(
+    /// <summary>Waar als register-host.ps1 de registratie bevestigde.</summary>
+    bool Registered) : GuestFacts;
+
+/// <summary>Feiten van <see cref="GuestStep.Probe"/>, overgenomen uit probe.ps1.</summary>
+public sealed record ProbeFacts(
+    /// <summary>Waar als alle controles van de probe slaagden.</summary>
+    bool Ready,
+    /// <summary>Versie van het image.</summary>
+    string? ImageVersion,
+    /// <summary>Windows-build.</summary>
+    string? WindowsBuild,
+    /// <summary>Profiel van het examen.</summary>
+    string? Profile,
+    /// <summary>Codes van de mislukte controles, hoogstens twintig.</summary>
+    IReadOnlyList<string> Reasons) : GuestFacts;
+
+/// <summary>
+/// Het gelezen rapport van een stap.
+/// </summary>
+public sealed record GuestReport(
+    /// <summary>Stap.</summary>
+    GuestStep Step,
+    /// <summary>Uitslag.</summary>
+    GuestStepStatus Status,
+    /// <summary>Exitcode van het script uit het image, of 0, 1 of 3 voor de wachtstappen.</summary>
+    int ExitCode,
+    /// <summary>Korte code; leeg als er niets te melden is.</summary>
+    string Reason,
+    /// <summary>Opstarttijd van Windows volgens de VM.</summary>
+    DateTimeOffset? BootTime,
+    /// <summary>Feiten van de stap.</summary>
+    GuestFacts Facts);
+
+/// <summary>
+/// Waarneming van één aanroep van een stap.
+/// </summary>
+public sealed record GuestObservation(
+    /// <summary>Wat er te lezen is.</summary>
+    GuestReadState State,
+    /// <summary>UTC-moment van de waarneming.</summary>
+    DateTimeOffset ObservedAtUtc,
+    /// <summary>Gevuld bij <see cref="GuestReadState.Reported"/>.</summary>
+    GuestReport? Report = null,
+    /// <summary>De executionState van Azure, voor het journaal.</summary>
+    string? ExecutionState = null);
+
+/// <summary>
+/// De stappen in de VM. Starten en verwijderen horen bij een geplande actie; lezen
+/// start nooit iets.
+/// </summary>
+public interface IGuestGateway
+{
+    /// <summary>
+    /// Start de stap als de Run Command van deze aanroep nog niet bestaat. Geslaagd
+    /// betekent dat Azure haar kent, niet dat het script al loopt.
+    /// </summary>
+    Task<PortCallResult<GuestStartOutcome>> StartAsync(
+        GuestStartRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>Leest de stand en het rapport; start en wijzigt niets.</summary>
+    Task<PortCallResult<GuestObservation>> ReadAsync(
+        GuestStepRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Verwijdert de Run Command van deze aanroep; geslaagd als Azure de verwijdering
+    /// aannam of de Run Command al weg was.
+    /// </summary>
+    Task<PortCallResult<bool>> RemoveAsync(
+        GuestStepRequest request,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
 /// Verzoek om een Entra-apparaat op de exacte opgeslagen identiteit op te ruimen.
 /// </summary>
 public sealed record DeleteIdentityRequest(

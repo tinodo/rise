@@ -860,3 +860,24 @@ outbox loop. No such API change was made in this checkpoint.
   order and extra properties, but no second value for one of ours.
 - **Not wired in.** Nothing calls the port yet; assigning the student group to
   the application group belongs to admission.
+
+# Guest steps
+
+- **One Run Command per step, and the waiting happens inside the VM.** The four
+  starters in `src/Rise.Azure/Guest` only call what is in the image and print one
+  small fixed report. Reading never starts anything.
+- **Names are never reused** (`rise-<step>-a<attempt>-b<boot>-c<call>`). After
+  `RemoveAsync` the caller passes a new call number.
+- **A report counts by its content, not by the Azure state.** The last
+  `RISE-REPORT` line with the exact keys wins; `ok` needs exit code 0 and
+  successful facts.
+- **Tested in Constrained Language Mode** in Windows PowerShell 5.1, with a fake
+  `dsregcmd.exe` and seeded state files (`AzureGuestGatewayTests`). No run has
+  executed the starters on an exam VM, so how Run Command starts them under the
+  image's policy is not measured.
+- **The lifecycle step must restart after the first start.**
+  `register-host.ps1` asks for the boot proof of the current boot, and its header
+  gives the order first start, restart, proof, register. A first start can also
+  succeed with `appLockerProof` `pending-after-restart`, so restarting only on
+  reboot-pending, as the engine design says, is not enough.
+- **Not wired in.** Nothing calls the port yet.
