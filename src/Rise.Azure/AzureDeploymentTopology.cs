@@ -140,6 +140,12 @@ public sealed record AzureDeploymentScope
 
     public string Owner { get; }
 
+    /// <summary>
+    /// Het profiel van een examen-VM: Windows 11 uit het image van het plan.
+    /// Leeg betekent dat de compute-poort de Linux-testmachine maakt.
+    /// </summary>
+    public AzureExamVmProfile? ExamVm { get; init; }
+
     public string StableId => $"{SubscriptionId}|{Region}";
 
     public IReadOnlyDictionary<string, string> CommonTags =>
@@ -158,7 +164,9 @@ public sealed record AzureSkuProfile(
     bool SupportsGeneration2,
     bool HasEntitlement,
     bool Restricted,
-    IReadOnlyList<string> Zones);
+    IReadOnlyList<string> Zones,
+    bool SupportsScsi = true,
+    bool SupportsNvme = false);
 
 public sealed class AzureSkuProfileStore
 {

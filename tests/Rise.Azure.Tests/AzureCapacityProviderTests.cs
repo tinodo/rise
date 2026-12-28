@@ -275,6 +275,63 @@ public sealed class AzureCapacityProviderTests
     }
 
     [TestMethod]
+    public async Task GetAsync_ReadsTheDiskControllersOfTheSizeLikeThePlanner()
+    {
+        foreach (var (capability, scsi, nvme) in new[]
+        {
+            (string.Empty, true, false),
+            ("SCSI", true, false),
+            ("SCSI, NVMe", true, true),
+            ("NVMe", false, true),
+        })
+        {
+            var controllers = capability.Length == 0
+                ? string.Empty
+                : $$""",{"name": "DiskControllerTypes", "value": "{{capability}}"}""";
+            var handler = new QueueHandler(
+                _ => QueueHandler.Json(
+                    HttpStatusCode.OK,
+                    """{"value":[{"currentValue":0,"limit":20,"name":{"value":"cores"}}]}"""),
+                _ => QueueHandler.Json(
+                    HttpStatusCode.OK,
+                    $$"""
+                    {
+                      "value": [
+                        {
+                          "name": "Standard_B1s",
+                          "resourceType": "virtualMachines",
+                          "family": "standardBSFamily",
+                          "locations": ["westeurope"],
+                          "capabilities": [
+                            {"name": "vCPUs", "value": "1"},
+                            {"name": "HyperVGenerations", "value": "V2"}{{controllers}}
+                          ],
+                          "restrictions": [],
+                          "locationInfo": [
+                            {"location": "westeurope", "zones": ["1"]}
+                          ]
+                        }
+                      ]
+                    }
+                    """),
+                _ => PriceResponse());
+            var profiles = new AzureSkuProfileStore();
+            var provider = new AzureCapacityProvider(
+                new ArmHttpClient(new FakeCredential(), handler),
+                [Scope()],
+                profiles);
+
+            var result = await provider.GetAsync(
+                Request(),
+                CancellationToken.None);
+
+            Assert.IsTrue(result.Succeeded, capability);
+            Assert.AreEqual(scsi, profiles.Get(Pool()).SupportsScsi, capability);
+            Assert.AreEqual(nvme, profiles.Get(Pool()).SupportsNvme, capability);
+        }
+    }
+
+    [TestMethod]
     public async Task GetAsync_CachesUsageTwentySecondsAndSkuFifteenMinutes()
     {
         var clock = new ManualTimeProvider(

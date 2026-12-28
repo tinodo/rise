@@ -613,6 +613,16 @@ public sealed class AzureCapacityProvider : ICapacityProvider
                     "HyperVGenerations",
                     StringComparison.OrdinalIgnoreCase))
             ?.Value;
+        var diskControllers = item.Capabilities
+            .FirstOrDefault(capability =>
+                capability.Name.Equals(
+                    "DiskControllerTypes",
+                    StringComparison.OrdinalIgnoreCase))
+            ?.Value
+            ?.Split(
+                ',',
+                StringSplitOptions.TrimEntries
+                    | StringSplitOptions.RemoveEmptyEntries);
         var applicableRestrictions = item.Restrictions
             .Where(restriction => RestrictionApplies(
                 restriction,
@@ -650,7 +660,14 @@ public sealed class AzureCapacityProvider : ICapacityProvider
                 == true,
             hasEntitlement,
             applicableRestrictions.Length > 0,
-            zones);
+            zones,
+            diskControllers is null
+                || diskControllers.Contains(
+                    "SCSI",
+                    StringComparer.OrdinalIgnoreCase),
+            diskControllers?.Contains(
+                "NVMe",
+                StringComparer.OrdinalIgnoreCase) == true);
     }
 
     private static IEnumerable<UsageItem> ParseUsages(
