@@ -1064,9 +1064,15 @@ function Format-ProofAvdLines {
             $registerSeconds = [string] (Get-ProofValue -InputObject $item -Name 'RegisterSeconds' -Default '-')
             if ($registerSeconds -ne '-') {
                 $gateKnown = [string] (Get-ProofValue -InputObject $item -Name 'RegisterGate' -Default '-')
+                $vendorRoute = [string] (Get-ProofValue -InputObject $item -Name 'Vendor' -Default '-')
                 $parts.Add(
                     "register-host.ps1 $registerSeconds s (exitcode $(Get-ProofValue -InputObject $item -Name 'RegisterExit' -Default '-'); " +
-                    $(switch ($gateKnown) { 'yes' { 'het script van het image kent de registratiepoort' } 'no' { 'dit image kent de registratiepoort niet' } default { 'registratiepoort onbekend' } }) + ')')
+                    $(switch ($gateKnown) { 'yes' { 'het script van het image kent de registratiepoort' } 'no' { 'dit image kent de registratiepoort niet' } default { 'registratiepoort onbekend' } }) +
+                    $(switch ($vendorRoute) {
+                        'yes' { '; installatiebestanden uit C:\RISE\vendor van het image' }
+                        'no' { '; installatiebestanden door de proef bij Microsoft opgehaald (C:\RISE\vendor had niet precies een agent- en een boot loader-installer met de verwachte naam)' }
+                        default { '' }
+                    }) + ')')
             }
             foreach ($detail in @(Get-ProofValue -InputObject $item -Name 'RegisterDetails' -Default @())) {
                 $parts.Add("registratie, $detail")

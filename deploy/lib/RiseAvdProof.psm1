@@ -2264,6 +2264,7 @@ function Invoke-ProofAvd {
                 HandlerLogWanted = $false
                 HandlerLog = $null
                 RegisterGate = '-'
+                Vendor = '-'
                 RegisterSeconds = '-'
                 EnforceState = '-'
                 EnforceAfter = '-'
@@ -2708,6 +2709,7 @@ function Invoke-ProofAvd {
                             @('langmode', 'LanguageMode'),
                             @('auditset', 'AuditSet'),
                             @('regate', 'RegisterGate'),
+                            @('vendor', 'Vendor'),
                             @('regseconds', 'RegisterSeconds'),
                             @('enfstate', 'EnforceState'),
                             @('enfafter', 'EnforceAfter'),
