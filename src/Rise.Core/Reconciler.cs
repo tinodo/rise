@@ -910,7 +910,8 @@ public sealed record ReconcileParameters
         decimal rolloutAttemptFactor = 1.25m,
         bool requireFreshK1 = true,
         bool operatorApprovedBeyondRolloutLimit = false,
-        long readinessEvidenceMaxAgeSeconds = 60)
+        long readinessEvidenceMaxAgeSeconds = 60,
+        long hostReplacementSeconds = 1_800)
     {
         if (maxActionsPerTick < 0)
         {
@@ -926,6 +927,9 @@ public sealed record ReconcileParameters
         ValidatePositive(
             readinessEvidenceMaxAgeSeconds,
             nameof(readinessEvidenceMaxAgeSeconds));
+        ValidatePositive(
+            hostReplacementSeconds,
+            nameof(hostReplacementSeconds));
         if (maxRetries < 0)
         {
             throw new ArgumentOutOfRangeException(nameof(maxRetries));
@@ -963,6 +967,7 @@ public sealed record ReconcileParameters
             operatorApprovedBeyondRolloutLimit;
         ReadinessEvidenceMaxAge = TimeSpan.FromSeconds(
             readinessEvidenceMaxAgeSeconds);
+        HostReplacementTime = TimeSpan.FromSeconds(hostReplacementSeconds);
     }
 
     public bool AvdEnabled { get; }
@@ -1006,6 +1011,13 @@ public sealed record ReconcileParameters
     public bool OperatorApprovedBeyondRolloutLimit { get; }
 
     public TimeSpan ReadinessEvidenceMaxAge { get; }
+
+    /// <summary>
+    /// The time a replacement host needs from VM create to Ready (engine
+    /// design 3.3). With less time left, a guest failure without a reserve
+    /// gets no new attempt.
+    /// </summary>
+    public TimeSpan HostReplacementTime { get; }
 
     public static ReconcileParameters Default { get; } = new();
 
@@ -2270,6 +2282,9 @@ public static class Reconciler
                 .Where(intent => intent.Phase
                     is CleanupPhase.UncertainOutcome
                     or CleanupPhase.VmDeletePending)
+                .Where(intent => !FailedInGuest(
+                    original,
+                    intent.Resources.Attempt))
                 .OrderBy(intent => intent.Resources.Attempt)
                 .Select(intent => (
                     Resources: intent.Resources,
@@ -2659,6 +2674,13 @@ public static class Reconciler
             return;
         }
     }
+
+    // Engine design 3.6: a host discarded after a guest step stays discarded,
+    // also while its VM still runs.
+    private static bool FailedInGuest(Seat seat, int attempt) =>
+        seat.AttemptHistory.Any(record =>
+            record.Attempt == attempt
+            && record.Classification?.LifecycleClass is not null);
 
     private static void ProcessOperationalObservation(
         ReconcileExamState exam,
@@ -3157,7 +3179,8 @@ public static class Reconciler
             context.Parameters.MixingAllowed,
             blocked,
             context.Parameters.RequireFreshK1,
-            input.State.Plan.Specification.AllowedRegions));
+            input.State.Plan.Specification.AllowedRegions,
+            context.Parameters.HostReplacementTime));
         var kind = ladder.Action switch
         {
             LadderAction.NotifyHuman =>

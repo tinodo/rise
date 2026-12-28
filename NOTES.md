@@ -912,3 +912,18 @@ outbox loop. No such API change was made in this checkpoint.
   `EnforcementNotProven` are appended to `FailureReason`; existing values keep
   their numbers.
 - **Not wired in.** The reconciler does not call it yet.
+
+# Guest failures in the ladder
+
+- **Reserve first.** A `Host` failure takes a `Ready` reserve when there is one,
+  and the failed seat is abandoned.
+- **Else one more host in the same pool.** Only while the deadline is at least
+  `hostReplacementSeconds` away (default 1800, configurable), the pool is still
+  eligible and fewer than 9 attempts were issued. It never walks zone, size,
+  region or subscription. Otherwise a person decides.
+- **Wave stop.** A `Wave` code gets no new attempt and burns no reserve; a person
+  decides. The stop for one code that hits many hosts at once is not in yet.
+- **A discarded host stays discarded.** Late adoption skips an attempt that
+  failed in the guest, also while its VM still runs.
+- **Still not wired in.** The reconciler handles such a failure when a caller
+  records it on a seat; no caller does yet.

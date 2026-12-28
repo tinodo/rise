@@ -166,12 +166,73 @@ public sealed class LadderTests
         Assert.AreEqual(first, second);
     }
 
+    [TestMethod]
+    public void Decide_GuestHostFailureTakesTheReserveBeforeAnyOtherPool()
+    {
+        var fixture = Fixture();
+        var decision = Ladder.Decide(Input(
+            fixture,
+            FailureClassifier.ClassifyHostStep(HostStep.Register, "register-failed"),
+            readyBufferSeats: 1,
+            hostReplacementTime: TimeSpan.FromMinutes(30)));
+
+        Assert.AreEqual(6, decision.Step);
+        Assert.AreEqual(LadderAction.UseBuffer, decision.Action);
+    }
+
+    [TestMethod]
+    public void Decide_GuestHostFailureWithoutReserveStaysInTheSamePool()
+    {
+        var fixture = Fixture();
+        var decision = Ladder.Decide(Input(
+            fixture,
+            FailureClassifier.ClassifyHostStep(HostStep.Register, "register-failed"),
+            hostReplacementTime: TimeSpan.FromMinutes(30),
+            deadlineUtc: At(30)));
+
+        Assert.AreEqual(7, decision.Step);
+        Assert.AreEqual(LadderAction.ReplanBatch, decision.Action);
+        Assert.AreEqual(fixture.Seat.Pool, decision.TargetPool);
+        Assert.IsTrue(decision.CreatesNewAttempt);
+    }
+
+    [TestMethod]
+    public void Decide_GuestHostFailureWithoutReserveNorTimeAsksAHuman()
+    {
+        var fixture = Fixture();
+        var decision = Ladder.Decide(Input(
+            fixture,
+            FailureClassifier.ClassifyHostStep(HostStep.Register, "register-failed"),
+            hostReplacementTime: TimeSpan.FromMinutes(30),
+            deadlineUtc: At(29)));
+
+        Assert.AreEqual(LadderAction.NotifyHuman, decision.Action);
+        Assert.IsFalse(decision.CreatesNewAttempt);
+    }
+
+    [TestMethod]
+    public void Decide_GuestWaveFailureKeepsTheReserveAndAsksAHuman()
+    {
+        var fixture = Fixture();
+        var decision = Ladder.Decide(Input(
+            fixture,
+            FailureClassifier.ClassifyHostStep(HostStep.FirstStart, "entra-join-timeout"),
+            readyBufferSeats: 3));
+
+        Assert.AreEqual(LadderAction.NotifyHuman, decision.Action);
+        Assert.IsFalse(decision.CreatesNewAttempt);
+        Assert.IsNull(decision.TargetPool);
+    }
+
     private static LadderInput Input(
         FixtureData fixture,
         FailureClassification failure,
         int maxRetries = 3,
         double jitterFraction = 0.2,
-        IReadOnlyList<PoolCapacityAnswer>? pools = null)
+        IReadOnlyList<PoolCapacityAnswer>? pools = null,
+        long readyBufferSeats = 0,
+        TimeSpan? hostReplacementTime = null,
+        DateTimeOffset? deadlineUtc = null)
     {
         pools ??= fixture.Plan.PoolDispositions
             .Where(disposition => disposition.Eligible)
@@ -188,9 +249,11 @@ public sealed class LadderTests
                 60,
                 jitterFraction),
             nowUtc: fixture.Now,
-            deadlineUtc: fixture.Plan.Specification.DeadlineUtc,
+            deadlineUtc: deadlineUtc ?? fixture.Plan.Specification.DeadlineUtc,
             jitterSeed: 77,
-            shortagePlaces: 1);
+            shortagePlaces: 1,
+            readyBufferSeats: readyBufferSeats,
+            hostReplacementTime: hostReplacementTime);
     }
 
     private static FixtureData Fixture()
