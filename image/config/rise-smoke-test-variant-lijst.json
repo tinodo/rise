@@ -36,7 +36,7 @@
   ],
   "packs": ["rise-testapp"],
   "edge": {
-    "allowedSites": ["exam.example.nl"]
+    "allowedSites": ["example.com"]
   },
   "appControl": {
     "mode": "audit"
@@ -51,10 +51,10 @@
     "enabled": true,
     "galleries": ["rise_exam_primary"],
     "vmSize": "Standard_D4s_v5",
-    "firstBootTimeoutMinutes": 10,
+    "firstBootTimeoutMinutes": 30,
     "entraJoin": true,
-    "sites": [],
     "safetyNetMinutes": 12,
+    "platformApps": ["edge"],
     "appControlVariant": {
       "denyBase": "audit",
       "allowList": "enforced",
