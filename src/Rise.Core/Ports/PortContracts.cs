@@ -541,6 +541,72 @@ public sealed class AvdRegistrationToken
 }
 
 /// <summary>
+/// Wat een examensessie van het apparaat van de student mag gebruiken; standaard
+/// niets. Dit zijn de instellingen van de host pool: toestaan werkt alleen als het
+/// beleid in de VM (het image) het ook toestaat.
+/// </summary>
+public sealed record AvdExamRedirection(
+    /// <summary>Klembord tussen apparaat en examen.</summary>
+    bool Clipboard = false,
+    /// <summary>Schijven van het apparaat.</summary>
+    bool Drives = false,
+    /// <summary>Printers van het apparaat.</summary>
+    bool Printers = false,
+    /// <summary>USB-, MTP/PTP-apparaten en COM-poorten.</summary>
+    bool Devices = false,
+    /// <summary>Camera.</summary>
+    bool Camera = false,
+    /// <summary>Microfoon.</summary>
+    bool Microphone = false,
+    /// <summary>Smartcards en WebAuthn-sleutels van het apparaat.</summary>
+    bool SecurityKeys = false,
+    /// <summary>Locatie van het apparaat.</summary>
+    bool Location = false);
+
+/// <summary>
+/// De gewenste AVD-objecten van een examen: host pool, desktop-app-groep en workspace.
+/// </summary>
+public sealed record AvdExamObjectsRequest(
+    /// <summary>Examen.</summary>
+    string ExamId,
+    /// <summary>Naam die de student ziet.</summary>
+    string DisplayName,
+    /// <summary>Toegestane omleidingen; null is niets.</summary>
+    AvdExamRedirection? Redirection = null);
+
+/// <summary>
+/// Verzoek om de AVD-objecten van een examen te verwijderen.
+/// </summary>
+public sealed record AvdExamObjectsRemovalRequest(
+    /// <summary>Examen.</summary>
+    string ExamId,
+    /// <summary>De host pool ook verwijderen als er nog session hosts in staan.</summary>
+    bool Force = false);
+
+/// <summary>
+/// De AVD-objecten per examen. Wijzigt of verwijdert alleen objecten die de tag van
+/// dat examen dragen. Toewijzing van de studentgroep hoort hier niet bij.
+/// </summary>
+public interface IAvdExamObjectsGateway
+{
+    /// <summary>
+    /// Maakt ontbrekende objecten aan en herstelt afwijkende instellingen; geslaagd
+    /// alleen als alle drie zo zijn teruggelezen.
+    /// </summary>
+    Task<PortCallResult<bool>> EnsureAsync(
+        AvdExamObjectsRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Verwijdert workspace, app-groep en host pool in die volgorde; geslaagd alleen
+    /// als een GET op elk van de drie 404 geeft.
+    /// </summary>
+    Task<PortCallResult<bool>> DeleteAsync(
+        AvdExamObjectsRemovalRequest request,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
 /// AVD-schrijfacties. Ze horen bij een geplande actie; een waarneming start er nooit een.
 /// </summary>
 public interface IAvdCommandGateway

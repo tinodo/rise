@@ -841,3 +841,22 @@ outbox loop. No such API change was made in this checkpoint.
   not that the old token is refused afterwards.
 - **One owner per pool.** Who issues, renews and revokes the token belongs to
   the guest gateway step and is not built.
+
+# AVD objects per exam
+
+- **Per exam:** one pooled host pool (breadth first, one session per host), one
+  desktop application group and one workspace, in one metadata location; the
+  session hosts may be in any region.
+- **Ownership by tag.** The adapter changes or deletes only objects that carry
+  `rise-exam=<exam>`. An existing host pool is never PUT again, because what a
+  second PUT does to its registration token is not known; settings are PATCHed.
+- **Redirections are closed by default**, also the ones that Azure leaves open
+  (smart cards, WebAuthn, COM ports, Plug and Play devices): see
+  [Supported RDP properties](https://learn.microsoft.com/en-us/azure/virtual-desktop/rdp-properties).
+  The exam image blocks redirections by policy too
+  (`image/policy/registry/rds.json`), so allowing one needs both.
+- **Not measured.** No run has used the adapter against Azure, so it is not known
+  whether Azure returns `customRdpProperty` unchanged. The check accepts another
+  order and extra properties, but no second value for one of ours.
+- **Not wired in.** Nothing calls the port yet; assigning the student group to
+  the application group belongs to admission.
