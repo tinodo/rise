@@ -155,6 +155,24 @@ vraagt status `Available`, geen mislukte controle en een verse hartslag; met
 B1c-ii-0 voegt geen AVD-schrijfactie toe voor drain-inschakeling; die action
 wordt pas afzonderlijk ontworpen als de reconciler haar produceert.
 
+## `IAvdCommandGateway`
+
+De AVD-schrijfacties, los van de waarneming. `AzureAvdCommandGateway` doet ze
+zonder automatische herhaling. De runner roept de poort nog niet aan.
+
+- `SetDrainAsync` zet `allowNewSession` en leest de stand terug. Wijkt die af,
+  dan is de uitkomst `DrainNotConfirmed`.
+- `RemoveSessionHostAsync` verwijdert op de exacte sessionhost-ID uit de host
+  pool van het examen; een ID van een andere pool wordt geweigerd. `Force` voegt
+  `force=true` toe. Klaar pas als een GET op dezelfde ID 404 geeft, anders
+  `SessionHostStillPresent`.
+- `IssueRegistrationTokenAsync` maakt of vernieuwt het token van de host pool.
+  De gevraagde geldigheid is minstens 65 minuten (Azure's minimum is een uur) en
+  hoogstens 27 dagen. `AvdRegistrationToken.Value` komt niet in `ToString` of
+  JSON; de aanroeper geeft haar alleen als protected parameter aan de VM.
+- `RevokeRegistrationTokenAsync` trekt het token in. Dat Azure daarna het oude
+  token weigert, heeft geen run aangetoond.
+
 ## `IProbeGateway`
 
 ### `ObserveAsync`

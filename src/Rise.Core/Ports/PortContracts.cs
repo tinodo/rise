@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Rise.Core.Ports;
 
 /// <summary>
@@ -466,6 +468,110 @@ public interface IAvdGateway
     /// </summary>
     Task<PortCallResult<IReadOnlyList<AvdObservation>>> ObserveAsync(
         AvdObservationRequest request,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Verzoek om de drainstand van één sessionhost te zetten.
+/// </summary>
+public sealed record AvdDrainRequest(
+    /// <summary>Examen van de sessionhost.</summary>
+    string ExamId,
+    /// <summary>Exacte ARM-ID van het sessionhostobject.</summary>
+    string SessionHostObjectId,
+    /// <summary>Gewenste stand; true blokkeert nieuwe sessies.</summary>
+    bool DrainModeEnabled);
+
+/// <summary>
+/// Teruggelezen drainstand van één sessionhost.
+/// </summary>
+public sealed record AvdDrainState(
+    /// <summary>Sessionhostobject-ID.</summary>
+    string SessionHostObjectId,
+    /// <summary>Teruggelezen stand; true betekent dat nieuwe sessies zijn geblokkeerd.</summary>
+    bool DrainModeEnabled,
+    /// <summary>UTC-moment van het teruglezen.</summary>
+    DateTimeOffset ObservedAtUtc);
+
+/// <summary>
+/// Verzoek om precies één sessionhostobject uit de host pool te verwijderen.
+/// </summary>
+public sealed record AvdSessionHostRemovalRequest(
+    /// <summary>Examen van de sessionhost.</summary>
+    string ExamId,
+    /// <summary>Exacte ARM-ID van het sessionhostobject.</summary>
+    string SessionHostObjectId,
+    /// <summary>Ook verwijderen als er nog een gebruikerssessie is.</summary>
+    bool Force = false);
+
+/// <summary>
+/// Verzoek om een registratietoken voor de host pool van een examen.
+/// </summary>
+public sealed record AvdRegistrationTokenRequest(
+    /// <summary>Examen van de host pool.</summary>
+    string ExamId,
+    /// <summary>
+    /// Gewenste geldigheid, zoals wave-duur plus marge. Korter dan Azure's minimum
+    /// van één uur wordt het minimum; langer dan 27 dagen is ongeldig.
+    /// </summary>
+    TimeSpan Validity);
+
+/// <summary>
+/// Registratietoken. De waarde hoort niet in logs, journaal of opslag en gaat alleen
+/// als protected parameter naar de VM; ToString en serialisatie laten haar weg.
+/// </summary>
+public sealed class AvdRegistrationToken
+{
+    public AvdRegistrationToken(string value, DateTimeOffset expiresAtUtc)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(value);
+        Value = value;
+        ExpiresAtUtc = expiresAtUtc;
+    }
+
+    /// <summary>Het geheime token.</summary>
+    [JsonIgnore]
+    public string Value { get; }
+
+    /// <summary>Verloopmoment volgens Azure.</summary>
+    public DateTimeOffset ExpiresAtUtc { get; }
+
+    public override string ToString() =>
+        $"AVD registration token, expires {ExpiresAtUtc:O}";
+}
+
+/// <summary>
+/// AVD-schrijfacties. Ze horen bij een geplande actie; een waarneming start er nooit een.
+/// </summary>
+public interface IAvdCommandGateway
+{
+    /// <summary>
+    /// Zet de drainstand en leest hem terug; geslaagd alleen als de teruggelezen
+    /// stand de gevraagde is.
+    /// </summary>
+    Task<PortCallResult<AvdDrainState>> SetDrainAsync(
+        AvdDrainRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Verwijdert een sessionhost; geslaagd alleen als een GET op dezelfde ID
+    /// daarna 404 geeft.
+    /// </summary>
+    Task<PortCallResult<bool>> RemoveSessionHostAsync(
+        AvdSessionHostRemovalRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>Maakt of vernieuwt het registratietoken van de host pool.</summary>
+    Task<PortCallResult<AvdRegistrationToken>> IssueRegistrationTokenAsync(
+        AvdRegistrationTokenRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Trekt het registratietoken in. Geslaagd betekent dat Azure de intrekking
+    /// aannam, niet dat is aangetoond dat het oude token wordt geweigerd.
+    /// </summary>
+    Task<PortCallResult<bool>> RevokeRegistrationTokenAsync(
+        string examId,
         CancellationToken cancellationToken);
 }
 
