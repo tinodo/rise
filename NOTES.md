@@ -897,3 +897,18 @@ outbox loop. No such API change was made in this checkpoint.
   guest reports a boot time later than the request.
 - **Not proven live, not wired in.** The body matches the one of the proof runs;
   no run has used the C# adapter against Azure.
+
+# Guest failure classification
+
+- **Two classes.** `ClassifyHostStep` gives every failure after the VM runs a
+  `Host` or `Wave` class. `Wave` is the short list of reason codes that every
+  host of the same image or profile shares (image content, profile, tenant,
+  command-line auditing, pool token) plus `entra-join-timeout`, as the engine
+  design says. A code that is not in the list, including an unknown one, is
+  `Host`.
+- **Never a capacity problem.** No same-attempt retry, no scope block and no
+  zone or size fallback: a new attempt uses the same pool, size and region.
+- **New reasons.** `FirstStartFailed`, `RestartFailed` and
+  `EnforcementNotProven` are appended to `FailureReason`; existing values keep
+  their numbers.
+- **Not wired in.** The reconciler does not call it yet.

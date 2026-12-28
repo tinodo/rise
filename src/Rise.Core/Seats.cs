@@ -43,6 +43,21 @@ public enum FailureReason
     UnknownFailure,
     Cancelled,
     OperatorAction,
+    FirstStartFailed,
+    RestartFailed,
+    EnforcementNotProven,
+}
+
+// The steps a host goes through after its VM runs, in order.
+public enum HostStep
+{
+    LoginExtension,
+    FirstStart,
+    Restart,
+    Enforcement,
+    Register,
+    SessionHost,
+    Probe,
 }
 
 public enum SeatOperationPhase

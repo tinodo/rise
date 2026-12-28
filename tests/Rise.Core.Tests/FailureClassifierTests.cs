@@ -38,6 +38,10 @@ public sealed class FailureClassifierTests
         "RequestDisallowedByPolicy",
         FailureReason.PolicyDenied,
         FailureKind.PermanentPool)]
+    [DataRow(
+        "EnforcementNotProven",
+        FailureReason.EnforcementNotProven,
+        FailureKind.PermanentSeat)]
     public void Classify_KnownAzureCodes(
         string code,
         FailureReason reason,
@@ -47,6 +51,54 @@ public sealed class FailureClassifierTests
 
         Assert.AreEqual(reason, result.Reason);
         Assert.AreEqual(kind, result.Kind);
+    }
+
+    [TestMethod]
+    [DataRow(HostStep.FirstStart, "entra-join-timeout", FailureReason.JoinFailed, LifecycleFailureClass.Wave)]
+    [DataRow(HostStep.FirstStart, "self-check-failed", FailureReason.FirstStartFailed, LifecycleFailureClass.Host)]
+    [DataRow(HostStep.Restart, "no-new-boot", FailureReason.RestartFailed, LifecycleFailureClass.Host)]
+    [DataRow(HostStep.Enforcement, "applocker-not-enforcing", FailureReason.EnforcementNotProven, LifecycleFailureClass.Host)]
+    [DataRow(HostStep.Register, "cmdline-auditing-enabled", FailureReason.AgentNotRegistered, LifecycleFailureClass.Wave)]
+    [DataRow(HostStep.Probe, "a-code-nobody-knows", FailureReason.ProbeFailed, LifecycleFailureClass.Host)]
+    public void ClassifyHostStep_GivesReasonAndClass(
+        HostStep step,
+        string code,
+        FailureReason reason,
+        LifecycleFailureClass lifecycleClass)
+    {
+        var result = FailureClassifier.ClassifyHostStep(step, code);
+
+        Assert.AreEqual(reason, result.Reason);
+        Assert.AreEqual(lifecycleClass, result.LifecycleClass);
+        Assert.AreEqual(code, result.Signal!.Code);
+    }
+
+    [TestMethod]
+    public void ClassifyHostStep_EveryStepReplacesTheHostAndLeavesCapacityAlone()
+    {
+        foreach (var step in Enum.GetValues<HostStep>())
+        {
+            var result = FailureClassifier.ClassifyHostStep(step, null);
+
+            Assert.AreEqual(FailureKind.PermanentSeat, result.Kind, step.ToString());
+            Assert.AreNotEqual(FailureReason.OperationTimeout, result.Reason, step.ToString());
+            Assert.AreEqual(LifecycleFailureClass.Host, result.LifecycleClass, step.ToString());
+            Assert.IsFalse(result.IsSameAttemptRetryAllowed, step.ToString());
+            Assert.IsFalse(
+                result.BlocksLaterBatches || result.AllowsZoneFallback || result.AllowsVmSizeFallback,
+                step.ToString());
+        }
+    }
+
+    [TestMethod]
+    public void ClassifyHostStep_WaveReasonsCanBeReplaced()
+    {
+        var result = FailureClassifier.ClassifyHostStep(
+            HostStep.FirstStart,
+            "entra-join-timeout",
+            new HashSet<string>());
+
+        Assert.AreEqual(LifecycleFailureClass.Host, result.LifecycleClass);
     }
 
     [TestMethod]
