@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseVm.psm1')
 Import-Module (Join-Path (Get-ImageRoot) 'policy\appcontrol\RiseAppControlPolicy.psm1') -Force -DisableNameChecking
 
-# Tests voor Test-RisePlatformPaths: kan een student schrijven op een pad waarvoor de toegestane lijst een pad-regel heeft (WindowsAzure\GuestAgent_*, SecAgent, de handler van de Entra-extensie)?
+# Tests voor Test-RisePlatformPaths: kan een student schrijven op een pad waarvoor de toegestane lijst een pad-regel heeft (WindowsAzure\GuestAgent_*, SecAgent, de handler van de Entra-extensie en drie bestanden van de oorspronkelijke Run Command-extensie)?
 # Alles draait met een nagemaakt bestandssysteem en nagemaakte ACL's (de providers van de functie), dus de uitkomst hangt niet af van deze machine. De patronen zijn de echte uit
 # image\policy\appcontrol\platform-signers.json, zodat de test meebeweegt met de gegevens. De echte ACL's staan in Live-PlatformPaths.vm.ps1.
 $system = 'S-1-5-18'
@@ -61,6 +61,15 @@ $baseTree = [ordered]@{
     'C:\Packages\Plugins\Microsoft.CPlat.Core.RunCommandHandlerWindows' = 'dir'
     'C:\Packages\Plugins\Microsoft.CPlat.Core.RunCommandHandlerWindows\2.0.23' = 'dir'
 }
+
+# De boom met ook de oorspronkelijke Run Command-extensie (V1) onder Packages\Plugins, zoals de pijplijn haar op een test-VM gebruikt (in het image staat ze niet). De indeling van haar map is NIET gemeten: de auditronde toonde alleen de
+# bestandsnamen. Hier staat een bestand direct onder de versiemap, twee in een submap bin en een script in Downloads, zodat te zien is dat het jokerteken ook een submap dekt en dat een script er niet onder valt.
+$v1Root = 'C:\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows'
+$v1Version = $v1Root + '\1.1.19'
+$treeV1 = [ordered]@{}
+foreach ($key in $baseTree.Keys) { $treeV1[$key] = $baseTree[$key] }
+foreach ($key in $v1Root, $v1Version, ($v1Version + '\bin'), ($v1Version + '\Downloads'), ($v1Version + '\Downloads\0')) { $treeV1[$key] = 'dir' }
+foreach ($key in ($v1Version + '\RunCommandExtension.exe'), ($v1Version + '\bin\ExtensionEventLogger.dll'), ($v1Version + '\bin\Newtonsoft.Json.dll'), ($v1Version + '\Downloads\0\script0.ps1')) { $treeV1[$key] = 'file' }
 
 # Een nagemaakt bestandssysteem met providers. Info vervangt de rechten van een pad, Skip haalt een pad en alles eronder weg, Reparse maakt van een map een koppeling, FailListing laat het lezen van een map mislukken.
 # De rechten van Logs en notes.txt geven gebruikers schrijfrechten: ze horen nooit in een uitkomst te komen (geen regel dekt ze).
@@ -161,12 +170,12 @@ Invoke-ImageTest -Name 'Platformpaden: het patroon wordt een volledige en een vo
 }
 
 Invoke-ImageTest -Name 'Platformpaden: een schone boom: elk bestand dat een regel dekt en elke map erboven wordt gecontroleerd, de wortel en alles wat geen regel raakt nooit (ook niet als gebruikers daar schrijven)' -Action {
-    Assert-Equal 3 $realPaths.Count 'de echte gegevens hebben drie pad-regels'
+    Assert-Equal 6 $realPaths.Count 'de echte gegevens hebben zes pad-regels'
     $fs = New-FakeSystem
     $result = Invoke-Check -Fs $fs
     Assert-True $result.Ok ('een schone boom: ' + ((Get-AllViolations $result) -join '; '))
     Assert-True $result.Complete 'volledig'
-    Assert-Equal 3 @($result.Entries).Count 'een uitkomst per regel'
+    Assert-Equal 6 @($result.Entries).Count 'een uitkomst per regel'
     $byId = @{}
     foreach ($entry in $result.Entries) { $byId[$entry.Pattern] = $entry }
     $guest = $byId['%OSDRIVE%\WindowsAzure\GuestAgent_*\*']
@@ -187,6 +196,38 @@ Invoke-ImageTest -Name 'Platformpaden: een schone boom: elk bestand dat een rege
         Assert-True ($listed -notcontains $never) "$never wordt niet eens gelezen"
     }
     Assert-True ($listed -contains 'c:') 'de wortel wordt wel gelezen (om de mappen te vinden), maar niet gecontroleerd'
+}
+
+Invoke-ImageTest -Name 'Platformpaden: de oorspronkelijke Run Command-extensie (drie bestanden op naam, een jokerteken voor de versiemap): een bestand in een submap wordt gedekt, een script in Downloads en de managed handler niet, en zonder de map is er alleen een waarschuwing' -Action {
+    $v1Patterns = @($realPaths | Where-Object { $_.Id -eq 'azure-run-command-v1' })
+    Assert-Equal 3 $v1Patterns.Count 'drie pad-regels voor de oorspronkelijke Run Command-extensie'
+    # Zonder de map (zoals in het image): alleen de mappen erboven en een waarschuwing no-file; geen probleem en een volledige controle.
+    $absent = Invoke-Check -Fs (New-FakeSystem) -Paths $v1Patterns
+    Assert-True ($absent.Ok -and $absent.Complete) 'zonder de map: geen probleem en volledig'
+    foreach ($entry in $absent.Entries) {
+        Assert-True ($entry.Folders -eq 2 -and $entry.Files -eq 0 -and @($entry.Warnings | Where-Object { $_ -like 'no-file:*' }).Count -eq 1) "$($entry.Pattern): alleen Packages en Plugins gecontroleerd en de waarschuwing no-file"
+    }
+    # Met de map: elk patroon vindt zijn eigen bestand, ook in de submap bin (een jokerteken is ook een backslash).
+    $fs = New-FakeSystem -Tree $treeV1
+    $clean = Invoke-Check -Fs $fs -Paths $v1Patterns
+    Assert-True ($clean.Ok -and $clean.Complete) ('een schone boom met de extensie: ' + ((Get-AllViolations $clean) -join '; '))
+    $byName = @{}
+    foreach ($entry in $clean.Entries) { $byName[($entry.Pattern -split '\\')[-1]] = $entry }
+    Assert-Equal 'ExtensionEventLogger.dll,Newtonsoft.Json.dll,RunCommandExtension.exe' (@($byName.Keys | Sort-Object) -join ',') 'een uitkomst per bestandsnaam'
+    Assert-Equal 1 $byName['RunCommandExtension.exe'].Files 'RunCommandExtension.exe direct onder de versiemap'
+    Assert-Equal 1 $byName['ExtensionEventLogger.dll'].Files 'ExtensionEventLogger.dll in de submap bin'
+    Assert-Equal 1 $byName['Newtonsoft.Json.dll'].Files 'Newtonsoft.Json.dll in de submap bin'
+    foreach ($name in $byName.Keys) { Assert-Equal 7 $byName[$name].Folders "$name`: Packages, Plugins, de extensiemap, de versiemap, bin, Downloads en Downloads\0 (het jokerteken kan overal onder de versiemap een bestand dekken)" }
+    $checked = @($fs.SecurityCalls | ForEach-Object { $_.ToLowerInvariant() })
+    Assert-True ($checked -notcontains ($v1Version + '\downloads\0\script0.ps1').ToLowerInvariant()) 'een script in Downloads valt niet onder een regel op bestandsnaam: zijn rechten worden niet gecontroleerd'
+    Assert-Equal 0 @($checked | Where-Object { $_ -like '*runcommandhandlerwindows*' }).Count 'de managed handler (een andere map) wordt niet gecontroleerd'
+    # Een schrijfrecht voor Users op bin geldt voor elk van de drie patronen (het jokerteken kan daar een bestand dekken); op het bestand zelf alleen voor de regel die dat bestand dekt.
+    $writable = New-Info -Rules @((New-Rule $system $fullControl), (New-Rule $users 0x1301BF))
+    $dirtyFolder = Invoke-Check -Fs (New-FakeSystem -Tree $treeV1 -Info @{ ($v1Version + '\bin') = $writable }) -Paths $v1Patterns
+    Assert-True (-not $dirtyFolder.Ok) 'Users met Modify op bin is een fout'
+    Assert-Equal 3 @(Get-AllViolations $dirtyFolder | Where-Object { $_ -eq ('writable:Users:' + $v1Version + '\bin') }).Count 'bij elk van de drie patronen'
+    $dirtyFile = Invoke-Check -Fs (New-FakeSystem -Tree $treeV1 -Info @{ ($v1Version + '\RunCommandExtension.exe') = $writable }) -Paths $v1Patterns
+    Assert-Equal ('writable:Users:' + $v1Version + '\RunCommandExtension.exe') (@(Get-AllViolations $dirtyFile) -join '; ') 'een schrijfrecht op het bestand zelf: een fout, alleen bij de regel die het dekt'
 }
 
 Invoke-ImageTest -Name 'Platformpaden: elk recht dat schrijven, wijzigen, verwijderen of eigenaar worden toelaat, voor elke niet-beheerder (Users, Authenticated Users, Everyone, Interactive, een eigen SID, TrustedInstaller), op een bestand dat de regel dekt, is een fout' -Action {
@@ -260,7 +301,7 @@ Invoke-ImageTest -Name 'Platformpaden: ontbreekt de map van een regel, dan is da
     $none = Invoke-Check -Fs (New-FakeSystem -Tree ([ordered]@{ 'C:\' = 'dir'; 'C:\Windows' = 'dir' }))
     Assert-True $none.Ok 'zonder WindowsAzure en Packages is er niets te controleren'
     Assert-Equal 0 @($none.Entries | Where-Object { $_.Folders -ne 0 -or $_.Files -ne 0 }).Count 'niets gecontroleerd'
-    Assert-Equal 3 @($none.Entries | Where-Object { @($_.Warnings).Count -eq 1 }).Count 'elke regel heeft de waarschuwing no-file'
+    Assert-Equal $realPaths.Count @($none.Entries | Where-Object { @($_.Warnings).Count -eq 1 }).Count 'elke regel heeft de waarschuwing no-file'
 }
 
 Invoke-ImageTest -Name 'Platformpaden: een koppeling in de keten wordt niet gevolgd en is een waarschuwing; een koppeling die geen regel raakt is niets' -Action {
