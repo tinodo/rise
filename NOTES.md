@@ -286,6 +286,10 @@ matrix, cleanup, tranche and governor semantics).
   observation. A confirmed terminal failure or duplicate late success permits
   VM cleanup, followed separately by identity cleanup. Intent remains until an
   explicit identity deletion confirmation.
+- **An identity gateway that removes nothing never yields a deletion claim.**
+  With `IIdentityGateway.RemovesDevices` false (today's Azure adapter), the
+  intent ends once VM deletion is confirmed, the event says the Entra device,
+  if any, is left for a person, and no identity delete is ever called.
 - **Exam-code reservation is collision-aware but not yet durable.**
   `ExamCodeRegistry.Allocate` derives the first free code from an immutable
   assignment set, and rejects duplicate exam/role and duplicate code

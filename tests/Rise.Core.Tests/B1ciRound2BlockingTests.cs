@@ -119,6 +119,42 @@ public sealed class B1ciRound2BlockingTests
     }
 
     [TestMethod]
+    public void IdentityCleanupByAPerson_ReleasesTheSeatWithoutClaimingADeletion()
+    {
+        var fixture = OnePoolFixture(1);
+        var releasing = SeatStateMachine.QueueCurrentAttemptCleanup(
+            SeatStateMachine.Transition(
+                SeatStateMachine.Transition(
+                    Failed(fixture.Plan, fixture.Now),
+                    SeatState.Abandoned,
+                    fixture.Now),
+                SeatState.Releasing,
+                fixture.Now),
+            fixture.Now);
+        var identityPending = SeatStateMachine.ConfirmVmDeleted(
+            releasing,
+            releasing.CleanupIntents.Single().Resources,
+            fixture.Now);
+
+        var result = Reconciler.Decide(
+            new ReconcileExamState(fixture.Plan, [identityPending]),
+            [],
+            GovernorSnapshot.Empty,
+            fixture.Now,
+            new ReconcileParameters { EntraDevicesRemovedByPerson = true });
+
+        var released = result.Seats.Single();
+        Assert.AreEqual(SeatState.Released, released.State);
+        Assert.AreEqual(0, released.CleanupIntents.Count);
+        Assert.IsFalse(result.Actions.Any(action =>
+            action.Kind == ReconcileActionKind.DeleteIdentityCleanup));
+        Assert.IsTrue(result.Events.Any(item =>
+            item.RuleOrParameter.Contains(
+                "RISE did not delete it",
+                StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
     public void H2_RunningOldResourceIsNotAdoptedWhileDeleteIsSubmitted()
     {
         var fixture = TwoPoolFixture(2);

@@ -75,7 +75,7 @@ public sealed record TickRequest
     public string ExamId { get; }
 
     /// <summary>Pure reconciliatieparameters voor deze tick.</summary>
-    public ReconcileParameters Parameters { get; }
+    public ReconcileParameters Parameters { get; init; }
 
     /// <summary>Actuele region outage-signalen.</summary>
     public IReadOnlyList<RegionOutageSignal> RegionOutages { get; }
@@ -245,6 +245,17 @@ public sealed class TickRunner
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
+        if (!identity.RemovesDevices)
+        {
+            request = request with
+            {
+                Parameters = request.Parameters with
+                {
+                    EntraDevicesRemovedByPerson = true,
+                },
+            };
+        }
+
         await tickGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {

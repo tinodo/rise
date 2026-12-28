@@ -1282,6 +1282,22 @@ public static class SeatStateMachine
     public static Seat ConfirmIdentityDeleted(
         Seat seat,
         SeatResourceNames resources,
+        DateTimeOffset nowUtc) =>
+        CompleteCleanup(seat, resources, nowUtc);
+
+    /// <summary>
+    /// Finishes the cleanup without any identity deletion. The reconcile
+    /// event records that the device, if any, is still there.
+    /// </summary>
+    public static Seat LeaveIdentityCleanupToPerson(
+        Seat seat,
+        SeatResourceNames resources,
+        DateTimeOffset nowUtc) =>
+        CompleteCleanup(seat, resources, nowUtc);
+
+    private static Seat CompleteCleanup(
+        Seat seat,
+        SeatResourceNames resources,
         DateTimeOffset nowUtc)
     {
         ArgumentNullException.ThrowIfNull(seat);
