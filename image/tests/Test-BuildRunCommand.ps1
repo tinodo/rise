@@ -56,10 +56,12 @@ $defaultLogInfo = @(
     'name: Microsoft-Windows-CodeIntegrity/Operational', 'creationTime: 2026-12-10T01:19:53.6485450Z', 'lastAccessTime: 2026-12-25T12:44:19.5679210Z', 'lastWriteTime: 2026-12-25T12:44:19.5679210Z',
     'fileSize: 1118208', 'attributes: 32', 'numberOfLogRecords: 203', 'oldestRecordNumber: 1', 'enabled: true', 'logging:', '  retention: false', '  maxSize: 67108864')
 function Add-ExportCase {
-    param([System.Collections.Generic.List[string]] $Lines, [string] $Name, [string] $Source, [string] $Output, [int] $MaxChars = 0, [string] $Log = '', [string] $Ids = '', [string[]] $LogInfo = $defaultLogInfo, [string] $LogCounts = '@{ 3076 = 44; 3077 = 7; 3089 = 57 }', [switch] $RealLog, [int] $CountSeconds = 5)
-    $Lines.Add('Remove-Variable RiseEvidenceSource, RiseEvidenceMaxChars, RiseEvidenceLog, RiseEvidenceIds, RiseEvidenceLogInfo, RiseEvidenceLogCounts, RiseEvidenceCountSeconds -ErrorAction SilentlyContinue')
+    param([System.Collections.Generic.List[string]] $Lines, [string] $Name, [string] $Source, [string] $Output, [int] $MaxChars = 0, [string] $Log = '', [string] $Ids = '', [string[]] $LogInfo = $defaultLogInfo, [string] $LogCounts = '@{ 3076 = 44; 3077 = 7; 3089 = 57 }', [switch] $RealLog, [int] $CountSeconds = 5, [string] $AfterRecordId = '', [string] $PathPrefixes = '')
+    $Lines.Add('Remove-Variable RiseEvidenceSource, RiseEvidenceMaxChars, RiseEvidenceLog, RiseEvidenceIds, RiseEvidenceLogInfo, RiseEvidenceLogCounts, RiseEvidenceCountSeconds, RiseEvidenceAfterRecordId, RiseEvidencePathPrefixes -ErrorAction SilentlyContinue')
     if ($Source) { $Lines.Add("`$RiseEvidenceSource = '$Source'") }
     if ($MaxChars -gt 0) { $Lines.Add("`$RiseEvidenceMaxChars = $MaxChars") }
+    if ($AfterRecordId -ne '') { $Lines.Add("`$RiseEvidenceAfterRecordId = $AfterRecordId") }
+    if ($PathPrefixes) { $Lines.Add("`$RiseEvidencePathPrefixes = @($PathPrefixes)") }
     if ($Log) { $Lines.Add("`$RiseEvidenceLog = '$Log'") }
     if ($Ids) { $Lines.Add("`$RiseEvidenceIds = @($Ids)") }
     if ($RealLog) { $Lines.Add("`$RiseEvidenceCountSeconds = $CountSeconds") }
@@ -267,6 +269,64 @@ try {
             Assert-True ($null -ne $failed.Log.Error -and $null -ne $failed.Ids.Error) 'een logboek dat niet te lezen is, geeft error= op beide regels'
             Assert-True ($null -ne $cases['fout'] -and $cases['fout'].Read -eq 7) 'en het bewijs is gewoon gemaakt (7 gebeurtenissen uit het bronbestand)'
             Assert-True (((@(Get-EvidenceFactLine -Facts $failed) -join "`n") -match 'NIET gemeten') -and (@(Get-EvidenceFactLine -Facts $failed) -join "`n") -notmatch 'records') 'de samenvatting zegt NIET gemeten en toont geen getallen die er niet zijn'
+        }
+
+        Invoke-ImageTest -Name 'Bewijs op de VM, de tweede lezing: RiseEvidenceAfterRecordId houdt alleen gebeurtenissen met een hoger recordnummer, RiseEvidencePathPrefixes alleen groepen met een 3076 of 3077 onder een van de voorvoegsels (de 3089 van zo een groep blijft mee, ook bij een pad met stationsletter, andere hoofdletters of zonder ActivityID) en zonder beide verandert er niets' -Action {
+            $folder = Join-Path $work 'after'
+            New-Item -ItemType Directory -Force -Path $folder | Out-Null
+            $volume = '\Device\HarddiskVolume3\'
+            $events = @(
+                (New-EventText -Id 3076 -Activity '000000000501' -Record 10 -Data ('<Data Name="File Name">' + $volume + 'Program Files\Old\old.exe</Data>'))
+                (New-EventText -Id 3076 -Activity '000000000502' -Record 101 -Data ('<Data Name="File Name">' + $volume + 'Program Files (x86)\Microsoft\Edge\Application\msedge.exe</Data>'))
+                (New-EventText -Id 3089 -Activity '000000000502' -Record 102 -Data '<Data Name="PublisherName">Microsoft Corporation</Data>')
+                (New-EventText -Id 3076 -Activity '000000000503' -Record 103 -Data ('<Data Name="File Name">' + $volume + 'Users\jan.jansen\AppData\Local\Temp\evil.exe</Data>'))
+                (New-EventText -Id 3089 -Activity '000000000503' -Record 104 -Data '<Data Name="PublisherName">Unknown</Data>')
+                (New-EventText -Id 3077 -Activity '000000000504' -Record 105 -Data ('<Data Name="File Name">' + $volume + 'ProgramData\Tool\x.exe</Data>'))
+                (New-EventText -Id 3076 -Activity '000000000505' -Record 106 -Data ('<Data Name="File Name">' + $volume + 'Windows\Installer\{00000000-0000-0000-0000-000000000001}\setup.exe</Data>'))
+                (New-EventText -Id 3076 -Activity '000000000506' -Record 107 -Data ('<Data Name="File Name">' + $volume + 'Windows\System32\foo.dll</Data>'))
+                (New-EventText -Id 3076 -Activity '000000000507' -Record 108 -Data ('<Data Name="File Name">' + $volume + 'Windows\Temp\bar.exe</Data>'))
+                (New-EventText -Id 3076 -Activity '' -Record 109 -Data ('<Data Name="File Name">' + $volume + 'Program Files\Contoso\app.exe</Data>'))
+                (New-EventText -Id 3076 -Activity '000000000508' -Record 110 -Data '<Data Name="FileNameBuffer">C:\Program Files\Fabrikam\other.exe</Data>')
+                (New-EventText -Id 3076 -Activity '000000000509' -Record 111 -Data ('<Data Name="File Name">' + $volume + 'PROGRAM FILES\Upper\up.exe</Data>'))
+            )
+            $source = Join-Path $folder 'bron.xml'
+            [IO.File]::WriteAllText($source, ('<Events>' + ($events -join '') + '</Events>'))
+            $names = 'alles', 'nieuw', 'pad', 'beide', 'niets'
+            $outputs = @{}
+            foreach ($name in $names) { $outputs[$name] = Join-Path $folder "$name.b64" }
+            $prefixes = "'program files\','program files (x86)\','programdata\','windows\installer\'"
+            $lines = [System.Collections.Generic.List[string]]::new()
+            $lines.Add("`$ErrorActionPreference = 'Stop'")
+            Add-ExportCase -Lines $lines -Name 'alles' -Source $source -Output $outputs.alles
+            Add-ExportCase -Lines $lines -Name 'nieuw' -Source $source -Output $outputs.nieuw -AfterRecordId '100'
+            Add-ExportCase -Lines $lines -Name 'pad' -Source $source -Output $outputs.pad -PathPrefixes $prefixes
+            Add-ExportCase -Lines $lines -Name 'beide' -Source $source -Output $outputs.beide -AfterRecordId '100' -PathPrefixes $prefixes
+            Add-ExportCase -Lines $lines -Name 'niets' -Source $source -Output $outputs.niets -AfterRecordId '9999' -PathPrefixes $prefixes
+            $run = Invoke-WindowsPowerShell -ScriptText ($lines -join "`n") -Folder $folder
+            Assert-Equal 0 $run.ExitCode "de scripts voor de VM draaien: $($run.StdErr)"
+            $caseText = @{}
+            foreach ($line in ($run.StdOut -split "`r?`n")) {
+                if ($line -match '^CASE (\w+) (.*)$') { $caseText[$Matches[1]] = $(if ($caseText.ContainsKey($Matches[1])) { $caseText[$Matches[1]] + "`n" } else { '' }) + $Matches[2] }
+            }
+            $headers = @{}
+            $xmls = @{}
+            foreach ($name in $names) {
+                $headers[$name] = ConvertFrom-EvidenceHeader -Text $caseText[$name]
+                Assert-True ($null -ne $headers[$name]) "$name`: de kopregel is te lezen"
+                $xmls[$name] = $(if ($headers[$name].Length -gt 0) { ConvertFrom-EvidencePayload -Base64 ([IO.File]::ReadAllText($outputs[$name])) -ExpectedSha256 $headers[$name].Sha256 -ExpectedLength $headers[$name].Length } else { '' })
+            }
+            Assert-True ($headers.alles.Read -eq 12 -and $headers.alles.Kept -eq 12) 'zonder de variabelen: alle 12 gebeurtenissen, niets verandert'
+            Assert-True ($headers.nieuw.Read -eq 11 -and $headers.nieuw.Kept -eq 11 -and -not $xmls.nieuw.Contains('old.exe') -and $xmls.nieuw.Contains('evil.exe')) 'alleen met de grens: de elf gebeurtenissen boven recordnummer 100, ook die buiten de voorvoegsels'
+            Assert-True ($headers.pad.Read -eq 12 -and $headers.pad.Kept -eq 8 -and $xmls.pad.Contains('old.exe') -and -not $xmls.pad.Contains('evil.exe')) 'alleen met de voorvoegsels: ook de oude gebeurtenis onder Program Files, maar niet die van de profielmap'
+            $both = $xmls.beide
+            Assert-True ($headers.beide.Read -eq 11 -and $headers.beide.Groups -eq 9 -and $headers.beide.Unique -eq 6 -and $headers.beide.Kept -eq 7) "met beide: elf gelezen, negen groepen, zes bewaard met zeven gebeurtenissen ($($headers.beide.Read), $($headers.beide.Groups), $($headers.beide.Unique), $($headers.beide.Kept))"
+            foreach ($keep in 'msedge.exe', 'Tool\x.exe', 'setup.exe', 'Contoso\app.exe', 'Fabrikam\other.exe', 'Upper\up.exe') { Assert-True ($both.Contains($keep)) "met beide blijft $keep (pad onder een voorvoegsel, ook zonder ActivityID, met een stationsletter of andere hoofdletters)" }
+            foreach ($drop in 'old.exe', 'evil.exe', 'foo.dll', 'bar.exe') { Assert-True (-not $both.Contains($drop)) "met beide valt $drop weg (oud, een profielmap, System32 of Windows\Temp)" }
+            Assert-Equal 1 ([regex]::Matches($both, '<EventID>3089</EventID>')).Count 'de 3089 van de groep die blijft (Edge) is meegekomen; die van de profielmap is weggevallen'
+            Assert-True ($both.IndexOf('msedge.exe') -lt $both.IndexOf('Microsoft Corporation')) 'de 3089 staat bij haar bestand'
+            Assert-True ($headers.niets.Read -eq 0 -and $headers.niets.Length -eq 0 -and $headers.niets.Kept -eq 0) 'een grens boven alle recordnummers: niets nieuws, een lege lengte'
+            Assert-Equal 0 ([IO.File]::ReadAllText($outputs.niets)).Length 'het bestand is leeg'
+            Assert-Equal 7 ([regex]::Matches($both, '<Event ')).Count 'zeven gebeurtenissen in het resultaat'
         }
 
         Invoke-ImageTest -Name 'Bewijs op de VM: de feitenregels tellen het logboek zelf, wat de export las, de bestanden per map (zonder gebruikersnamen) en het beleid; de kopregel blijft de laatste regel' -Action {

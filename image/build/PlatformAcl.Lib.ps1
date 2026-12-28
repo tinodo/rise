@@ -354,7 +354,8 @@ function Get-PlatformAclSectionLine {
     return @($lines)
 }
 
-# De sectie Platformonderdelen onder de toegestane lijst voor een test-VM: wat de lijst nog blokkeert (CodeIntegrityBlocks.Lib.ps1) en de ACL-meting. Leeg als de auditronde geen van beide deed.
+# De sectie Platformonderdelen onder de toegestane lijst voor een test-VM: wat de lijst nog blokkeert (CodeIntegrityBlocks.Lib.ps1), de ACL-meting en de tweede lezing van het bewijs na de aanvalstest (programma's buiten
+# Windows, met de vraag of de basis van Windows Edge dekt). Leeg als de auditronde geen van drieen deed.
 function Get-PlatformSectionLine {
     [CmdletBinding()]
     param(
@@ -365,7 +366,8 @@ function Get-PlatformSectionLine {
     $evidence = Get-OptionalProperty -InputObject $Result -Name 'Evidence' -Default $null
     $blocks = Get-OptionalProperty -InputObject $evidence -Name 'Blocks' -Default $null
     $acl = Get-OptionalProperty -InputObject $Result -Name 'PlatformAcl' -Default $null
-    if ($null -eq $evidence -and $null -eq $acl) { return @() }
+    $after = Get-OptionalProperty -InputObject $Result -Name 'PlatformAfter' -Default $null
+    if ($null -eq $evidence -and $null -eq $acl -and $null -eq $after) { return @() }
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add("#### Test-VM $($Result.Index) (gallery $($Result.Gallery), regio $($Result.Region))")
     $lines.Add('')
@@ -377,5 +379,25 @@ function Get-PlatformSectionLine {
     $lines.Add('')
     foreach ($line in @(Get-PlatformAclSectionLine -State $acl)) { $lines.Add($line) }
     $lines.Add('')
+    if ($null -ne $after) {
+        $lines.Add("**Na de aanvalstest (programma's buiten Windows)**")
+        $lines.Add('')
+        foreach ($line in @(Get-CiAfterSectionLine -State $after -EdgeOutcome (Get-CiEdgeOutcome -Result $Result))) { $lines.Add($line) }
+        $lines.Add('')
+    }
     return @($lines)
+}
+
+# De uitkomst van ctl-edge in de aanvalstest van deze test-VM (allowed, blocked, absent, error), of leeg als de aanvalstest er niets over zei.
+function Get-CiEdgeOutcome {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Result
+    )
+
+    $acceptance = Get-OptionalProperty -InputObject $Result -Name 'Acceptance' -Default $null
+    $results = Get-OptionalProperty -InputObject $acceptance -Name 'results' -Default $null
+    if ($null -eq $results -or $null -eq $results.PSObject.Properties['ctl-edge']) { return '' }
+    return [string] $results.PSObject.Properties['ctl-edge'].Value
 }

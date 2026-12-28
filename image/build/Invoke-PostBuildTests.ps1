@@ -73,6 +73,7 @@ function Invoke-TestVmCycle {
         Acceptance = $null
         Evidence = $null
         PlatformAcl = $null
+        PlatformAfter = $null
         Hygiene = $null
         EntraJoin = $null
         FirstBootState = @()
@@ -385,7 +386,7 @@ function Invoke-TestVmCycle {
                     # De feiten van de VM over het logboek zelf, wat de export las en de bestanden per map (zie ConvertFrom-EvidenceFacts): ze staan in de samenvatting ook als er geen gebeurtenissen zijn.
                     $factLines = @(Get-EvidenceFactLine -Facts $received.Facts)
                     if ($received.Events -eq 0) {
-                        [pscustomobject]@{ Summary = 'de VM heeft geen gebeurtenissen 3076, 3077 of 3089. Het beleid in auditmodus is dan niet actief of het logboek is leeg.'; Lines = @($factLines); Blocks = (Get-CiBlockSummary -EventsFile '' -PathPatterns $platformPatterns) }
+                        [pscustomobject]@{ Summary = 'de VM heeft geen gebeurtenissen 3076, 3077 of 3089. Het beleid in auditmodus is dan niet actief of het logboek is leeg.'; Lines = @($factLines); Blocks = (Get-CiBlockSummary -EventsFile '' -PathPatterns $platformPatterns); Truncated = $false }
                     }
                     else {
                         $signers = Invoke-SignerTool -RepositoryRoot $Context.RepositoryRoot -EventsFile $received.File `
@@ -397,6 +398,7 @@ function Invoke-TestVmCycle {
                             Summary = "$($received.Header.Read) gebeurtenissen gelezen, $($received.Events) bewaard in $($received.Chunks) stukken van hoogstens $($script:EvidenceChunkChars) tekens; alleen in de werkmap van de run, nooit als artifact.$cut"
                             Lines = @($factLines) + @($signers.Lines)
                             Blocks = $blocks
+                            Truncated = [bool] $received.Header.Truncated
                         }
                     }
                 }
@@ -459,6 +461,17 @@ function Invoke-TestVmCycle {
         foreach ($warning in @(Get-LayersWarning -Layers $result.Layers)) { $warnings.Add($warning) }
         # De kanarie: AppLocker handhaaft niet, is niet gemeten of de momentopname lukte niet. Dat is een waarschuwing (de late ronde is de uitkomst).
         foreach ($warning in @(Get-AcceptanceRoundsWarning -Result ([pscustomobject] $result))) { $warnings.Add($warning) }
+        # De tweede lezing van het bewijs (CodeIntegrityBlocks.Lib.ps1, Invoke-CiAfterRead; alleen lezen; alleen waar het bewijs van de auditronde is gelezen): na de aanvalstest en na de lagen, voor de eindstand. Het bewijs
+        # van voor de aanvalstest kan niet laten zien of de basis van Windows (DefaultWindows) Edge dekt, want Edge start pas in de aanvalstest. De stap toont alleen de gebeurtenissen die nieuw zijn ten opzichte van de eerste
+        # lezing en onder Program Files, Program Files (x86), ProgramData of Windows\Installer staan. Hij gooit nooit een fout en laat de test niet mislukken (een lezing die niet lukte is een waarschuwing).
+        if ($Mode -eq 'audit' -or $appControlInfo.Mixed) {
+            $result.Stage = 'bewijs-na-aanvalstest'
+            $afterFile = Join-Path $Context.WorkDirectory "evidence\$($Plan.VmName)\codeintegrity-events-after.xml"
+            $result.PlatformAfter = Invoke-TimedStep -Steps $steps -Name 'bewijs-na-aanvalstest' -Clock $clock -Action {
+                Invoke-CiAfterRead -Session $session -Evidence $result.Evidence -OutputFile $afterFile
+            }
+            foreach ($warning in @(Get-CiAfterWarning -State $result.PlatformAfter)) { $warnings.Add($warning) }
+        }
         # De eindstand van de firewall (EndState.Lib.ps1, runcommand\Read-EndState.ps1): wat de dichte firewall aan het einde blokkeert (Security 5157, gegroepeerd), of de VM-agent dan
         # gezond is (dezelfde regels als het veiligheidsnet; alleen lezen) en hoeveel Run Commands er slaagden nadat de firewall dicht was. Alleen lezen; de VM wordt daarna verwijderd. De stap
         # gooit nooit een fout en maakt de test niet mislukt: een ongezonde agent of een eindstand die niet te lezen is, is een waarschuwing.
@@ -635,7 +648,7 @@ function Invoke-TestVmCycle {
 # alleen met postBuild.appControlVariant: de verbodsbasis gehandhaafd met een variant en een herstelknop, de 3077-lijst en de post-mortem), ExperimentLines (de sectie Foutinjectie (experiment): alleen met postBuild.experiment: wat de
 # injectie op de VM deed, de uitkomst en de verwachting naast de meting), LayersLines (de sectie Welke laag deed wat: per poging van
 # de aanvalstest wat het plan en het logboek zeggen, de staat van AppLocker en CiTool en de AppLocker-gebeurtenissen, alleen gelezen), LadderLines (de sectie Herstelladder van de kanarie: alleen als de kanarie nooit blokkeerde: wat de stappen
-# deden en of de kanarie erna blokkeerde; anders leeg), PlatformLines (de sectie Platformonderdelen onder de toegestane lijst: alleen in de auditronde: wat de lijst nog blokkeert (3076 en 3077 per map, bestand, ondertekenaar en UserWriteable) en de ACL-meting van de platformpaden, alleen lezen), StartLines (de sectie Opstart en AppLocker: alleen in de auditronde: de meldingen van de dienstenbeheerder over AppIDSvc met hun tijden, AppLocker op schijf en in het register, de vingerafdruk van de host
+# deden en of de kanarie erna blokkeerde; anders leeg), PlatformLines (de sectie Platformonderdelen onder de toegestane lijst: alleen in de auditronde: wat de lijst nog blokkeert (3076 en 3077 per map, bestand, ondertekenaar en UserWriteable), de ACL-meting van de platformpaden en de tweede lezing na de aanvalstest (programma's buiten Windows, Edge), alleen lezen), StartLines (de sectie Opstart en AppLocker: alleen in de auditronde: de meldingen van de dienstenbeheerder over AppIDSvc met hun tijden, AppLocker op schijf en in het register, de vingerafdruk van de host
 # en de opstartprestatie van Windows, alleen gelezen), BootLines (de sectie Opstartbewijs zonder agent: wat Azure zonder VM-agent over een test-VM zegt die niet antwoordde: de instance view, de seriele log van de beheerde boot diagnostics en of er een screenshot is, alleen lezen), PatternRows (de rijen VM aanmaken en Opstartpatroon voor de bovenkant van de samenvatting: naam en tekst) en SafetyNetLines (de sectie
 # Veiligheidsnet (alleen test-VM): alleen met postBuild.safetyNetMinutes). De regel 'Uitkomst van de tests na de build' zegt bij een geslaagde test in de modus audit 'geslaagd (auditversie)': een auditversie is nooit bruikbaar voor een examen.
 function Invoke-PostBuildTests {

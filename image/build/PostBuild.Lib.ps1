@@ -1107,6 +1107,7 @@ function Test-XmlWellFormed {
 
 # Exporteert de gebeurtenissen op de VM, haalt ze in stukken van hoogstens 3000 tekens op (elk stuk een eigen Run Command-aanroep)
 # en voegt ze samen in een bestand in de werkmap. Het bestand wordt nooit als artifact geüpload: de repository is publiek.
+# ScriptPrefix: regels met variabelen die vooraf op de VM worden gezet (de tweede lezing na de aanvalstest: RiseEvidenceAfterRecordId en RiseEvidencePathPrefixes); Purpose staat achter de omschrijving van elke aanroep.
 function Receive-VmEvidence {
     [CmdletBinding()]
     param(
@@ -1114,11 +1115,16 @@ function Receive-VmEvidence {
         [object] $Session,
 
         [Parameter(Mandatory)]
-        [string] $OutputFile
+        [string] $OutputFile,
+
+        [string] $ScriptPrefix = '',
+
+        [string] $Purpose = ''
     )
 
+    $suffix = $(if ($Purpose) { " ($Purpose)" } else { '' })
     $export = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
-        -ScriptText (Get-RunCommandScriptText -Name 'Export-CodeIntegrityEvents.ps1') -Description 'gebeurtenissen van Code Integrity exporteren'
+        -ScriptText ($ScriptPrefix + (Get-RunCommandScriptText -Name 'Export-CodeIntegrityEvents.ps1')) -Description "gebeurtenissen van Code Integrity exporteren$suffix"
     if (-not $export.Success) {
         throw "Het exporteren van de gebeurtenissen op de VM is mislukt: $($export.Detail)"
     }
@@ -1142,7 +1148,7 @@ function Receive-VmEvidence {
         for ($attempt = 1; $attempt -le $script:EvidenceRetries -and $null -eq $chunk; $attempt++) {
             $text = "`$RiseChunkIndex = $index`n" + (Get-RunCommandScriptText -Name 'Read-EvidenceChunk.ps1')
             $run = Invoke-AzVmRunCommand -ResourceGroup $Session.ResourceGroup -VmName $Session.VmName -WorkDirectory $Session.WorkDirectory `
-                -ScriptText $text -Description "stuk $($index + 1) van het bewijs ophalen"
+                -ScriptText $text -Description "stuk $($index + 1) van het bewijs ophalen$suffix"
             if ($run.Success -and $run.StdOut.Length -eq $expected -and $run.StdOut -match '^[A-Za-z0-9+/=]+$') {
                 $chunk = $run.StdOut
             }
@@ -2298,6 +2304,10 @@ function Format-TestVmLine {
     $platformAcl = Get-OptionalProperty -InputObject $Result -Name 'PlatformAcl' -Default $null
     if ($null -ne $platformAcl) {
         $lines.Add("  - ACL-meting van de platformpaden (alleen lezen): $(Get-PlatformAclOutcomeText -State $platformAcl) Zie de sectie 'Platformonderdelen onder de toegestane lijst' hieronder.")
+    }
+    $platformAfter = Get-OptionalProperty -InputObject $Result -Name 'PlatformAfter' -Default $null
+    if ($null -ne $platformAfter) {
+        $lines.Add("  - Na de aanvalstest (programma's buiten Windows, alleen lezen): $(Get-CiAfterOutcomeText -State $platformAfter) Zie de sectie 'Platformonderdelen onder de toegestane lijst' hieronder.")
     }
     if ($Result.FirstBootState) {
         $lines.Add('  - Staat van de eerste start op de VM:')

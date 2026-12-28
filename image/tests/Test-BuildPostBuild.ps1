@@ -348,6 +348,8 @@ function Set-FakeAz {
         Experiment = $null
         Measurement = $null
         PlatformAcl = $null
+        EvidenceAfter = $null
+        AfterExportFails = $false
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
     Clear-AzDeploymentValidation
@@ -383,6 +385,10 @@ function Set-FakeAz {
         PlatformAclRuns = 0
         PlatformAclCalls = [System.Collections.Generic.List[string]]::new()
         PlatformAclChunkReads = 0
+        AfterExports = [System.Collections.Generic.List[string]]::new()
+        AfterChunkReads = 0
+        CurrentEvidence = $null
+        CurrentIsAfter = $false
         MeasurementTimelineReads = 0
         MeasurementCalls = [System.Collections.Generic.List[object]]::new()
         CanaryRuns = 0
@@ -694,8 +700,23 @@ function Invoke-VmFakeCommand {
                 return New-RunCommandAnswer -StdOut ('RISE-HYGIENE ' + ($values | ConvertTo-Json -Depth 6 -Compress))
             }
             if ($text -match 'RISE-EVIDENCE') {
+                # De tweede lezing (na de aanvalstest) zet RiseEvidenceAfterRecordId vooraf; ze krijgt een eigen bewijs (Evidence na, standaard leeg: lengte 0).
+                if ($text -match '(?m)^\$RiseEvidenceAfterRecordId = ') {
+                    $fake.AfterExports.Add((@($text -split "`n") | Select-Object -First 3) -join "`n")
+                    if ($options.AfterExportFails) { return New-RunCommandAnswer -StdOut '' -StdErr 'Get-WinEvent : er is geen logboek met die naam' }
+                    $fake.CurrentIsAfter = $true
+                    $fake.CurrentEvidence = $(if ($null -ne $options.EvidenceAfter) { $options.EvidenceAfter } else { [pscustomobject]@{ Encoded = ''; Output = ('RISE-EVIDENCE read=0 groups=0 unique=0 kept=0 truncated=0 length=0 sha256=' + ('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')) } })
+                    return New-RunCommandAnswer -StdOut $fake.CurrentEvidence.Output
+                }
+                $fake.CurrentIsAfter = $false
                 if ($options.ExportFails) { return New-RunCommandAnswer -StdOut '' -StdErr 'Get-WinEvent : er is geen logboek met die naam' }
                 return New-RunCommandAnswer -StdOut $options.Evidence.Output
+            }
+            if ($text -match '\$RiseChunkIndex = (\d+)' -and $fake.CurrentIsAfter) {
+                $index = [int] $Matches[1]
+                $fake.AfterChunkReads++
+                $encoded = $fake.CurrentEvidence.Encoded
+                return New-RunCommandAnswer -StdOut $encoded.Substring($index * 3000, [math]::Min(3000, $encoded.Length - ($index * 3000)))
             }
             if ($text -match '\$RiseChunkIndex = (\d+)') {
                 $index = [int] $Matches[1]
@@ -1579,6 +1600,7 @@ try {
         Assert-Equal 0 $script:VmFake.CanaryRuns 'in de gehandhaafde ronde draait de kanarie niet: ze heeft FullLanguage nodig (de launcher)'
         Assert-Equal 0 @($all | Where-Object { $_ -match '(?m)^# Run-EnforcementCanary\.ps1 - ' }).Count 'er is geen kanarie en geen vroege ronde van de aanvalstest in de gehandhaafde ronde'
         Assert-Equal 0 @($all | Where-Object { $_ -match '(?m)^# Read-(Start|Enforcement)Evidence\.ps1 - ' }).Count 'en ook geen evidentie van de start (noch van de kanarie en het bewijs van de eerste start): die draait alleen in de auditronde'
+        Assert-Equal 0 $script:VmFake.AfterExports.Count 'en geen tweede lezing van het bewijs na de aanvalstest: die draait alleen in de auditronde'
         Assert-Equal 1 $script:VmFake.EndStateReads 'de eindstand is een keer gelezen'
         Assert-Equal 1 $script:VmFake.AcceptanceRuns 'de aanvalstest draaide een keer (Run-Acceptance.ps1, met -Apply)'
         Assert-True ($script:VmFake.AcceptanceChunkReads -ge 1) 'en het resultaat is in stukken gelezen'
@@ -2105,7 +2127,7 @@ try {
         Assert-True ($script:VmFake.PlatformAclChunkReads -ge 1 -and @($result.Results[0].Steps | Where-Object { $_.Name -eq 'platformpaden' }).Count -eq 1) 'het resultaatbestand is in stukken opgehaald en de meting is een eigen stap'
         $aclIndex = -1; $evidenceIndex = -1; $acceptanceAfterIndex = -1
         for ($i = 0; $i -lt $script:VmFake.ScriptTexts.Count; $i++) {
-            if ($script:VmFake.ScriptTexts[$i] -match 'RISE-EVIDENCE') { $evidenceIndex = $i }
+            if ($script:VmFake.ScriptTexts[$i] -match 'RISE-EVIDENCE' -and $script:VmFake.ScriptTexts[$i] -notmatch '(?m)^\$RiseEvidenceAfterRecordId = ') { $evidenceIndex = $i }
             if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Run-PlatformAclMeasurement\.ps1 - ') { $aclIndex = $i }
             if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Run-Acceptance\.ps1 - ') { $acceptanceAfterIndex = $i }
         }
@@ -2126,11 +2148,11 @@ try {
         $expectedChunks = [int] [math]::Ceiling($fixture.Length / 3000.0)
         Assert-Equal $expectedChunks $chunkCalls.Count 'een Run Command-aanroep per stuk van hoogstens 3000 tekens'
         foreach ($index in 0..($expectedChunks - 1)) { Assert-True ($script:VmFake.ChunkAttempts.ContainsKey($index)) "stuk $index is opgehaald" }
-        $export = @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'RISE-EVIDENCE' })
+        $export = @($script:VmFake.ScriptTexts | Where-Object { $_ -match 'RISE-EVIDENCE' -and $_ -notmatch '(?m)^\$RiseEvidenceAfterRecordId = ' })
         Assert-Equal 1 $export.Count 'een export'
         $acceptanceIndex = -1; $exportIndex = -1
         for ($i = 0; $i -lt $script:VmFake.ScriptTexts.Count; $i++) {
-            if ($script:VmFake.ScriptTexts[$i] -match 'RISE-EVIDENCE') { $exportIndex = $i }
+            if ($script:VmFake.ScriptTexts[$i] -match 'RISE-EVIDENCE' -and $script:VmFake.ScriptTexts[$i] -notmatch '(?m)^\$RiseEvidenceAfterRecordId = ') { $exportIndex = $i }
             if ($script:VmFake.ScriptTexts[$i] -match '(?m)^# Run-Acceptance\.ps1 - ') { $acceptanceIndex = $i }
         }
         Assert-True ($exportIndex -gt 0 -and $acceptanceIndex -gt $exportIndex) 'het bewijs is verzameld voor de aanvalstest, zodat de aanvallen het niet vervuilen'
@@ -2446,6 +2468,97 @@ try {
         Assert-True $retried.Passed 'een stuk dat de eerste keer te kort was, wordt opnieuw opgehaald'
         Assert-Equal 2 $script:VmFake.ChunkAttempts[1] 'twee pogingen voor stuk 1'
         Assert-Equal 1 $script:VmFake.ChunkAttempts[0] 'een poging voor stuk 0'
+    }
+
+    Invoke-ImageTest -Name 'Audit: na de aanvalstest en de lagen en voor de eindstand wordt het bewijs een tweede keer gelezen (alleen nieuwe gebeurtenissen buiten Windows, met de grens van de eerste lezing): een eigen stap, een bestand in de werkmap, een tabel in de sectie, het antwoord over Edge en een regel bij de test-VM' -Action {
+        $first = New-EvidenceFixture -Xml (New-EventsXml -Count 4) -Read 4 -Kept 4
+        $eventXml = {
+            param([int] $Id, [int] $Record, [string] $Activity, [string] $Data)
+            "<Event xmlns=`"http://schemas.microsoft.com/win/2004/08/events/event`"><System><EventID>$Id</EventID><EventRecordID>$Record</EventRecordID><Correlation ActivityID=`"{00000000-0000-0000-0000-$Activity}`"/></System><EventData>$Data</EventData></Event>"
+        }
+        $volume = '\Device\HarddiskVolume3\'
+        $afterXml = '<Events>' +
+            (& $eventXml 3076 10 '000000000601' ('<Data Name="File Name">' + $volume + 'Program Files (x86)\Microsoft\Edge\Application\msedge.exe</Data><Data Name="UserWriteable">false</Data>')) +
+            (& $eventXml 3089 11 '000000000601' '<Data Name="SignatureType">1</Data><Data Name="PublisherName">Microsoft Corporation</Data>') +
+            (& $eventXml 3077 12 '000000000602' ('<Data Name="File Name">' + $volume + 'ProgramData\Tool\x.exe</Data><Data Name="UserWriteable">true</Data>')) + '</Events>'
+        $after = New-EvidenceFixture -Xml $afterXml -Read 3 -Kept 3
+        Set-FakeAz -Options @{
+            Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }, @{ Ready = $false; Reasons = @('reboot-pending') })
+            ProbesAfterRestart = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') })
+            Evidence = $first
+            EvidenceAfter = $after
+        }
+        $context = New-HookContext -Name 's7n' -NoAppControl
+        $captured = Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }
+        $result = $captured.Value
+        $text = $result.Lines -join "`n"
+        Assert-Equal 1 $script:VmFake.AfterExports.Count 'de tweede lezing draait een keer'
+        Assert-Equal "`$RiseEvidenceAfterRecordId = 4`n`$RiseEvidencePathPrefixes = @('program files\','program files (x86)\','programdata\','windows\installer\')`n`$RiseEvidenceCountSeconds = 0" $script:VmFake.AfterExports[0] 'met het hoogste recordnummer van de eerste lezing (4), de voorvoegsels van het pad en geen tijd voor het tellen van het hele logboek'
+        Assert-True ($script:VmFake.AfterChunkReads -ge 1) 'het bewijs is in stukken opgehaald'
+        $acceptanceIndex = -1; $layersIndex = -1; $afterIndex = -1; $endStateIndex = -1
+        for ($i = 0; $i -lt $script:VmFake.ScriptTexts.Count; $i++) {
+            $item = $script:VmFake.ScriptTexts[$i]
+            if ($item -match '(?m)^# Run-Acceptance\.ps1 - ') { $acceptanceIndex = $i }
+            if ($item -match '(?m)^# Read-AppControlLayers\.ps1 - ') { $layersIndex = $i }
+            if ($item -match 'RISE-EVIDENCE' -and $item -match '(?m)^\$RiseEvidenceAfterRecordId = ') { $afterIndex = $i }
+            if ($item -match '(?m)^# Read-EndState\.ps1 - ') { $endStateIndex = $i }
+        }
+        Assert-True ($acceptanceIndex -ge 0 -and $layersIndex -gt $acceptanceIndex -and $afterIndex -gt $layersIndex -and $endStateIndex -gt $afterIndex) 'na de aanvalstest en de lagen, voor de eindstand'
+        $names = @($result.Results[0].Steps | ForEach-Object { $_.Name })
+        $iLayers = [array]::IndexOf($names, 'lagen'); $iAfter = [array]::IndexOf($names, 'bewijs-na-aanvalstest'); $iEnd = [array]::IndexOf($names, 'eindstand')
+        Assert-True ($iLayers -ge 0 -and $iAfter -gt $iLayers -and $iEnd -gt $iAfter) "een eigen stap in de duur per stap, tussen lagen en eindstand ($($names -join ', '))"
+        $afterFile = Join-Path $context.WorkDirectory 'evidence\vm-risetest-1\codeintegrity-events-after.xml'
+        Assert-True (Test-Path -LiteralPath $afterFile) 'het bewijs van de tweede lezing staat in de werkmap'
+        Assert-Equal $afterXml ([IO.File]::ReadAllText($afterFile)) 'en is gelijk aan wat de VM exporteerde'
+        $platform = @($result.PlatformLines) -join "`n"
+        Assert-True ($platform.Contains("**Na de aanvalstest (programma's buiten Windows)**") -and $platform.Contains('recordnummer boven 4') -and $platform.Contains('| 3076 | Program Files (x86)\Microsoft\Edge | msedge.exe | Microsoft Corporation | false | 1 |') -and $platform.Contains('| 3077 | ProgramData\Tool | x.exe | onbekend (geen 3089) | true | 1 |')) "de tabel van de tweede lezing in de sectie`n$platform"
+        Assert-True ($platform.Contains('Dekt de basis van Windows (DefaultWindows) Edge? NEE, niet helemaal: de lezing heeft 1 gebeurtenissen voor 1 bestanden onder Program Files (x86)\Microsoft\Edge\Application (msedge.exe zelf: 1 gebeurtenissen')) 'het antwoord over Edge: msedge.exe staat in de tabel'
+        Assert-True ($text.Contains("Na de aanvalstest (programma's buiten Windows, alleen lezen): 2 nieuwe gebeurtenissen (3076: 1, 3077: 1) voor 2 bestanden buiten Windows; msedge.exe: 1 gebeurtenissen, andere bestanden onder Edge\Application: 0. Zie de sectie 'Platformonderdelen onder de toegestane lijst' hieronder.")) 'de regel bij de test-VM'
+        Assert-Equal 0 @($result.Results[0].Warnings | Where-Object { $_ -match 'tweede lezing' }).Count 'een geslaagde lezing geeft geen waarschuwing'
+        Assert-True ($platform -cnotmatch '[^\x20-\x7e\n]') 'alleen ASCII'
+        $evidenceFiles = @(Get-ChildItem -LiteralPath $context.WorkDirectory -Recurse -File | Where-Object { $_.FullName -match 'evidence' } | ForEach-Object { $_.Name })
+        Assert-True ($evidenceFiles.Count -eq 3 -and $evidenceFiles -contains 'codeintegrity-events.xml' -and $evidenceFiles -contains 'codeintegrity-events-after.xml' -and $evidenceFiles -contains 'signers.json') 'drie bestanden in de werkmap, nooit als artifact'
+        Assert-Equal 1 $script:VmFake.Deleted 'opgeruimd'
+        Assert-NoSecrets -Text ($captured.Output + "`n" + $text) -Where 'het log en de samenvatting'
+    }
+
+    Invoke-ImageTest -Name 'Audit: de tweede lezing zonder nieuwe gebeurtenissen (een lege uitvoer), met een eerste lezing die mislukte (niets naar de VM, de sectie zegt waarom) en met een tweede lezing die mislukt (een waarschuwing, de test blijft zoals ze was)' -Action {
+        $first = New-EvidenceFixture -Xml (New-EventsXml -Count 4) -Read 4 -Kept 4
+        $probes = @{
+            Probes = @(@{ Ready = $false; Reasons = @('first-boot-incomplete') }, @{ Ready = $false; Reasons = @('reboot-pending') })
+            ProbesAfterRestart = @(@{ Ready = $false; Reasons = @('appcontrol-allow-not-enforced', 'appcontrol-deny-not-enforced') })
+        }
+        $options = @{}
+        foreach ($key in $probes.Keys) { $options[$key] = $probes[$key] }
+        $options.Evidence = $first
+        Set-FakeAz -Options $options
+        $context = New-HookContext -Name 's7o' -NoAppControl
+        $empty = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        $emptyPlatform = @($empty.PlatformLines) -join "`n"
+        Assert-Equal 1 $script:VmFake.AfterExports.Count 'de tweede lezing draait'
+        Assert-True ($emptyPlatform.Contains("Geen nieuwe gebeurtenis 3076 of 3077 voor programma's buiten Windows na de aanvalstest.") -and $emptyPlatform.Contains('NIET te zeggen: de aanvalstest gaf geen uitkomst voor ctl-edge')) 'een lege lezing: geen tabel, wel het antwoord over Edge (zonder ctl-edge in de aanvalstest niet te zeggen)'
+        Assert-Equal 0 $script:VmFake.AfterChunkReads 'er is niets opgehaald'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $context.WorkDirectory 'evidence\vm-risetest-1\codeintegrity-events-after.xml'))) 'zonder gebeurtenissen geen bestand'
+        Assert-Equal 0 @($empty.Results[0].Warnings | Where-Object { $_ -match 'tweede lezing' }).Count 'geen waarschuwing'
+
+        $options.ExportFails = $true
+        Set-FakeAz -Options $options
+        $context = New-HookContext -Name 's7p' -NoAppControl
+        $noFirst = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-Equal 0 $script:VmFake.AfterExports.Count 'zonder eerste lezing gaat er niets naar de VM'
+        $noFirstPlatform = @($noFirst.PlatformLines) -join "`n"
+        Assert-True ($noFirstPlatform.Contains('**Na de aanvalstest (programma''s buiten Windows)**') -and $noFirstPlatform.Contains('NIET gelezen: de eerste lezing van het bewijs is er niet (of was niet te lezen): zonder haar is niet vast te stellen wat nieuw is.')) "de sectie zegt waarom`n$noFirstPlatform"
+        Assert-Equal 0 @($noFirst.Results[0].Warnings | Where-Object { $_ -match 'tweede lezing' }).Count 'een overgeslagen lezing is geen waarschuwing'
+
+        $options.ExportFails = $false
+        $options.AfterExportFails = $true
+        Set-FakeAz -Options $options
+        $context = New-HookContext -Name 's7q' -NoAppControl
+        $failed = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-Equal 1 $script:VmFake.AfterExports.Count 'de tweede lezing is geprobeerd'
+        Assert-Equal 1 @($failed.Results[0].Warnings | Where-Object { $_ -match 'De tweede lezing van het bewijs na de aanvalstest is niet gelukt \(de tweede lezing van het bewijs is mislukt: De VM gaf geen kopregel van het bewijs terug' -and $_ -match 'NIET gemeten' }).Count 'een waarschuwing met de reden'
+        Assert-True ($failed.Passed -eq $empty.Passed) 'de uitkomst van de test verandert er niet door'
+        Assert-True ((@($failed.PlatformLines) -join "`n").Contains('NIET gelezen: de tweede lezing van het bewijs is mislukt')) 'de sectie zegt NIET gelezen met de reden'
     }
 
     Invoke-ImageTest -Name 'Fouten voor de probe: VM-agent die niet Ready wordt, een uitrol die mislukt en een replicatie die faalt' -Action {
