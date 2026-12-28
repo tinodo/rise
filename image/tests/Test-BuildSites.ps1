@@ -117,15 +117,15 @@ try {
         Assert-Equal 'example.com,example.org' (@($restored.sites) -join ',') 'zonder sleutel weer het plafond'
     }
 
-    Invoke-ImageTest -Name 'Configuraties: de volle builds testen hun eigen plafond met een host die bestaat; de testconfiguraties van de bestaande versie testen geen sites' -Action {
-        foreach ($name in 'rise-smoke.json', 'rise-smoke-deny.json', 'rise-smoke-deny-appid-prestart.json', 'rise-smoke-deny-appid-disabled.json', 'rise-smoke-deny-appid-meting.json', 'rise-smoke-deny-knop-proef.json', 'rise-test.json', 'rise-test-aib.json', 'rise-smoke-control.json') {
+    Invoke-ImageTest -Name 'Configuraties: de volle builds en de configuratie voor de gehandhaafde lijst (versie 2026.12.9) testen hun eigen plafond met een host die bestaat; de testconfiguraties van de bestaande versie 2026.12.2 testen geen sites' -Action {
+        foreach ($name in 'rise-smoke.json', 'rise-smoke-deny.json', 'rise-smoke-deny-appid-prestart.json', 'rise-smoke-deny-appid-disabled.json', 'rise-smoke-deny-appid-meting.json', 'rise-smoke-deny-knop-proef.json', 'rise-test.json', 'rise-test-aib.json', 'rise-smoke-control.json', 'rise-smoke-test-variant-lijst.json') {
             $config = Read-ConfigObject -Name $name
             Assert-Equal 'example.com' (@($config.edge.allowedSites) -join ',') "$name : het plafond is example.com (IANA: lost op en luistert op 443)"
             Assert-True ($null -eq $config.postBuild.PSObject.Properties['sites']) "$name : geen postBuild.sites, dus het testprofiel krijgt het plafond"
             $settings = Get-PostBuildSettings -Config $config
             Assert-Equal 'example.com' ($settings.Sites -join ',') "$name : het testprofiel heeft example.com, zodat rise-edge-sites-N echt wordt getest"
         }
-        foreach ($name in 'rise-smoke-test.json', 'rise-smoke-test-overlay.json', 'rise-smoke-test-variant.json', 'rise-smoke-test-variant-lijst.json', 'rise-smoke-test-variant-beide.json') {
+        foreach ($name in 'rise-smoke-test.json', 'rise-smoke-test-overlay.json', 'rise-smoke-test-variant.json', 'rise-smoke-test-variant-beide.json') {
             $config = Read-ConfigObject -Name $name
             Assert-Equal 'exam.example.nl' (@($config.edge.allowedSites) -join ',') "$name : het plafond van de bestaande versie 2026.12.2"
             Assert-True ($null -ne $config.postBuild.PSObject.Properties['sites'] -and @($config.postBuild.sites).Count -eq 0) "$name : postBuild.sites is leeg"

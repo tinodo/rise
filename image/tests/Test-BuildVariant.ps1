@@ -524,7 +524,7 @@ function Invoke-Proof {
 # --- De toetsen ---
 
 try {
-    Invoke-ImageTest -Name 'Configuratie: postBuild.appControlVariant staat alleen in de drie eigen configuraties (kopieen van rise-smoke-test.json: verbodsbasis, toegestane lijst, beide), het schema weigert onbekende sleutels en een te korte of te lange knop, en een sleutel zonder enige beleidsregel op enforced wordt geweigerd' -Action {
+    Invoke-ImageTest -Name 'Configuratie: postBuild.appControlVariant staat alleen in de drie eigen configuraties (kopieen van rise-smoke-test.json: verbodsbasis, toegestane lijst, beide; die voor de lijst heeft vier eigen waarden voor versie 2026.12.9), het schema weigert onbekende sleutels en een te korte of te lange knop, en een sleutel zonder enige beleidsregel op enforced wordt geweigerd' -Action {
         $withVariant = @(Get-ChildItem -LiteralPath (Join-Path (Get-RepositoryRoot) 'image\config') -Filter '*.json' -File | Where-Object {
                 $json = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
                 $postBuild = Get-OptionalProperty -InputObject $json -Name 'postBuild'
@@ -536,7 +536,17 @@ try {
         foreach ($name in $expected.Keys) {
             $copy = Get-Content -LiteralPath (Join-Path (Get-RepositoryRoot) "image\config\$name") -Raw | ConvertFrom-Json
             $copy.postBuild.PSObject.Properties.Remove('appControlVariant')
-            Assert-Equal ($base | ConvertTo-Json -Depth 20) ($copy | ConvertTo-Json -Depth 20) "$name : verder is het rise-smoke-test.json"
+            # Een verse kopie van de basis per configuratie. De configuratie voor de gehandhaafde lijst test versie 2026.12.9 en wijkt op vier plekken af (een eerste start tot 30 minuten, Edge in het testprofiel, het plafond example.com van
+            # die versie en daarom geen postBuild.sites: de basis heeft het plafond van 2026.12.2 en een lege lijst); verder is ook zij gelijk aan de basis.
+            $reference = $base | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+            if ($name -eq 'rise-smoke-test-variant-lijst.json') {
+                Assert-True ($copy.postBuild.firstBootTimeoutMinutes -eq 30 -and (@($copy.postBuild.platformApps) -join ',') -eq 'edge' -and (@($copy.edge.allowedSites) -join ',') -eq 'example.com' -and $null -eq $copy.postBuild.PSObject.Properties['sites']) "$name : een eerste start tot 30 minuten, Edge in het testprofiel, het plafond example.com en geen postBuild.sites"
+                foreach ($document in $reference, $copy) {
+                    foreach ($key in 'firstBootTimeoutMinutes', 'platformApps', 'sites') { $document.postBuild.PSObject.Properties.Remove($key) }
+                    $document.edge.PSObject.Properties.Remove('allowedSites')
+                }
+            }
+            Assert-Equal ($reference | ConvertTo-Json -Depth 20) ($copy | ConvertTo-Json -Depth 20) "$name : verder is het rise-smoke-test.json"
             $config = Read-ImageConfig -Path "image/config/$name" -CheckPacks
             $settings = Get-PostBuildSettings -Config $config
             $variant = $settings.AppControlVariant
