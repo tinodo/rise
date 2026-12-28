@@ -108,6 +108,8 @@ public sealed class FuzzIdentityGateway : IIdentityGateway
         this.faults = faults;
     }
 
+    public bool RemovesDevices => inner.RemovesDevices;
+
     public Task<PortCallResult<bool>> DeleteAsync(
         DeleteIdentityRequest request,
         CancellationToken cancellationToken) =>

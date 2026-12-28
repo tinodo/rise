@@ -967,6 +967,12 @@ public sealed record ReconcileParameters
 
     public bool AvdEnabled { get; }
 
+    /// <summary>
+    /// The identity gateway deletes nothing: a seat finishes after its VM is
+    /// gone and its Entra device, if any, is left for a person.
+    /// </summary>
+    public bool EntraDevicesRemovedByPerson { get; init; }
+
     public int MaxActionsPerTick { get; }
 
     public TimeSpan CreateTimeout { get; }
@@ -3359,6 +3365,18 @@ public static class Reconciler
                     nowUtc);
                 actionKind = ReconcileActionKind.Transition;
                 rule = "§5.9 / VM deletion explicitly confirmed";
+                break;
+            case CleanupPhase.IdentityDeletePending
+                or CleanupPhase.IdentityDeleteSubmitted
+                when context.Parameters.EntraDevicesRemovedByPerson:
+                updated = SeatStateMachine.LeaveIdentityCleanupToPerson(
+                    original,
+                    intent.Resources,
+                    nowUtc);
+                actionKind = ReconcileActionKind.Transition;
+                rule = "§5.9 / Entra device of "
+                    + $"{intent.Resources.VmName}, if any, left for a "
+                    + "person; RISE did not delete it";
                 break;
             case CleanupPhase.IdentityDeletePending:
                 updated = SeatStateMachine.MarkIdentityDeleteSubmitted(

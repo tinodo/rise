@@ -440,6 +440,54 @@ public sealed partial class TickRunnerTests
     }
 
     [TestMethod]
+    public async Task RunAsync_GatewayThatRemovesNoDevicesReleasesWithoutADelete()
+    {
+        var fixture = Fixture(1);
+        var seat = fixture.Store.GetSeat(
+            fixture.Plan.ExamId,
+            1)!;
+        var releasing = SeatStateMachine.Transition(
+            seat,
+            SeatState.Creating,
+            fixture.Now);
+        releasing = SeatStateMachine.Transition(
+            releasing,
+            SeatState.Failed,
+            fixture.Now,
+            FailureReason.AllocationFailed);
+        releasing = SeatStateMachine.Transition(
+            releasing,
+            SeatState.Abandoned,
+            fixture.Now);
+        releasing = SeatStateMachine.Transition(
+            releasing,
+            SeatState.Releasing,
+            fixture.Now);
+        releasing = SeatStateMachine.QueueCurrentAttemptCleanup(
+            releasing,
+            fixture.Now);
+        releasing = SeatStateMachine.ConfirmVmDeleted(
+            releasing,
+            releasing.CleanupIntents.Single().Resources,
+            fixture.Now);
+        _ = await fixture.Store.TryReplaceSeatAsync(
+            fixture.Plan.ExamId,
+            seat.Version,
+            releasing,
+            CancellationToken.None);
+        fixture.Identity.RemovesDevices = false;
+
+        await RunToReady(Runner(fixture), fixture, 2);
+
+        var stored = fixture.Store.GetSeat(
+            fixture.Plan.ExamId,
+            1)!;
+        Assert.AreEqual(SeatState.Released, stored.State);
+        Assert.AreEqual(0, stored.CleanupIntents.Count);
+        Assert.AreEqual(0, fixture.Identity.DeletedObjectIds.Count);
+    }
+
+    [TestMethod]
     public async Task InMemorySeatStore_UsesExactVersion()
     {
         var fixture = Fixture(1);
@@ -1130,6 +1178,8 @@ public sealed partial class TickRunnerTests
             this.compute = compute;
             this.clock = clock;
         }
+
+        public bool RemovesDevices { get; set; } = true;
 
         public List<string> DeletedObjectIds { get; } = [];
 

@@ -503,6 +503,9 @@ public sealed class DisabledAvdGateway : IAvdGateway
     }
 }
 
+/// <summary>
+/// RISE verwijdert zelf geen Entra-apparaten; een persoon doet dat.
+/// </summary>
 public sealed class DisabledIdentityGateway : IIdentityGateway
 {
     private readonly TimeProvider timeProvider;
@@ -513,6 +516,8 @@ public sealed class DisabledIdentityGateway : IIdentityGateway
         this.timeProvider = timeProvider ?? TimeProvider.System;
     }
 
+    public bool RemovesDevices => false;
+
     public Task<PortCallResult<bool>> DeleteAsync(
         DeleteIdentityRequest request,
         CancellationToken cancellationToken)
@@ -520,7 +525,11 @@ public sealed class DisabledIdentityGateway : IIdentityGateway
         ArgumentNullException.ThrowIfNull(request);
         cancellationToken.ThrowIfCancellationRequested();
         return Task.FromResult(
-            new PortCallResult<bool>(true, true));
+            new PortCallResult<bool>(
+                false,
+                azureErrorCode: "EntraDeviceRemovalNotAvailable",
+                azureErrorMessage:
+                    "RISE verwijdert geen Entra-apparaten; een persoon doet dat."));
     }
 
     public Task<PortCallResult<IReadOnlyList<IdentityObservation>>>
@@ -544,7 +553,7 @@ public sealed class DisabledIdentityGateway : IIdentityGateway
                     .Select(resources =>
                         new IdentityObservation(
                             resources.VmName,
-                            true,
+                            false,
                             now))
                     .ToArray()));
     }

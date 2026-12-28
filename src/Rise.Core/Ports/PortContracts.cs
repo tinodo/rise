@@ -548,6 +548,12 @@ public sealed record IdentityObservation(
 public interface IIdentityGateway
 {
     /// <summary>
+    /// Onwaar als deze adapter geen apparaten verwijdert. De engine laat het
+    /// apparaat dan voor een persoon staan en meldt het nooit als verwijderd.
+    /// </summary>
+    bool RemovesDevices => true;
+
+    /// <summary>
     /// Verwijdert uitsluitend op het in de seat/adapteropslag gekoppelde object-ID.
     /// Een naam alleen is nooit voldoende autorisatie.
     /// </summary>
