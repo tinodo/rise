@@ -1,4 +1,13 @@
+using System.Collections.Frozen;
+
 namespace Rise.Core;
+
+// Host: replace this host. Wave: every host of this image or profile would fail the same way.
+public enum LifecycleFailureClass
+{
+    Host,
+    Wave,
+}
 
 public enum FailureKind
 {
@@ -67,7 +76,8 @@ public sealed record FailureClassification
         FailureSignal? signal = null,
         bool blocksLaterBatches = false,
         bool allowsZoneFallback = true,
-        bool allowsVmSizeFallback = true)
+        bool allowsVmSizeFallback = true,
+        LifecycleFailureClass? lifecycleClass = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(ruleOrParameter);
         if (retryAfter is { } delay && delay < TimeSpan.Zero)
@@ -92,6 +102,7 @@ public sealed record FailureClassification
         BlocksLaterBatches = blocksLaterBatches;
         AllowsZoneFallback = allowsZoneFallback;
         AllowsVmSizeFallback = allowsVmSizeFallback;
+        LifecycleClass = lifecycleClass;
     }
 
     public FailureReason? Reason { get; }
@@ -113,6 +124,9 @@ public sealed record FailureClassification
     public bool AllowsZoneFallback { get; }
 
     public bool AllowsVmSizeFallback { get; }
+
+    // Null for Azure call failures; set for failures of a host after its VM runs.
+    public LifecycleFailureClass? LifecycleClass { get; }
 
     public bool IsTransient => Kind == FailureKind.Transient;
 
@@ -136,6 +150,59 @@ public sealed record FailureClassification
 
 public static class FailureClassifier
 {
+    // Reason codes of the guest scripts whose cause is the image, the profile, the tenant or the pool token.
+    public static IReadOnlySet<string> DefaultWaveReasons { get; } = new[]
+    {
+        "no-rise-image", "modules-missing", "ceiling-missing", "probe-missing", "register-host-missing",
+        "installer-missing", "msi-not-found", "msi-ambiguous", "msi-unreadable", "msi-not-in-manifest",
+        "msi-hash-mismatch", "msi-signature-invalid", "msi-publisher-mismatch", "msi-logging-policy",
+        "cmdline-auditing-enabled", "cmdline-auditing-unknown", "cmdline-auditing-unreadable", "cmdline-auditing-on",
+        "profile-missing", "profile-invalid", "profile-not-base64", "profile-too-large", "profile-not-utf8",
+        "profile-not-json", "tenant-mismatch", "entra-join-timeout", "token-unusable",
+    }.ToFrozenSet(StringComparer.Ordinal);
+
+    // A guest reason is never a capacity problem: no retry of the same attempt and no walk over zones or sizes.
+    // A code this list does not know is a host failure, so it is replaced and counts towards a wave stop.
+    public static FailureClassification ClassifyHostStep(
+        HostStep step,
+        string? reasonCode,
+        IReadOnlySet<string>? waveReasons = null)
+    {
+        var signal = new FailureSignal(code: reasonCode);
+        var code = signal.Code ?? string.Empty;
+        var lifecycleClass = (waveReasons ?? DefaultWaveReasons).Contains(code)
+            ? LifecycleFailureClass.Wave
+            : LifecycleFailureClass.Host;
+        var reason = step switch
+        {
+            HostStep.LoginExtension => FailureReason.JoinFailed,
+            HostStep.FirstStart when code is "entra-join-timeout" or "not-entra-joined"
+                or "tenant-mismatch" or "tenant-unreadable" or "attempts-exhausted" => FailureReason.JoinFailed,
+            HostStep.FirstStart => FailureReason.FirstStartFailed,
+            HostStep.Restart => FailureReason.RestartFailed,
+            HostStep.Enforcement => FailureReason.EnforcementNotProven,
+            HostStep.Register => FailureReason.AgentNotRegistered,
+            HostStep.SessionHost => FailureReason.HealthCheckFailed,
+            HostStep.Probe => FailureReason.ProbeFailed,
+            _ => throw new ArgumentOutOfRangeException(nameof(step)),
+        };
+
+        return new FailureClassification(
+            reason,
+            FailureKind.PermanentSeat,
+            null,
+            lifecycleClass == LifecycleFailureClass.Wave
+                ? $"{step} failed for a cause every host shares; stop the wave."
+                : $"{step} failed on this host; replace it in the same pool. Repeats of one reason stop the wave.",
+            retrySameAttempt: false,
+            FailureScope.Seat,
+            signal,
+            blocksLaterBatches: false,
+            allowsZoneFallback: false,
+            allowsVmSizeFallback: false,
+            lifecycleClass);
+    }
+
     public static FailureClassification Classify(
         string? code,
         int? httpStatus = null,
@@ -373,7 +440,10 @@ public static class FailureClassifier
                 FailureReason.JoinFailed
                     or FailureReason.AgentNotRegistered
                     or FailureReason.HealthCheckFailed
-                    or FailureReason.ProbeFailed =>
+                    or FailureReason.ProbeFailed
+                    or FailureReason.FirstStartFailed
+                    or FailureReason.RestartFailed
+                    or FailureReason.EnforcementNotProven =>
                     (
                         FailureKind.PermanentSeat,
                         FailureScope.Seat,
