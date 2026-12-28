@@ -59,3 +59,7 @@ d02b1f73-3407-48ae-ba88-e8213c6761f1
 # Office (Klik-en-Klaar): de mapnaam onder C:\ProgramData\Microsoft\ClickToRun waar integrator.exe staat. Gemeten op een Microsoft 365-installatie (16.0.20729) en genoemd in openbare bestandsdatabases
 # (systemexplorer.net). Of de naam bij elke installatie hetzelfde is, is niet bewezen; het Office-pakket noemt het exacte pad in declares.executables en de bouw meldt een ander pad als nieuw programma.
 9ac08e99-230b-47e8-9721-4577b7f124ea
+
+# Office Deployment Tool (pakket rise-office): de map op download.microsoft.com waar officedeploymenttool_20527-20150.exe staat (versie 16.0.20527.20150). Een publiek adres uit de Download Center-pagina
+# https://www.microsoft.com/en-us/download/details.aspx?id=49117, gelezen op 28 december 2026. Het staat in pack.json bij files.url.
+6c1eeb25-cf8b-41d9-8d0d-cc1dbc032140

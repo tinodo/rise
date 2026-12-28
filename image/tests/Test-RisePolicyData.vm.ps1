@@ -50,7 +50,7 @@ Invoke-ImageTest -Name 'Registergegevens: alle bestanden laden zonder conflict, 
     Assert-True ($script:Settings.Count -gt 100) 'er zijn instellingen'
     $expectedScope = @{
         'rds.json' = 'machine'; 'windows.json' = 'machine'; 'defender.json' = 'machine'; 'edge.json' = 'machine'
-        'office.json' = 'nonadmin'; 'shell.json' = 'nonadmin'
+        'office.json' = 'nonadmin'; 'office-machine.json' = 'machine'; 'shell.json' = 'nonadmin'
     }
     $perFile = @{}
     foreach ($setting in $script:Settings) {
@@ -197,6 +197,16 @@ Invoke-ImageTest -Name 'Tekstwaarden: een keuzebeleid met tekst gebruikt de teke
 Invoke-ImageTest -Name 'Office en shell: per gebruiker voor niet-beheerders; het startprogramma niet op machineniveau' -Action {
     $privacy = 'Software\Policies\Microsoft\Office\16.0\common\privacy'
     Assert-Equal '2' ([string] (Get-RegistryValue 'nonadmin' $privacy 'disconnectedstate')) 'verbonden ervaringen uit (omgekeerde waarde: 2 is uit)'
+    foreach ($name in 'usercontentdisabled', 'downloadcontentdisabled', 'controllerconnectedservicesenabled') {
+        $setting = $script:Index[(Get-SettingId 'nonadmin' $privacy $name)]
+        Assert-Equal '2' ([string] $setting.value) "$name staat uit (2 = Disabled)"
+        Assert-True ($setting.note -match '\[BRON\]') "$name heeft een Learn-bron ($name)"
+    }
+    Assert-Equal '3' ([string] (Get-RegistryValue 'nonadmin' 'Software\Policies\Microsoft\Office\common\clienttelemetry' 'sendtelemetry')) 'diagnosegegevens: Neither'
+    $updateKey = 'SOFTWARE\Policies\Microsoft\Office\16.0\common\officeupdate'
+    foreach ($name in 'hideupdatenotifications', 'hideenabledisableupdates') { Assert-Equal '1' ([string] (Get-RegistryValue 'machine' $updateKey $name)) "$name staat aan (machine)" }
+    Assert-Equal '1' ([string] (Get-RegistryValue 'machine' 'SOFTWARE\Policies\Microsoft\Office\16.0\common' 'vbaoff')) 'VBA uit per computer'
+    Assert-Equal '1' ([string] (Get-RegistryValue 'nonadmin' 'Software\Policies\Microsoft\Office\16.0\common' 'vbaoff')) 'VBA uit per gebruiker'
     $packager = $script:Settings | Where-Object { $_.name -ceq 'PackagerPrompt' }
     foreach ($setting in @($packager)) { Assert-True ($setting.note -match 'betwist|open|onzeker|discussie') "PackagerPrompt is als betwist gemarkeerd ($($setting.key))" }
 

@@ -808,6 +808,69 @@ try {
             -Pattern 'geen regel voor het startbestand' -Message 'zonder startbestand op schijf telt alleen het pad'
     }
 
+    Invoke-ImageTest -Name 'Aanvulling: begeleidende mappen buiten installDir (pack-companions.json) krijgen regels; hun bronnen dekken nooit een startbestand, een ontbrekende map wordt overgeslagen en een ongeldig bestand wordt geweigerd' -Action {
+        # De echte gegevens: rise-office noemt de client van Click-to-Run, een ander pakket niets.
+        $real = @(Get-RiseAppControlPackCompanions -PackName 'rise-office')
+        Assert-Equal 1 $real.Count 'rise-office heeft een begeleidende map'
+        Assert-Equal 'C:\Program Files\Common Files\Microsoft Shared\ClickToRun' $real[0].Path 'de map van de Click-to-Run-client'
+        Assert-Equal 'AFGELEID' $real[0].Evidence 'de herkomst is afgeleid, niet gemeten'
+        Assert-Equal 0 @(Get-RiseAppControlPackCompanions -PackName 'rise-testapp').Count 'een ander pakket heeft er geen'
+
+        # Een eigen bestand: een map die op elke Windows-machine bestaat en een map die er niet is. De scan is een nep.
+        $existing = 'C:\Program Files\Common Files\Microsoft Shared'
+        $absent = 'C:\Program Files\Rise Proef Niet Aanwezig\Map'
+        $file = Join-Path $workspace 'pack-companions-test.json'
+        $document = @{ schemaVersion = 1; packs = @(@{ pack = 'demo-pack'; directories = @(@{ path = $existing; reason = 'proef'; evidence = 'AFGELEID' }, @{ path = $absent; reason = 'proef'; evidence = 'AFGELEID' }) }) }
+        [System.IO.File]::WriteAllText($file, ($document | ConvertTo-Json -Depth 6))
+        $script:ScannedCompanions = New-Object System.Collections.Generic.List[string]
+        $scanner = {
+            param($Directory)
+            $script:ScannedCompanions.Add([string] $Directory)
+            New-RiseCiInventory -Hashes @([pscustomobject]@{ Name = 'client.exe Hash Sha256'; Hash = ('9A' * 32); Source = 'client.exe' }) -Signers @(
+                [pscustomobject]@{
+                    Name = 'Test CA'; RootType = 'TBS'; RootValue = ('56' * 32); Publisher = 'CN=Test Uitgever, O=Test, C=NL'
+                    Issuer = ''; Ekus = @(); Source = ''
+                    Files = @([pscustomobject]@{ FileName = 'client.dll'; MinimumFileVersion = '2.0.0.0'; ProductName = 'Test Client'; Source = 'client.dll' })
+                })
+        }
+        $output = Join-Path $workspace 'pack-begeleidend.xml'
+        $result = New-RisePackSupplemental -Pack $demoPack -BasePolicyId $baseGuid -OutputPath $output -Inventory $packInventory -CompanionsPath $file -CompanionScanner $scanner
+        Assert-Equal 1 $script:ScannedCompanions.Count 'alleen de map die er is wordt gescand'
+        Assert-Equal $existing $script:ScannedCompanions[0] 'de map die gescand is'
+        Assert-Equal 2 @($result.Companions).Count 'beide mappen staan in het resultaat'
+        Assert-True ($result.Companions[0].Present -and -not $result.Companions[1].Present) 'de aanwezige map en de ontbrekende map'
+        Assert-Equal 3 $result.HashRules 'de hash-regels van het pakket en van de begeleidende map'
+        $doc = Get-PolicyDocument -Path $output
+        Assert-Equal 1 @(Select-PolicyNodes -Doc $doc -XPath ("//ci:FileRules/ci:Allow[@Hash='" + ('9A' * 32) + "']")).Count 'de hash uit de begeleidende map staat in de aanvulling'
+        Assert-Equal 1 @(Select-PolicyNodes -Doc $doc -XPath "//ci:FileRules/ci:FileAttrib[@FileName='client.dll']").Count 'de bestandsregel uit de begeleidende map'
+        $lint = Test-RiseAppControlSupplemental -Path $output -ExpectedBasePolicyId $baseGuid
+        Assert-True $lint.IsValid ('de toets accepteert de aanvulling: ' + ($lint.Errors -join '; '))
+
+        # Een bestand uit een begeleidende map dekt nooit een startbestand van het pakket, ook niet met dezelfde naam.
+        $other = @{ name = 'demo-pack'; version = '1.0.0'; installDir = 'C:\Program Files\Demo'; startFiles = @(@{ path = 'client.exe' }); children = @() }
+        Assert-Throws -Action { New-RisePackSupplemental -Pack $other -BasePolicyId $baseGuid -OutputPath $output -Inventory $packInventory -CompanionsPath $file -CompanionScanner $scanner } `
+            -Pattern 'geen regel voor het startbestand' -Message 'de bron van een begeleidende map is geen startbestand'
+
+        # Ongeldige gegevens worden geweigerd, met de reden.
+        $cases = @(
+            @{ Path = 'C:\Program Files\Common Files\*'; Pattern = 'wildcard' }
+            @{ Path = 'C:\Program Files\Common Files'; Pattern = 'too-shallow' }
+            @{ Path = 'C:\Temp\Map\Onder'; Pattern = 'outside-program-files' }
+            @{ Path = 'C:\Program Files\Common Files\..\Windows'; Pattern = 'dotdot' }
+            @{ Path = 'C:\ProgramData\Microsoft\ClickToRun'; Pattern = 'outside-program-files' }
+        )
+        foreach ($case in $cases) {
+            $bad = Join-Path $workspace 'pack-companions-slecht.json'
+            $document = @{ schemaVersion = 1; packs = @(@{ pack = 'demo-pack'; directories = @(@{ path = $case.Path; reason = 'proef'; evidence = 'AFGELEID' }) }) }
+            [System.IO.File]::WriteAllText($bad, ($document | ConvertTo-Json -Depth 6))
+            $pattern = $case.Pattern
+            Assert-Throws -Action { @(Get-RiseAppControlPackCompanions -PackName 'demo-pack' -Path $bad) } -Pattern $pattern -Message ('een ongeldige map wordt geweigerd: ' + $case.Path)
+        }
+        [System.IO.File]::WriteAllText($bad, '{"schemaVersion":2,"packs":[]}')
+        Assert-Throws -Action { @(Get-RiseAppControlPackCompanions -PackName 'demo-pack' -Path $bad) } -Pattern 'schemaVersion' -Message 'een onbekende schemaVersion'
+        Assert-Throws -Action { @(Get-RiseAppControlPackCompanions -PackName 'demo-pack' -Path (Join-Path $workspace 'bestaat-niet.json')) } -Pattern 'ontbreekt' -Message 'een bestand dat er niet is, met een pad dat de aanroeper koos'
+    }
+
     $schemaPath = Join-Path $env:WINDIR 'schemas\CodeIntegrity\cipolicy.xsd'
     function Get-SchemaMessages {
         param([Parameter(Mandatory)] [string] $PolicyPath)

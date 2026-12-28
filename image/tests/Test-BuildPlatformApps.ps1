@@ -106,4 +106,43 @@ Invoke-ImageTest -Name 'Configuratie rise-smoke-enforced.json (de gehandhaafde b
     Assert-Equal 'edge' (@($settings.PlatformApps) -join ',') 'Edge staat in het testprofiel, dus ctl-edge wordt ook onder de gehandhaafde lijst gemeten'
 }
 
+# De twee Office-configuraties (image/packs/rise-office): kopieen van de auditconfiguratie en van de gehandhaafde configuratie met het testpakket en Office, en een bouwtijd die bij de installatie van Office past.
+Invoke-ImageTest -Name 'Configuratie rise-smoke-office-audit.json (de auditronde met Office): gelijk aan rise-smoke-deny-audit-edge.json op de pakketten en de bouwtijd na, de applicatiecontrole in audit, geen experiment, variant of overlay, en het testprofiel noemt de drie Office-apps voor edge' -Action {
+    $officeText = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-office-audit.json') -Raw
+    $office = $officeText | ConvertFrom-Json
+    Assert-Equal 'rise-testapp,rise-office' (@($office.packs) -join ',') 'het testpakket en Office'
+    Assert-Equal 180 ([int] $office.buildVm.buildTimeoutMinutes) 'de bouwtijd past bij de installatie van Office (zie image/packs/rise-office/README.md)'
+    $office.packs = @('rise-testapp')
+    $office.buildVm.buildTimeoutMinutes = 120
+    Assert-Equal ($auditText | ConvertFrom-Json | ConvertTo-Json -Depth 20) ($office | ConvertTo-Json -Depth 20) 'verder gelijk aan rise-smoke-deny-audit-edge.json'
+    Assert-ImageConfig -ConfigText $officeText -CheckPacks
+    $config = Read-ImageConfig -Path 'image/config/rise-smoke-office-audit.json' -CheckPacks
+    Assert-Equal 'audit' $config.appControl.mode 'de applicatiecontrole staat in audit'
+    Assert-Equal 'enforced' $config.appControl.denyBase 'de verbodsbasis is gehandhaafd'
+    $settings = Get-PostBuildSettings -Config $config
+    Assert-Equal '' $settings.Experiment 'geen foutinjectie'
+    Assert-True (-not $settings.AppControlVariant.Active -and -not $settings.PayloadOverlay) 'geen variant en geen overlay'
+    Assert-Equal 'rise-testapp,office-word,office-excel,office-powerpoint,edge' (@((New-PostBuildProfile -Config $config).Profile.apps) -join ',') 'het testprofiel: de apps van beide pakketten en daarna edge'
+}
+
+Invoke-ImageTest -Name 'Configuratie rise-smoke-enforced-office.json (de gehandhaafde bouw met Office): gelijk aan rise-smoke-enforced.json op de pakketten en de bouwtijd na, de applicatiecontrole gehandhaafd, geen experiment, variant of overlay, en het testprofiel noemt de drie Office-apps voor edge' -Action {
+    $officeText = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-enforced-office.json') -Raw
+    $office = $officeText | ConvertFrom-Json
+    Assert-Equal 'rise-testapp,rise-office' (@($office.packs) -join ',') 'het testpakket en Office'
+    Assert-Equal 180 ([int] $office.buildVm.buildTimeoutMinutes) 'de bouwtijd past bij de installatie van Office (zie image/packs/rise-office/README.md)'
+    $office.packs = @('rise-testapp')
+    $office.buildVm.buildTimeoutMinutes = 120
+    $enforced = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-enforced.json') -Raw | ConvertFrom-Json
+    Assert-Equal ($enforced | ConvertTo-Json -Depth 20) ($office | ConvertTo-Json -Depth 20) 'verder gelijk aan rise-smoke-enforced.json'
+    Assert-ImageConfig -ConfigText $officeText -CheckPacks
+    $config = Read-ImageConfig -Path 'image/config/rise-smoke-enforced-office.json' -CheckPacks
+    $mode = Get-AppControlMode -Config $config
+    Assert-True ($mode.Mode -eq 'enforced' -and $mode.DenyBase -eq 'enforced' -and $mode.AllowList -eq 'enforced' -and -not $mode.Mixed) 'beide beleidsregels gehandhaafd'
+    Assert-True (-not (Test-AuditVersion -Config $config)) 'geen auditversie'
+    $settings = Get-PostBuildSettings -Config $config
+    Assert-Equal '' $settings.Experiment 'geen foutinjectie'
+    Assert-True (-not $settings.AppControlVariant.Active -and -not $settings.PayloadOverlay) 'geen variant en geen overlay: een gehandhaafd image test je er niet mee'
+    Assert-Equal 'rise-testapp,office-word,office-excel,office-powerpoint,edge' (@((New-PostBuildProfile -Config $config).Profile.apps) -join ',') 'het testprofiel: de apps van beide pakketten en daarna edge'
+}
+
 Write-TestSummary

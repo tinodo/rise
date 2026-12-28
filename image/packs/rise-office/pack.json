@@ -1,0 +1,126 @@
+{
+  "schemaVersion": 1,
+  "name": "rise-office",
+  "displayName": "Microsoft 365 Apps (Word, Excel, PowerPoint)",
+  "publisher": "Microsoft Corporation",
+  "version": "1.0.0",
+  "installDir": "C:\\Program Files\\Microsoft Office",
+  "files": [
+    {
+      "name": "officedeploymenttool_20527-20150.exe",
+      "sha256": "28bc762075c758b5ef841fe94487565168deeed59f78ded5d5dfdfb08a9e827a",
+      "url": "https://download.microsoft.com/download/6c1eeb25-cf8b-41d9-8d0d-cc1dbc032140/officedeploymenttool_20527-20150.exe"
+    }
+  ],
+  "startFiles": [
+    {
+      "id": "office-word",
+      "path": "root\\Office16\\WINWORD.EXE",
+      "displayName": "Word",
+      "arguments": []
+    },
+    {
+      "id": "office-excel",
+      "path": "root\\Office16\\EXCEL.EXE",
+      "displayName": "Excel",
+      "arguments": []
+    },
+    {
+      "id": "office-powerpoint",
+      "path": "root\\Office16\\POWERPNT.EXE",
+      "displayName": "PowerPoint",
+      "arguments": []
+    }
+  ],
+  "children": [],
+  "endpoints": [
+    {
+      "host": "activation.sls.microsoft.com",
+      "ports": [443],
+      "protocol": "tcp",
+      "purpose": "Office-licentiedienst: activering (eindpunt 83 van de Microsoft 365 endpoints, versie 2026113000)"
+    },
+    {
+      "host": "officeclient.microsoft.com",
+      "ports": [443],
+      "protocol": "tcp",
+      "purpose": "Office-licentiedienst: clientconfiguratie (eindpunt 86)"
+    },
+    {
+      "host": "office15client.microsoft.com",
+      "ports": [443],
+      "protocol": "tcp",
+      "purpose": "Office-licentiedienst: clientconfiguratie, oudere naam (eindpunt 86)"
+    },
+    {
+      "host": "login.microsoftonline.com",
+      "ports": [443],
+      "protocol": "tcp",
+      "purpose": "Aanmelden met een Entra-account voor de licentie per gebruiker (eindpunt 56)"
+    },
+    {
+      "host": "crl.microsoft.com",
+      "ports": [80, 443],
+      "protocol": "tcp",
+      "purpose": "Controle op ingetrokken certificaten (eindpunt 84)"
+    },
+    {
+      "host": "mscrl.microsoft.com",
+      "ports": [80],
+      "protocol": "tcp",
+      "purpose": "Controle op ingetrokken certificaten (eindpunt 125)"
+    },
+    {
+      "host": "oneocsp.microsoft.com",
+      "ports": [80],
+      "protocol": "tcp",
+      "purpose": "Controle op ingetrokken certificaten (eindpunt 125)"
+    },
+    {
+      "host": "www.microsoft.com",
+      "ports": [80],
+      "protocol": "tcp",
+      "purpose": "Lijsten met ingetrokken certificaten van Microsoft (eindpunt 125)"
+    },
+    {
+      "host": "crl3.digicert.com",
+      "ports": [80],
+      "protocol": "tcp",
+      "purpose": "Controle op ingetrokken certificaten (eindpunt 125)"
+    },
+    {
+      "host": "crl4.digicert.com",
+      "ports": [80],
+      "protocol": "tcp",
+      "purpose": "Controle op ingetrokken certificaten (eindpunt 125)"
+    },
+    {
+      "host": "ocsp.digicert.com",
+      "ports": [80],
+      "protocol": "tcp",
+      "purpose": "Controle op ingetrokken certificaten (eindpunt 125)"
+    }
+  ],
+  "license": {
+    "kind": "user",
+    "note": "Per gebruiker (Entra) met gedeelde computeractivering (SharedComputerLicensing 1): de student meldt zich aan met een account met Microsoft 365 Apps for enterprise."
+  },
+  "canExecuteCode": false,
+  "updatesDisabled": true,
+  "declares": {
+    "services": [
+      "ClickToRunSvc"
+    ],
+    "scheduledTasks": [
+      "\\Microsoft\\Office\\Office Automatic Updates 2.0",
+      "\\Microsoft\\Office\\Office ClickToRun Service Monitor",
+      "\\Microsoft\\Office\\Office Feature Updates",
+      "\\Microsoft\\Office\\Office Feature Updates Logon",
+      "\\Microsoft\\Office\\OfficeTelemetryAgentFallBack2016",
+      "\\Microsoft\\Office\\OfficeTelemetryAgentLogOn2016"
+    ],
+    "executables": [
+      "C:\\ProgramData\\Microsoft\\ClickToRun\\{9AC08E99-230B-47e8-9721-4577B7F124EA}\\integrator.exe"
+    ]
+  }
+}
