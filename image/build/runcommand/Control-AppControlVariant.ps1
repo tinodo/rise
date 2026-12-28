@@ -215,7 +215,7 @@ $script:Default['HelperFile'] = {
     param($Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @{ Exists = $false; Size = 0 } }
     $item = Get-Item -LiteralPath $Path -ErrorAction Stop
-    @{ Exists = $true; Size = [long] $item.Length }
+    @{ Exists = $true; Size = [int64] $item.Length }
 }
 
 function Get-Data {

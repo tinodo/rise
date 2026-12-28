@@ -209,6 +209,20 @@ function New-DiagnoseAnswer {
     return ((@("BASIS deel $Number van de nep-diagnose") + ('RISE-DIAGNOSE {"ok":true,"part":' + $Number + ',"empty":' + $(if ($empty) { 'true' } else { 'false' }) + $extra + '}')) -join "`n")
 }
 
+# Een gehandhaafde bouw (appControl.mode enforced) leest het bewijs van Code Integrity compact (Read-CodeIntegrityBlocks.ps1, zonder gebeurtenissen) en de kanarie van het image (Read-EnforcementEvidence.ps1: state blocked):
+# zonder die twee antwoorden is de voorwaarde niet vastgesteld en slaagt de test van de nep-VM niet. Alleen in een test met appControl.mode enforced (New-HookContext), zodat de auditronde zijn lege antwoorden houdt.
+$script:FakeEnforced = $false
+
+function New-CompactEvidenceFixture {
+    $encoded = 'RISE-CI-COMPACT/1<M|0|0'
+    $sha = Get-BytesSha256Hex -Bytes ([Text.Encoding]::ASCII.GetBytes($encoded))
+    return [pscustomobject]@{ Encoded = $encoded; Output = ("RISE-EVIDENCE read=0 groups=0 unique=0 kept=0 truncated=0 length=$($encoded.Length) sha256=$sha format=compact") }
+}
+
+function New-EnforcementAnswer {
+    return (@('START begin enforcement', 'TIJD nu=2026-12-24T09:50:00Z', 'OPSTART tijd=2026-12-24T09:40:00Z', 'STAAT state=blocked', 'STAAT blockedAfterSeconds=61', 'BESTAND naam=enforcement.json map=state grootte=300 tijd=2026-12-24T09:41:10Z', 'RISE-START {"ok":true,"part":"enforcement","fields":2,"files":1,"items":0,"steps":0,"limited":false}') -join "`n")
+}
+
 function Invoke-FakeCommand {
     param([string] $Command, [object[]] $Arguments)
 
@@ -321,6 +335,9 @@ function Invoke-FakeCommand {
                 $fake.Events.Add('diagnose')
                 return New-RunCommandAnswer -StdOut (New-DiagnoseAnswer -Number ([int] $Matches[1]))
             }
+            if ($script:FakeEnforced -and $text -match '(?m)^# Read-EnforcementEvidence\.ps1 - ') { return New-RunCommandAnswer -StdOut (New-EnforcementAnswer) }
+            if ($script:FakeEnforced -and $text -match '(?m)^# Read-CodeIntegrityBlocks\.ps1 - ') { return New-RunCommandAnswer -StdOut (New-CompactEvidenceFixture).Output }
+            if ($script:FakeEnforced -and $text -match '\$RiseChunkIndex = (\d+)') { return New-RunCommandAnswer -StdOut ((New-CompactEvidenceFixture).Encoded) }
             if ($text -match 'first-boot\.json') { return New-RunCommandAnswer -StdOut 'first-boot.json ontbreekt' }
             return New-RunCommandAnswer -StdOut ''
         }
@@ -351,6 +368,7 @@ function New-HookContext {
     $config = Read-ImageConfig -Path 'image/config/rise-test.json'
     $config.postBuild.enabled = $true
     $config.appControl.mode = $AppControlMode
+    $script:FakeEnforced = ($AppControlMode -eq 'enforced')
     $config.postBuild | Add-Member -NotePropertyName firstBootTimeoutMinutes -NotePropertyValue $FirstBootMinutes -Force
     if ($NetMinutes -gt 0) {
         $config.postBuild | Add-Member -NotePropertyName safetyNetMinutes -NotePropertyValue $NetMinutes -Force
