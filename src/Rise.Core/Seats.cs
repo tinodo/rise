@@ -288,7 +288,8 @@ public sealed record Seat
         string? allocatedExamCode = null,
         FailureSignal? pendingCreateFailure = null,
         SeatRole? namingRole = null,
-        int? bufferPromotionForSeatNumber = null)
+        int? bufferPromotionForSeatNumber = null,
+        HostProgress? host = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(examId);
         if (seatNumber is < 1 or > NamingPolicy.MaximumEncodedSeatNumber)
@@ -359,6 +360,13 @@ public sealed record Seat
         {
             throw new ArgumentOutOfRangeException(
                 nameof(bufferPromotionForSeatNumber));
+        }
+
+        if (host is not null && !HostSteps.Fits(host.Step, state))
+        {
+            throw new ArgumentException(
+                $"Host step {host.Step} does not belong to state {state}.",
+                nameof(host));
         }
 
         var cleanupList = CopyCleanup(
@@ -440,6 +448,7 @@ public sealed record Seat
         PendingCreateFailure = pendingCreateFailure;
         BufferPromotionForSeatNumber =
             bufferPromotionForSeatNumber;
+        Host = host;
         AllocatedExamCode = allocatedExamCode
             ?? NamingPolicy.StableExamCode(
                 examId,
@@ -519,6 +528,9 @@ public sealed record Seat
     /// coverage; used to resume a partial two-seat claim.
     /// </summary>
     public int? BufferPromotionForSeatNumber { get; }
+
+    // Substep of the running VM; cleared on every state change that is not a host step.
+    public HostProgress? Host { get; }
 
     /// <summary>
     /// Durable exam-code reservation selected before the first attempt and
@@ -722,6 +734,14 @@ public static class SeatStateMachine
                 $"Seat transition {seat.State} -> {nextState} is not allowed.");
         }
 
+        if (seat.Host is { } host
+            && nextState is SeatState.Registering or SeatState.Probing or SeatState.Ready
+            && !(nextState == SeatState.Ready && host.Step == HostStep.Probe))
+        {
+            throw new InvalidOperationException(
+                $"A host in step {host.Step} reaches {nextState} only through its steps.");
+        }
+
         if (seat.State == SeatState.Failed
             && nextState == SeatState.Planned)
         {
@@ -770,6 +790,143 @@ public static class SeatStateMachine
             failureClassification: effectiveClassification,
             pendingCreateFailure: null,
             replacePendingCreateFailure: true);
+    }
+
+    // Moves a running host to its next step; the seat state follows the step.
+    public static Seat EnterHostStep(
+        Seat seat,
+        HostStep step,
+        DateTimeOffset nowUtc,
+        DateTimeOffset stepDeadlineUtc,
+        DateTimeOffset nextActionAtUtc)
+    {
+        ArgumentNullException.ThrowIfNull(seat);
+        RequireUtc(nowUtc, nameof(nowUtc));
+        RequireUtc(stepDeadlineUtc, nameof(stepDeadlineUtc));
+        RequireUtc(nextActionAtUtc, nameof(nextActionAtUtc));
+        var current = seat.Host;
+        if (!HostSteps.TryGetNextState(seat.State, current?.Step, step, out var nextState))
+        {
+            throw new InvalidOperationException(
+                $"Host step {current?.Step.ToString() ?? "none"} -> {step} is not allowed in state {seat.State}.");
+        }
+
+        var restarting = step == HostStep.Restart;
+        var bootGeneration = current?.BootGeneration ?? 0;
+        if (restarting && bootGeneration >= HostProgress.MaximumRestarts)
+        {
+            throw new InvalidOperationException(
+                $"An attempt allows {HostProgress.MaximumRestarts} restarts.");
+        }
+
+        var host = new HostProgress(
+            step,
+            current?.HostStartedAtUtc ?? nowUtc,
+            nowUtc,
+            stepDeadlineUtc,
+            restarting ? bootGeneration + 1 : bootGeneration,
+            restarting ? null : current?.BootTimeUtc,
+            restarting ? current?.BootTimeUtc ?? current?.PreviousBootTimeUtc : current?.PreviousBootTimeUtc,
+            restarting ? null : current?.RestartRequestedAtUtc);
+        return CopyWith(
+            seat,
+            state: nextState,
+            nowUtc: nextState == seat.State ? null : nowUtc,
+            nextActionAtUtc: nextActionAtUtc,
+            host: host);
+    }
+
+    // Stored before the call leaves. The number is per kind within the step.
+    public static Seat PlanHostCall(
+        Seat seat,
+        HostCallKind kind,
+        DateTimeOffset nowUtc,
+        DateTimeOffset nextActionAtUtc)
+    {
+        ArgumentNullException.ThrowIfNull(seat);
+        RequireUtc(nowUtc, nameof(nowUtc));
+        RequireUtc(nextActionAtUtc, nameof(nextActionAtUtc));
+        var host = seat.Host
+            ?? throw new InvalidOperationException("The seat has no host step.");
+        if (!HostSteps.AllowsCall(host.Step, kind))
+        {
+            throw new InvalidOperationException(
+                $"Host step {host.Step} has no {kind} call.");
+        }
+
+        var last = host.LastCall(kind);
+        if (last is { State: HostCallState.Intended or HostCallState.Uncertain })
+        {
+            throw new InvalidOperationException(
+                $"The {kind} call {last.Number} has no outcome yet; read what Azure has first.");
+        }
+
+        var call = new HostCall(kind, (last?.Number ?? 0) + 1, HostCallState.Intended, nowUtc);
+        return CopyWith(
+            seat,
+            nextActionAtUtc: nextActionAtUtc,
+            host: host.WithCalls(
+                host.Calls.Append(call),
+                kind == HostCallKind.Restart ? nowUtc : host.RestartRequestedAtUtc));
+    }
+
+    public static Seat RecordHostCall(
+        Seat seat,
+        HostCallKind kind,
+        int number,
+        HostCallState state,
+        DateTimeOffset nextActionAtUtc,
+        string? operationReference = null)
+    {
+        ArgumentNullException.ThrowIfNull(seat);
+        RequireUtc(nextActionAtUtc, nameof(nextActionAtUtc));
+        var host = seat.Host
+            ?? throw new InvalidOperationException("The seat has no host step.");
+        var call = host.Calls.SingleOrDefault(item => item.Kind == kind && item.Number == number)
+            ?? throw new InvalidOperationException($"The step has no {kind} call {number}.");
+        var allowed = call.State switch
+        {
+            HostCallState.Intended => state != HostCallState.Intended,
+            HostCallState.Uncertain => state is HostCallState.Accepted or HostCallState.Failed,
+            HostCallState.Accepted => state == HostCallState.Failed,
+            _ => false,
+        };
+        if (!allowed)
+        {
+            throw new InvalidOperationException(
+                $"A host call cannot go from {call.State} to {state}.");
+        }
+
+        var updated = call with
+        {
+            State = state,
+            OperationReference = operationReference ?? call.OperationReference,
+        };
+        return CopyWith(
+            seat,
+            nextActionAtUtc: nextActionAtUtc,
+            host: host.WithCalls(
+                host.Calls.Select(item => ReferenceEquals(item, call) ? updated : item),
+                host.RestartRequestedAtUtc));
+    }
+
+    // The start of the current boot, taken from a report that was made in it.
+    public static Seat RecordHostBoot(Seat seat, DateTimeOffset bootTimeUtc)
+    {
+        ArgumentNullException.ThrowIfNull(seat);
+        RequireUtc(bootTimeUtc, nameof(bootTimeUtc));
+        var host = seat.Host
+            ?? throw new InvalidOperationException("The seat has no host step.");
+        if (!host.IsNewBoot(bootTimeUtc)
+            || (bootTimeUtc < host.BootTimeUtc && !host.IsSameBoot(bootTimeUtc)))
+        {
+            throw new InvalidOperationException("That report is from an earlier boot.");
+        }
+
+        return CopyWith(
+            seat,
+            nextActionAtUtc: seat.NextActionAt,
+            host: host.WithBoot(bootTimeUtc));
     }
 
     public static Seat BeginNextAttempt(
@@ -1457,7 +1614,8 @@ public static class SeatStateMachine
         string? avdSessionHostObjectId = null,
         string? identityObjectId = null,
         FailureSignal? pendingCreateFailure = null,
-        bool replacePendingCreateFailure = false)
+        bool replacePendingCreateFailure = false,
+        HostProgress? host = null)
     {
         var effectiveState = state ?? seat.State;
         var effectiveReason = failureReason;
@@ -1514,7 +1672,8 @@ public static class SeatStateMachine
                 : seat.PendingCreateFailure,
             namingRole: seat.NamingRole,
             bufferPromotionForSeatNumber:
-                seat.BufferPromotionForSeatNumber);
+                seat.BufferPromotionForSeatNumber,
+            host: host ?? (effectiveState == seat.State ? seat.Host : null));
     }
 
     private static void RequireUtc(
