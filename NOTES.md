@@ -820,6 +820,24 @@ outbox loop. No such API change was made in this checkpoint.
   silence as default. The heartbeat after boot that the lifecycle design asks
   for is not checked here; `AvdObservation.LastHeartbeatUtc` carries the time
   for that rule.
-- **Not wired into the runner.** The runner keeps `avdEnabled: false`.
-  Registration token, drain, session host removal and the per-exam AVD
-  objects are later steps.
+- **Not wired into the runner.** The runner keeps `avdEnabled: false`. The
+  per-exam AVD objects are a later step.
+
+# AVD session host writes
+
+- **A separate port, `IAvdCommandGateway`.** Observing never starts a write.
+  Nothing calls the port yet, and no run has used the C# adapter against Azure.
+- **A write counts when the result is seen.** Drain is read back. A removal is
+  done when a GET on the exact ID answers 404; a list without the host is no
+  proof.
+- **Only the exam's own pool.** A session host ID must be a direct child of the
+  configured host pool; `.` and `..` are refused, because a URI would resolve
+  them to the parent.
+- **Token validity** is at least 65 minutes and at most 27 days. The maximum is
+  from [Add session hosts to a host pool](https://learn.microsoft.com/en-us/azure/virtual-desktop/add-session-hosts-host-pool);
+  the minimum of one hour is only from a
+  [Microsoft Q&A answer](https://learn.microsoft.com/en-us/answers/questions/855786/how-to-generate-new-registration-token-for-hostpoo).
+- **Revoke is not proven.** A proof run showed that the revoke PATCH succeeds,
+  not that the old token is refused afterwards.
+- **One owner per pool.** Who issues, renews and revokes the token belongs to
+  the guest gateway step and is not built.

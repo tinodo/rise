@@ -56,7 +56,7 @@ public sealed class AzureAvdGateway : IAvdGateway
         ArgumentNullException.ThrowIfNull(hostPoolResourceIds);
         sessionHostLists = hostPoolResourceIds.ToDictionary(
             pair => pair.Key,
-            pair => SessionHostList(pair.Value),
+            pair => AvdHostPool.Parse(pair.Value).SessionHosts(),
             StringComparer.Ordinal);
         this.scopes = scopes
             ?.ToDictionary(
@@ -120,31 +120,6 @@ public sealed class AzureAvdGateway : IAvdGateway
             remainingResourceCalls: last.ParsedRemainingResourceCalls,
             remainingArmGlobalWriteCalls: last.RemainingArmGlobalWriteCallCount,
             callCosts: costs);
-    }
-
-    private static Uri SessionHostList(string hostPoolResourceId)
-    {
-        var id = ArmResourceId.RequireRelative(
-            hostPoolResourceId,
-            nameof(hostPoolResourceId));
-        var parts = id.TrimEnd('/').Split('/');
-        if (parts.Length != 9
-            || !Is(parts[1], "subscriptions")
-            || !Is(parts[3], "resourceGroups")
-            || !Is(parts[5], "providers")
-            || !Is(parts[6], "Microsoft.DesktopVirtualization")
-            || !Is(parts[7], "hostPools")
-            || string.IsNullOrWhiteSpace(parts[2])
-            || string.IsNullOrWhiteSpace(parts[4])
-            || string.IsNullOrWhiteSpace(parts[8]))
-        {
-            throw new ArgumentException(
-                "A host pool ID must name a Microsoft.DesktopVirtualization host pool.",
-                nameof(hostPoolResourceId));
-        }
-
-        return new Uri(
-            $"{ArmHttpClient.ManagementEndpoint}/subscriptions/{Uri.EscapeDataString(parts[2])}/resourceGroups/{Uri.EscapeDataString(parts[4])}/providers/Microsoft.DesktopVirtualization/hostPools/{Uri.EscapeDataString(parts[8])}/sessionHosts?api-version={ArmApiVersions.DesktopVirtualization}");
     }
 
     private string VirtualMachineId(Seat seat)
