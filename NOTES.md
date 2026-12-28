@@ -942,3 +942,21 @@ outbox loop. No such API change was made in this checkpoint.
   `Uncertain`: the engine first reads what Azure has.
 - **Cleared with the attempt.** A failure, a new attempt or a new pool drops it.
 - **Storage is still in memory.** Nothing calls these methods yet.
+
+# Host steps (decider)
+
+- **Pure.** `HostDecider.Decide` takes the stored seat, what was just read and the
+  time, and returns the next seat with at most one call to send, or a classified
+  failure. It calls nothing.
+- **Only fresh reads count.** A read counts when it was made after the call it
+  answers (for AVD also: for this VM). A session host is trusted only after it
+  settled and sent a heartbeat of the current boot.
+- **Restart after every first start.** A part of the image policy starts to apply
+  only after it. The engine design asked for a restart only on a pending reboot.
+- **Bounded.** Each step has its own time limit, the host has 60 minutes over all
+  steps, a call that fails three times ends the host, and there are at most two
+  restarts. All limits except the restarts are configurable.
+- **The exam deadline does not shorten a step.** The engine design had that. The
+  ladder already stops new attempts near the deadline, and a host that becomes
+  ready late can still be used.
+- **Not wired in.** The runner does not call it yet.
