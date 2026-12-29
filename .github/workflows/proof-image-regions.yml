@@ -1,0 +1,102 @@
+# Deze workflow zet een image-versie van RISE in meer regio's (replica's in Azure Compute Gallery), zodat de motor daar
+# VM's kan maken. De regio's en replica-aantallen die er al zijn blijven zo; er wordt niets verwijderd. Een tweede run met
+# dezelfde regio's wacht alleen. Hij draait alleen na een handmatige start op main; de Azure-job wacht op de goedkeuring
+# van de eigenaar in de environment azure-proof.
+name: Proof image regions
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: 'De image-versie (gallery:<groep>/<gallery>/<definitie>/<versie>).'
+        required: true
+        default: gallery:rg-rise-gallery-primary/rise_exam_primary/rise-win11-exam/2026.12.13
+        type: string
+      regions:
+        description: Regio's die erbij moeten, komma-gescheiden.
+        required: true
+        default: swedencentral
+        type: string
+      replicas:
+        description: Aantal replica's per nieuwe regio (1 tot 3).
+        required: true
+        default: '1'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rise-azure-image-regions
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Controle zonder Azure
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the inputs
+        shell: pwsh
+        env:
+          RISE_PROOF_IMAGE: ${{ inputs.image }}
+          RISE_PROOF_REGIONS: ${{ inputs.regions }}
+          RISE_PROOF_REPLICAS: ${{ inputs.replicas }}
+        run: |
+          Import-Module ./deploy/lib/RiseProof.psm1 -Force
+          [void] (Get-ProofGalleryParts -Image $env:RISE_PROOF_IMAGE)
+          [void] (Get-ProofRegionList -Regions $env:RISE_PROOF_REGIONS -Minimum 1)
+          if ($env:RISE_PROOF_REPLICAS -notmatch '^[1-3]$') {
+            throw 'replicas moet 1, 2 of 3 zijn.'
+          }
+
+      - name: Test the proof without Azure
+        shell: pwsh
+        run: ./deploy/tests/Test-Proofs.ps1
+
+  replicate:
+    name: Image to more regions
+    needs: check
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    environment: azure-proof
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Sign in to Azure
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Add the regions and wait for the replicas
+        timeout-minutes: 52
+        shell: pwsh
+        env:
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          RISE_PROOF_IMAGE: ${{ inputs.image }}
+          RISE_PROOF_REGIONS: ${{ inputs.regions }}
+          RISE_PROOF_REPLICAS: ${{ inputs.replicas }}
+        run: |
+          ./deploy/proofs/Invoke-ImageRegionsProof.ps1 `
+            -Image $env:RISE_PROOF_IMAGE `
+            -Regions $env:RISE_PROOF_REGIONS `
+            -Replicas ([int] $env:RISE_PROOF_REPLICAS)

@@ -221,6 +221,18 @@ function global:az {
             "Fake az: onbekende URL."
             return
         }
+        'sig image-version show' {
+            if ($fake.ContainsKey('ImageVersion')) {
+                $fake.ImageShows++
+                ConvertTo-Json -InputObject (& $fake.ImageVersion $fake.ImageShows) -Depth 8 -Compress
+                return
+            }
+        }
+        'sig image-version update' {
+            if ($fake.ContainsKey('ImageVersion')) {
+                return
+            }
+        }
         'deployment operation group' {
             $group = Get-FakeOption -Words $words -Name '--resource-group'
             $name = Get-FakeOption -Words $words -Name '--name'
@@ -978,7 +990,9 @@ Invoke-RiseTest -Name 'Proof: Nederlandse tekst bevat de verboden woorden niet' 
         '.github\workflows\proof-vm-creation.yml',
         'deploy\lib\RiseEngineProof.psm1',
         'deploy\proofs\Invoke-EngineHostProof.ps1',
-        '.github\workflows\proof-engine-host.yml'
+        '.github\workflows\proof-engine-host.yml',
+        'deploy\proofs\Invoke-ImageRegionsProof.ps1',
+        '.github\workflows\proof-image-regions.yml'
     )) {
         $text = [System.IO.File]::ReadAllText((Join-Path $script:Repository $file))
         Assert-True -Condition ($text -notmatch '(?i)\bdus\b|bovendien|verlopen') `
@@ -2401,7 +2415,7 @@ Invoke-RiseTest -Name 'Proof: de motorworkflow draait alleen na handmatige start
     }
 }
 
-Invoke-RiseTest -Name 'Proof: de motorproef weigert te draaien buiten de pipeline' -Action {
+Invoke-RiseTest -Name 'Proof: de motorproef en de image-replicatie weigeren te draaien buiten de pipeline' -Action {
     $names = @('GITHUB_ACTIONS', 'GITHUB_EVENT_NAME', 'GITHUB_REF', 'RUNNER_TEMP', 'AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID')
     $saved = @{}
     foreach ($name in $names) {
@@ -2410,20 +2424,141 @@ Invoke-RiseTest -Name 'Proof: de motorproef weigert te draaien buiten de pipelin
     }
     $previousPreference = $ErrorActionPreference
     try {
-        $ErrorActionPreference = 'Continue'
         $powerShell = (Get-Process -Id $PID).Path
-        $output = @(& $powerShell -NoProfile -File (Join-Path $PSScriptRoot '..\proofs\Invoke-EngineHostProof.ps1') -Places 2 -MaxVms 6 -Regions 'westeurope' -Image 'gallery:rg-rise-gallery-test/g/exam/1.0.0' -AvdRegion 'northeurope' 2>&1)
-        $exit = $LASTEXITCODE
-        $ErrorActionPreference = $previousPreference
-        Assert-True -Condition ($exit -ne 0 -and
-            (($output | ForEach-Object { $_.ToString() }) -join ' ') -like '*alleen in de pipeline*') `
-            -Message 'een handmatige start mislukt met de uitleg'
+        $gallery = 'gallery:rg-rise-gallery-test/g/exam/1.0.0'
+        foreach ($command in @(
+            , @('Invoke-EngineHostProof.ps1', '-Places', '2', '-MaxVms', '6', '-Regions', 'westeurope', '-Image', $gallery, '-AvdRegion', 'northeurope')
+            , @('Invoke-ImageRegionsProof.ps1', '-Image', $gallery, '-Regions', 'swedencentral')
+        )) {
+            $ErrorActionPreference = 'Continue'
+            $arguments = @($command | Select-Object -Skip 1)
+            $output = @(& $powerShell -NoProfile -File (Join-Path $PSScriptRoot "..\proofs\$($command[0])") @arguments 2>&1)
+            $exit = $LASTEXITCODE
+            $ErrorActionPreference = $previousPreference
+            Assert-True -Condition ($exit -ne 0 -and
+                (($output | ForEach-Object { $_.ToString() }) -join ' ') -like '*alleen in de pipeline*') `
+                -Message "een handmatige start van $($command[0]) mislukt met de uitleg"
+        }
     }
     finally {
         $ErrorActionPreference = $previousPreference
         foreach ($name in $names) {
             [Environment]::SetEnvironmentVariable($name, $saved[$name])
         }
+    }
+}
+
+Invoke-RiseTest -Name 'Proof: een image naar meer regio''s voegt alleen toe wat ontbreekt en wacht op de replica''s' -Action {
+    Reset-ProofFake
+    $global:PROOF_FAKE.ImageShows = 0
+    $global:PROOF_FAKE.ImageVersion = {
+        param($Call)
+        $targets = @(@{ name = 'West Europe'; regionalReplicaCount = 3 })
+        $summary = @(@{ region = 'westeurope'; state = 'Completed'; progress = 100 })
+        $provisioning = 'Succeeded'
+        if ($Call -ge 2) {
+            $done = $Call -ge 3
+            $state = if ($done) { 'Completed' } else { 'Replicating' }
+            $progress = if ($done) { 100 } else { 40 }
+            $targets += @{ name = 'Sweden Central' }, @{ name = 'France Central' }
+            $summary += @{ region = 'swedencentral'; state = $state; progress = $progress },
+                @{ region = 'francecentral'; state = $state; progress = $progress }
+            $provisioning = if ($done) { 'Succeeded' } else { 'Updating' }
+        }
+        @{
+            provisioningState = $provisioning
+            publishingProfile = @{ targetRegions = $targets }
+            replicationStatus = @{ summary = $summary }
+        }
+    }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $parts = Get-ProofGalleryParts -Image 'gallery:rg-rise-gallery-test/gal_x/def-x/2026.12.1'
+    Add-ProofImageRegions -Parts $parts -Regions @('swedencentral', 'francecentral') -Replicas 2 `
+        -SubscriptionId $script:TestSubscription -DeadlineUtc ([datetime]::UtcNow.AddMinutes(5)) -PollSeconds 0 `
+        -Log { param($Line) $lines.Add($Line) }.GetNewClosure()
+
+    $updates = @($global:PROOF_FAKE.Calls | Where-Object { ($_[0..2] -join ' ') -eq 'sig image-version update' })
+    Assert-Equal 1 $updates.Count 'één wijziging voor alle regio''s samen'
+    $words = $updates[0] -join ' '
+    foreach ($region in 'swedencentral', 'francecentral') {
+        Assert-True -Condition ($words -like "*--add publishingProfile.targetRegions name=$region regionalReplicaCount=2*") `
+            -Message "$region wordt toegevoegd met het gevraagde aantal replica's"
+    }
+    Assert-True -Condition ($words -like '*--no-wait*' -and $words -notmatch '--target-regions|--remove|--set|West ?Europe') `
+        -Message 'de bestaande regio''s blijven zoals ze zijn'
+    Assert-Equal '2026.12.1' (Get-FakeOption -Words $updates[0] -Name '--gallery-image-version') 'de versie uit de invoer'
+    Assert-Equal $script:TestSubscription (Get-FakeOption -Words $updates[0] -Name '--subscription') 'altijd met --subscription'
+    Assert-Equal 3 $global:PROOF_FAKE.ImageShows 'wachten tot alle regio''s Completed zijn en de versie klaar is'
+    Assert-True -Condition ($lines[$lines.Count - 1] -like '*swedencentral: Completed 100%, francecentral: Completed 100%') `
+        -Message 'het log noemt de stand per regio'
+
+    Reset-ProofFake
+    $global:PROOF_FAKE.ImageShows = 0
+    $global:PROOF_FAKE.ImageVersion = {
+        @{
+            provisioningState = 'Succeeded'
+            publishingProfile = @{ targetRegions = @(@{ name = 'Sweden Central' }) }
+            replicationStatus = @{ summary = @(@{ region = 'Sweden Central'; state = 'Completed'; progress = 100 }) }
+        }
+    }
+    Add-ProofImageRegions -Parts $parts -Regions @('swedencentral') -SubscriptionId $script:TestSubscription `
+        -DeadlineUtc ([datetime]::UtcNow.AddMinutes(5)) -PollSeconds 0 -Log { }
+    Assert-True -Condition (@($global:PROOF_FAKE.Calls | Where-Object { $_[2] -eq 'update' }).Count -eq 0) `
+        -Message 'een tweede run wijzigt niets'
+}
+
+Invoke-RiseTest -Name 'Proof: een mislukte of te trage replicatie stopt zonder tekst van Azure in het log' -Action {
+    $thrown = $null
+    try { [void] (Get-ProofGalleryParts -Image $script:TestImage) } catch { $thrown = $_.Exception.Message }
+    Assert-True -Condition ($null -ne $thrown -and $thrown -notlike '*MicrosoftWindowsDesktop*') `
+        -Message 'alleen een gallery-image, en de invoer staat niet in de melding'
+
+    $parts = Get-ProofGalleryParts -Image 'gallery:rg-rise-gallery-test/gal_x/def-x/2026.12.1'
+    foreach ($case in @(
+        @{ State = 'Failed'; Deadline = 5; Expected = '*swedencentral is mislukt*' },
+        @{ State = 'Replicating'; Deadline = -1; Expected = '*loopt nog*' }
+    )) {
+        Reset-ProofFake
+        $global:PROOF_FAKE.ImageShows = 0
+        $global:PROOF_FAKE.ImageVersionState = $case.State
+        $global:PROOF_FAKE.ImageVersion = {
+            @{
+                provisioningState = 'Updating'
+                publishingProfile = @{ targetRegions = @(@{ name = 'Sweden Central' }) }
+                replicationStatus = @{ summary = @(@{
+                    region = 'swedencentral'; state = $global:PROOF_FAKE.ImageVersionState; progress = 10
+                    details = 'Kopie van SECRETNAME mislukt'
+                }) }
+            }
+        }
+        $thrown = $null
+        try {
+            Add-ProofImageRegions -Parts $parts -Regions @('swedencentral') -SubscriptionId $script:TestSubscription `
+                -DeadlineUtc ([datetime]::UtcNow.AddMinutes($case.Deadline)) -PollSeconds 0 -Log { }
+        }
+        catch { $thrown = $_.Exception.Message }
+        Assert-True -Condition ($thrown -like $case.Expected -and $thrown -notlike '*SECRETNAME*') `
+            -Message "$($case.State): $thrown"
+    }
+}
+
+Invoke-RiseTest -Name 'Proof: de replicatieworkflow draait alleen na handmatige start, goedkeuring en met vastgezette acties' -Action {
+    $text = [System.IO.File]::ReadAllText((Join-Path $script:Repository '.github\workflows\proof-image-regions.yml'))
+    Assert-True -Condition ($text -match '(?m)^  workflow_dispatch:' -and $text -notmatch '(?m)^  (push|pull_request|schedule):') `
+        -Message 'alleen een handmatige start'
+    Assert-True -Condition ($text -match '(?m)^    environment: azure-proof$' -and
+        [regex]::Matches($text, '(?m)^\s+environment:').Count -eq 1 -and
+        [regex]::Matches($text, '(?m)^      id-token: write$').Count -eq 1 -and
+        $text -match '(?m)^    needs: check$' -and
+        $text -match '(?m)^    if: \$\{\{ github\.ref == ''refs/heads/main'' \}\}\s*$') `
+        -Message 'alleen de Azure-job heeft de environment met goedkeuring, na de controle en op main'
+    Assert-True -Condition ($text -match '(?m)^  group: rise-azure-image-regions\s*$' -and
+        $text -match 'cancel-in-progress: false') -Message 'een eigen wachtrij'
+    foreach ($line in @($text -split "`n" | Where-Object { $_ -match '^\s+uses:' })) {
+        Assert-True -Condition ($line -match '@[0-9a-f]{40}\s+#') -Message "actie is op een commit vastgezet: $($line.Trim())"
+    }
+    foreach ($block in @([regex]::Matches($text, '(?m)^        run:.*(\r?\n(          .*)?)*'))) {
+        Assert-True -Condition ($block.Value -notmatch '\$\{\{') -Message 'invoer gaat via env en niet rechtstreeks in een opdracht'
     }
 }
 
