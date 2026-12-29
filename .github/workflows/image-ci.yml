@@ -24,7 +24,9 @@ concurrency:
 jobs:
   image-tests:
     runs-on: windows-latest
-    timeout-minutes: 30
+    # De tests van het image duren 17 tot 29 minuten op een door GitHub gehoste runner (gemeten in de PR's #174 tot en met #183); op een trage runner haalde #183 de limiet van 30 minuten
+    # zonder dat een test faalde (94 van 96 bestanden klaar), en slaagde de herstart van alleen die job in 29 min 20 s. De bouwpijplijn (image-build.yml, job offline) draait dezelfde tests met 60 minuten.
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
