@@ -166,7 +166,8 @@ public sealed record AzureSkuProfile(
     bool Restricted,
     IReadOnlyList<string> Zones,
     bool SupportsScsi = true,
-    bool SupportsNvme = false);
+    bool SupportsNvme = false,
+    bool SupportsAcceleratedNetworking = false);
 
 public sealed class AzureSkuProfileStore
 {

@@ -92,7 +92,7 @@ public sealed class AzureComputeGateway :
                 HttpMethod.Put,
                 nicUri,
                 JsonSerializer.Serialize(
-                    CreateNicBody(request.Seat, scope),
+                    CreateNicBody(request.Seat, scope, profile),
                     JsonOptions),
                 cancellationToken: cancellationToken)
             .ConfigureAwait(false);
@@ -547,7 +547,10 @@ public sealed class AzureComputeGateway :
         }
     }
 
-    private object CreateNicBody(Seat seat, AzureDeploymentScope scope)
+    private object CreateNicBody(
+        Seat seat,
+        AzureDeploymentScope scope,
+        AzureSkuProfile size)
     {
         return new
         {
@@ -555,7 +558,10 @@ public sealed class AzureComputeGateway :
             tags = TagsFor(scope, seat),
             properties = new
             {
-                enableAcceleratedNetworking = false,
+                // v6- en v7-maten eisen versneld netwerken; een maat die
+                // het niet kan, wordt ermee geweigerd.
+                enableAcceleratedNetworking =
+                    size.SupportsAcceleratedNetworking,
                 enableIPForwarding = false,
                 ipConfigurations = new[]
                 {

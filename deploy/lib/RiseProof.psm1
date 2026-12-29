@@ -298,7 +298,11 @@ function New-ProofRequirementsJson {
 
         # -1: the reserve follows the default of the plan. 0 or more: exactly this many.
         [ValidateRange(-1, 20)]
-        [int] $FixedExtraVms = -1
+        [int] $FixedExtraVms = -1,
+
+        # 6 or more leaves only NVMe sizes: the image then has to support NVMe.
+        [ValidateRange(1, 9)]
+        [int] $MinimumSeriesVersion = 4
     )
 
     # Requirements only: cores, memory, no GPU. No size, region or zone, and no
@@ -315,7 +319,7 @@ function New-ProofRequirementsJson {
         requireX64 = $true
         fairness = [ordered]@{
             excludeBurstable = $true
-            minimumSeriesVersion = 4
+            minimumSeriesVersion = $MinimumSeriesVersion
             cpuVendor = 'any'
         }
         zonePolicy = 'zonalOrRegional'
@@ -456,6 +460,44 @@ function Get-ProofExclusion {
         default {
             return $null
         }
+    }
+}
+
+function Set-ProofAcceleratedNetworking {
+    # Accelerated networking follows from the size, as in the engine: the SKU capability
+    # AcceleratedNetworkingEnabled of the catalog of the round. A size that the catalog does not
+    # show with it gets a network interface without it.
+    param(
+        [Parameter(Mandatory)]
+        [string] $Catalog,
+
+        [Parameter(Mandatory)]
+        [string] $Subscription,
+
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [object[]] $Vms
+    )
+
+    $regions = @{}
+    foreach ($vm in $Vms) {
+        if (-not $regions.ContainsKey($vm.Region)) {
+            $sizes = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $path = Join-Path $Catalog (Join-Path $Subscription (Join-Path $vm.Region 'skus.json'))
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+                $skus = [System.IO.File]::ReadAllText($path) | ConvertFrom-Json -Depth 100 -NoEnumerate
+                foreach ($sku in @($skus)) {
+                    foreach ($capability in @(Get-ProofValue -InputObject $sku -Name 'capabilities' -Default @())) {
+                        if ([string] (Get-ProofValue -InputObject $capability -Name 'name' -Default '') -ieq 'AcceleratedNetworkingEnabled' -and
+                            [string] (Get-ProofValue -InputObject $capability -Name 'value' -Default '') -ieq 'True') {
+                            [void] $sizes.Add([string] (Get-ProofValue -InputObject $sku -Name 'name' -Default ''))
+                        }
+                    }
+                }
+            }
+            $regions[$vm.Region] = $sizes
+        }
+        $vm | Add-Member -NotePropertyName AcceleratedNetworking -NotePropertyValue $regions[$vm.Region].Contains($vm.VmSize) -Force
     }
 }
 
@@ -925,6 +967,9 @@ function New-ProofVmParametersJson {
     }
     if ($UserData) {
         $document.parameters['userData'] = @{ value = $UserData }
+    }
+    if ([bool] (Get-ProofValue -InputObject $Vm -Name 'AcceleratedNetworking' -Default $false)) {
+        $document.parameters['acceleratedNetworking'] = @{ value = $true }
     }
     return ConvertTo-Json -InputObject $document -Depth 8
 }
@@ -2515,6 +2560,7 @@ function Invoke-ProofRounds {
 
         $planned += $proofPlan.Vms.Count
         $costSoFar += $planCost
+        Set-ProofAcceleratedNetworking -Catalog $catalog -Subscription $subscription -Vms $proofPlan.Vms
         $results = @(& $RunVms $proofPlan.Vms)
         $round.Results = $results
         $ready += @($results | Where-Object { $_.Status -eq 'geslaagd' }).Count

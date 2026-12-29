@@ -207,6 +207,27 @@ public sealed class WindowsExamVmTests
     }
 
     [TestMethod]
+    public async Task CreateAsync_EnablesAcceleratedNetworkingOnlyForASizeThatHasIt()
+    {
+        foreach (var accelerated in new[] { true, false })
+        {
+            var created = await CreateBodiesAsync(
+                Profile(),
+                size: Sku(true, false) with
+                {
+                    SupportsAcceleratedNetworking = accelerated,
+                });
+
+            Assert.AreEqual(
+                accelerated,
+                created.Nic.RootElement
+                    .GetProperty("properties")
+                    .GetProperty("enableAcceleratedNetworking")
+                    .GetBoolean());
+        }
+    }
+
+    [TestMethod]
     public async Task CreateAsync_ForARegionalPool_SendsNoZone()
     {
         var created = await CreateBodiesAsync(
