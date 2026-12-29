@@ -240,6 +240,8 @@ function New-VmFake {
         SecurityType = ''
         VersionFails = ''
         VersionPolls = 2
+        # De versies die er al in de galleries staan (sig image-version list): het volgende nummer volgt eruit.
+        ExistingVersions = @('2026.12.1', '2026.11.4')
         ReplicationNotReported = $false
         VersionCreateFails = ''
         Generation = 'V2'
@@ -474,7 +476,7 @@ function Invoke-FakeCommand {
             return $null
         }
         'vm list' { return New-Answer -Json $(if ($vm.Exists) { '["vm-risebuild"]' } else { '[]' }) }
-        'sig image-version list' { return New-Answer -Json '["2026.12.1","2026.11.4"]' }
+        'sig image-version list' { return New-Answer -Json (ConvertTo-Json -InputObject @($o.ExistingVersions) -Compress) }
         'sig image-version create' {
             $gallery = Get-OptionValue -Arguments $Arguments -Name '--gallery-name'
             $vm.VersionArgs.Add(@($Arguments))
@@ -572,12 +574,12 @@ function New-VmFixture {
     return $repo
 }
 
-# Een variant van rise-test.json in de kopie, met een wijziging.
+# Een variant van een configuratie uit image/config (standaard rise-test.json) in de kopie, met een wijziging.
 function Set-FixtureConfig {
-    param([string] $Name, [scriptblock] $Change)
+    param([string] $Name, [scriptblock] $Change, [string] $Base = 'rise-test.json')
 
     $path = Join-Path $script:Repo "image\config\$Name.json"
-    $config = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'config\rise-test.json') -Raw | ConvertFrom-Json
+    $config = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "config\$Base") -Raw | ConvertFrom-Json
     & $Change $config
     [IO.File]::WriteAllText($path, ($config | ConvertTo-Json -Depth 10))
     return "image/config/$Name.json"
@@ -778,6 +780,45 @@ function Get-LabRow {
 
 try {
     $script:Repo = New-VmFixture
+
+    # --- De referentiebouw (rise-exam-reference.json) door de hele keten ---
+
+    # Vooraan, zodat een fout snel zichtbaar is. De tests na de build staan uit: de nep-az kent geen test-VM's.
+    Invoke-ImageTest -Name 'Referentiebouw (rise-exam-reference.json zonder tests na de build): de hele run met Windows Update, Office en NVMe slaagt met een versie in twee doelregio''s en zonder diagnosemodus; een mislukte stap stopt de build direct, zonder Prepare-Capture en zonder versie' -Action {
+        $referencePath = Set-FixtureConfig -Name 'rise-reference-run' -Base 'rise-exam-reference.json' -Change { param($c) $c.postBuild.enabled = $false }
+        $options = @{ ExistingVersions = @('2026.12.1', '2026.12.14'); RegionExtraPolls = @{ swedencentral = 3 } }
+        $run = Invoke-VmRun -Name 'ref1' -Config $referencePath -Option $options
+        Assert-Equal '' $run.Error "de run slaagt (fout: '$($run.Error)')"
+        Assert-True (-not $script:Vm.Exists) 'de bouw-VM is verwijderd'
+        $names = @($script:Vm.Deployments | ForEach-Object { $_.Name })
+        Assert-Equal 2 $names.Count 'twee uitrollen: een gallery en de bouw-VM'
+        $galleryDeployment = @($script:Vm.Deployments | Where-Object { $_.Name -eq 'rise-gallery-1-1234567890' })[0]
+        $feature = @($galleryDeployment.Parameters.diskControllerFeatures.value)
+        Assert-True ($feature.Count -eq 1 -and $feature[0].name -ceq 'DiskControllerTypes' -and $feature[0].value -ceq 'SCSI,NVMe' -and $feature[0].startsAtVersion -ceq '2026.12.15') 'de definitie krijgt NVMe met de startversie van de configuratie'
+        Assert-True ($script:Vm.Executed -contains 'windows-update, pass 1') 'Windows Update draait'
+        Assert-True (@($script:Vm.ScriptTexts | Where-Object { $_ -match 'Install-Packs\.ps1.* -Packs @\(.*rise-office' }).Count -ge 1) 'Office staat bij de pakketten die op de VM worden geinstalleerd'
+        Assert-True (@($script:Vm.Executed | Where-Object { $_ -like 'diagnose-*' }).Count -eq 0 -and $run.Summary -notmatch 'Diagnosemodus \(buildVm') 'zonder diagnosemodus'
+        Assert-Equal 1 $script:Vm.DeallocateCalls 'de VM is een keer gedeallokeerd, voor de versie'
+        Assert-Equal 1 @($script:Vm.VersionArgs).Count 'een aanroep om een versie te maken: er is geen tweede gallery om naar te kopieren'
+        $creates = @($script:Vm.VersionArgs)[0]
+        $regions = @()
+        $at = [array]::IndexOf($creates, '--target-regions')
+        for ($i = $at + 1; $i -lt $creates.Count -and $creates[$i] -notlike '--*'; $i++) { $regions += [string] $creates[$i] }
+        Assert-Equal 'westeurope=3,swedencentral=1' ($regions -join ',') 'beide doelregio''s met hun aantal replica''s'
+        Assert-True ($run.Summary -match 'Versie in rise_exam_primary \| 2026\.12\.15 \(Succeeded\)') 'de versie staat in de samenvatting, het nummer volgt uit de bestaande versies'
+        Assert-True ($run.Summary -match '\| Schijfcontrollers van de definitie in rise_exam_primary \| SCSI en NVMe vanaf 2026\.12\.15 \(uit de configuratie\) \|') 'de samenvatting noemt de schijfcontrollers van de definitie'
+        Assert-True ($run.Summary -match 'Windows Update: ' -and $run.Summary -match '\| Resultaat \| gelukt \|') 'de samenvatting noemt Windows Update en het resultaat'
+        Assert-True (-not (Test-TextContainsGuid -Text ($run.Summary + $run.Output))) 'geen ID''s in de samenvatting en het log'
+
+        $failed = Invoke-VmRun -Name 'ref2' -Config $referencePath -Option ($options + @{ FailLabel = @('install-packs') })
+        Assert-True ($failed.Error -match 'Stap install-packs is mislukt: staat Failed, afsluitcode 1') "de fout is die van de stap (fout: '$($failed.Error)')"
+        Assert-True ($script:Vm.Executed -notcontains 'file-install-payload-final') 'er draait geen stap meer na de fout'
+        Assert-True (@($script:Vm.Executed | Where-Object { $_ -like 'diagnose-*' -or $_ -like '*prepare-capture*' }).Count -eq 0) 'ook Prepare-Capture draait niet'
+        Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'sig image-version create' }).Count 'er is geen versie gemaakt'
+        Assert-True (-not $script:Vm.Exists) 'de bouw-VM is verwijderd'
+        Assert-True ($failed.Summary -match '### Mislukte stappen' -and $failed.Summary -match '\| install-packs \| mislukt \| 1 \| +\|' -and $failed.Summary -notmatch 'Diagnosemodus \(buildVm') 'de samenvatting noemt de stap, zonder de notitie over de diagnosemodus'
+    }
 
     # --- Het omhulsel van een script op de VM ---
 
@@ -1962,6 +2003,51 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
         Assert-True ($shows.Count -ge 5) "de tweede wordt pas gemaakt als elke doelregio van de eerste Completed meldt, ook de regio die later klaar is ($($shows.Count) keer gelezen)"
         Assert-True (($session.Notes -join ' ') -match 'extra replica \(1\) in swedencentral') 'de samenvatting noemt de extra replica van de eerste versie'
         Assert-True ($session.Warnings.Count -eq 0) 'zonder waarschuwing'
+    }
+
+    # De referentiebouw (rise-exam-reference.json) heeft een gallery met twee doelregio's: de versie komt uit de VM en repliceert zelf naar beide regio's, er is geen tweede gallery om naar te kopieren.
+    Invoke-ImageTest -Name 'Versies: de referentiebouw (een gallery met twee doelregio''s): een versie uit de VM met westeurope=3 en swedencentral=1 in --target-regions, klaar als beide regio''s Completed melden, zonder tweede versie en zonder extra replica; een regio die niet klaar komt, laat de build mislukken' -Action {
+        $reference = Read-ImageConfig -Path 'image/config/rise-exam-reference.json' -CheckPacks
+        $referenceParameters = {
+            New-ImageBuildParameters -Config $reference -RunId '1234567890' -Repository 'tinodo/rise' -CommitSha $sha -ImageVersion '2026.12.16' -ManifestJson $manifest `
+                -PayloadScriptSha256 ('b' * 64) -PostPackSteps @() -VmScripts $versionScripts -Now $baseTime
+        }
+        New-VmFake -Options @{ RegionExtraPolls = @{ swedencentral = 3 } }
+        Set-FakeAz
+        $script:Vm.Generalized = $true
+        $session = New-Session
+        $parameters = & $referenceParameters
+        Assert-Equal 1 @($parameters.Galleries).Count 'een gallery om uit te rollen: de regio''s zijn doelregio''s van de versie, geen eigen galleries'
+        Assert-Equal 'westeurope' ([string] @($parameters.Galleries[0].Parameters.location)[0]) 'de gallery staat in westeurope'
+        Assert-Equal 'westeurope=3,swedencentral=1' (@($parameters.TargetGalleries[0].targetRegions | ForEach-Object { "$($_.name)=$($_.replicaCount)" }) -join ',') 'de doelregio''s uit de configuratie, in die volgorde'
+        Assert-Equal 'SCSI,NVMe' (@($parameters.Galleries[0].Parameters.diskControllerFeatures)[0]['value']) 'de definitie krijgt de feature voor NVMe'
+        $sink = [System.Collections.Generic.List[object]]::new()
+        New-VmImageVersion -Session $session -Parameters $parameters -ImageDefinition 'rise-win11-exam' -ExcludeFromLatest $true -WaitMinutes 30 -Sink $sink
+        Assert-True ($sink.Count -eq 1 -and $sink[0].Ok -and $sink[0].State -eq 'Succeeded' -and $sink[0].Version -eq '2026.12.16') 'een versie, gelukt'
+        $creates = @($script:Vm.VersionArgs)
+        Assert-Equal 1 $creates.Count 'een aanroep om een versie te maken'
+        $regions = @()
+        $at = [array]::IndexOf($creates[0], '--target-regions')
+        for ($i = $at + 1; $i -lt $creates[0].Count -and $creates[0][$i] -notlike '--*'; $i++) { $regions += [string] $creates[0][$i] }
+        Assert-Equal 'westeurope=3,swedencentral=1' ($regions -join ',') 'beide doelregio''s met hun aantal replica''s, de regio van de bouw-VM erbij'
+        Assert-True ($creates[0] -contains '--virtual-machine' -and -not ($creates[0] -contains '--image-version')) 'de versie komt uit de VM'
+        Assert-Equal 'westeurope' (Get-OptionValue -Arguments $creates[0] -Name '--location') 'in de regio van de gallery'
+        Assert-Equal 'true' (Get-OptionValue -Arguments $creates[0] -Name '--exclude-from-latest') 'excludeFromLatest tot de tests slagen'
+        $createIndex = @(0..($script:Calls.Count - 1) | Where-Object { $script:Calls[$_] -eq 'sig image-version create' })[0]
+        $shows = @(($createIndex + 1)..($script:Calls.Count - 1) | Where-Object { $script:Calls[$_] -eq 'sig image-version show' })
+        Assert-True ($shows.Count -ge 5) "de build wacht tot ook swedencentral Completed meldt, niet alleen de versie Succeeded ($($shows.Count) keer gelezen)"
+        Assert-True (($session.Notes -join ' ') -notmatch 'extra replica') 'geen extra replica: beide regio''s staan in de configuratie'
+        Assert-Equal 0 $session.Warnings.Count 'zonder waarschuwing'
+
+        # Een regio die nooit Completed meldt, laat de build mislukken, ook als de versie zelf Succeeded is.
+        New-VmFake -Options @{ RegionExtraPolls = @{ swedencentral = 100000 } }
+        Set-FakeAz
+        $script:Vm.Generalized = $true
+        $session = New-Session -BuildMinutes 30
+        $sink = [System.Collections.Generic.List[object]]::new()
+        Assert-Failure -Action { New-VmImageVersion -Session $session -Parameters (& $referenceParameters) -ImageDefinition 'rise-win11-exam' -ExcludeFromLatest $true -WaitMinutes 30 -Sink $sink } 'niet klaar binnen de wachttijd' 'swedencentral die niet klaar komt'
+        Assert-Equal 1 @($script:Vm.VersionArgs).Count 'er is geen tweede versie gemaakt'
+        Assert-True ($sink.Count -eq 1 -and -not $sink[0].Ok) 'de versie staat als niet gelukt in de lijst voor de samenvatting'
     }
 
     Invoke-ImageTest -Name 'Versies: een versie die Failed raakt, niet gemaakt kan worden of niet op tijd klaar is stopt de build zonder tweede capture; zonder replicatiestatus is een bronversie niet klaar en een versie zonder kopie een waarschuwing' -Action {
