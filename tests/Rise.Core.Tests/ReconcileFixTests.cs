@@ -569,6 +569,59 @@ public sealed class ReconcileFixTests
     }
 
     [TestMethod]
+    [DataRow(1, 0.5, 0, true)]
+    [DataRow(1, 0.5, 1, false)]
+    [DataRow(1, 1.0, 1, false)]
+    [DataRow(0, 0.5, int.MaxValue, true)]
+    public void ProvingTranche_HoldsTheNextOneUntilEnoughHostsAreReady(
+        int provingTranches,
+        double provingReadyFraction,
+        int shortOfReady,
+        bool released)
+    {
+        var fixture = TrancheFixture();
+        var firstSequence = fixture.Plan.Batches.Single(batch => batch.Tranche == 1).Sequence;
+        var nextBatch = fixture.Plan.Batches.Single(batch => batch.Tranche == 2);
+        var planned = ReconcileExamState.FromPlan(fixture.Plan).Seats;
+        var proving = planned.Count(seat => seat.BatchSequence == firstSequence);
+        var ready = Math.Max(0, (int)Math.Ceiling(proving * provingReadyFraction) - shortOfReady);
+        var position = 0;
+        var seats = planned.Select(seat => seat.BatchSequence == firstSequence
+            ? SeatStateMachine.Adopt(
+                seat,
+                position++ < ready ? SeatState.Ready : SeatState.Provisioned,
+                fixture.Now)
+            : seat).ToList();
+        var observations = seats
+            .Where(seat => seat.State is SeatState.Ready or SeatState.Provisioned)
+            .Select(seat => seat.State == SeatState.Ready
+                ? ReadyObservation(seat.Resources.VmName, fixture.Now)
+                : new VmObservation(seat.Resources.VmName, "Succeeded", "Running", observedAtUtc: fixture.Now))
+            .ToArray();
+
+        var due = Reconciler.Decide(
+            new ReconcileExamState(
+                fixture.Plan,
+                seats,
+                batchReleases:
+                [
+                    new ReconcileBatchRelease(firstSequence, fixture.Now, fixture.Plan.Pools[0].Pool.AssessedAtUtc),
+                ]),
+            observations,
+            GovernorSnapshot.Empty,
+            fixture.Now.AddSeconds(nextBatch.ReleaseOffsetSeconds),
+            new ReconcileParameters
+            {
+                HostSteps = new HostStepSettings(
+                    "tenant-1",
+                    provingTranches: provingTranches,
+                    provingReadyFraction: provingReadyFraction),
+            });
+
+        Assert.AreEqual(released, due.Exams.Single().ReleasedBatches.Contains(nextBatch.Sequence));
+    }
+
+    [TestMethod]
     public void RelativeTranche_IsReleasedOnlyAfterPreviousEvaluationAndDelay()
     {
         var fixture = TrancheFixture();

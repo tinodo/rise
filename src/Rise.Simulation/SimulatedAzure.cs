@@ -730,6 +730,18 @@ public sealed class SimulatedAzure :
         }
     }
 
+    internal DateTimeOffset? OperationalSinceUtc(string vmName)
+    {
+        lock (sync)
+        {
+            PromotePending(clock.UtcNow);
+            return vms.TryGetValue(vmName, out var vm)
+                && Observe(vm, clock.UtcNow).IsOperational
+                    ? vm.ReadyAtUtc
+                    : null;
+        }
+    }
+
     public bool HasVm(string vmName)
     {
         lock (sync)

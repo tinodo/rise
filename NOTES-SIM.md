@@ -39,9 +39,16 @@
   attempts remain distinguishable.
 - The simulator's AVD response now carries explicit drain mode evidence
   (`DrainModeEnabled=true`) required by the updated core contract.
-- Scenario readiness uses `avd.enabled=false` plus the in-guest probe. The
-  separate simulated AVD and identity gateways are exercised by direct
-  adapter tests and remain available to callers that enable AVD.
+- Scenario readiness uses `avd.enabled=false` plus the in-guest probe, except
+  in the guest scenarios. The separate simulated AVD and identity gateways are
+  exercised by direct adapter tests and remain available to callers that enable
+  AVD.
+- The guest scenarios run the host steps against `SimulatedGuestWorld`: two
+  pools, 10 places per host and a deadline 240 minutes after the start. Step
+  durations follow engine design §2 (runs 18-20). Assumed, not measured: the
+  probe duration, Windows being up 30 seconds before Azure reports the VM as
+  running, and how often something goes wrong (slow canaries, long first
+  starts and the share of each fault scenario).
 - `ReadyAtDeadline` and the R(t) series are reported in examination places.
   Once R is at least N, the simulation advances directly to D and performs a
   final observation tick. VM hours and cost are integrated through D.

@@ -628,6 +628,7 @@ public sealed class TickRunner
                 dueSeatNumbers.Contains(seat.SeatNumber) ? 0 : 1)
             .ThenBy(seat => seat.SeatNumber)
             .ToArray();
+        var avdUnreadable = false;
         if (parameters.AvdEnabled
             && readinessSeats.Length > 0)
         {
@@ -691,6 +692,7 @@ public sealed class TickRunner
             else
             {
                 complete = false;
+                avdUnreadable = true;
             }
 
             var avdPool = readinessSeats[0].Pool;
@@ -819,6 +821,7 @@ public sealed class TickRunner
                                 or SeatState.Probing)
                         .ToArray(),
                     avdByName,
+                    avdUnreadable,
                     nowUtc,
                     cancellationToken)
                 .ConfigureAwait(false);
@@ -932,6 +935,7 @@ public sealed class TickRunner
         ReconcileExamState state,
         IReadOnlyList<Seat> seats,
         IReadOnlyDictionary<string, AvdObservation> avdByName,
+        bool avdUnreadable,
         DateTimeOffset startedAt,
         CancellationToken cancellationToken)
     {
@@ -968,6 +972,7 @@ public sealed class TickRunner
                         state.ExamId,
                         seat,
                         avdByName,
+                        avdUnreadable,
                         startedAt,
                         cancellationToken)
                     .ConfigureAwait(false);
@@ -984,6 +989,7 @@ public sealed class TickRunner
         string examId,
         Seat seat,
         IReadOnlyDictionary<string, AvdObservation> avdByName,
+        bool avdUnreadable,
         DateTimeOffset startedAt,
         CancellationToken cancellationToken)
     {
@@ -995,7 +1001,11 @@ public sealed class TickRunner
         if (host.Step == HostStep.SessionHost
             || host.Step == HostStep.Probe && host.LastCall(HostCallKind.SetDrainOff) is not null)
         {
-            return (new HostEvidence(Avd: avdByName.GetValueOrDefault(seat.Resources.VmName)), false);
+            return (
+                new HostEvidence(
+                    Avd: avdByName.GetValueOrDefault(seat.Resources.VmName),
+                    Unreadable: avdUnreadable),
+                false);
         }
 
         var kind = host.Step switch
@@ -1034,13 +1044,21 @@ public sealed class TickRunner
                     .ReadLoginExtensionAsync(new LoginExtensionRequest(examId, seat), cancellationToken)
                     .ConfigureAwait(false);
                 await ApplyAnswerAsync(extension, costs, seat.Pool, cancellationToken).ConfigureAwait(false);
-                return (new HostEvidence(LoginExtension: extension.Succeeded ? extension.Value : null), true);
+                return (
+                    new HostEvidence(
+                        LoginExtension: extension.Succeeded ? extension.Value : null,
+                        Unreadable: !extension.Succeeded),
+                    true);
             case HostCallKind.Restart:
                 var restart = await ports.Lifecycle
                     .ObserveRestartAsync(new OperationReference(call.OperationReference!), cancellationToken)
                     .ConfigureAwait(false);
                 await ApplyAnswerAsync(restart, costs, seat.Pool, cancellationToken).ConfigureAwait(false);
-                return (new HostEvidence(Restart: restart.Succeeded ? restart.Value : null), true);
+                return (
+                    new HostEvidence(
+                        Restart: restart.Succeeded ? restart.Value : null,
+                        Unreadable: !restart.Succeeded),
+                    true);
             default:
                 var guest = await ports.Guest
                     .ReadAsync(
@@ -1049,9 +1067,11 @@ public sealed class TickRunner
                     .ConfigureAwait(false);
                 await ApplyAnswerAsync(guest, costs, seat.Pool, cancellationToken).ConfigureAwait(false);
                 return (
-                    new HostEvidence(Guest: guest.Succeeded && guest.Value is { } observed
-                        ? new GuestEvidence(call.Number, observed)
-                        : null),
+                    new HostEvidence(
+                        Guest: guest.Succeeded && guest.Value is { } observed
+                            ? new GuestEvidence(call.Number, observed)
+                            : null,
+                        Unreadable: !guest.Succeeded),
                     true);
         }
     }

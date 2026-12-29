@@ -345,7 +345,8 @@ matrix, cleanup, tranche and governor semantics).
   delay from the previous tranche's release. A later tranche waits for all
   prior seats to be evaluated and for fresh K1/K6; a failed pool remains
   blocked until an explicit pool decision changes it. Region outage shifts
-  only unreleased Planned work and preserves Ready seats.
+  only unreleased Planned work and preserves Ready seats. With host steps the
+  meaning of "evaluated" differs, see `# Host steps (runner)`.
 - **Replan uses coverage, not only the failed row.** Ready plus in-flight
   examination VM capacity is multiplied by `placesPerHost`; a zero shortage
   becomes a handled replan/abandon result. A positive seat-scoped shortage may
@@ -960,7 +961,11 @@ outbox loop. No such API change was made in this checkpoint.
   only after it. The engine design asked for a restart only on a pending reboot.
 - **Bounded.** Each step has its own time limit, the host has 60 minutes over all
   steps, a call that fails three times ends the host, and there are at most two
-  restarts. All limits except the restarts are configurable.
+  restarts. All limits except the restarts are configurable. The restart limit is
+  15 minutes; in the simulator a restart that hangs takes about 10.
+- **A read that fails is not an answer.** While AVD or the guest cannot be read,
+  the deadline of the step moves along, up to the 60 minutes of the host. Before
+  this, a simulated 10-minute AVD read outage removed 98 of 100 running hosts.
 - **The exam deadline does not shorten a step.** The engine design had that. The
   ladder already stops new attempts near the deadline, and a host that becomes
   ready late can still be used.
@@ -987,6 +992,13 @@ outbox loop. No such API change was made in this checkpoint.
   `deploy/README.md`). The engine waits `FullHealthWait` (5 minutes) for full
   health and then takes the host; a `Ready` host in that state is not replaced.
   `AcceptNonFatalFailures = false` turns this off.
+- **Proving tranche.** The first tranche (`ProvingTranches`, default 1) shows that
+  image and configuration work: the next one is released once half of its hosts
+  (`ProvingReadyFraction`) are `Ready`, or all have ended. Later tranches only
+  wait until the VMs of the previous one exist or failed, so hosts start in
+  parallel. When every host of the first tranche had to be `Ready` or ended, one
+  hanging first start delayed the whole simulated exam: on time in 30% of 20
+  runs without reserves, against 100% now.
 - **Not yet around it.** Nothing creates the exam's AVD objects
   (`IAvdExamObjectsGateway`), admits the student group or removes the session
   host of a replaced VM.
@@ -997,12 +1009,16 @@ Engine design §3.4: when many hosts fail for the same reason, the cause is shar
 and a new host fails the same way. `WaveStop.Find` derives this from the seats, so
 nothing extra is stored.
 
-- **When.** Within 30 minutes, more hosts of one exam fail in the guest with the
-  same reason code than the higher of 3 and 5 % of the hosts released so far.
-  `ReconcileParameters.WaveStop` holds the numbers and an off switch.
+- **When.** Within 30 minutes, more hosts of one exam fail in the guest at the
+  same step with the same code than the higher of 3 and 25% of the hosts released
+  so far. `ReconcileParameters.WaveStop` holds the numbers and an off switch. The
+  design gave 5% as a value to tune in the simulator: with 5%, restarts that hang
+  now and then (20% of hosts) stopped the wave in 20 of 20 runs and no exam was
+  on time. With 25% a broken image still stops it in 20 of 20 runs.
 - **One exam.** Another exam on the same image finds it on its own.
-- **One pool or the exam.** If all counted failures are in one pool, only that
-  pool stops and it is no longer a relocation target; otherwise the exam stops.
+- **One pool or the exam.** A pool stops when its own failures pass the number. The
+  whole exam stops when two pools are stopped, or when the failures spread over
+  other pools pass it too. A stopped pool is no longer a relocation target.
 - **Effect.** A failed host in a stopped scope gets no new attempt and takes no
   reserve. Planned hosts there wait. Running hosts are not touched.
 - **It stays.** Once triggered, every later failure with that code counts, even

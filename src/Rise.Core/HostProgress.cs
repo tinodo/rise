@@ -111,6 +111,17 @@ public sealed record HostProgress
         RestartRequestedAtUtc,
         Calls);
 
+    internal HostProgress WithStepDeadline(DateTimeOffset stepDeadlineUtc) => new(
+        Step,
+        HostStartedAtUtc,
+        StepStartedAtUtc,
+        stepDeadlineUtc,
+        BootGeneration,
+        BootTimeUtc,
+        PreviousBootTimeUtc,
+        RestartRequestedAtUtc,
+        Calls);
+
     internal HostProgress WithCalls(IEnumerable<HostCall> calls, DateTimeOffset? restartRequestedAtUtc) => new(
         Step,
         HostStartedAtUtc,
