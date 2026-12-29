@@ -231,6 +231,9 @@ public sealed class TickRunner
     private readonly HashSet<string> ensuredExamObjects = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> reportedExamObjectFailures = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim examObjectsGate = new(1, 1);
+    // Mislukte verwijderingen per session host; alleen in het geheugen, dus na een herstart telt hij opnieuw.
+    private readonly ConcurrentDictionary<string, int> sessionHostRemovalFailures =
+        new(StringComparer.OrdinalIgnoreCase);
     // Zo lang moet een token nog geldig zijn om er een registratie mee te starten.
     private static readonly TimeSpan RegistrationTokenMargin = TimeSpan.FromMinutes(5);
     private readonly ConcurrentDictionary<string, SemaphoreSlim>
@@ -1570,6 +1573,17 @@ public sealed class TickRunner
                     var resources = action.Resources
                         ?? throw new InvalidOperationException(
                             "DeleteCleanup requires exact resource names.");
+                    if (!await RemoveSessionHostBeforeDeleteAsync(
+                        action,
+                        claimedSeat,
+                        resources,
+                        context,
+                        now,
+                        cancellationToken).ConfigureAwait(false))
+                    {
+                        return false;
+                    }
+
                     var response = await compute
                         .DeleteSeatAsync(
                             new DeleteSeatRequest(
@@ -1674,6 +1688,75 @@ public sealed class TickRunner
             default:
                 return false;
         }
+    }
+
+    // De session host gaat eerst: na het verwijderen van de VM blijft hij anders in de host pool staan. Een
+    // AVD-storing mag de VM en haar quota niet vasthouden, dus na een aantal mislukte pogingen gaat de VM toch weg.
+    private async Task<bool> RemoveSessionHostBeforeDeleteAsync(
+        ReconcileAction action,
+        Seat claimedSeat,
+        SeatResourceNames resources,
+        ExecutionContext context,
+        DateTimeOffset nowUtc,
+        CancellationToken cancellationToken)
+    {
+        var sessionHost = claimedSeat.CleanupIntents
+            .SingleOrDefault(intent => intent.Resources.SameResource(resources))
+            ?.AvdSessionHostObjectId;
+        if (hostStepPorts is null
+            || sessionHost is null
+            || context.Request.Parameters.HostSteps is not { } settings
+            || sessionHostRemovalFailures.GetValueOrDefault(sessionHost) >= settings.SessionHostRemovalAttempts)
+        {
+            return true;
+        }
+
+        var pool = resources.Pool ?? claimedSeat.Pool;
+        GovernorCallCost[] costs = [new(GovernorCallKind.ArmDelete, 1), new(GovernorCallKind.ArmRead, 1)];
+        if (!await ReserveOnlyAsync(costs, pool, nowUtc, cancellationToken).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        // Force: de VM gaat hierna weg, dus een sessie erop eindigt toch.
+        var response = await hostStepPorts.AvdCommands
+            .RemoveSessionHostAsync(
+                new AvdSessionHostRemovalRequest(action.ExamId, sessionHost, Force: true),
+                cancellationToken)
+            .ConfigureAwait(false);
+        await ApplyAnswerAsync(response, costs, pool, cancellationToken).ConfigureAwait(false);
+        if (response.Succeeded && response.Value)
+        {
+            sessionHostRemovalFailures.TryRemove(sessionHost, out _);
+            return true;
+        }
+
+        if (sessionHostRemovalFailures.AddOrUpdate(sessionHost, 1, (_, failed) => failed + 1)
+            < settings.SessionHostRemovalAttempts)
+        {
+            await ApplyCleanupFailureAsync(
+                action,
+                claimedSeat,
+                response,
+                resources,
+                context,
+                cancellationToken,
+                "Session host removal failed; the VM is kept for now.").ConfigureAwait(false);
+            return false;
+        }
+
+        context.AddEvent(new ReconcileEvent(
+            nowUtc,
+            action.ExamId,
+            claimedSeat.SeatNumber,
+            claimedSeat.Version,
+            ReconcileActionKind.NotifyHuman,
+            claimedSeat.State,
+            null,
+            claimedSeat.LadderStep,
+            $"The session host of {resources.VmName} stays in the host pool after "
+                + $"{settings.SessionHostRemovalAttempts} failed removals; the VM is deleted anyway."));
+        return true;
     }
 
     private async Task<(AvdRegistrationToken? Token, string? Detail)> PrepareHostCallAsync(
@@ -2335,7 +2418,8 @@ public sealed class TickRunner
         PortCallResult<T> response,
         SeatResourceNames resources,
         ExecutionContext context,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string detail = "Cleanup response failed or is uncertain; intent retained.")
     {
         var retryAfter = response.RetryAfter
             ?? context.Request.Parameters.CleanupRetry;
@@ -2378,7 +2462,7 @@ public sealed class TickRunner
                     response.AzureErrorMessage,
                     retryAfter: response.RetryAfter)),
             updated.LadderStep,
-            "Cleanup response failed or is uncertain; intent retained."));
+            detail));
     }
 
     private async Task<bool> ReplaceAfterCallAsync(

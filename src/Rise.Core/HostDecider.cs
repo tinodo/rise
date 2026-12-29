@@ -46,10 +46,12 @@ public sealed record HostStepSettings
         bool acceptNonFatalFailures = true,
         TimeSpan? fullHealthWait = null,
         int provingTranches = 1,
-        double provingReadyFraction = 0.5)
+        double provingReadyFraction = 0.5,
+        int sessionHostRemovalAttempts = 5)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(expectedTenantId);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumCalls);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sessionHostRemovalAttempts);
         ArgumentOutOfRangeException.ThrowIfNegative(provingTranches);
         if (!(provingReadyFraction > 0 && provingReadyFraction <= 1))
         {
@@ -75,6 +77,7 @@ public sealed record HostStepSettings
         UncertainRestartWait = Positive(uncertainRestartWait, TimeSpan.FromMinutes(2), nameof(uncertainRestartWait));
         PendingRetryDelay = Positive(pendingRetryDelay, TimeSpan.FromMinutes(2), nameof(pendingRetryDelay));
         MaximumCalls = maximumCalls;
+        SessionHostRemovalAttempts = sessionHostRemovalAttempts;
         AcceptNonFatalFailures = acceptNonFatalFailures;
         FullHealthWait = fullHealthWait ?? TimeSpan.FromMinutes(5);
         ArgumentOutOfRangeException.ThrowIfLessThan(FullHealthWait, TimeSpan.Zero, nameof(fullHealthWait));
@@ -117,6 +120,9 @@ public sealed record HostStepSettings
 
     // Failed calls of one kind within a step before the host is given up.
     public int MaximumCalls { get; }
+
+    // Failed removals of a session host before its VM is deleted anyway; the object then stays in the pool.
+    public int SessionHostRemovalAttempts { get; }
 
     // A host whose only failed health checks are non-fatal (users can still connect) is accepted,
     // and a Ready host in that state is kept instead of replaced.
