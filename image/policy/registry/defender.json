@@ -7,7 +7,7 @@
       "name": "ExploitGuard_ASR_Rules",
       "type": "DWord",
       "value": 1,
-      "note": "Hoofdschakelaar van het beleid 'Configure Attack Surface Reduction rules'. Uit in-box ADMX WindowsDefender.admx; staat niet in de notities of op Learn. Controleer na het toepassen met Get-MpPreference."
+      "note": "Hoofdschakelaar van het beleid 'Configure Attack Surface Reduction rules'. Uit in-box ADMX WindowsDefender.admx; staat niet in de notities of op Learn. Get-MpPreference toont de regels na het toepassen [GEMETEN runs 52459684480 en 52470506762]."
     },
     {
       "scope": "machine",
@@ -15,7 +15,7 @@
       "name": "56a863a9-875e-4185-98a7-b882c64b5ce5",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block abuse of exploited vulnerable signed drivers. Blokmodus (1). Notitie i3 §2.1 [BRON]; registerpad [AFGELEID], controleer met Get-MpPreference."
+      "note": "ASR: Block abuse of exploited vulnerable signed drivers. Blokmodus (1). Notitie i3 §2.1 [BRON]; registerpad [GEMETEN runs 52459684480 en 52470506762: Get-MpPreference toont Block]."
     },
     {
       "scope": "machine",
@@ -23,7 +23,7 @@
       "name": "9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block credential stealing from LSASS. Blokmodus (1); geeft veel meldingen. Notitie i3 §2.1 [BRON]; registerpad [AFGELEID], controleer met Get-MpPreference."
+      "note": "ASR: Block credential stealing from LSASS. Blokmodus (1); geeft veel meldingen. Notitie i3 §2.1 [BRON]; registerpad [GEMETEN runs 52459684480 en 52470506762: Get-MpPreference toont Block]."
     },
     {
       "scope": "machine",
@@ -31,7 +31,7 @@
       "name": "e6db77e5-3df2-4cf1-b95a-636979351e5b",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block persistence through WMI event subscription. Blokmodus (1). Notitie i3 §2.1 [BRON]; registerpad [AFGELEID], controleer met Get-MpPreference."
+      "note": "ASR: Block persistence through WMI event subscription. Blokmodus (1). Notitie i3 §2.1 [BRON]; registerpad [GEMETEN runs 52459684480 en 52470506762: Get-MpPreference toont Block]."
     },
     {
       "scope": "machine",
@@ -39,7 +39,7 @@
       "name": "7674ba52-37eb-4a4f-a9a1-f0f9a1619a2c",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block Adobe Reader from creating child processes. Blokmodus (1); geen effect zonder Reader. Notitie i3 §2.1 [BRON]; registerpad [AFGELEID]."
+      "note": "ASR: Block Adobe Reader from creating child processes. Blokmodus (1); geen effect zonder Reader. Notitie i3 §2.1 [BRON]; registerpad [GEMETEN runs 52459684480 en 52470506762: Get-MpPreference toont Block]."
     },
     {
       "scope": "machine",
@@ -47,7 +47,7 @@
       "name": "d4f940ab-401b-4efc-aadc-ad5f3c50688a",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block all Office applications from creating child processes (stopt een ingebed programma). Blokmodus (1); test met de add-ins. Notitie i3 §2.1 [BRON]; registerpad [AFGELEID]."
+      "note": "ASR: Block all Office applications from creating child processes (stopt een ingebed programma). Blokmodus (1); test met de add-ins. Notitie i3 §2.1 [BRON]; registerpad [GEMETEN runs 52459684480 en 52470506762: Get-MpPreference toont Block]."
     },
     {
       "scope": "machine",
@@ -55,7 +55,7 @@
       "name": "be9ba2d9-53ea-4cdc-84e5-9b1eeee46550",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block executable content from email client and webmail. Blokmodus (1); weinig waarde, er is geen mail. Notitie i3 §2.1 [BRON]; registerpad [AFGELEID]."
+      "note": "ASR: Block executable content from email client and webmail. Blokmodus (1); weinig waarde, er is geen mail. Notitie i3 §2.1 [BRON]; registerpad [GEMETEN runs 52459684480 en 52470506762: Get-MpPreference toont Block]."
     },
     {
       "scope": "machine",
@@ -63,7 +63,7 @@
       "name": "01443614-cd74-433a-b99e-2ecdc07bfc25",
       "type": "String",
       "value": "0",
-      "note": "ASR: Block executable files unless prevalence, age or trusted list criterion. UIT (0): vraagt cloudbeveiliging en de cloud is dicht (besluit 14, §8). Notitie i3 §2.1 [BRON]."
+      "note": "ASR: Block executable files unless prevalence, age or trusted list criterion. UIT (0): vraagt cloudbeveiliging en de cloud is dicht (besluit 14, §8). Notitie i3 §2.1 [BRON]; Get-MpPreference toont Disabled [GEMETEN runs 52459684480 en 52470506762]."
     },
     {
       "scope": "machine",
@@ -71,7 +71,7 @@
       "name": "5beb7efe-fd9a-4556-801d-275e5ffc04cc",
       "type": "String",
       "value": "0",
-      "note": "ASR: Block execution of potentially obfuscated scripts. UIT (0): vraagt cloudbeveiliging en de cloud is dicht (besluit 14, §8). Notitie i3 §2.1 [BRON]."
+      "note": "ASR: Block execution of potentially obfuscated scripts. UIT (0): vraagt cloudbeveiliging en de cloud is dicht (besluit 14, §8). Notitie i3 §2.1 [BRON]; Get-MpPreference toont Disabled [GEMETEN runs 52459684480 en 52470506762]."
     },
     {
       "scope": "machine",
@@ -79,7 +79,7 @@
       "name": "d3e037e1-3eb8-44c8-a917-57927947596d",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block JavaScript or VBScript from launching downloaded executable content. Blokmodus (1). Notitie i3 §2.1 [BRON]; registerpad [AFGELEID]."
+      "note": "ASR: Block JavaScript or VBScript from launching downloaded executable content. Blokmodus (1). Notitie i3 §2.1 [BRON]; registerpad [GEMETEN runs 52459684480 en 52470506762: Get-MpPreference toont Block]."
     },
     {
       "scope": "machine",
@@ -87,7 +87,7 @@
       "name": "3b576869-a4ec-4529-8536-b80a7769e899",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block Office applications from creating executable content. Blokmodus (1). Notitie i3 §2.1 [BRON]; registerpad [AFGELEID]."
+      "note": "ASR: Block Office applications from creating executable content. Blokmodus (1). Notitie i3 §2.1 [BRON]; registerpad [GEMETEN runs 52459684480 en 52470506762: Get-MpPreference toont Block]."
     },
     {
       "scope": "machine",
@@ -95,7 +95,7 @@
       "name": "75668c1f-73b5-4cf0-bb93-3ecf5cb7cc84",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block Office applications from injecting code into other processes. Blokmodus (1). Notitie i3 §2.1 [BRON]; registerpad [AFGELEID]."
+      "note": "ASR: Block Office applications from injecting code into other processes. Blokmodus (1). Notitie i3 §2.1 [BRON]; registerpad [GEMETEN runs 52459684480 en 52470506762: Get-MpPreference toont Block]."
     },
     {
       "scope": "machine",
@@ -103,7 +103,7 @@
       "name": "26190899-1602-49e8-8b27-eb1d0a1ce869",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block Office communication application from creating child processes. Blokmodus (1); geen effect, Outlook en Teams zijn weg. Notitie i3 §2.1 [BRON]; registerpad [AFGELEID]."
+      "note": "ASR: Block Office communication application from creating child processes. Blokmodus (1); geen effect, Outlook en Teams zijn weg. Notitie i3 §2.1 [BRON]; registerpad [GEMETEN runs 52459684480 en 52470506762: Get-MpPreference toont Block]."
     },
     {
       "scope": "machine",
@@ -111,7 +111,7 @@
       "name": "d1e49aac-8f56-4280-b9ba-993a6d77406c",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block process creations from PSExec and WMI commands. Blokmodus (1). De baseline voor 25H2 adviseert audit (2): meten in proef 9. Notitie i3 §2.1 [BRON]; registerpad [AFGELEID]."
+      "note": "ASR: Block process creations from PSExec and WMI commands. Blokmodus (1). De baseline voor 25H2 adviseert audit (2). Notitie i3 §2.1 [BRON]; Get-MpPreference toont Block [GEMETEN runs 52459684480 en 52470506762]; of Block ander beheer via WMI of PsExec hindert, is niet gemeten."
     },
     {
       "scope": "machine",
@@ -119,7 +119,7 @@
       "name": "33ddedf1-c6e0-47cb-833e-de6133960387",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block rebooting machine in Safe Mode. Blokmodus (1). Notitie i3 §2.1 [BRON]; registerpad [AFGELEID], controleer met Get-MpPreference."
+      "note": "ASR: Block rebooting machine in Safe Mode. Blokmodus (1). Notitie i3 §2.1 [BRON]; registerpad [GEMETEN runs 52459684480 en 52470506762: Get-MpPreference toont Block]."
     },
     {
       "scope": "machine",
@@ -127,7 +127,7 @@
       "name": "b2b3f03d-6a65-4f7b-a9c7-1c7ef74a9ba4",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block untrusted and unsigned processes that run from USB. Blokmodus (1); USB wordt ook niet doorgegeven. Notitie i3 §2.1 [BRON]; registerpad [AFGELEID]."
+      "note": "ASR: Block untrusted and unsigned processes that run from USB. Blokmodus (1); USB wordt ook niet doorgegeven. Notitie i3 §2.1 [BRON]; registerpad [GEMETEN runs 52459684480 en 52470506762: Get-MpPreference toont Block]."
     },
     {
       "scope": "machine",
@@ -135,7 +135,7 @@
       "name": "c0033c00-d16d-4114-a5a0-dc9b3a7d2ceb",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block use of copied or impersonated system tools. Blokmodus (1): vangt een gekopieerde cmd.exe (besluit 3, bijlage C). Notitie i3 §2.1 [BRON]; registerpad [AFGELEID]; proef 4 meet het."
+      "note": "ASR: Block use of copied or impersonated system tools. Blokmodus (1): vangt een gekopieerde cmd.exe (besluit 3, bijlage C). Notitie i3 §2.1 [BRON]; Get-MpPreference toont Block en Defender 1121 blokkeerde de gekopieerde cmd.exe en host.exe [GEMETEN runs 52459684480 en 52470506762]."
     },
     {
       "scope": "machine",
@@ -143,7 +143,7 @@
       "name": "92e97fa1-2edf-4476-bdd6-9dd0b4dddc7b",
       "type": "String",
       "value": "1",
-      "note": "ASR: Block Win32 API calls from Office macros. Blokmodus (1). Notitie i3 §2.1 [BRON]; registerpad [AFGELEID], controleer met Get-MpPreference."
+      "note": "ASR: Block Win32 API calls from Office macros. Blokmodus (1). Notitie i3 §2.1 [BRON]; registerpad [GEMETEN runs 52459684480 en 52470506762: Get-MpPreference toont Block]."
     },
     {
       "scope": "machine",
@@ -151,7 +151,7 @@
       "name": "c1db55ab-c21a-4637-bb3f-a12568109d35",
       "type": "String",
       "value": "0",
-      "note": "ASR: Use advanced protection against ransomware. UIT (0): vraagt cloudbeveiliging en de cloud is dicht (besluit 14, §8). Notitie i3 §2.1 [BRON]."
+      "note": "ASR: Use advanced protection against ransomware. UIT (0): vraagt cloudbeveiliging en de cloud is dicht (besluit 14, §8). Notitie i3 §2.1 [BRON]; Get-MpPreference toont Disabled [GEMETEN runs 52459684480 en 52470506762]."
     },
     {
       "scope": "machine",
@@ -159,7 +159,7 @@
       "name": "EnableVirtualizationBasedSecurity",
       "type": "DWord",
       "value": 1,
-      "note": "VBS aan. Learn: geheugenintegriteit en Credential Guard configureren, notitie i3 §2.3 [BRON]. Werkt pas na een herstart; proef 9 meet of VBS echt draait."
+      "note": "VBS aan. Learn: geheugenintegriteit en Credential Guard configureren, notitie i3 §2.3 [BRON]. Werkt pas na een herstart. VBS draaide op Standard_D4s_v5: de probe meldde ready=true, dus vbsRunning waar [GEMETEN runs 52459684480 en 52470506762]; andere VM-maten niet gemeten."
     },
     {
       "scope": "machine",
@@ -183,7 +183,7 @@
       "name": "Enabled",
       "type": "DWord",
       "value": 1,
-      "note": "Geheugenintegriteit (HVCI) aan. Learn, notitie i3 §2.3 [BRON]. Proef 9 meet of HVCI draait op elke toegestane VM-maat."
+      "note": "Geheugenintegriteit (HVCI) aan. Learn, notitie i3 §2.3 [BRON]. HVCI draaide op Standard_D4s_v5: de probe meldde ready=true, dus hvciRunning waar [GEMETEN runs 52459684480 en 52470506762]; andere toegestane VM-maten niet gemeten."
     },
     {
       "scope": "machine",
@@ -199,7 +199,7 @@
       "name": "LsaCfgFlags",
       "type": "DWord",
       "value": 2,
-      "note": "Credential Guard aan zonder UEFI-vergrendeling (1 = met vergrendeling). Learn: Configure Credential Guard [BRON]. Effect op de Entra-aanmelding en AVD niet gemeten (proef 9)."
+      "note": "Credential Guard aan zonder UEFI-vergrendeling (1 = met vergrendeling). Learn: Configure Credential Guard [BRON]. Met dit beleid koppelde de VM aan Entra en registreerde de host in AVD [GEMETEN runs 52459684480 en 52437452079]; de aanmelding van een student niet gemeten (proef 9)."
     },
     {
       "scope": "machine",
@@ -231,7 +231,7 @@
       "name": "LsaCfgFlags",
       "type": "DWord",
       "value": 2,
-      "note": "Beleidspad: Credential Guard aan zonder UEFI-vergrendeling. In-box ADMX DeviceGuard.admx en Learn (uitzetten via dit pad) [BRON]. Effect op Entra-aanmelding: proef 9."
+      "note": "Beleidspad: Credential Guard aan zonder UEFI-vergrendeling. In-box ADMX DeviceGuard.admx en Learn (uitzetten via dit pad) [BRON]. Join en registratie werkten met dit beleid (zie hierboven); de aanmelding van een student: proef 9, niet gemeten."
     }
   ]
 }
