@@ -15,6 +15,9 @@ public sealed class JsonLinesEventSink : IEventSink, IAsyncDisposable
             DefaultIgnoreCondition =
                 System.Text.Json.Serialization
                     .JsonIgnoreCondition.WhenWritingNull,
+            // Names instead of numbers, so that a person can read the log.
+            Converters =
+                { new System.Text.Json.Serialization.JsonStringEnumConverter() },
         };
 
     private readonly string path;
