@@ -510,7 +510,7 @@ try {
         Assert-Equal 0 $global:TestSfcCalls 'sfc draait niet na een mislukte inventaris'
     }
 
-    Invoke-ImageTest -Name 'Pakketten: werk van Windows zelf (BITS wisselt van starttype) laat de build niet mislukken en staat als INFO in de uitvoer, met voor en na' -Action {
+    Invoke-ImageTest -Name 'Pakketten: werk van Windows zelf (BITS wisselt van starttype) laat de build niet mislukken en staat als INFO in de uitvoer, met voor en na, en als WAARSCHUWING met de naam en de overgang' -Action {
         Reset-FakeMachine
         $bits = 'BITS|{0}|C:\Windows\System32\svchost.exe -k netsvcs -p|LocalSystem'
         $global:TestMachine['Services'] = @(($bits -f 'Auto'))
@@ -521,6 +521,11 @@ try {
         Assert-True ($result.Output -match 'INFO: Windows zelf wijzigde services: voor: BITS\|Auto\|') 'de uitvoer zegt wat is genegeerd, met de ruwe tekst van voor'
         Assert-True ($result.Output -match 'na: BITS\|Manual\|C:\\Windows\\System32\\svchost\.exe -k netsvcs -p\|LocalSystem') 'en van na'
         Assert-True ($result.Output -match 'alleen genoemde wijzigingen gedaan \(0 genoemd\)') 'het pakket noemt niets en deed niets'
+        $warnings = @($result.Output -split "\r?\n" | Where-Object { $_ -cmatch '^WAARSCHUWING: Windows zelf wijzigde' })
+        Assert-Equal 2 $warnings.Count 'als WAARSCHUWING bij de vergelijking en nog een keer aan het eind, zodat de samenvatting haar houdt'
+        Assert-Equal 'WAARSCHUWING: Windows zelf wijzigde services BITS: starttype Auto -> Manual tijdens pakket demo; toegestaan door een exacte regel van Inventory.ps1, geen werk van het pakket' $warnings[0] 'met de naam, de overgang en het pakket'
+        Assert-True ($warnings[0].Length -lt 240 -and $warnings[0] -notmatch '[^\x20-\x7E]') 'ASCII en korter dan de 240 tekens die de samenvatting toont'
+        Assert-True ($result.Output.IndexOf('RISE pakketten klaar.') -gt $result.Output.LastIndexOf('WAARSCHUWING: Windows zelf wijzigde')) 'de afsluitende regel blijft de laatste'
         Assert-Equal 1 $global:TestSfcCalls 'sfc draait daarna'
 
         # Hetzelfde met een pakket dat het pad van BITS verandert: dat blijft een fout en de melding toont voor en na.

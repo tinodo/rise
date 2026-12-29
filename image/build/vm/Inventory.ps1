@@ -787,6 +787,24 @@ function Test-RiseServiceDriftSide {
     return [regex]::IsMatch($version, $Rule.Version)
 }
 
+function Get-RiseDriftTransition {
+    # De overgang in een paar woorden, voor de WAARSCHUWING van Install-Packs.ps1: bij een dienst het starttype voor en na (en of het pad
+    # anders is), anders aanwezig of verdwenen.
+    param(
+        [Parameter(Mandatory)]
+        [object] $Drift
+    )
+
+    if ($null -eq $Drift.Before) { return 'niet aanwezig -> aanwezig' }
+    if ($null -eq $Drift.After) { return 'aanwezig -> verdwenen' }
+    $before = ConvertFrom-RiseServiceItem -Item $Drift.Before
+    $after = ConvertFrom-RiseServiceItem -Item $Drift.After
+    if ($null -eq $before -or $null -eq $after) { return 'gewijzigd' }
+    $text = 'starttype {0} -> {1}' -f $before.StartMode, $after.StartMode
+    if ($before.Path -ne $after.Path) { $text += ', ander pad' }
+    return $text
+}
+
 function Get-RiseOsDrift {
     # Zoekt in wat er verdween en wat erbij kwam naar werk van Windows zelf dat exact bij een regel past. Een dienst telt alleen als
     # er voor die naam precies een item verdween en een item erbij kwam en beide kanten bij dezelfde regel passen.
@@ -901,6 +919,7 @@ function Compare-RiseInventory {
                     After = $drift.After
                     Reason = $drift.Reason
                     Source = $drift.Source
+                    Summary = ('{0} {1}: {2}' -f $script:RiseCategoryLabel[$category], $drift.Name, (Get-RiseDriftTransition -Drift $drift))
                     Text = ('Windows zelf wijzigde {0}: voor: {1} | na: {2} ({3})' -f $script:RiseCategoryLabel[$category], $beforeText, $afterText, $drift.Reason)
                 })
         }
