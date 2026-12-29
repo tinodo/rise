@@ -13,6 +13,8 @@ public sealed class FuzzFaultController
         new(StringComparer.Ordinal);
     private readonly Dictionary<string, FuzzFaultKind> definitive =
         new(StringComparer.Ordinal);
+    private readonly HashSet<string> storedRefusals =
+        new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> successfulCreates =
         new(StringComparer.Ordinal);
     private readonly object sync = new();
@@ -43,6 +45,23 @@ public sealed class FuzzFaultController
             successfulCreates[pool.StableId] =
                 successfulCreates.GetValueOrDefault(
                     pool.StableId) + 1;
+        }
+    }
+
+    // The engine can only honour a refusal it has stored: a crash between the
+    // answer and the write loses it, and asking again is then correct.
+    public void RecordStoredSeat(Seat seat)
+    {
+        ArgumentNullException.ThrowIfNull(seat);
+        var code = seat.PendingCreateFailure?.Code
+            ?? seat.CurrentFailure?.Signal?.Code;
+        lock (sync)
+        {
+            if (definitive.TryGetValue(seat.Pool.StableId, out var kind)
+                && code == RefusalCode(kind))
+            {
+                storedRefusals.Add(seat.Pool.StableId);
+            }
         }
     }
 
@@ -95,13 +114,19 @@ public sealed class FuzzFaultController
                     pool.StableId,
                     out var rejected))
             {
-                CreateAfterDefinitiveRejection++;
+                var stored = storedRefusals.Contains(pool.StableId);
+                if (stored)
+                {
+                    CreateAfterDefinitiveRejection++;
+                }
+
                 Trace.Add(
                     Tick,
                     clock.UtcNow,
                     "fault",
                     $"{key} call {call}: repeated after definitive "
-                    + $"{rejected}");
+                    + $"{rejected}"
+                    + (stored ? string.Empty : " (refusal not stored yet)"));
                 return rejected;
             }
 
@@ -318,6 +343,19 @@ public sealed class FuzzFaultController
 
         return kind;
     }
+
+    private static string RefusalCode(FuzzFaultKind kind) =>
+        kind switch
+        {
+            FuzzFaultKind.QuotaExhausted =>
+                SimulatedAzureErrors.QuotaExceeded(string.Empty).Code,
+            FuzzFaultKind.SkuNotAvailable =>
+                SimulatedAzureErrors.SkuNotAvailable(
+                    string.Empty,
+                    string.Empty).Code,
+            _ => SimulatedAzureErrors.RequestDisallowedByPolicy(
+                string.Empty).Code,
+        };
 
     private static FuzzFaultKind Select(
         FuzzFaultProfile profile,

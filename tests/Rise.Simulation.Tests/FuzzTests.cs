@@ -151,6 +151,7 @@ public sealed class FuzzKnownIssueTests
     [DataRow(79)]
     [DataRow(1288)]
     [DataRow(235)]
+    [DataRow(752)]
     public async Task KnownCoreSeed_Reproduces(int seed)
     {
         var report = await new ExamFuzzer()
