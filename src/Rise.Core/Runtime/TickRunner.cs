@@ -703,6 +703,7 @@ public sealed class TickRunner
                         current,
                         sessionHostReady: item.SessionHostReady,
                         sessionHostUsable: item.SessionHostUsable,
+                        sessions: item.Sessions,
                         drainConfirmed: item.DrainConfirmed,
                         drainModeEnabled: item.DrainModeEnabled,
                         avdObservedAtUtc: item.ObservedAtUtc,
@@ -2856,7 +2857,8 @@ public sealed class TickRunner
         DateTimeOffset? avdObservedAtUtc = null,
         DateTimeOffset? probeObservedAtUtc = null,
         DateTimeOffset? identityObservedAtUtc = null,
-        bool? sessionHostUsable = null) =>
+        bool? sessionHostUsable = null,
+        int? sessions = null) =>
         new(
             current.VmName,
             current.ProvisioningState,
@@ -2874,7 +2876,8 @@ public sealed class TickRunner
             avdObservedAtUtc ?? current.AvdObservedAtUtc,
             probeObservedAtUtc ?? current.ProbeObservedAtUtc,
             identityObservedAtUtc ?? current.IdentityObservedAtUtc,
-            sessionHostUsable ?? current.SessionHostUsable);
+            sessionHostUsable ?? current.SessionHostUsable,
+            sessions ?? current.Sessions);
 
     private void SetGovernorState(GovernorSnapshot snapshot)
     {

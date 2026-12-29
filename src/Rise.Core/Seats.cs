@@ -1171,6 +1171,22 @@ public static class SeatStateMachine
                 seat.BufferPromotionForSeatNumber);
     }
 
+    /// <summary>Stelt de vervanging van een Degraded host uit; de rest van de plaats blijft gelijk.</summary>
+    public static Seat PostponeReplacement(
+        Seat seat,
+        DateTimeOffset nextActionAtUtc)
+    {
+        ArgumentNullException.ThrowIfNull(seat);
+        RequireUtc(nextActionAtUtc, nameof(nextActionAtUtc));
+        if (seat.State != SeatState.Degraded)
+        {
+            throw new InvalidOperationException(
+                "Only a Degraded host can postpone its replacement.");
+        }
+
+        return CopyWith(seat, nextActionAtUtc: nextActionAtUtc);
+    }
+
     public static Seat WithOperationPhase(
         Seat seat,
         SeatOperationPhase phase,

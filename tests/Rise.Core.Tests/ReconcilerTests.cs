@@ -257,6 +257,158 @@ public sealed class ReconcilerTests
     }
 
     [TestMethod]
+    [DataRow("Succeeded", 2, true, true)]
+    [DataRow("Failed", 2, true, true)]
+    [DataRow("Succeeded", 0, true, false)]
+    [DataRow("Failed", 2, false, false)]
+    [DataRow(null, 2, true, false)]
+    public void Decide_KeepsADegradedHostWithUserSessions(
+        string? provisioningState,
+        int sessions,
+        bool keepHostsWithSessions,
+        bool kept)
+    {
+        var fixture = OnePoolFixture();
+        var degraded = SeatStateMachine.Transition(
+            Ready(fixture.Plan, fixture.Plan.Pools[0].Pool.Key, 1),
+            SeatState.Degraded,
+            fixture.Now,
+            FailureReason.HealthCheckFailed,
+            fixture.Now.AddSeconds(30));
+        var now = fixture.Now.AddSeconds(60);
+
+        var result = Reconciler.Decide(
+            new ReconcileExamState(fixture.Plan, [degraded]),
+            [
+                new VmObservation(
+                    degraded.Resources.VmName,
+                    provisioningState,
+                    sessionHostReady: false,
+                    observedAtUtc: now,
+                    sessions: sessions),
+            ],
+            GovernorSnapshot.Empty,
+            now,
+            new ReconcileParameters(degradedWindowSeconds: 30)
+            {
+                KeepHostsWithSessions = keepHostsWithSessions,
+            });
+
+        var seat = result.Seats.Single(item => item.SeatNumber == degraded.SeatNumber);
+        Assert.AreEqual(kept, seat.State == SeatState.Degraded);
+        Assert.AreEqual(
+            kept,
+            result.Actions.Any(action => action.Kind == ReconcileActionKind.NotifyHuman
+                && action.HumanNotification?.Options.Any(
+                    option => option.Code == "sign-out-users") == true));
+        if (kept)
+        {
+            Assert.AreEqual(now.AddSeconds(30), seat.NextActionAt);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true, SeatState.Ready)]
+    [DataRow(false, SeatState.Degraded)]
+    public void Decide_KeepsAnAvailableHostReadyWhenAVmOperationFailed(
+        bool keepAvailableHosts,
+        SeatState expected)
+    {
+        var fixture = OnePoolFixture();
+        var ready = Ready(fixture.Plan, fixture.Plan.Pools[0].Pool.Key, 1);
+
+        var result = Reconciler.Decide(
+            new ReconcileExamState(fixture.Plan, [ready]),
+            [
+                new VmObservation(
+                    ready.Resources.VmName,
+                    "Failed",
+                    sessionHostReady: true,
+                    probeSucceeded: true,
+                    drainConfirmed: true,
+                    identityReady: true,
+                    drainModeEnabled: false,
+                    observedAtUtc: fixture.Now),
+            ],
+            GovernorSnapshot.Empty,
+            fixture.Now,
+            new ReconcileParameters(degradedWindowSeconds: 30)
+            {
+                KeepAvailableHosts = keepAvailableHosts,
+            });
+
+        Assert.AreEqual(expected, result.Seats.Single().State);
+    }
+
+    [TestMethod]
+    [DataRow(2, true, SeatState.Degraded)]
+    [DataRow(0, true, SeatState.Provisioned)]
+    [DataRow(0, false, SeatState.Degraded)]
+    public void Decide_ALateSuccessDoesNotDisplaceADegradedHostWithUserSessions(
+        int sessions,
+        bool readComplete,
+        SeatState expected)
+    {
+        var fixture = TwoPoolFixture();
+        var old = Creating(fixture.Plan, fixture.Plan.Pools[0].Pool.Key);
+        var replaced = Reconciler.Decide(
+            new ReconcileExamState(fixture.Plan, [old]),
+            [
+                new VmObservation(
+                    old.Resources.VmName,
+                    "Failed",
+                    error: new FailureSignal("ZonalAllocationFailed")),
+            ],
+            GovernorSnapshot.Empty,
+            fixture.Now,
+            new ReconcileParameters(maxRetries: 0)).Seats.Single();
+        var creating = replaced.State == SeatState.Creating
+            ? replaced
+            : SeatStateMachine.Transition(
+                replaced,
+                SeatState.Creating,
+                fixture.Now,
+                nextActionAtUtc: fixture.Now.AddHours(1));
+        var submitted = SeatStateMachine.WithOperationPhase(
+            creating,
+            SeatOperationPhase.CreateSubmitted,
+            fixture.Now,
+            fixture.Now.AddHours(1));
+        var degraded = SeatStateMachine.Transition(
+            SeatStateMachine.Adopt(submitted, SeatState.Ready, fixture.Now),
+            SeatState.Degraded,
+            fixture.Now,
+            FailureReason.HealthCheckFailed,
+            fixture.Now.AddMinutes(10));
+        var now = fixture.Now.AddSeconds(1);
+
+        var observations = new VmObservation[]
+        {
+            new(old.Resources.VmName, "Succeeded", "Running", observedAtUtc: now),
+            new(
+                degraded.Resources.VmName,
+                "Succeeded",
+                "Running",
+                sessionHostReady: false,
+                observedAtUtc: now,
+                sessions: sessions),
+        };
+        var result = Reconciler.Decide(
+            new ReconcileInput(
+                [
+                    new ReconcileExamInput(
+                        new ReconcileExamState(fixture.Plan, [degraded]),
+                        observations,
+                        readComplete),
+                ],
+                GovernorSnapshot.Empty,
+                now,
+                new ReconcileParameters(maxRetries: 0)));
+
+        Assert.AreEqual(expected, result.Seats.Single().State);
+    }
+
+    [TestMethod]
     public void Decide_429DefersAndDoesNotLoseRequest()
     {
         var fixture = OnePoolFixture();

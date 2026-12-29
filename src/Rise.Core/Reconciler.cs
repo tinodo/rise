@@ -171,7 +171,8 @@ public sealed record VmObservation
         DateTimeOffset? avdObservedAtUtc = null,
         DateTimeOffset? probeObservedAtUtc = null,
         DateTimeOffset? identityObservedAtUtc = null,
-        bool? sessionHostUsable = null)
+        bool? sessionHostUsable = null,
+        int? sessions = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(vmName);
         if (observedAtUtc is { Offset: not { Ticks: 0 } })
@@ -186,6 +187,7 @@ public sealed record VmObservation
         PowerState = powerState?.Trim();
         SessionHostReady = sessionHostReady;
         SessionHostUsable = sessionHostUsable;
+        Sessions = sessions;
         ProbeSucceeded = probeSucceeded;
         Error = error;
         DrainConfirmed = drainConfirmed;
@@ -222,6 +224,9 @@ public sealed record VmObservation
 
     /// <summary>Users can connect: only non-fatal health checks may have failed.</summary>
     public bool? SessionHostUsable { get; }
+
+    /// <summary>User sessions on the session host as AVD counts them, disconnected ones included.</summary>
+    public int? Sessions { get; }
 
     public bool? ProbeSucceeded { get; }
 
@@ -263,6 +268,11 @@ public sealed record VmObservation
 
     public bool IsOperational =>
         IsRunning || IsProvisioningSucceeded && PowerState is null;
+
+    /// <summary>The VM list still has the VM and it is not being deleted.</summary>
+    public bool Exists =>
+        ProvisioningState is { } state
+        && !state.Equals("Deleting", StringComparison.OrdinalIgnoreCase);
 
     public bool IsTerminalFailure =>
         Error is not null
@@ -1018,6 +1028,18 @@ public sealed record ReconcileParameters
     /// Degraded host is replaced once the degraded window has passed.
     /// </summary>
     public bool RecoverDegradedHosts { get; init; } = true;
+
+    /// <summary>
+    /// A Degraded host AVD reports user sessions on is not removed: a person is
+    /// asked to sign the users out. Without it sessions do not count.
+    /// </summary>
+    public bool KeepHostsWithSessions { get; init; } = true;
+
+    /// <summary>
+    /// A host AVD reports ready stays Ready while its VM exists, even if a VM
+    /// operation failed or still runs. Without it such a VM counts against it.
+    /// </summary>
+    public bool KeepAvailableHosts { get; init; } = true;
 
     /// <summary>
     /// A failure Azure gives no known reason for is replaced through the ladder
@@ -2373,7 +2395,17 @@ public static class Reconciler
             return;
         }
 
+        observations.TryGetValue(
+            original.Resources.VmName,
+            out var observation);
+        // A host users are on is not removed: a person decides. After an
+        // incomplete read nobody knows whether they are.
+        var keptForUsers = original.State == SeatState.Degraded
+            && context.Parameters.KeepHostsWithSessions
+            && (!input.ObservationComplete
+                || observation is { Sessions: > 0, Exists: true });
         var lateSuccess = original.Host is null
+            && !keptForUsers
             && original.State is not SeatState.Ready
                 and not SeatState.Abandoned
                 and not SeatState.Releasing
@@ -2471,9 +2503,6 @@ public static class Reconciler
             return;
         }
 
-        observations.TryGetValue(
-            original.Resources.VmName,
-            out var observation);
         if (original.State == SeatState.Failed)
         {
             var observationIsCurrent =
@@ -2565,6 +2594,9 @@ public static class Reconciler
             return;
         }
 
+        var stillReady = original.State == SeatState.Degraded
+            && HasReadyHostEvidence(observation, nowUtc, context.Parameters);
+
         if (original.PendingCreateFailure is { } pendingCreateFailure
             && observation?.IsOperational != true)
         {
@@ -2583,7 +2615,7 @@ public static class Reconciler
             return;
         }
 
-        if (observation?.IsTerminalFailure == true)
+        if (!keptForUsers && !stillReady && observation?.IsTerminalFailure == true)
         {
             ProcessFailureObservation(
                 input,
@@ -2616,9 +2648,7 @@ public static class Reconciler
 
         // A short loss of evidence (a missed heartbeat, an agent update) does not
         // break a host, so it returns to Ready instead of being replaced.
-        if (original.State == SeatState.Degraded
-            && context.Parameters.RecoverDegradedHosts
-            && HasReadyHostEvidence(observation, nowUtc, context.Parameters))
+        if (stillReady && context.Parameters.RecoverDegradedHosts)
         {
             var recovered = SeatStateMachine.Transition(
                 original,
@@ -2639,6 +2669,16 @@ public static class Reconciler
                 context,
                 recovered.State,
                 null);
+            return;
+        }
+
+        if (keptForUsers)
+        {
+            if (original.NextActionAt <= nowUtc)
+            {
+                KeepForUsers(input, original, seats, nowUtc, context);
+            }
+
             return;
         }
 
@@ -3322,7 +3362,10 @@ public static class Reconciler
         [NotNullWhen(true)] VmObservation? observation,
         DateTimeOffset nowUtc,
         ReconcileParameters parameters) =>
-        observation is { IsTerminalFailure: false, IsOperational: true }
+        observation is not null
+        && (observation is { IsTerminalFailure: false, IsOperational: true }
+            || parameters is { AvdEnabled: true, KeepAvailableHosts: true }
+                && observation.Exists)
         && (!parameters.AvdEnabled
             || (parameters.HostSteps is { } hostSteps
                 ? observation.HasAvdReadyEvidenceAt(
@@ -3364,6 +3407,40 @@ public static class Reconciler
             context,
             degraded.State,
             classification);
+    }
+
+    // The next look, and the next question to a person, is a degraded window later.
+    private static void KeepForUsers(
+        ReconcileExamInput input,
+        Seat seat,
+        List<Seat> seats,
+        DateTimeOffset nowUtc,
+        WorkingReconcile context)
+    {
+        const string reason = "§5.4 Degraded host with user sessions is not removed";
+        var kept = SeatStateMachine.PostponeReplacement(
+            seat,
+            nowUtc.Add(context.Parameters.DegradedWindow));
+        ReplaceSeat(seats, kept);
+        AddAction(
+            Action(
+                ReconcileActionKind.NotifyHuman,
+                input.State.ExamId,
+                kept.SeatNumber,
+                kept.Pool,
+                kept.Resources,
+                kept.Version,
+                rule: reason,
+                context: context,
+                humanNotification: Human(
+                    reason,
+                    input.State.Plan.Specification.DeadlineUtc - nowUtc,
+                    input.Risk?.SuccessProbabilityByDeadline,
+                    [new("sign-out-users", "Sign the users out; the host is then replaced", null)])),
+            nowUtc,
+            context,
+            kept.State,
+            kept.CurrentFailure);
     }
 
     // A wave stop (engine design 3.4) gives this host no new attempt and no
