@@ -268,8 +268,8 @@ Invoke-ImageTest -Name 'Build-Policy stap 4b: de platformpaden uit platform-sign
         $hooks = New-BuildPolicyHooks
         $plan = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks
         Assert-Equal 0 $plan.Exit ('het plan: ' + $plan.Text)
-        Assert-Equal 6 $hooks.State.PlatformCalls.Count 'de controle draait ook in het plan (alleen lezen) voor de zes pad-regels'
-        Assert-Equal 'azure-guest-agent|%OSDRIVE%\WindowsAzure\GuestAgent_*\*,azure-guest-agent|%OSDRIVE%\WindowsAzure\SecAgent\WaSecAgentProv.exe,azure-extension-handlers|%OSDRIVE%\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\*\AADLoginForWindowsHandler.exe,azure-run-command-v1|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\ExtensionEventLogger.dll,azure-run-command-v1|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\Newtonsoft.Json.dll,azure-run-command-v1|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\RunCommandExtension.exe' ($hooks.State.PlatformCalls -join ',') 'de echte patronen met het id van hun regel'
+        Assert-Equal 8 $hooks.State.PlatformCalls.Count 'de controle draait ook in het plan (alleen lezen) voor de acht pad-regels'
+        Assert-Equal 'azure-guest-agent|%OSDRIVE%\WindowsAzure\GuestAgent_*\*,azure-guest-agent|%OSDRIVE%\WindowsAzure\SecAgent\WaSecAgentProv.exe,azure-extension-handlers|%OSDRIVE%\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\*\AADLoginForWindowsHandler.exe,azure-run-command-v1|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\ExtensionEventLogger.dll,azure-run-command-v1|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\Newtonsoft.Json.dll,azure-run-command-v1|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\RunCommandExtension.exe,windows-installer-custom-actions|%OSDRIVE%\Windows\Installer\MSI*.tmp,windows-installer-custom-actions|%OSDRIVE%\Windows\Installer\MSI*.tmp-*\*' ($hooks.State.PlatformCalls -join ',') 'de echte patronen met het id van hun regel'
         Assert-True ($plan.Text.Contains('- platformpad azure-guest-agent %OSDRIVE%\WindowsAzure\GuestAgent_*\*: 3 map(pen) en 2 bestand(en) gecontroleerd, 0 probleem/problemen')) ('de regel per pad: ' + $plan.Text)
         Assert-True ($plan.Text -notmatch 'platform-path') 'geen fout'
 
@@ -349,9 +349,9 @@ Invoke-ImageTest -Name 'Build-Policy: met de echte platformgegevens (vastgesteld
         $result = Invoke-BuildPolicyScript -Environment $environment -Hooks $hooks -Apply
         Assert-Equal 0 $result.Exit ('een gehandhaafde bouw met de echte gegevens: ' + $result.Text)
         Assert-True ($result.Text -notmatch 'platformonderdelen zonder vastgestelde ondertekenaar') 'niets onopgelost'
-        Assert-Equal 6 $hooks.State.PlatformCalls.Count 'de controle van de schrijfrechten kreeg de zes pad-regels'
+        Assert-Equal 8 $hooks.State.PlatformCalls.Count 'de controle van de schrijfrechten kreeg de acht pad-regels'
         $allowText = [System.IO.File]::ReadAllText((Join-Path $environment.BuildRoot 'work\appcontrol\base-allow.xml'))
-        Assert-Equal 6 @([regex]::Matches($allowText, '<Allow ID="ID_ALLOW_RISE_PATH_\d+"[^>]*FilePath="')).Count 'zes pad-regels in de toegestane lijst'
+        Assert-Equal 8 @([regex]::Matches($allowText, '<Allow ID="ID_ALLOW_RISE_PATH_\d+"[^>]*FilePath="')).Count 'acht pad-regels in de toegestane lijst'
         Assert-True ($allowText -notmatch '(?i)Runtime FilePath Rule Protection') 'optie 18 staat er niet in'
         Assert-Equal 2 @([regex]::Matches($allowText, 'Name="(Microsoft Code Signing PCA 2024|Azure RSA Public Services Code Signing PCA)"')).Count 'twee platformondertekenaars (FilePublisher)'
         Assert-Equal 'enforced,enforced' ((@(Test-RiseAppControlPolicyMode -Path @((Join-Path $environment.BuildRoot 'work\appcontrol\base-allow.xml'), (Join-Path $environment.BuildRoot 'work\appcontrol\base-deny.xml')) -RequireEnforced) | ForEach-Object { $_.Mode }) -join ',') 'beide basisbeleiden gehandhaafd'

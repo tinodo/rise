@@ -97,7 +97,7 @@ try {
         $scriptPrefixes = @([regex]::Matches(([regex]::Match($source, "\`$prefixes = @\(([^)]*)\)")).Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
         $policySource = [IO.File]::ReadAllText((Join-Path (Get-ImageRoot) 'policy\appcontrol\RiseAppControlPolicy.psm1'))
         $policyPrefixes = @([regex]::Matches(([regex]::Match($policySource, "\`$script:PlatformPathPrefixes = @\(([^)]*)\)")).Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
-        Assert-Equal 2 $policyPrefixes.Count 'de generator kent twee mappen'
+        Assert-Equal 3 $policyPrefixes.Count 'de generator kent drie mappen'
         Assert-Equal ($policyPrefixes -join '|') ($scriptPrefixes -join '|') 'het script en de generator staan dezelfde mappen toe'
         $languageAt = $source.IndexOf("Get-Data -Name 'LanguageMode'")
         Assert-True ($languageAt -ge 0 -and $languageAt -lt $source.IndexOf("Get-Data -Name 'LoadModule'") -and $languageAt -lt $source.IndexOf("Get-Data -Name 'Check'")) "$name controleert de taalmodus voordat het iets laadt of leest"

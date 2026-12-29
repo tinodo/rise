@@ -33,7 +33,10 @@ $aadRoot = 'C:\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindo
 $aadVersion = 'C:\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\2.2.0.0'
 $aadFile = 'C:\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\2.2.0.0\AADLoginForWindowsHandler.exe'
 
-$realPaths = @(Get-RiseAppControlPlatformPaths -Path (Join-Path (Get-ImageRoot) 'policy\appcontrol\platform-signers.json'))
+$allRealPaths = @(Get-RiseAppControlPlatformPaths -Path (Join-Path (Get-ImageRoot) 'policy\appcontrol\platform-signers.json'))
+# De regels voor WindowsAzure en Packages\Plugins (de meeste tests hieronder) en, apart, die voor de aangepaste acties van Windows Installer (de tests onderaan het bestand).
+$realPaths = @($allRealPaths | Where-Object { $_.Id -ne 'windows-installer-custom-actions' })
+$installerPaths = @($allRealPaths | Where-Object { $_.Id -eq 'windows-installer-custom-actions' })
 
 function New-Rule {
     param([string] $Sid, [int] $Rights, [bool] $InheritOnly = $false)
@@ -340,6 +343,154 @@ Invoke-ImageTest -Name 'Platformpaden: %OSDRIVE% wordt de systeemschijf (ook een
     Assert-True (-not $result.Ok) 'een schrijfrecht op D:'
     Assert-True (@(Get-AllViolations $result) -contains 'writable:Users:D:\WindowsAzure\GuestAgent_1\a.exe') "de fout op D: $(@(Get-AllViolations $result) -join '; ')"
     Assert-Equal 'agent' @($result.Entries)[0].Id 'het id van de hashtable'
+}
+
+# --- De aangepaste acties van Windows Installer (windows-installer-custom-actions): %OSDRIVE%\Windows\Installer\MSI*.tmp en %OSDRIVE%\Windows\Installer\MSI*.tmp-*\* ---
+# De standaardrechten van C:\Windows en C:\Windows\Installer [GEMETEN op een werkplek met Windows 11, build 26300, 29 december 2026 (icacls en Get-Acl); NIET gemeten op het image]:
+# C:\Windows heeft eigenaar TrustedInstaller en geeft TrustedInstaller volledige rechten (voor de map zelf en, alleen voor wat eronder komt, ook als overerving), SYSTEM en Administrators Modify en,
+# alleen voor wat eronder komt, volledige rechten, CREATOR OWNER volledige rechten alleen voor wat eronder komt, en Users en de app-containers lees- en uitvoerrechten. C:\Windows\Installer heeft eigenaar
+# Administrators, een beschermde lijst (geen overerving van C:\Windows) en geeft SYSTEM en Administrators volledige rechten en Everyone lees- en uitvoerrechten.
+$genericAll = 0x10000000
+$windowsAcl = New-Info -Owner $trustedInstaller -Rules @(
+    (New-Rule 'S-1-3-0' $genericAll $true), (New-Rule $system $genericAll $true), (New-Rule $system 0x1301BF), (New-Rule $administrators $genericAll $true), (New-Rule $administrators 0x1301BF),
+    (New-Rule $users $readExecute), (New-Rule $trustedInstaller $genericAll $true), (New-Rule $trustedInstaller $fullControl), (New-Rule 'S-1-15-2-1' $readExecute), (New-Rule 'S-1-15-2-2' $readExecute))
+$installerAcl = New-Info -Owner $administrators -Rules @((New-Rule $system $fullControl), (New-Rule $everyone $readExecute), (New-Rule $administrators $fullControl))
+$installerFolder = 'C:\Windows\Installer'
+$installerTree = [ordered]@{
+    'C:\' = 'dir'; 'C:\Windows' = 'dir'; 'C:\Windows\System32' = 'dir'; 'C:\Windows\Installer' = 'dir'
+    'C:\Windows\Installer\1a2b3c.msi' = 'file'; 'C:\Windows\Installer\1a2b3d.msp' = 'file'
+    'C:\Windows\Installer\MSI8CA8.tmp' = 'file'; 'C:\Windows\Installer\MSI9AFF.tmp' = 'file'
+    'C:\Windows\Installer\MSI8CA8.tmp-0' = 'dir'
+    'C:\Windows\Installer\MSI8CA8.tmp-0\RDMonitoringAgentInstallActions.dll' = 'file'
+    'C:\Windows\Installer\MSI8CA8.tmp-0\Microsoft.Deployment.WindowsInstaller.dll' = 'file'
+    'C:\Windows\Installer\MSI8CA8.tmp-0\x86' = 'dir'; 'C:\Windows\Installer\MSI8CA8.tmp-0\x86\deep.dll' = 'file'
+    'C:\Windows\Installer\{00000000-0000-0000-0000-000000000001}' = 'dir'; 'C:\Windows\Installer\{00000000-0000-0000-0000-000000000001}\icon.exe' = 'file'
+    'C:\Windows\Installer\$PatchCache$' = 'dir'; 'C:\Windows\Installer\$PatchCache$\Managed' = 'dir'; 'C:\Windows\Installer\$PatchCache$\Managed\old.msp' = 'file'
+}
+$installerInfo = @{ 'C:\Windows' = $windowsAcl; 'C:\Windows\Installer' = $installerAcl }
+
+Invoke-ImageTest -Name 'Platformpaden, Windows Installer: de standaardrechten van Windows 11 geven geen fout (TrustedInstaller op C:\Windows is een waarschuwing); MSI*.tmp, de mappen MSI*.tmp-N en alles eronder worden gecontroleerd, de rest van de Installer-map nooit' -Action {
+    Assert-Equal 2 $installerPaths.Count 'twee pad-regels voor de aangepaste acties'
+    Assert-Equal '%OSDRIVE%\Windows\Installer\MSI*.tmp|%OSDRIVE%\Windows\Installer\MSI*.tmp-*\*' (@($installerPaths | ForEach-Object { $_.Pattern }) -join '|') 'de echte patronen'
+    $fs = New-FakeSystem -Tree $installerTree -Info $installerInfo
+    $result = Invoke-Check -Fs $fs -Paths $installerPaths
+    Assert-True $result.Ok ('de standaardrechten: ' + ((Get-AllViolations $result) -join '; '))
+    Assert-True $result.Complete 'volledig'
+    $files = @($result.Entries | Where-Object { $_.Pattern -like '*MSI*.tmp' })[0]
+    $dirs = @($result.Entries | Where-Object { $_.Pattern -like '*.tmp-*\*' })[0]
+    Assert-Equal 2 $files.Files 'MSI*.tmp: MSI8CA8.tmp en MSI9AFF.tmp, niet een .msi of .msp'
+    Assert-Equal 3 $dirs.Files 'MSI*.tmp-*\*: twee bestanden in MSI8CA8.tmp-0 en een in een submap'
+    Assert-Equal 4 $dirs.Folders 'C:\Windows, C:\Windows\Installer, MSI8CA8.tmp-0 en x86 (de wortel niet)'
+    foreach ($entry in $result.Entries) {
+        Assert-Equal 0 @($entry.Violations).Count "$($entry.Pattern): geen fout"
+        Assert-True (@($entry.Warnings) -contains 'trusted-installer:C:\Windows') "$($entry.Pattern): TrustedInstaller op C:\Windows is een waarschuwing ($(@($entry.Warnings) -join '; '))"
+        Assert-Equal 1 @($entry.Warnings | Where-Object { $_ -like 'trusted-installer:*' }).Count "$($entry.Pattern): een keer"
+    }
+    $touched = @(@($fs.SecurityCalls) + @($fs.ListingCalls) | ForEach-Object { $_.ToLowerInvariant() })
+    Assert-Equal 0 @($touched | Where-Object { $_ -like '*{00000000*' -or $_ -like '*patchcache*' -or $_ -like 'c:\windows\system32*' -or $_ -like '*.msi' -or $_ -like '*.msp' }).Count 'de {GUID}-mappen, $PatchCache$, System32 en de .msi- en .msp-bestanden worden niet gelezen en niet gecontroleerd'
+}
+
+Invoke-ImageTest -Name 'Platformpaden, Windows Installer: TrustedInstaller telt alleen boven het vaste deel van het patroon niet mee; op de Installer-map, op MSI*.tmp-N en op een bestand dat de regel dekt blijft het een fout, en elke andere niet-beheerder ook op C:\Windows' -Action {
+    $cases = @(
+        @{ Path = $installerFolder; Expect = 'writable:' + $trustedInstaller + ':' + $installerFolder },
+        @{ Path = 'C:\Windows\Installer\MSI8CA8.tmp-0'; Expect = 'writable:' + $trustedInstaller + ':C:\Windows\Installer\MSI8CA8.tmp-0' },
+        @{ Path = 'C:\Windows\Installer\MSI8CA8.tmp'; Expect = 'writable:' + $trustedInstaller + ':C:\Windows\Installer\MSI8CA8.tmp' },
+        @{ Path = 'C:\Windows\Installer\MSI8CA8.tmp-0\x86\deep.dll'; Expect = 'writable:' + $trustedInstaller + ':C:\Windows\Installer\MSI8CA8.tmp-0\x86\deep.dll' }
+    )
+    foreach ($case in $cases) {
+        $info = @{} + $installerInfo
+        $info[$case.Path] = New-Info -Rules @((New-Rule $system $fullControl), (New-Rule $trustedInstaller $fullControl))
+        $violations = @(Get-AllViolations (Invoke-Check -Fs (New-FakeSystem -Tree $installerTree -Info $info) -Paths $installerPaths))
+        Assert-True ($violations -contains $case.Expect) "TrustedInstaller met volledige rechten op $($case.Path) is een fout (kreeg: $($violations -join '; '))"
+    }
+    $inherit = @{} + $installerInfo
+    $inherit[$installerFolder] = New-Info -Owner $administrators -Rules @((New-Rule $system $fullControl), (New-Rule $trustedInstaller $genericAll $true))
+    Assert-True (@(Get-AllViolations (Invoke-Check -Fs (New-FakeSystem -Tree $installerTree -Info $inherit) -Paths $installerPaths)) -contains ('inherit-writable:' + $trustedInstaller + ':' + $installerFolder)) 'een recht voor TrustedInstaller alleen voor wat eronder komt, op C:\Windows\Installer zelf, is inherit-writable'
+    foreach ($principal in @(@($users, 'Users'), @($authenticated, 'Authenticated Users'), @($everyone, 'Everyone'), @($studentSid, $studentSid))) {
+        $info = @{} + $installerInfo
+        $info['C:\Windows'] = New-Info -Owner $trustedInstaller -Rules @((New-Rule $trustedInstaller $fullControl), (New-Rule $principal[0] 0x1301BF))
+        $violations = @(Get-AllViolations (Invoke-Check -Fs (New-FakeSystem -Tree $installerTree -Info $info) -Paths $installerPaths))
+        Assert-True ($violations -contains ('writable:' + $principal[1] + ':C:\Windows')) "$($principal[1]) met Modify op C:\Windows blijft een fout ($($violations -join '; '))"
+        Assert-True (@($violations | Where-Object { $_ -like ('*' + $trustedInstaller + '*') }).Count -eq 0) 'alleen die ene fout, TrustedInstaller niet'
+    }
+    $usersInherit = New-Info -Owner $administrators -Rules @((New-Rule $system $fullControl), (New-Rule $users 0x1301BF $true))
+    $info = @{} + $installerInfo
+    $info[$installerFolder] = $usersInherit
+    Assert-True (@(Get-AllViolations (Invoke-Check -Fs (New-FakeSystem -Tree $installerTree -Info $info) -Paths $installerPaths)) -contains ('inherit-writable:Users:' + $installerFolder)) 'een schrijfrecht voor Users alleen voor wat eronder komt, op de Installer-map, is inherit-writable'
+    $creator = New-Info -Owner $administrators -Rules @((New-Rule $system $fullControl), (New-Rule 'S-1-3-0' $fullControl $true), (New-Rule $everyone $readExecute))
+    $info = @{} + $installerInfo
+    $info[$installerFolder] = $creator
+    Assert-Equal 0 @(Get-AllViolations (Invoke-Check -Fs (New-FakeSystem -Tree $installerTree -Info $info) -Paths $installerPaths)).Count 'CREATOR OWNER alleen voor wat eronder komt (een SID die App Control als beheerder kent) is geen fout'
+}
+
+Invoke-ImageTest -Name 'Platformpaden, Windows Installer: MSI*.tmp-N op elke diepte en met elk volgnummer wordt gecontroleerd (een schrijfrecht diep in MSI<hex>.tmp-1 is een fout); een .msi, een {GUID}-map en $PatchCache$ met schrijfrechten raken de regels niet' -Action {
+    $tree = [ordered]@{}
+    foreach ($key in $installerTree.Keys) { $tree[$key] = $installerTree[$key] }
+    foreach ($key in 'C:\Windows\Installer\MSIDA0D.tmp-1', 'C:\Windows\Installer\MSIDA0D.tmp-1\a', 'C:\Windows\Installer\MSIDA0D.tmp-1\a\b') { $tree[$key] = 'dir' }
+    $tree['C:\Windows\Installer\MSIDA0D.tmp-1\a\b\c.dll'] = 'file'
+    $writable = New-Info -Rules @((New-Rule $system $fullControl), (New-Rule $users 0x1301BF))
+    $info = @{} + $installerInfo
+    $info['C:\Windows\Installer\MSIDA0D.tmp-1\a\b\c.dll'] = $writable
+    foreach ($key in 'C:\Windows\Installer\1a2b3c.msi', 'C:\Windows\Installer\{00000000-0000-0000-0000-000000000001}\icon.exe', 'C:\Windows\Installer\$PatchCache$\Managed\old.msp') { $info[$key] = $writable }
+    $result = Invoke-Check -Fs (New-FakeSystem -Tree $tree -Info $info) -Paths $installerPaths
+    $violations = @(Get-AllViolations $result)
+    Assert-Equal 'writable:Users:C:\Windows\Installer\MSIDA0D.tmp-1\a\b\c.dll' ($violations -join '; ') 'alleen het bestand diep in MSIDA0D.tmp-1 is een fout, en alleen bij de regel voor de mappen'
+    Assert-Equal 1 @($result.Entries | Where-Object { @($_.Violations).Count -gt 0 }).Count 'een regel meldt het'
+    # Wat Windows Installer nog meer neerzet (icoon-bestanden, patchcache, gecachte pakketten) hoort niet bij deze regels: een school die dat nodig heeft, voegt een eigen regel toe.
+    $absent = Invoke-Check -Fs (New-FakeSystem -Tree ([ordered]@{ 'C:\' = 'dir'; 'C:\Windows' = 'dir'; 'C:\Windows\Installer' = 'dir'; 'C:\Windows\Installer\1a2b3c.msi' = 'file' }) -Info $installerInfo) -Paths $installerPaths
+    Assert-True ($absent.Ok -and $absent.Complete) 'een schone image-bouw (geen MSI*.tmp-bestanden): geen fout en volledig'
+    foreach ($entry in $absent.Entries) {
+        Assert-Equal 0 $entry.Files "$($entry.Pattern): geen bestand"
+        Assert-Equal ('trusted-installer:C:\Windows,no-file:' + $entry.Pattern.Replace('%OSDRIVE%', 'C:')) ((@($entry.Warnings)) -join ',') "$($entry.Pattern): de waarschuwingen"
+    }
+}
+
+Invoke-ImageTest -Name 'Platformpaden, Windows Installer: een Installer-map met honderden {GUID}-mappen blijft volledig met de smalle regels, en met een regel voor de hele map zou de controle bij 800 mappen afbreken (de reden voor MSI*.tmp in plaats van *)' -Action {
+    $children = @{}
+    $guids = @(1..1200 | ForEach-Object { 'C:\Windows\Installer\{00000000-0000-0000-0000-' + $_.ToString('D12') + '}' })
+    $children['c:'] = @{ Dirs = @('C:\Windows'); Files = @() }
+    $children['c:\windows'] = @{ Dirs = @('C:\Windows\Installer'); Files = @() }
+    $children['c:\windows\installer'] = @{ Dirs = @($guids + 'C:\Windows\Installer\$PatchCache$' + 'C:\Windows\Installer\MSI8CA8.tmp-0'); Files = @(@(1..1500 | ForEach-Object { 'C:\Windows\Installer\' + $_.ToString('x6') + '.msi' }) + 'C:\Windows\Installer\MSI8CA8.tmp') }
+    $children['c:\windows\installer\msi8ca8.tmp-0'] = @{ Dirs = @(); Files = @('C:\Windows\Installer\MSI8CA8.tmp-0\RDMonitoringAgentInstallActions.dll') }
+    $calls = New-Object System.Collections.Generic.List[string]
+    $listing = {
+        param($Item)
+        [void] $calls.Add($Item)
+        $key = $Item.TrimEnd('\').ToLowerInvariant()
+        if ($children.ContainsKey($key)) { return [pscustomobject]@{ Ok = $true; Directories = $children[$key].Dirs; Files = [string[]] $children[$key].Files; Error = '' } }
+        return [pscustomobject]@{ Ok = $true; Directories = @(); Files = [string[]] @(); Error = '' }
+    }.GetNewClosure()
+    $security = {
+        param($Item)
+        [void] $calls.Add($Item)
+        if ($Item -ieq 'C:\Windows') { return $windowsAcl }
+        if ($Item -ieq 'C:\Windows\Installer') { return $installerAcl }
+        return (New-Info)
+    }.GetNewClosure()
+    $narrow = Test-RisePlatformPaths -Paths $installerPaths -OsDrive 'C:' -SecurityProvider $security -ListingProvider $listing
+    Assert-True ($narrow.Ok -and $narrow.Complete) ('de smalle regels: volledig en schoon: ' + ((Get-AllViolations $narrow) -join '; '))
+    Assert-True (@($narrow.Entries | Where-Object { $_.Folders -gt 4 }).Count -eq 0) 'hoogstens C:\Windows, C:\Windows\Installer en de map MSI8CA8.tmp-0'
+    Assert-Equal 0 @($calls | Where-Object { $_ -like '*{0000*' -or $_ -like '*PatchCache*' }).Count 'geen enkele {GUID}-map of $PatchCache$ wordt gelezen of gecontroleerd'
+    Assert-Equal 1 @($narrow.Entries | Where-Object { $_.Pattern -like '*MSI*.tmp' })[0].Files 'MSI*.tmp: een bestand'
+    $calls.Clear()
+    $broad = Test-RisePlatformPaths -Paths @([pscustomobject]@{ Id = 'breed'; Pattern = '%OSDRIVE%\Windows\Installer\*' }) -OsDrive 'C:' -SecurityProvider $security -ListingProvider $listing
+    Assert-True (-not $broad.Complete -and -not $broad.Ok) 'een regel voor de hele map: onvolledig bij 1200 mappen (het maximum is 800)'
+    Assert-True (@(@($broad.Entries)[0].Warnings | Where-Object { $_ -like 'clipped:*' }).Count -eq 1) 'met de waarschuwing clipped'
+}
+
+Invoke-ImageTest -Name 'Platformpaden: de map waar het vaste deel van een patroon ophoudt (Get-RiseWdacPathAnchor)' -Action {
+    $cases = @(
+        @('C:\Windows\Installer\MSI*.tmp', 'C:\Windows\Installer'),
+        @('C:\Windows\Installer\MSI*.tmp-*\*', 'C:\Windows\Installer'),
+        @('C:\WindowsAzure\GuestAgent_*\*', 'C:\WindowsAzure'),
+        @('C:\WindowsAzure\SecAgent\WaSecAgentProv.exe', 'C:\WindowsAzure\SecAgent'),
+        @('C:\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\*\AADLoginForWindowsHandler.exe', 'C:\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows'),
+        @('C:\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\?.?\x.exe', 'C:\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows'),
+        @('C:\*\x.exe', 'C:'),
+        @('x.exe', ''),
+        @('C:\x.exe', 'C:')
+    )
+    foreach ($case in $cases) { Assert-Equal $case[1] (Get-RiseWdacPathAnchor -Pattern $case[0]) "de map van $($case[0])" }
 }
 
 Write-TestSummary

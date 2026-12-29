@@ -119,7 +119,7 @@ Invoke-ImageTest -Name 'Live: echte rechten op een tijdelijke boom: schoon met a
 
 Invoke-ImageTest -Name 'Live (METING): de echte mappen WindowsAzure en Packages\Plugins van de runner met de patronen uit platform-signers.json, en het Run Command-script van de pipeline met de echte bronnen' -Action {
     $paths = @(Get-RiseAppControlPlatformPaths -Path (Join-Path $imageRoot 'policy\appcontrol\platform-signers.json'))
-    Assert-Equal 6 $paths.Count 'de zes pad-regels'
+    Assert-Equal 8 $paths.Count 'de acht pad-regels'
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $result = Test-RisePlatformPaths -Paths $paths
     $watch.Stop()

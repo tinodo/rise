@@ -161,7 +161,7 @@ function Get-Data {
 
 # --- De voorwaarden ---
 
-$prefixes = @('%OSDRIVE%\WindowsAzure\', '%OSDRIVE%\Packages\Plugins\')
+$prefixes = @('%OSDRIVE%\WindowsAzure\', '%OSDRIVE%\Packages\Plugins\', '%OSDRIVE%\Windows\Installer\')
 $badPatterns = @()
 foreach ($pattern in $patterns) {
     $allowed = $false
@@ -171,7 +171,7 @@ foreach ($pattern in $patterns) {
     if ((-not $allowed) -or $pattern.Contains('..') -or $pattern -cmatch '[^\x21-\x7E]') { $badPatterns += $pattern }
 }
 if ($patterns.Count -eq 0 -or $patterns.Count -gt 10 -or $badPatterns.Count -gt 0) {
-    Write-Failure 'patterns-invalid' ('de patronen ontbreken, zijn er meer dan 10 of liggen buiten WindowsAzure en Packages\Plugins: ' + (($badPatterns | Select-Object -First 3) -join ' | '))
+    Write-Failure 'patterns-invalid' ('de patronen ontbreken, zijn er meer dan 10 of liggen buiten WindowsAzure, Packages\Plugins en Windows\Installer: ' + (($badPatterns | Select-Object -First 3) -join ' | '))
     exit 0
 }
 $language = Get-Data -Name 'LanguageMode'

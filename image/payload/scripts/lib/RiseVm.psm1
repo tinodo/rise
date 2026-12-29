@@ -1031,22 +1031,29 @@ $script:RiseWriteRightsMask = (0x10000000 -bor 0x40000000 -bor 0x80000 -bor 0x40
 
 # De eigenaren die geen probleem zijn. De SID van TrustedInstaller wordt op de machine opgezocht (een keer per sessie: het opzoeken kost tientallen milliseconden).
 $script:RiseTrustedInstallerSid = $null
+function Get-RiseTrustedInstallerSid {
+    [CmdletBinding()]
+    param()
+    if ($null -eq $script:RiseTrustedInstallerSid) {
+        try {
+            $account = New-Object System.Security.Principal.NTAccount('NT SERVICE\TrustedInstaller')
+            $script:RiseTrustedInstallerSid = $account.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        }
+        catch {
+            Write-Verbose 'TrustedInstaller is niet op te zoeken'
+        }
+    }
+    return $script:RiseTrustedInstallerSid
+}
+
 function Get-RiseTrustedOwnerSids {
     [CmdletBinding()]
     param()
     $sids = New-Object System.Collections.Generic.List[string]
     [void] $sids.Add('S-1-5-18')
     [void] $sids.Add('S-1-5-32-544')
-    try {
-        if ($null -eq $script:RiseTrustedInstallerSid) {
-            $account = New-Object System.Security.Principal.NTAccount('NT SERVICE\TrustedInstaller')
-            $script:RiseTrustedInstallerSid = $account.Translate([System.Security.Principal.SecurityIdentifier]).Value
-        }
-        [void] $sids.Add($script:RiseTrustedInstallerSid)
-    }
-    catch {
-        Write-Verbose 'TrustedInstaller is niet op te zoeken'
-    }
+    $installer = Get-RiseTrustedInstallerSid
+    if ($installer) { [void] $sids.Add([string] $installer) }
     return , ([string[]] $sids.ToArray())
 }
 
@@ -1154,6 +1161,10 @@ function Test-RiseProtectedPath {
 # [OPEN] of die controle ook de mappen boven het bestand leest en of ze de wortel van de schijf meeneemt. Test-RisePlatformPaths neemt daarom het strengste: elk bestand dat de regel
 # dekt, elke map waarin een bestand kan komen dat de regel dekt, en elke map erboven, behalve de wortel van de schijf (daar mag Authenticated Users standaard mappen maken, maar een
 # bestaande map niet vervangen).
+# Een uitzondering, voor de mappen BOVEN de map waar het vaste deel van het patroon ophoudt (voor %OSDRIVE%\Windows\Installer\MSI*.tmp is dat C:\Windows): een schrijfrecht voor TrustedInstaller
+# is daar een waarschuwing (trusted-installer:<pad>) en geen fout. C:\Windows geeft TrustedInstaller standaard volledige rechten (gemeten op een werkplek met Windows 11) en geen student kan
+# TrustedInstaller zijn. [GEMETEN, run 52403369086] De gebeurtenissen voor bestanden onder C:\Windows\Installer zeggen UserWriteable false op de Azure-hosts, dus die controle laat C:\Windows
+# niet meetellen of rekent TrustedInstaller niet als gebruiker (welke van de twee is niet vastgesteld). Op de map van het vaste deel zelf, alles eronder en elk bestand blijft TrustedInstaller een fout.
 $script:RiseWdacAdminSids = @(
     'S-1-3-0', 'S-1-5-18', 'S-1-5-19', 'S-1-5-20', 'S-1-5-32-544', 'S-1-5-32-549', 'S-1-5-32-550', 'S-1-5-32-551', 'S-1-5-32-577', 'S-1-5-32-559', 'S-1-5-32-568',
     'S-1-15-2-1430448594-2639229838-973813799-439329657-1197984847-4069167804-1277922394',
@@ -1214,10 +1225,17 @@ function Get-RiseDirectoryListing {
 
 # De problemen van een bestand of map voor een pad-regel: writable (een niet-beheerder met schrijfrechten op dit pad), inherit-writable (een regel alleen voor wat eronder komt, dus voor
 # elke nieuwe map of elk nieuw bestand; zo erft een map die de agent bij een update aanmaakt dat recht) en owner (een eigenaar die geen beheerder is: die mag de rechten altijd wijzigen).
-# Weigerregels (Deny) tellen niet mee: het strengste.
+# Weigerregels (Deny) tellen niet mee: het strengste. Een SID in -TolerateSid (TrustedInstaller op een map boven het vaste deel van het patroon) is geen probleem: de naam staat dan
+# als trusted-installer:<pad> in -Notes (een lijst voor waarschuwingen).
 function Get-RiseWdacPathProblems {
     [CmdletBinding()]
-    param([Parameter(Mandatory)] [string] $Path, [AllowNull()] $Info, [Parameter(Mandatory)] [string[]] $TrustedOwner)
+    param(
+        [Parameter(Mandatory)] [string] $Path,
+        [AllowNull()] $Info,
+        [Parameter(Mandatory)] [string[]] $TrustedOwner,
+        [string[]] $TolerateSid = @(),
+        [AllowNull()] [System.Collections.Generic.List[string]] $Notes = $null
+    )
     $problems = New-Object System.Collections.Generic.List[string]
     $owner = ''
     $rules = @()
@@ -1235,6 +1253,10 @@ function Get-RiseWdacPathProblems {
         $sid = [string] $rule.Sid
         if ($script:RiseWdacAdminSids -contains $sid) { continue }
         if (([int] $rule.Rights -band $script:RiseWriteRightsMask) -eq 0) { continue }
+        if (@($TolerateSid) -contains $sid) {
+            if ($null -ne $Notes -and -not $Notes.Contains('trusted-installer:' + $Path)) { [void] $Notes.Add('trusted-installer:' + $Path) }
+            continue
+        }
         $name = $sid
         if ($script:RiseBroadPrincipals.Contains($sid)) { $name = [string] $script:RiseBroadPrincipals[$sid] }
         $kind = 'writable'
@@ -1244,13 +1266,28 @@ function Get-RiseWdacPathProblems {
     return , ([string[]] $problems.ToArray())
 }
 
+# De map waar het vaste deel van een patroon ophoudt: alles voor het eerste jokerteken, tot en met de laatste backslash ervoor (C:\Windows\Installer voor C:\Windows\Installer\MSI*.tmp, C:\WindowsAzure voor
+# C:\WindowsAzure\GuestAgent_*\*, en voor een patroon zonder jokerteken de map van het bestand). Leeg als het patroon geen map heeft. De mappen erboven zijn de bak van Windows of van het platform; vanaf deze map
+# staat alles waar een bestand kan komen dat de regel dekt.
+function Get-RiseWdacPathAnchor {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $Pattern)
+    $fixed = $Pattern
+    $wildcard = $Pattern.IndexOfAny([char[]] @('*', '?'))
+    if ($wildcard -ge 0) { $fixed = $Pattern.Substring(0, $wildcard) }
+    $slash = $fixed.LastIndexOf('\')
+    if ($slash -le 0) { return '' }
+    return $fixed.Substring(0, $slash)
+}
+
 # Controleert per pad-regel (Id en Pattern, zoals Get-RiseAppControlPlatformPaths ze geeft) dat alleen beheerders kunnen schrijven waar een bestand kan staan dat de regel dekt. Alleen lezen.
 # Vanaf de wortel van de schijf gaat de functie alleen de mappen in die het begin van een pad zijn dat de regel dekt (de regel zelf bepaalt dat, dus ook mappen die er nog niet zijn
 # komen bij een update niet buiten beeld). Gecontroleerd worden de rechten en de eigenaar van elke zo'n map behalve de wortel, en van elk bestand dat de regel dekt. Een koppeling
 # (junction of symbolische koppeling) wordt niet gevolgd en geeft een waarschuwing. Een map die niet te lezen is, of meer dan -MaxFolders mappen, maakt het resultaat onvolledig.
 # Providers (een scriptblock met param($Path)): -SecurityProvider geeft wat Get-RisePathSecurity geeft (een object met Owner en Rules; een regel heeft Sid, Rights en InheritOnly), -ListingProvider wat
 # Get-RiseDirectoryListing geeft (een object met Ok, Directories en Files). -OsDrive vervangt %OSDRIVE% (standaard de systeemschijf). Het resultaat heeft Ok (geen schrijfrecht en volledig), Complete
-# en per pad-regel Entries met Id, Pattern, Folders, Files, Reparse, Complete, Violations en Warnings (korte codes met het pad erachter).
+# en per pad-regel Entries met Id, Pattern, Folders, Files, Reparse, Complete, Violations en Warnings (korte codes met het pad erachter). Een schrijfrecht voor TrustedInstaller op een map boven het vaste
+# deel van het patroon (C:\Windows voor %OSDRIVE%\Windows\Installer\MSI*.tmp) is geen fout maar de waarschuwing trusted-installer:<pad>; overal anders blijft het een fout.
 function Test-RisePlatformPaths {
     [CmdletBinding()]
     param(
@@ -1271,6 +1308,9 @@ function Test-RisePlatformPaths {
     foreach ($sid in $script:RiseWdacAdminSids) { [void] $trusted.Add($sid) }
     foreach ($sid in @($TrustedOwner)) { [void] $trusted.Add([string] $sid) }
     $trustedArray = [string[]] $trusted.ToArray()
+    $servicingSids = @()
+    $installerSid = Get-RiseTrustedInstallerSid
+    if ($installerSid) { $servicingSids = @([string] $installerSid) }
     $entries = New-Object System.Collections.Generic.List[object]
     foreach ($item in $Paths) {
         $id = [string] (Get-RiseAnyProperty $item @('Id'))
@@ -1289,6 +1329,7 @@ function Test-RisePlatformPaths {
         }
         else {
             $regex = ConvertTo-RiseWdacPathRegex -Pattern $resolved
+            $anchor = Get-RiseWdacPathAnchor -Pattern $resolved
             $rootName = $root.TrimEnd('\')
             $queue = New-Object System.Collections.Generic.Queue[string]
             $queue.Enqueue($rootName + '\')
@@ -1312,7 +1353,9 @@ function Test-RisePlatformPaths {
                         [void] $warnings.Add('acl-unreadable:' + $directory)
                     }
                     if ($readable) {
-                        foreach ($problem in (Get-RiseWdacPathProblems -Path $directory -Info $info -TrustedOwner $trustedArray)) { [void] $violations.Add($problem) }
+                        $tolerated = @()
+                        if ($anchor.Length -gt 0 -and $anchor.StartsWith($directory.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) { $tolerated = $servicingSids }
+                        foreach ($problem in (Get-RiseWdacPathProblems -Path $directory -Info $info -TrustedOwner $trustedArray -TolerateSid $tolerated -Notes $warnings)) { [void] $violations.Add($problem) }
                     }
                 }
                 $listing = & $ListingProvider $directory

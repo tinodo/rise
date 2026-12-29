@@ -653,17 +653,17 @@ function Get-RiseAppControlPlatformSigners {
     }
 }
 
-# De plekken waar de toegestane lijst een pad-regel (FilePath) mag hebben: alleen de mappen van de Azure-platformonderdelen. Een pad-regel vertrouwt elk bestand dat op dat pad
-# staat; buiten deze twee mappen is dat nooit nodig en meestal niet veilig.
-$script:PlatformPathPrefixes = @('%OSDRIVE%\WindowsAzure\', '%OSDRIVE%\Packages\Plugins\')
+# De plekken waar de toegestane lijst een pad-regel (FilePath) mag hebben: de mappen van de Azure-platformonderdelen en de map waar Windows Installer de aangepaste acties (custom actions) van een installatie
+# uitpakt (de AVD-agent en zijn monitoringagent; run 52403369086). Een pad-regel vertrouwt elk bestand dat op dat pad staat; buiten deze drie mappen is dat nooit nodig en meestal niet veilig.
+$script:PlatformPathPrefixes = @('%OSDRIVE%\WindowsAzure\', '%OSDRIVE%\Packages\Plugins\', '%OSDRIVE%\Windows\Installer\')
 
 function Test-RiseAppControlPlatformPath {
     <#
     .SYNOPSIS
     Controleert het patroon van een pad-regel voor een platformonderdeel. Geeft Valid en Reasons (korte codes).
     .DESCRIPTION
-    Het patroon begint met %OSDRIVE%\WindowsAzure\ of %OSDRIVE%\Packages\Plugins\ en gebruikt daarna alleen letters, cijfers, punt, min, underscore, backslash en de jokertekens
-    * en ?. Het eerste deel na die map heeft minstens vijf vaste tekens (dus geen X\* voor alles onder WindowsAzure), er is geen leeg deel, geen . of .. en hoogstens drie
+    Het patroon begint met %OSDRIVE%\WindowsAzure\, %OSDRIVE%\Packages\Plugins\ of %OSDRIVE%\Windows\Installer\ en gebruikt daarna alleen letters, cijfers, punt, min, underscore, backslash en de jokertekens
+    * en ?. Het eerste deel na die map heeft minstens vijf vaste tekens (dus geen X\* voor alles onder WindowsAzure en geen * voor alles onder Windows\Installer), er is geen leeg deel, geen . of .. en hoogstens drie
     jokertekens. Jokertekens midden in een pad werken alleen op Windows 11 en Windows Server 2025 (Learn, 'Select the types of rules to create').
     #>
     [CmdletBinding()]
@@ -999,7 +999,7 @@ function Add-RiseCiPlatformPathRules {
     Zet pad-regels (FilePath) voor platformonderdelen in een beleid: een Allow-regel per patroon, voor gebruikersmodus (scenario 12).
     .DESCRIPTION
     Een pad-regel vertrouwt elk bestand dat op dat pad staat. Daarom weigert de functie elk patroon dat Test-RiseAppControlPlatformPath
-    niet goedkeurt (alleen %OSDRIVE%\WindowsAzure\ en %OSDRIVE%\Packages\Plugins\, met een eerste deel van minstens vijf vaste tekens),
+    niet goedkeurt (alleen %OSDRIVE%\WindowsAzure\, %OSDRIVE%\Packages\Plugins\ en %OSDRIVE%\Windows\Installer\, met een eerste deel van minstens vijf vaste tekens),
     en zet ze de optie 'Disabled:Runtime FilePath Rule Protection' (18) nooit aan: App Control controleert dan bij het draaien zelf dat
     alleen beheerders in het pad kunnen schrijven [BRON, Learn: Select the types of rules to create]. De volgorde is vast (op patroon).
     #>
@@ -1012,7 +1012,7 @@ function Add-RiseCiPlatformPathRules {
     $count = 0
     foreach ($pattern in @($Patterns | Sort-Object { $_.ToLowerInvariant() } -Unique)) {
         $check = Test-RiseAppControlPlatformPath -Pattern $pattern
-        if (-not $check.Valid) { throw ("Een pad-regel voor een platformonderdeel moet onder %OSDRIVE%\WindowsAzure\ of %OSDRIVE%\Packages\Plugins\ blijven en smal zijn: '" + $pattern + "' (" + ($check.Reasons -join ', ') + ').') }
+        if (-not $check.Valid) { throw ("Een pad-regel voor een platformonderdeel moet onder %OSDRIVE%\WindowsAzure\, %OSDRIVE%\Packages\Plugins\ of %OSDRIVE%\Windows\Installer\ blijven en smal zijn: '" + $pattern + "' (" + ($check.Reasons -join ', ') + ').') }
         $count++
         $id = 'ID_ALLOW_RISE_PATH_' + $count
         [void] (Add-RiseCiElement -Parent $fileRules -Name 'Allow' -Attributes ([ordered]@{
@@ -1054,7 +1054,7 @@ function New-RiseAppControlAllowPolicy {
     Met -Audit komt optie 3 erbij. Een gehandhaafd beleid weigert zolang platformonderdelen in platform-signers.json
     'niet vastgesteld' zijn (de eerste bouw is een auditbouw) en zolang er geen RISE-bestanden zijn opgegeven.
     Per platformonderdeel: een ondertekenaar met bestanden geeft FilePublisher-regels, het veld paths geeft pad-regels (FilePath, alleen onder
-    WindowsAzure en Packages\Plugins) en een onderdeel met status 'gedekt' (DefaultWindows staat het al toe) geeft geen regel.
+    WindowsAzure, Packages\Plugins en Windows\Installer) en een onderdeel met status 'gedekt' (DefaultWindows staat het al toe) geeft geen regel.
     #>
     [CmdletBinding()]
     param(
