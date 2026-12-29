@@ -927,8 +927,8 @@ outbox loop. No such API change was made in this checkpoint.
   `hostReplacementSeconds` away (default 1800, configurable), the pool is still
   eligible and fewer than 9 attempts were issued. It never walks zone, size,
   region or subscription. Otherwise a person decides.
-- **Wave stop.** A `Wave` code gets no new attempt and burns no reserve; a person
-  decides. The stop for one code that hits many hosts at once is not in yet.
+- **Wave code.** A `Wave` code gets no new attempt and burns no reserve; a person
+  decides. One code that hits many hosts at once stops the wave (see below).
 - **A discarded host stays discarded.** Late adoption skips an attempt that
   failed in the guest, also while its VM still runs.
 
@@ -990,3 +990,26 @@ outbox loop. No such API change was made in this checkpoint.
 - **Not yet around it.** Nothing creates the exam's AVD objects
   (`IAvdExamObjectsGateway`), admits the student group or removes the session
   host of a replaced VM.
+
+# Wave stop
+
+Engine design §3.4: when many hosts fail for the same reason, the cause is shared
+and a new host fails the same way. `WaveStop.Find` derives this from the seats, so
+nothing extra is stored.
+
+- **When.** Within 30 minutes, more hosts of one exam fail in the guest with the
+  same reason code than the higher of 3 and 5 % of the hosts released so far.
+  `ReconcileParameters.WaveStop` holds the numbers and an off switch.
+- **One exam.** Another exam on the same image finds it on its own.
+- **One pool or the exam.** If all counted failures are in one pool, only that
+  pool stops and it is no longer a relocation target; otherwise the exam stops.
+- **Effect.** A failed host in a stopped scope gets no new attempt and takes no
+  reserve. Planned hosts there wait. Running hosts are not touched.
+- **It stays.** Once triggered, every later failure with that code counts, even
+  after the window. A person resumes it by setting `IgnoreFailuresBeforeUtc` to
+  the moment the cause was fixed.
+- **Reporting.** One notification per finding on each full pass, plus one per
+  abandoned host. The text carries the running count, so a notifier must group on
+  exam and reason, not on the text.
+- **Not built.** Hosts that the stop abandoned are not tried again after the
+  resume. That belongs to the resume action, which needs the API.

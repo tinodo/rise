@@ -1011,6 +1011,12 @@ public sealed record ReconcileParameters
     /// </summary>
     public HostStepSettings? HostSteps { get; init; }
 
+    /// <summary>
+    /// When hosts of one exam fail in the guest for the same reason, stop
+    /// creating new attempts and ask a person (engine design 3.4).
+    /// </summary>
+    public WaveStopSettings WaveStop { get; init; } = new();
+
     public int MaxActionsPerTick { get; }
 
     public TimeSpan CreateTimeout { get; }
@@ -1279,6 +1285,28 @@ public static class Reconciler
             }
         }
 
+        // A wave stop follows from the seats alone, so it is reported even when observations are incomplete.
+        if (processOnly.Count == 0)
+        {
+            foreach (var stop in context.WaveStopsFor(state, seats))
+            {
+                var notification = WaveStopNotification(state, stop, nowUtc);
+                AddAction(
+                    new ReconcileAction(
+                        ReconcileActionKind.NotifyHuman,
+                        state.ExamId,
+                        null,
+                        stop.Pool,
+                        null,
+                        null,
+                        null,
+                        notification.ReasonCode,
+                        humanNotification: notification),
+                    nowUtc,
+                    context);
+            }
+        }
+
         if (!input.ObservationComplete)
         {
             EmitObserveActions(
@@ -1504,11 +1532,16 @@ public static class Reconciler
                 break;
             }
 
+            if (HeldByWaveStop(state, seat, seats, context))
+            {
+                continue;
+            }
+
             var target = EligiblePools(
                 pools,
                 state,
                 seat,
-                blocked,
+                WithoutStoppedPools(blocked, context.WaveStopsFor(state, seats)),
                 nowUtc,
                 context.Parameters)
                 .FirstOrDefault(pool =>
@@ -1653,6 +1686,11 @@ public static class Reconciler
                 break;
             }
 
+            if (HeldByWaveStop(input.State, original, seats, context))
+            {
+                continue;
+            }
+
             var answer = pools.FirstOrDefault(
                 pool => pool.Key == original.Pool);
             FailureClassification? failure = null;
@@ -1715,7 +1753,9 @@ public static class Reconciler
                     pools,
                     input.State,
                     original,
-                    blocked,
+                    WithoutStoppedPools(
+                        blocked,
+                        context.WaveStopsFor(input.State, seats)),
                     nowUtc,
                     context.Parameters)
                 .Where(pool => pool.Key != original.Pool)
@@ -2412,7 +2452,9 @@ public static class Reconciler
             var observationIsCurrent =
                 observation?.ObservedAtUtc is null
                 || observation.ObservedAtUtc <= nowUtc;
-            var failure = observation is not null
+            // A guest failure also marks the VM as failed; the host keeps the guest classification.
+            var failure = original.CurrentFailure?.LifecycleClass is null
+                && observation is not null
                 && observation.IsTerminalFailure
                 && observationIsCurrent
                 ? observation.Error is { } error
@@ -2623,6 +2665,12 @@ public static class Reconciler
                 && release.Disposition
                     == ReconcileBatchDisposition.Released)
                 || original.NextActionAt > nowUtc)
+            {
+                return;
+            }
+
+            // A wave stop also holds hosts that have not started yet.
+            if (HeldByWaveStop(input.State, original, seats, context))
             {
                 return;
             }
@@ -3250,6 +3298,94 @@ public static class Reconciler
             classification);
     }
 
+    // A wave stop (engine design 3.4) gives this host no new attempt and no
+    // reserve; a person decides.
+    private static void AbandonForWaveStop(
+        ReconcileExamInput input,
+        Seat failed,
+        FailureClassification classification,
+        WaveStopFinding stop,
+        List<Seat> seats,
+        DateTimeOffset nowUtc,
+        WorkingReconcile context)
+    {
+        var abandoned = SeatStateMachine.Transition(
+            failed,
+            SeatState.Abandoned,
+            nowUtc,
+            classification.Reason
+                ?? FailureReason.UnknownFailure,
+            ladderStep: 8,
+            failureClassification: classification);
+        ReplaceSeat(seats, abandoned);
+        var notification = WaveStopNotification(input.State, stop, nowUtc);
+        AddAction(
+            Action(
+                ReconcileActionKind.NotifyHuman,
+                input.State.ExamId,
+                abandoned.SeatNumber,
+                abandoned.Pool,
+                abandoned.Resources,
+                abandoned.Version,
+                ladderStep: 8,
+                rule: notification.ReasonCode,
+                context: context,
+                humanNotification: notification),
+            nowUtc,
+            context,
+            abandoned.State,
+            classification);
+    }
+
+    private static HumanNotification WaveStopNotification(
+        ReconcileExamState state,
+        WaveStopFinding stop,
+        DateTimeOffset nowUtc)
+    {
+        var scope = stop.Pool is null ? "" : $" in pool {stop.Pool}";
+        return Human(
+            $"§3.4 wave stop / {stop.HostCount} hosts failed with "
+                + $"'{stop.ReasonCode}' on image {stop.Image.Name} "
+                + $"{stop.Image.GalleryVersion}{scope}; no new attempts",
+            state.Plan.Specification.DeadlineUtc - nowUtc,
+            null,
+            [
+                new(
+                    "resume-after-fix",
+                    "Fix the cause and count only later failures",
+                    null),
+                new("accept-shortage", "Accept fewer ready places", null),
+                new("reschedule", "Move or cancel the examination", null),
+            ]);
+    }
+
+    // A wave stop holds planned hosts: no start and no move until a person acts.
+    private static bool HeldByWaveStop(
+        ReconcileExamState state,
+        Seat seat,
+        IReadOnlyList<Seat> seats,
+        WorkingReconcile context) =>
+        context.WaveStopsFor(state, seats)
+            .Any(finding => finding.Covers(seat.Pool));
+
+    // Pools with their own wave stop get no new hosts. An exam-wide stop holds
+    // every pool, so it does not rule out a move.
+    private static HashSet<PoolKey> WithoutStoppedPools(
+        IReadOnlySet<PoolKey> blocked,
+        IReadOnlyList<WaveStopFinding> stops)
+    {
+        var unavailable = new HashSet<PoolKey>(blocked);
+        foreach (var stop in stops)
+        {
+            if (stop.Pool is not null)
+            {
+                unavailable.Add(stop.Pool);
+            }
+        }
+
+        return unavailable;
+    }
+
     private static void ProcessClassifiedFailure(
         ReconcileExamInput input,
         Seat seat,
@@ -3272,6 +3408,15 @@ public static class Reconciler
         if (seat.State != SeatState.Failed)
         {
             ReplaceSeat(seats, failed);
+        }
+
+        if (classification.LifecycleClass is not null)
+        {
+            context.ForgetWaveStops(input.State.ExamId);
+        }
+
+        if (seat.State != SeatState.Failed)
+        {
             AddAction(
                 Action(
                     ReconcileActionKind.MarkFailed,
@@ -3360,6 +3505,22 @@ public static class Reconciler
             return;
         }
 
+        var stops = context.WaveStopsFor(input.State, seats);
+        if (classification.LifecycleClass is not null
+            && stops.FirstOrDefault(finding => finding.Covers(failed.Pool))
+                is { } ownStop)
+        {
+            AbandonForWaveStop(
+                input,
+                failed,
+                classification,
+                ownStop,
+                seats,
+                nowUtc,
+                context);
+            return;
+        }
+
         var ladder = Ladder.Decide(new LadderInput(
             failed,
             classification,
@@ -3374,7 +3535,7 @@ public static class Reconciler
             shortage,
             readyBuffer,
             context.Parameters.MixingAllowed,
-            blocked,
+            WithoutStoppedPools(blocked, stops),
             context.Parameters.RequireFreshK1,
             input.State.Plan.Specification.AllowedRegions,
             context.Parameters.HostReplacementTime));
@@ -3388,6 +3549,22 @@ public static class Reconciler
                 ReconcileActionKind.ReplanBatch,
             _ => ReconcileActionKind.Replace,
         };
+
+        if (ladder.CreatesNewAttempt
+            && ladder.TargetPool is not null
+            && stops.FirstOrDefault(finding => finding.Covers(ladder.TargetPool))
+                is { } targetStop)
+        {
+            AbandonForWaveStop(
+                input,
+                failed,
+                classification,
+                targetStop,
+                seats,
+                nowUtc,
+                context);
+            return;
+        }
 
         if (ladder.CreatesNewAttempt
             && ladder.TargetPool is not null
@@ -3751,9 +3928,11 @@ public static class Reconciler
                     blocked);
             }
 
-            if (observations.TryGetValue(
-                seat.Resources.VmName,
-                out var observation)
+            // A guest failure can leave the VM failed; that says nothing about capacity.
+            if (!FailedInGuest(seat)
+                && observations.TryGetValue(
+                    seat.Resources.VmName,
+                    out var observation)
                 && observation.IsTerminalFailure)
             {
                 var observed = observation.Error is { } error
@@ -3771,6 +3950,13 @@ public static class Reconciler
             }
         }
     }
+
+    private static bool FailedInGuest(Seat seat) =>
+        seat.CurrentFailure?.LifecycleClass is not null
+        || seat.AttemptHistory.Any(record =>
+            record.Attempt == seat.Attempt
+            && record.Pool == seat.Pool
+            && record.Classification?.LifecycleClass is not null);
 
     private static void BlockScope(
         PoolKey source,
@@ -4436,6 +4622,29 @@ public static class Reconciler
         public List<ReconcileEvent> Events { get; } = [];
 
         public List<ReconcileExamState> UpdatedExams { get; } = [];
+
+        private readonly Dictionary<string, IReadOnlyList<WaveStopFinding>>
+            waveStops = new(StringComparer.Ordinal);
+
+        public IReadOnlyList<WaveStopFinding> WaveStopsFor(
+            ReconcileExamState state,
+            IReadOnlyList<Seat> seats)
+        {
+            if (!waveStops.TryGetValue(state.ExamId, out var findings))
+            {
+                findings = WaveStop.Find(
+                    state.Plan,
+                    seats,
+                    state.BatchReleases,
+                    Parameters.WaveStop);
+                waveStops[state.ExamId] = findings;
+            }
+
+            return findings;
+        }
+
+        public void ForgetWaveStops(string examId) =>
+            waveStops.Remove(examId);
 
         public TimeSpan UsedDuration { get; private set; }
 

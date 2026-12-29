@@ -856,6 +856,275 @@ public sealed class ReconcilerTests
         Assert.IsLessThanOrEqualTo(3, result.Actions.Count);
     }
 
+    [TestMethod]
+    [DataRow(4, true)]
+    [DataRow(3, false)]
+    public void Decide_GuestFailuresOfOneReasonStopTheWaveAboveTheThreshold(
+        int failures,
+        bool stopped)
+    {
+        var fixture = TwoPoolFixture();
+        var pool = fixture.Plan.Pools[0].Pool.Key;
+        var reserve = Reserve(fixture.Plan, pool, 20);
+        var seats = Enumerable.Range(1, failures)
+            .Select(number => GuestFailed(fixture.Plan, pool, number, fixture.Now))
+            .Append(reserve)
+            .ToArray();
+
+        var result = Reconciler.Decide(
+            new ReconcileExamState(fixture.Plan, seats),
+            [],
+            GovernorSnapshot.Empty,
+            fixture.Now,
+            new ReconcileParameters(avdEnabled: false));
+
+        Assert.AreEqual(stopped, result.Actions.Any(IsWaveStopNotice));
+        Assert.AreEqual(
+            stopped ? 0 : 1,
+            result.Actions.Count(action => action.Kind == ReconcileActionKind.UseBuffer));
+        Assert.AreEqual(
+            stopped ? SeatRole.Buffer : SeatRole.Exam,
+            result.Seats.Single(seat => seat.SeatNumber == 20).Role);
+        if (stopped)
+        {
+            Assert.IsTrue(result.Seats
+                .Where(seat => seat.SeatNumber <= failures)
+                .All(seat => seat.State == SeatState.Abandoned && seat.Attempt == 1));
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void Decide_AStoppedPoolGetsNoNewHostAndIsNotARelocationTarget(bool enabled)
+    {
+        var fixture = TwoPoolFixture();
+        var stoppedPool = fixture.Plan.Pools[0].Pool.Key;
+        var otherPool = fixture.Plan.Pools[1].Pool.Key;
+        var planned = Seat.Planned(
+            fixture.Plan.ExamId,
+            5,
+            SeatRole.Exam,
+            stoppedPool,
+            batchSequence: fixture.Plan.Batches
+                .First(batch => batch.Pool == stoppedPool)
+                .Sequence);
+        var zonal = Creating(fixture.Plan, otherPool, 6);
+        var seats = Enumerable.Range(1, 4)
+            .Select(number => GuestFailed(fixture.Plan, stoppedPool, number, fixture.Now))
+            .Append(planned)
+            .Append(zonal)
+            .ToArray();
+
+        var result = Reconciler.Decide(
+            new ReconcileExamState(fixture.Plan, seats),
+            [
+                new VmObservation(
+                    zonal.Resources.VmName,
+                    "Failed",
+                    error: new FailureSignal("ZonalAllocationFailed")),
+            ],
+            Prime(stoppedPool),
+            fixture.Now,
+            new ReconcileParameters(
+                avdEnabled: false,
+                maxRetries: 0,
+                operatorApprovedBeyondRolloutLimit: true)
+            {
+                WaveStop = new WaveStopSettings(enabled: enabled),
+            });
+
+        Assert.AreEqual(
+            enabled ? SeatState.Planned : SeatState.Creating,
+            result.Seats.Single(seat => seat.SeatNumber == 5).State);
+        Assert.AreEqual(
+            !enabled,
+            result.Seats.Single(seat => seat.SeatNumber == 6).Pool == stoppedPool);
+    }
+
+    [TestMethod]
+    public void Decide_AnExamWideStopGivesNoNewAttemptToAnyFailure()
+    {
+        var fixture = TwoPoolFixture();
+        var first = fixture.Plan.Pools[0].Pool.Key;
+        var second = fixture.Plan.Pools[1].Pool.Key;
+        var zonal = Creating(fixture.Plan, second, 6);
+        var seats = Enumerable.Range(1, 4)
+            .Select(number => GuestFailed(
+                fixture.Plan,
+                number <= 2 ? first : second,
+                number,
+                fixture.Now))
+            .Append(zonal)
+            .ToArray();
+
+        var result = Reconciler.Decide(
+            new ReconcileExamState(fixture.Plan, seats),
+            [
+                new VmObservation(
+                    zonal.Resources.VmName,
+                    "Failed",
+                    error: new FailureSignal("ZonalAllocationFailed")),
+            ],
+            GovernorSnapshot.Empty,
+            fixture.Now,
+            new ReconcileParameters(avdEnabled: false, maxRetries: 0));
+
+        var held = result.Seats.Single(seat => seat.SeatNumber == 6);
+        Assert.AreEqual(SeatState.Abandoned, held.State);
+        Assert.AreEqual(1, held.Attempt);
+        Assert.IsFalse(result.Actions.Any(
+            action => action.Kind is ReconcileActionKind.Replace
+                or ReconcileActionKind.ReplanBatch
+                && action.SeatNumber is not null));
+    }
+
+    [TestMethod]
+    public void Decide_KeepsTheGuestReasonWhenTheVmAlsoReportsFailed()
+    {
+        var fixture = TwoPoolFixture();
+        var pool = fixture.Plan.Pools[0].Pool.Key;
+        var failed = GuestFailed(fixture.Plan, pool, 1, fixture.Now);
+
+        var result = Reconciler.Decide(
+            new ReconcileExamState(fixture.Plan, [failed]),
+            [
+                new VmObservation(
+                    failed.Resources.VmName,
+                    "Failed",
+                    error: new FailureSignal("QuotaExceeded"),
+                    observedAtUtc: fixture.Now),
+            ],
+            GovernorSnapshot.Empty,
+            fixture.Now,
+            new ReconcileParameters(avdEnabled: false));
+
+        var replaced = result.Seats.Single();
+        Assert.AreEqual(pool, replaced.Pool);
+        Assert.AreEqual(
+            LifecycleFailureClass.Host,
+            replaced.AttemptHistory.Single().Classification!.LifecycleClass);
+    }
+
+    [TestMethod]
+    public void Find_StillCountsHostsThatAreAlreadyReleased()
+    {
+        var fixture = TwoPoolFixture();
+        var pool = fixture.Plan.Pools[0].Pool.Key;
+        var released = Enumerable.Range(1, 4)
+            .Select(number => GuestFailed(fixture.Plan, pool, number, fixture.Now))
+            .Select(seat => SeatStateMachine.Transition(
+                seat,
+                SeatState.Abandoned,
+                fixture.Now,
+                seat.FailureReason))
+            .Select(seat => SeatStateMachine.Transition(
+                seat,
+                SeatState.Releasing,
+                fixture.Now.AddMinutes(5)))
+            .ToArray();
+
+        var finding = WaveStop.Find(fixture.Plan, released, [], new WaveStopSettings()).Single();
+
+        Assert.IsTrue(released.All(seat => seat.CurrentFailure is null));
+        Assert.AreEqual(4, finding.HostCount);
+        Assert.AreEqual(pool, finding.Pool);
+    }
+
+    [TestMethod]
+    public void Find_UsesTheWindowTheScopeAndTheResetTime()
+    {
+        var fixture = TwoPoolFixture();
+        var first = fixture.Plan.Pools[0].Pool.Key;
+        var second = fixture.Plan.Pools[1].Pool.Key;
+        Seat[] Failures(int lastMinute) =>
+        [
+            GuestFailed(fixture.Plan, first, 1, fixture.Now),
+            GuestFailed(fixture.Plan, first, 2, fixture.Now),
+            GuestFailed(fixture.Plan, second, 3, fixture.Now),
+            GuestFailed(fixture.Plan, second, 4, fixture.Now.AddMinutes(lastMinute)),
+        ];
+        IReadOnlyList<WaveStopFinding> Find(Seat[] seats, WaveStopSettings? settings = null) =>
+            WaveStop.Find(fixture.Plan, seats, [], settings ?? new WaveStopSettings());
+
+        Assert.IsNull(Find(Failures(30)).Single().Pool);
+        Assert.IsEmpty(Find(Failures(31)));
+        Assert.IsEmpty(Find(Failures(30), new(ignoreFailuresBeforeUtc: fixture.Now.AddMinutes(1))));
+        Assert.IsEmpty(Find(Failures(30), new(enabled: false)));
+    }
+
+    [TestMethod]
+    [DataRow(5, false)]
+    [DataRow(6, true)]
+    public void Find_ScalesTheThresholdWithTheReleasedHosts(int failures, bool stopped)
+    {
+        var fixture = TwoPoolFixture();
+        var pool = fixture.Plan.Pools[0].Pool.Key;
+        var batch = fixture.Plan.Batches.First(item => item.Pool == pool).Sequence;
+        var seats = Enumerable.Range(1, 100)
+            .Select(number => number <= failures
+                ? GuestFailed(fixture.Plan, pool, number, fixture.Now)
+                : Seat.Planned(
+                    fixture.Plan.ExamId,
+                    number,
+                    SeatRole.Exam,
+                    pool,
+                    batchSequence: batch))
+            .ToArray();
+
+        var findings = WaveStop.Find(
+            fixture.Plan,
+            seats,
+            [new ReconcileBatchRelease(batch, fixture.Now.AddMinutes(-10))],
+            new WaveStopSettings());
+
+        Assert.AreEqual(stopped, findings.Count == 1);
+    }
+
+    private static bool IsWaveStopNotice(ReconcileAction action) =>
+        action.SeatNumber is null
+        && action.HumanNotification is { } notification
+        && notification.ReasonCode.Contains("wave stop", StringComparison.Ordinal);
+
+    private static Seat GuestFailed(
+        ExaminationPlan plan,
+        PoolKey pool,
+        int seatNumber,
+        DateTimeOffset failedAtUtc)
+    {
+        var failure = FailureClassifier.ClassifyHostStep(HostStep.Register, "register-failed");
+        return SeatStateMachine.Transition(
+            Creating(plan, pool, seatNumber),
+            SeatState.Failed,
+            failedAtUtc,
+            failure.Reason,
+            failureClassification: failure);
+    }
+
+    private static Seat Reserve(
+        ExaminationPlan plan,
+        PoolKey pool,
+        int seatNumber)
+    {
+        var deadline = plan.Specification.DeadlineUtc;
+        var planned = Seat.Planned(
+            plan.ExamId,
+            seatNumber,
+            SeatRole.Buffer,
+            pool,
+            batchSequence: plan.Batches.First(item => item.Pool == pool).Sequence);
+        var creating = SeatStateMachine.WithOperationPhase(
+            SeatStateMachine.Transition(
+                planned,
+                SeatState.Creating,
+                deadline.AddMinutes(-60),
+                nextActionAtUtc: deadline),
+            SeatOperationPhase.CreateSubmitted,
+            deadline.AddMinutes(-60),
+            deadline);
+        return SeatStateMachine.Adopt(creating, SeatState.Ready, deadline.AddMinutes(-40));
+    }
+
     private static OnePoolFixtureData OnePoolFixture(int variant = 0)
     {
         var exam = PlannerTestData.Exam(1);

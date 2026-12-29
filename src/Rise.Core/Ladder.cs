@@ -63,7 +63,8 @@ public sealed record SeatAttemptRecord
         FailureReason? reason,
         FailureKind kind,
         int poolFailureSequence = 0,
-        FailureClassification? classification = null)
+        FailureClassification? classification = null,
+        DateTimeOffset? failedAtUtc = null)
     {
         if (attempt is < 1 or > 9)
         {
@@ -76,12 +77,20 @@ public sealed record SeatAttemptRecord
                 nameof(poolFailureSequence));
         }
 
+        if (failedAtUtc is { Offset: not { Ticks: 0 } })
+        {
+            throw new ArgumentException(
+                "The time must be in UTC.",
+                nameof(failedAtUtc));
+        }
+
         Attempt = attempt;
         Pool = pool ?? throw new ArgumentNullException(nameof(pool));
         Reason = reason;
         Kind = kind;
         PoolFailureSequence = poolFailureSequence;
         Classification = classification;
+        FailedAtUtc = failedAtUtc;
     }
 
     public int Attempt { get; }
@@ -95,6 +104,8 @@ public sealed record SeatAttemptRecord
     public int PoolFailureSequence { get; }
 
     public FailureClassification? Classification { get; }
+
+    public DateTimeOffset? FailedAtUtc { get; }
 }
 
 public sealed record LadderInput
