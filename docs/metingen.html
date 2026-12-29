@@ -31,6 +31,8 @@
 <div class="tabel">
 <table>
 <tr><th>Proef</th><th>Uitkomst</th><th>In het kort</th></tr>
+<tr><td><a href="#engine">De engine met echte VM's</a></td><td>Gelukt</td><td>Op 29 december 2026 zette de engine in 17,5 minuten 4 plaatsen en 1 reserve klaar als sessiehost. 4 VM's stonden in Sweden Central en 1 in West Europe. In die proef weigerde Azure niets. Twee eerdere proeven, waarin Azure VM's in Sweden Central weigerde, mislukten door fouten in de engine. Die zijn hersteld. Of de herstelde engine ook bij weigeringen een examen klaarzet, is niet gemeten.</td></tr>
+<tr><td><a href="#sessiehost">Een VM als sessiehost</a></td><td>Gelukt in het klein</td><td>Een VM met het examenimage kreeg een Entra-join, registreerde zich als sessiehost in Azure Virtual Desktop en was Available, ook weer na een herstart. Het aanmelden van een student is niet getest.</td></tr>
 <tr><td><a href="#opslag">Opslag in tabellen</a></td><td>Binnen de grens</td><td>Bij 10 nagebootste examens van elk 5.000 rijen duurde het opslagwerk van de langste testronde 7,92 seconden. De grens voor een hele ronde van de engine is 25 seconden.</td></tr>
 <tr><td><a href="#timer">Timer</a></td><td>Deels niet gehaald</td><td>De proef duurde 61,7 minuten en bevatte vier verstoringen. Bij de app van 512 MB startte bij 91,1% van de geplande momenten binnen 7,5 seconden voor of na dat moment een ronde. Bij de app van 2 GB was dat 87,4%. De eis van het ontwerp is anders: bij minstens 99,9% van de rondes hoogstens 20 seconden afwijking van het geplande tijdstip. Of die eis is gehaald, is niet precies te zeggen. De eis dat het interval tussen twee rondes nooit langer is dan 60 seconden is niet gehaald. De eis dat een ronde binnen 60 seconden zichtbaar is in Application Insights is bij de app van 512 MB niet gehaald, bij de app van 2 GB wel. De proef draaide met account keys. Een proef van een week loopt nog.</td></tr>
 <tr><td><a href="#failover">Failover in een computermodel</a></td><td>Fouten gevonden</td><td>Elke geteste regel bleek nodig. Het model vond ook fouten: onder meer een dubbele VM, een opdracht die maar één engine bereikte en tijdgrenzen die niet altijd werden gehaald. In Azure is de failover niet getest.</td></tr>
@@ -40,6 +42,41 @@
 </table>
 </div>
 </div>
+
+<h2 id="engine">De engine met echte VM's</h2>
+<p>De vragen: kan een VM met het examenimage een sessiehost worden, en kan de engine zelf een examen klaarzetten, ook als Azure een VM weigert? De proeven draaiden op 28 en 29 december 2026. Ze maakten echte VM's in West Europe en Sweden Central. Na elke proef zijn de resource groups verwijderd en daarna gecontroleerd.</p>
+
+<h3 id="sessiehost">Van VM naar sessiehost</h3>
+<p>Eerst is met een losse proef gemeten of een VM met het examenimage een sessiehost kan worden. In de eerste proef, op 28 december met imageversie 2026.12.10, gaf de installatie van de AVD-agent op alle drie de VM's fout 1603. De precieze oorzaak is niet bewezen. In de twee proeven daarna registreerde telkens één VM zich als sessiehost:<sup class="ref"><a href="#b8">[8]</a></sup></p>
+<div class="tabel">
+<table>
+<tr><th>Wat</th><th>28 december, imageversie 2026.12.9</th><th>29 december, imageversie 2026.12.11</th></tr>
+<tr><td>VM aanmaken</td><td>142 seconden</td><td>138 seconden</td></tr>
+<tr><td>Wachten tot de eerste start van het image klaar was</td><td>429 seconden</td><td>393 seconden</td></tr>
+<tr><td>Available in Azure Virtual Desktop, na het registratiescript</td><td>45 seconden</td><td>47 seconden</td></tr>
+<tr><td>Herstart</td><td>74 seconden</td><td>44 seconden</td></tr>
+<tr><td>Weer Available, na de aanvraag voor de herstart</td><td>115 seconden</td><td>115 seconden</td></tr>
+</table>
+</div>
+<p>Beide hosts kregen een Entra-join en konden daarna in drain mode. In de proef van 29 december weigerde Azure in West Europe eerst alle drie de VM's met <code>SkuNotAvailable</code> (D4as_v5 en D4as_v4). Met D4s_v4 en D4s_v5 lukte het wel.</p>
+
+<h3>De engine</h3>
+<p>De engine draaide als programma op een machine van GitHub Actions, niet als Azure Function. Hij maakte, controleerde en verving de VM's zelf.<sup class="ref"><a href="#b9">[9]</a></sup></p>
+<div class="tabel">
+<table>
+<tr><th>Begin op 29 december (UTC)</th><th>Gevraagd</th><th>Uitkomst</th></tr>
+<tr><td>10:20</td><td>2 plaatsen en 1 reserve, West Europe</td><td>Gelukt: de 2 plaatsen waren na 17,8 minuten klaar; de derde VM toen nog niet. Geen mislukte pogingen.</td></tr>
+<tr><td>11:47</td><td>2 plaatsen en 1 reserve, West Europe</td><td>Gelukt: alle 3 VM's waren na 17,9 minuten klaar. Geen mislukte pogingen.</td></tr>
+<tr><td>12:49</td><td>4 plaatsen en 1 reserve, Sweden Central en West Europe</td><td>Mislukt: 1 van 4 plaatsen klaar. Azure weigerde 2 VM's in Sweden Central met <code>ZonalAllocationFailed</code>. De engine herkende die code niet en gaf die 2 plaatsen op. Later verving hij ook hosts na een mislukte gezondheidscontrole.</td></tr>
+<tr><td>15:06</td><td>4 plaatsen en 1 reserve, Sweden Central en West Europe</td><td>Mislukt: 0 van 4 plaatsen klaar. Azure weigerde 5 keer een VM in Sweden Central met <code>ZonalAllocationFailed</code>; de engine verving elke geweigerde VM. De grens op het aantal VM's in de proef telde de geweigerde VM's mee. Ook gooide een regel van de engine hosts weg die Azure Virtual Desktop als Available meldde, omdat hun heartbeat ouder was dan 10 minuten.</td></tr>
+<tr><td>16:52</td><td>4 plaatsen en 1 reserve, Sweden Central en West Europe</td><td>Gelukt: 4 plaatsen en de reserve klaar na 17,5 minuten. Azure weigerde niets.</td></tr>
+</table>
+</div>
+<ul>
+<li>In de laatste proef waren de 5 VM's na 137 seconden gemaakt. Azure Virtual Desktop meldde de hosts tussen 531 en 813 seconden na het begin als Available. Na 1.053 seconden waren alle plaatsen klaar.</li>
+<li>In die proef veranderde de waarde <code>lastHeartBeat</code> bij geen van de 5 hosts meer nadat Azure Virtual Desktop ze als Available meldde, tot het einde van de proef (bij de eerste host bijna 9 minuten). Toch bleven ze Available. De engine volgt daarom nu standaard de status die Azure Virtual Desktop meldt. Een grens op de leeftijd van de heartbeat kan worden ingesteld, maar staat uit. Wanneer Azure Virtual Desktop een host zonder heartbeat als niet beschikbaar meldt, is niet gemeten.</li>
+<li>Het kopiëren van imageversie 2026.12.13 naar Sweden Central, met 1 replica, duurde 431 seconden.<sup class="ref"><a href="#b10">[10]</a></sup></li>
+</ul>
 
 <h2 id="opslag">Opslag in tabellen</h2>
 <p>De vraag: is een gewoon storage account met tabellen snel genoeg voor de gegevens van 10 examens met elk 5.000 rijen? Elke rij hoort bij een VM van een student, een extra VM of een test-VM.</p>
@@ -183,9 +220,11 @@
 <ul>
 <li>Een echt examen en elk onderdeel op de schaal van honderden of duizenden VM's.</li>
 <li>De knop “Deploy to Azure” en het formulier in de Azure-portal.</li>
-<li>Het maken van VM's voor Azure Virtual Desktop: host pools, toewijzing, drain mode en de aanmelding van studenten.</li>
+<li>Het toewijzen van studenten aan een sessiehost en hun aanmelding.</li>
+<li>Of de herstelde engine een examen klaarzet terwijl Azure VM's weigert.</li>
+<li>De engine als Azure Function in Azure.</li>
 <li>Hoe lang het duurt voordat 20 of meer VM's klaar zijn.</li>
-<li>Waar de grenzen van Azure Resource Manager liggen, en welke foutcodes Azure geeft bij een tekort aan capaciteit of quota.</li>
+<li>Waar de grenzen van Azure Resource Manager liggen, welke foutcode Azure geeft als het quota vol is, en welke andere foutcodes Azure geeft bij een tekort aan capaciteit.</li>
 <li>Run Command op schaal.</li>
 <li>Of apparaten in Microsoft Entra ID kunnen worden verwijderd met alleen de strikt noodzakelijke rechten.</li>
 <li>De standby en de failover in Azure.</li>
@@ -194,7 +233,7 @@
 </ul>
 
 <h2 id="bronnen">Bronnen</h2>
-<p class="klein">De meetresultaten komen uit de proeven van 18 en 19 december 2026. De resultaatbestanden zijn nog niet gepubliceerd. De aantallen in de logs zijn geteld in de bestanden zelf.</p>
+<p class="klein">De meetresultaten bij 1 tot en met 6 komen uit de proeven van 18 en 19 december 2026. Die resultaatbestanden zijn nog niet gepubliceerd. De aantallen in die logs zijn geteld in de bestanden zelf. De proeven van 28 en 29 december 2026 (8 tot en met 10) staan in de logs van GitHub Actions. Die worden 90 dagen bewaard.</p>
 <ol class="bronnen">
 <li id="b1">Meetresultaat van de opslagtest: <span>resultaten van 19 december 2026</span> en <span>het testprogramma</span>.</li>
 <li id="b2">Meetresultaat van de timerproef: <span>tussenresultaat van 19 december 2026</span>, <span>de logs van de verstoringen</span>, <span>de aantekeningen bij de proef</span> en <span>de functie in de proef</span>.</li>
@@ -203,6 +242,9 @@
 <li id="b5">Meetresultaten van de kleine VM's: <span>stappen van het maken van 1 en 5 VM's</span>, <span>de logs van alle aanroepen naar Azure Resource Manager</span> en <span>de twee afgewezen aanvragen</span>.</li>
 <li id="b6">Meetresultaat van het verwijderen: <span>resultaat van 19 december 2026</span>.</li>
 <li id="b7"><a href="https://learn.microsoft.com/en-us/azure/lighthouse/overview">What is Azure Lighthouse?</a> (Microsoft Learn) en <a href="https://learn.microsoft.com/en-us/rest/api/resources/subscriptions/get?view=rest-resources-2022-12-01">Subscriptions – Get (REST API)</a> (Microsoft Learn)</li>
+<li id="b8">Proeven van een VM als sessiehost: <a href="https://github.com/tinodo/rise/actions/runs/52382384695">28 december, 20:47 UTC</a>, <a href="https://github.com/tinodo/rise/actions/runs/52403369086">28 december, 22:55 UTC</a> en <a href="https://github.com/tinodo/rise/actions/runs/52437452079">29 december, 03:00 UTC</a>.</li>
+<li id="b9">Proeven met de engine, allemaal op 29 december: <a href="https://github.com/tinodo/rise/actions/runs/52499795198">10:20 UTC</a>, <a href="https://github.com/tinodo/rise/actions/runs/52513930630">11:47 UTC</a>, <a href="https://github.com/tinodo/rise/actions/runs/52524133185">12:49 UTC</a>, <a href="https://github.com/tinodo/rise/actions/runs/52548381898">15:06 UTC</a> en <a href="https://github.com/tinodo/rise/actions/runs/52568452750">16:52 UTC</a>.</li>
+<li id="b10">Kopie van het image naar Sweden Central: <a href="https://github.com/tinodo/rise/actions/runs/52521792720">29 december, 12:35 UTC</a>.</li>
 </ol>
 
 <h3 id="projectbronnen">Ontwerp van RISE</h3>
@@ -213,7 +255,7 @@
 </main>
 
 <footer>
-<p>Laatst bijgewerkt op 19 december 2026.</p>
+<p>Laatst bijgewerkt op 29 december 2026.</p>
 </footer>
 </body>
 </html>

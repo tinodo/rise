@@ -828,8 +828,9 @@ outbox loop. No such API change was made in this checkpoint.
   in-guest steps (first start, canary, registration, probe) and everything
   in AVD. They need the host lifecycle design (explicit governed actions,
   deadlines that do not depend on observations) and a durable intent store.
-- **Not proven live.** The body matches the template that ran in runs 15-20;
-  no run has used the C# gateway for it yet. The Trusted Launch size check
+- **Run live.** The engine proofs of 29 December 2026 made their exam VMs
+  through this gateway (for example run 52568452750, image 2026.12.13). The
+  Trusted Launch size check
   is `HyperVGenerations` containing `V2` (`SupportsGeneration2`); the
   `TrustedLaunchDisabled` capability is checked by the selection layer, not
   by the gateway.
@@ -841,16 +842,15 @@ outbox loop. No such API change was made in this checkpoint.
   that the agent reports; the computer name counts only while a host names no
   VM. A host that names another VM is not ours.
 - **Ready means `Available` and no failed health check.** The option
-  `AcceptNeedsAssistance` is the design's fatal-only setting. AVD itself
-  reports a host that stops sending heartbeats as `Unavailable`
-  ([session host health](https://learn.microsoft.com/en-us/azure/virtual-desktop/session-host-status-health-checks)),
-  so an own age limit is optional: `MaximumHeartbeatAge` is off by default. A
-  10-minute default replaced hosts that were `Available`: in the Sweden Central
-  proof of 29 December 2026 (run 52548381898) three ready hosts turned "not
-  ready" about 10 minutes after they became `Available`, while AVD still said
-  `Available`. Microsoft does not document the heartbeat interval; the engine
-  log (`heartbeat=Ns`) measures the age. The heartbeat after boot that the
-  lifecycle design asks for is not checked here;
+  `AcceptNeedsAssistance` is the design's fatal-only setting. An own age limit
+  on the heartbeat is optional and off by default (`MaximumHeartbeatAge`): RISE
+  follows the status that AVD reports. A 10-minute default replaced hosts that
+  were `Available`: in the Sweden Central proof of 29 December 2026 (run
+  52548381898) three ready hosts turned "not ready" about 10 minutes after they
+  became `Available`, while AVD still said `Available`. No documented heartbeat
+  interval was found, and it is not measured when AVD reports a silent host as
+  unavailable; the engine log (`heartbeat=Ns`) shows the age. The heartbeat
+  after boot that the lifecycle design asks for is not checked here;
   `AvdObservation.LastHeartbeatUtc` carries the time for that rule.
 - **Usable is wider than ready.** `SessionHostUsable` is `Available` or
   `NeedsAssistance`, whatever the option says (with a heartbeat limit, the
@@ -861,13 +861,15 @@ outbox loop. No such API change was made in this checkpoint.
   attempt and blocks no pool. A limit that counted every name ever requested
   stopped the replacements in run 52548381898, and its refusal was read as a
   policy denial that blocked the pool.
-- **Read only with `AvdEnabled`.** No deployment sets it: the runner that runs
-  keeps `avdEnabled: false`.
+- **Read only with `AvdEnabled`.** `Rise.Runner` keeps `avdEnabled: false`. The
+  engine host (`Rise.EngineHost`) leaves it on, and its proofs read AVD this
+  way.
 
 # AVD session host writes
 
 - **A separate port, `IAvdCommandGateway`.** Observing never starts a write.
-  The runner calls it in host mode; no run has used the C# adapter against
+  The runner calls it in host mode. The engine proofs got the registration token
+  through this adapter; a drain or a removal has not been confirmed against
   Azure.
 - **A write counts when the result is seen.** Drain is read back. A removal is
   done when a GET on the exact ID answers 404; a list without the host is no
@@ -896,11 +898,14 @@ outbox loop. No such API change was made in this checkpoint.
   [Supported RDP properties](https://learn.microsoft.com/en-us/azure/virtual-desktop/rdp-properties).
   The exam image blocks redirections by policy too
   (`image/policy/registry/rds.json`), so allowing one needs both.
-- **Not measured.** No run has used the adapter against Azure, so it is not known
-  whether Azure returns `customRdpProperty` unchanged. The check accepts another
-  order and extra properties, but no second value for one of ours.
-- **Not wired in.** Nothing calls the port yet; assigning the student group to
-  the application group belongs to admission.
+- **Run live.** The engine proofs made the exam's objects through this adapter,
+  and its check accepted what Azure returned. The check accepts another order and
+  extra properties of `customRdpProperty`, but no second value for one of ours.
+  `DeleteAsync` has not run against Azure; the proof script removes the objects
+  itself.
+- **Wired in before the first VM.** The engine ensures the objects before it
+  creates the first VM of an exam; assigning the student group to the
+  application group belongs to admission.
 
 # Guest steps
 
@@ -913,9 +918,8 @@ outbox loop. No such API change was made in this checkpoint.
   `RISE-REPORT` line with the exact keys wins; `ok` needs exit code 0 and
   successful facts.
 - **Tested in Constrained Language Mode** in Windows PowerShell 5.1, with a fake
-  `dsregcmd.exe` and seeded state files (`AzureGuestGatewayTests`). No run has
-  executed the starters on an exam VM, so how Run Command starts them under the
-  image's policy is not measured.
+  `dsregcmd.exe` and seeded state files (`AzureGuestGatewayTests`), and run on
+  exam VMs through Run Command in the engine proofs (image 2026.12.13).
 - **The lifecycle step must restart after the first start.**
   `register-host.ps1` asks for the boot proof of the current boot, and its header
   gives the order first start, restart, proof, register. A first start can also
@@ -936,8 +940,8 @@ outbox loop. No such API change was made in this checkpoint.
 - **A restart is one POST.** A timeout means the outcome is unknown, so the
   caller must treat the VM as possibly restarted. A restart counts only when the
   guest reports a boot time later than the request.
-- **Not proven live.** The body matches the one of the proof runs; no run has
-  used the C# adapter against Azure.
+- **Run live.** The engine proofs added the extension and restarted the exam VMs
+  through this adapter.
 
 # Guest failure classification
 
@@ -1007,8 +1011,8 @@ outbox loop. No such API change was made in this checkpoint.
 # Host steps (runner)
 
 - **Host mode** is `AvdEnabled` with `ReconcileParameters.HostSteps`. The runner
-  then needs `HostStepPorts` (lifecycle, guest and AVD commands). No deployment
-  has them yet.
+  then needs `HostStepPorts` (lifecycle, guest and AVD commands). The engine
+  host wires them; `Rise.Runner` does not.
 - **Read, decide, store, send.** Each tick the runner reads the evidence for the
   step of each due host, the reconciler lets `HostDecider` choose the next call,
   and the call is sent after the seat is stored. Reads and calls count for the
@@ -1033,9 +1037,9 @@ outbox loop. No such API change was made in this checkpoint.
   parallel. When every host of the first tranche had to be `Ready` or ended, one
   hanging first start delayed the whole simulated exam: on time in 30% of 20
   runs without reserves, against 100% now.
-- **Not yet around it.** Nothing creates the exam's AVD objects
-  (`IAvdExamObjectsGateway`), admits the student group or removes the session
-  host of a replaced VM.
+- **Around it.** The engine creates the exam's AVD objects
+  (`IAvdExamObjectsGateway`) before the first VM and removes the session host of
+  a VM before it deletes the VM. Nothing admits the student group.
 
 # Wave stop
 

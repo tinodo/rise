@@ -61,7 +61,7 @@ public sealed class AzureAvdGatewayTests
         Assert.AreEqual(Now, result.Value![0].LastHeartbeatUtc);
     }
 
-    // AVD itself marks a host without heartbeats Unavailable, so RISE only judges the age when asked to.
+    // RISE follows the status that AVD reports and judges the heartbeat age only when asked to.
     [TestMethod]
     [DataRow("Available", false, 0, false, true, true, null)]
     [DataRow("Available", false, 60, false, true, true, null)]

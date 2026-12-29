@@ -12,9 +12,9 @@ public sealed record AzureAvdReadinessOptions
 {
     /// <summary>
     /// Hoe oud de laatste hartslag hoogstens mag zijn; leeg (standaard) is geen
-    /// eigen grens. AVD zet een host waarvan de hartslag stopt zelf op Unavailable,
-    /// en in een proef keurde een grens van tien minuten hosts af die AVD nog
-    /// Available noemde.
+    /// eigen grens. RISE volgt de status die AVD meldt. In een proef keurde een
+    /// grens van tien minuten hosts af die AVD nog Available noemde. Wanneer AVD
+    /// een stille host als niet beschikbaar meldt, is niet gemeten.
     /// </summary>
     public TimeSpan? MaximumHeartbeatAge { get; init; }
 

@@ -183,7 +183,7 @@ public sealed record EngineHostStepsConfig
 
 public sealed record EngineHostReadinessConfig
 {
-    /// <summary>Empty means no limit: AVD itself marks a host without a heartbeat Unavailable.</summary>
+    /// <summary>Empty means no limit: the engine follows the status that AVD reports.</summary>
     public double? MaximumHeartbeatAgeMinutes { get; init; }
 
     public bool AcceptNeedsAssistance { get; init; }

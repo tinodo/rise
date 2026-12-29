@@ -59,7 +59,7 @@
 
 <h2 id="status">Stand van het project</h2>
 <p>Er is een technisch ontwerp van de engine. Een aantal onderdelen is in kleine proeven getest, soms in Azure en soms in een computermodel. De proeven lieten ook punten zien waarop het ontwerp nog niet klopt of nog niet getest is. Zo lukte het uitrollen van de code in een proef alleen met een connection string en ingeschakelde account keys. Met een identiteit gaf het een 403-fout. In een vervolgproef lukte het uitrollen ook zonder sleutels, maar alleen met een extra eigenschap in de roltoewijzing voor identiteiten uit een andere tenant. Die proef gebruikte het pakket als <code>config-zip</code> en niet de knop Deploy to Azure. Het computermodel van de failover liet ook fouten zien. Zie <a href="metingen.html">Metingen</a> en <a href="installeren.html">Installeren</a>.<sup class="ref"><a href="#b-meting">[meting]</a></sup></p>
-<p>De engine is nog niet af. De repository van RISE bevat code voor de eerste onderdelen van de engine.<sup class="ref"><a href="#b-code">[code]</a></sup></p>
+<p>De engine is nog niet af. De repository van RISE bevat code voor de eerste onderdelen van de engine.<sup class="ref"><a href="#b-code">[code]</a></sup> In een kleine proef op echte Azure zette de engine alle gevraagde sessiehosts klaar (zie <a href="metingen.html#engine">Metingen</a>).<sup class="ref"><a href="#b-meting">[meting]</a></sup></p>
 <p>Voor het examenimage is een ontwerp en code; een deel is getest op een Windows-computer van GitHub, in Azure is nog niets gebouwd of gemeten. Zie <a href="image/index.html">Examenimage</a>.</p>
 
 <h2 id="bronnen">Bronnen</h2>
