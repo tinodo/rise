@@ -66,7 +66,7 @@ public sealed class AzureCapacityProviderTests
                     {
                       "armSkuName": "Standard_B1s",
                       "armRegionName": "westeurope",
-                      "priceType": "Consumption",
+                      "type": "Consumption",
                       "productName": "Virtual Machines BS Series Windows",
                       "meterName": "B1s Windows",
                       "retailPrice": 0.02
@@ -74,7 +74,23 @@ public sealed class AzureCapacityProviderTests
                     {
                       "armSkuName": "Standard_B1s",
                       "armRegionName": "westeurope",
-                      "priceType": "Consumption",
+                      "type": "Consumption",
+                      "productName": "Virtual Machines BS Series",
+                      "meterName": "B1s Spot",
+                      "retailPrice": 0.003
+                    },
+                    {
+                      "armSkuName": "Standard_B1s",
+                      "armRegionName": "westeurope",
+                      "type": "Consumption",
+                      "productName": "Virtual Machines BS Series",
+                      "meterName": "B1s Low Priority",
+                      "retailPrice": 0.002
+                    },
+                    {
+                      "armSkuName": "Standard_B1s",
+                      "armRegionName": "westeurope",
+                      "type": "Consumption",
                       "productName": "Virtual Machines BS Series",
                       "meterName": "B1s",
                       "retailPrice": 0.012
@@ -226,6 +242,43 @@ public sealed class AzureCapacityProviderTests
 
         Assert.IsTrue(result.Succeeded);
         Assert.AreEqual(40L, result.Value?.Single().FreeQuotaVCpus);
+    }
+
+    [TestMethod]
+    public async Task GetAsync_TakesTheLowerOfRegionalAndFamilyQuotaAndTheGivenClass()
+    {
+        foreach (var (regional, family, expected) in new[]
+        {
+            (0, 8, 2L),
+            (18, 0, 2L),
+        })
+        {
+            var handler = new QueueHandler(
+                _ => QueueHandler.Json(
+                    HttpStatusCode.OK,
+                    $$$"""
+                    {"value":[
+                      {"currentValue":{{{regional}}},"limit":20,"name":{"value":"cores"}},
+                      {"currentValue":{{{family}}},"limit":10,"name":{"value":"standardBSFamily"}}
+                    ]}
+                    """),
+                _ => SkuResponse(),
+                _ => PriceResponse());
+            var provider = new AzureCapacityProvider(
+                new ArmHttpClient(new FakeCredential(), handler),
+                [Scope()],
+                new AzureSkuProfileStore(),
+                new AzureCapacityProviderOptions(
+                    equivalenceClass: "exam-one-class"));
+
+            var result = await provider.GetAsync(
+                Request(),
+                CancellationToken.None);
+
+            var answer = result.Value?.Single();
+            Assert.AreEqual(expected, answer?.FreeQuotaVCpus);
+            Assert.AreEqual("exam-one-class", answer?.EquivalenceClass);
+        }
     }
 
     [TestMethod]
@@ -494,7 +547,7 @@ public sealed class AzureCapacityProviderTests
                 {
                   "armSkuName": "Standard_B1s",
                   "armRegionName": "westeurope",
-                  "priceType": "Consumption",
+                  "type": "Consumption",
                   "productName": "Virtual Machines BS Series",
                   "meterName": "B1s",
                   "retailPrice": 0.012
