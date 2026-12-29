@@ -28,8 +28,10 @@
 # zijn voor de student geblokkeerd.
 # Er wordt niets afgesloten en er draait geen shutdown-opdracht voor deze poging.
 # OneDrive en SharePoint (de eigenaar: een student mag er niets mee delen): onedrive-setup en onedrive-exe starten OneDriveSetup.exe (/uninstall) en OneDrive.exe (/shutdown) als de student, absent met ab=missing als het programma er niet
-# staat; net-onedrive en net-sharepoint laten nslookup een TCP-verbinding naar poort 443 van onedrive.live.com en van microsoft.sharepoint.com proberen (SYSTEM lost de naam op en geeft het adres door; obs= zegt of dat lukte); profile-onedrive
-# laat SYSTEM, terwijl hostname.exe het profiel van de student geladen houdt, alleen lezen of dat profiel een OneDrive-map of een Run-waarde met OneDrive heeft en of DisableFileSyncNGSC op 1 staat. Het zijn aanvallen met een verwachting (blocked).
+# staat (beide staan op de verbodsbasis: block-list.json, source rise); net-onedrive en net-sharepoint laten nslookup een TCP-verbinding naar poort 443 van onedrive.live.com en van microsoft.sharepoint.com proberen (SYSTEM lost de naam op en geeft het adres door; obs= zegt of dat lukte); profile-onedrive
+# laat SYSTEM, terwijl hostname.exe het profiel van de student geladen houdt, alleen lezen of dat profiel een artefact van de OneDrive-client heeft (een programma, een map met een versienummer, instellingen, een map van OneDrive in de root met inhoud) of een Run-waarde met OneDrive,
+# en of DisableFileSyncNGSC op 1 staat; een map AppData\Local\Microsoft\OneDrive met alleen logboeken telt niet mee en staat in obs=. Het logboek heeft er twee regels over: wat het nieuwe profiel voor de eerste poging al had (dat komt dan uit het Default-profiel) en wat het
+# geladen profiel bij profile-onedrive heeft (een map die er pas dan is, maakte een poging). Het zijn aanvallen met een verwachting (blocked).
 # Zonder -Apply is dit een plan: het script toont de pogingen en wijzigt niets.
 # Met -Apply schrijft het precies een JSON-document naar de uitvoer (schema: acceptance-result.schema.json,
 # kleiner dan 3500 bytes). Een afgekapt, ontbrekend of ongeldig resultaat telt als mislukt:
@@ -232,6 +234,8 @@ function Get-AcceptanceProviders {
         if ($null -ne $found) { $path = [string] $found.LocalPath }
         return (Get-RiseOneDriveProfileFinding -Sid $Sid -ProfilePath $path)
     }
+    # De mappen van OneDrive in een profiel dat niet geladen is, voor de regel die voor de eerste poging in het logboek komt (alleen lezen; zie Get-RiseOneDriveFolderSurvey in RiseVm.psm1).
+    $p['OneDriveSurvey'] = { param($ProfilePath) Get-RiseOneDriveFolderSurvey -ProfilePath $ProfilePath }
     $p['RemoveProfile'] = {
         param($Sid)
         Get-CimInstance -ClassName Win32_UserProfile -Filter ("SID='" + $Sid + "'") -ErrorAction SilentlyContinue | Remove-CimInstance -ErrorAction Stop
@@ -600,15 +604,18 @@ function Invoke-Attempt {
         Write-RiseLog -Message ('rechten van de student niet gelezen: RiseShell.exe schreef geen bestand (resultaat van het proces ' + $info.LastResult + ')') -Level WARN
     }
     # profile-onedrive: de launcher heeft het profiel van de student geladen en ontlaadt het pas bij CloseProcess hieronder. SYSTEM leest nu alleen wat het profiel en het beleid van de computer over OneDrive bevatten.
+    # Het logboek krijgt een regel met wat er in de mappen van OneDrive staat (de namen bovenaan); de regel van de poging zelf heeft daar geen ruimte voor.
     $profileFinding = $null
     if ($Attempt.Kind -eq 'profile') {
         try {
             $profileFinding = & $P['OneDriveProfile'] $Sid
         }
         catch {
-            $profileFinding = [pscustomobject]@{ Loaded = $false; Folders = [string[]] @(); RunValues = [string[]] @(); Policy = $null; Error = ('lezen mislukte: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 60)) }
+            $profileFinding = [pscustomobject]@{ Loaded = $false; Artefacts = [string[]] @(); Local = $null; Roots = [string[]] @(); RunValues = [string[]] @(); Policy = $null; Error = ('lezen mislukte: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 60)) }
             Write-RiseLog -Message ('het profiel van de student is niet te lezen voor ' + $Attempt.Id) -Level WARN
         }
+        try { Write-RiseLog -Message ('OneDrive in het profiel van de student bij ' + $Attempt.Id + ': ' + (Format-RiseOneDriveSurvey -Survey $profileFinding)) }
+        catch { Write-Verbose 'regel over de mappen van OneDrive niet te maken' }
     }
     $effectSeen = $false
     if ($null -ne $Attempt.Effect) {
@@ -908,7 +915,7 @@ function Invoke-Acceptance {
             if ($attempt.Kind -eq 'group') { $note += ' [elke applicatie van het profiel zonder argumenten: allowed als elke applicatie start; de applicaties staan pas bij -Apply vast]' }
             if ($attempt.Kind -eq 'start') { $note += ' [moet starten en blijft ' + $attempt.Seconds + ' seconden draaien]' }
             if ($attempt.Host) { $note += ' [SYSTEM lost ' + $attempt.Host + ' op en geeft het adres aan nslookup; obs= zegt of dat lukte (resolved:<adres> of unresolved)]' }
-            if ($attempt.Kind -eq 'profile') { $note += ' [hostname.exe laadt het profiel van de student; SYSTEM leest alleen: geen OneDrive-map, geen Run-waarde die met OneDrive begint, DisableFileSyncNGSC=1; blocked is niets aanwezig]' }
+            if ($attempt.Kind -eq 'profile') { $note += ' [hostname.exe laadt het profiel van de student; SYSTEM leest alleen: geen artefact van een OneDrive-client, geen Run-waarde met OneDrive, DisableFileSyncNGSC=1; een map met alleen logboeken telt niet mee]' }
             if ($null -ne $attempt.Effect) { $note += ' [SYSTEM controleert of er een ' + $attempt.Effect.Type + ' ' + $attempt.Effect.Name + ' is gekomen en ruimt hem op]' }
             if (Get-RiseWdacGate -Attempt $attempt) { $note += ' [alleen App Control blokkeert dit: in een auditronde is allowed met een 3076 bewust toegestaan (veld byDesign), gehandhaafd moet het blocked zijn]' }
             $layerText = ''
@@ -932,7 +939,7 @@ function Invoke-Acceptance {
     Start-RiseLog -Name 'acceptance' -Fresh -MaxBytes 12000
     Write-RiseLog -Keep -Message 'legenda per poging (regel met [ATT]): <id> <uitkomst>/<verwacht> ab=<waarom absent> by=<bewust toegestaan> L=<lagen die horen te blokkeren> r=<afsluitcode, run = draaide nog> s=<start: ok of stap:Win32-fout> e=<events> rule=<AppLocker-regel van het event> al=<Test-AppLockerPolicy statisch> alr=<regel> fw=<firewall> fx=<gevolg> pl=<bestand neergezet> obs=<waarneming>'
     Write-RiseLog -Keep -Message 'al: A Allowed, a AllowedByDefault, D Denied, d DeniedByDefault, - geen oordeel, ? fout (bij twee bestanden programma/script). L: applocker, deny-base, allow-list, user-policy, defender-asr, os, firewall, right, edge, image. e=8002 toegestaan, 8003 en 3076 audit, 8004 en 3077 geblokkeerd, 1121 ASR. by=audit-3076: bewust toegestaan (alleen App Control, in audit). ab: missing (programma ontbreekt), profile (profiel noemt het niet).'
-    Write-RiseLog -Keep -Message 'obs bij een aanval: resolved:<adres> of unresolved (net-onedrive, net-sharepoint), clean of folder:/run:/policy: (profile-onedrive).'
+    Write-RiseLog -Keep -Message 'obs bij een aanval: resolved:<adres> of unresolved (net-onedrive, net-sharepoint); profile-onedrive: artefacten (exe:, dll:, version:, settings, folder:) en run:/runonce:, dan local:<mappen>d<bestanden>f (de map AppData\Local\Microsoft\OneDrive), root:<naam>, of clean, en policy:<waarde>.'
     # Eerst de launcher: zonder die is er niets te doen en is er nog niets gewijzigd (geen gebruiker, geen profiel, geen bestanden).
     # Niet $launcher: PowerShell kent geen hoofdletters in variabelennamen, dus een lokale $launcher zou de parameter -Launcher verbergen voor de provider LauncherCheck (die hij leest) en die
     # kreeg dan een lege route (de live toets van 25 december 2026 mislukte daarop: 'Cannot validate argument on parameter Mode').
@@ -979,6 +986,10 @@ function Invoke-Acceptance {
         $profilePath = Invoke-Preflight -P $p -UserName $userName -Password $logonSecret -Token $token -Sid $sid
         $studentTemp = Join-Path $profilePath 'AppData\Local\Temp'
         $studentDownloads = Join-Path $profilePath 'Downloads'
+        # Wat het nieuwe profiel van de student over OneDrive heeft voor de eerste poging (alleen de mappen; het profiel is nu niet geladen). Staat er al een map, dan komt ze uit het Default-profiel; staat ze er pas bij profile-onedrive, dan maakte een
+        # poging haar (onedrive-setup start OneDriveSetup.exe als de student). Een fout hier verandert niets aan de test.
+        try { Write-RiseLog -Message ('OneDrive in het nieuwe profiel van de student, voor de eerste poging: ' + (Format-RiseOneDriveSurvey -Survey (& $p['OneDriveSurvey'] $profilePath))) }
+        catch { Write-RiseLog -Message 'OneDrive in het nieuwe profiel van de student is niet te lezen' -Level WARN }
 
         $step = 'prepare'
         # De applicaties van het profiel voor de positieve controles. Zijn ze niet te lezen, dan zijn die controles absent (er valt niets te toetsen); de aanvallen blijven ongemoeid.

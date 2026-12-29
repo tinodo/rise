@@ -515,8 +515,19 @@ try {
         foreach ($forbidden in 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'pwsh.dll', 'csc.exe', 'vbc.exe', 'jsc.exe') {
             Assert-True ($names -notcontains $forbidden) "$forbidden hoort niet in de verbodslijst van het apparaat"
         }
-        foreach ($expected in 'msbuild.exe', 'mshta.exe', 'wscript.exe', 'cscript.exe', 'bash.exe', 'wsl.exe', 'installutil.exe', '.net host', 'wmic.exe') {
+        foreach ($expected in 'msbuild.exe', 'mshta.exe', 'wscript.exe', 'cscript.exe', 'bash.exe', 'wsl.exe', 'installutil.exe', '.net host', 'wmic.exe', 'onedrivesetup.exe', 'onedrive.exe', 'onedrivestandaloneupdater.exe', 'groove.exe') {
             Assert-True ($names -contains $expected) "$expected staat op de verbodslijst"
+        }
+        # Elke vermelding heeft een bron: de 46 van de pagina van Microsoft en de eigen toevoegingen van RISE (OneDrive: OneDriveSetup.exe liep in run 52424835005 als student, ondertekend door Microsoft Windows en dus toegestaan door de lijst en door AppLocker).
+        $riseNames = @($list.Entries | Where-Object { $_.source -ceq 'rise' } | ForEach-Object { [string] $_.fileName })
+        $expectedRise = @('FileCoAuth.exe', 'FileSyncConfig.exe', 'FileSyncHelper.exe', 'Groove.exe', 'OneDrive.App.exe', 'OneDrive.exe', 'OneDrive.Sync.Service.exe', 'OneDriveLauncher.exe', 'OneDriveSetup.exe', 'OneDriveStandaloneUpdater.exe', 'OneDriveUpdaterService.exe')
+        Assert-Equal $expectedRise.Count $riseNames.Count 'het aantal eigen toevoegingen van RISE'
+        foreach ($name in $expectedRise) { Assert-True ($riseNames -contains $name) "$name is een eigen toevoeging van RISE" }
+        Assert-Equal 46 @($list.Entries | Where-Object { $_.source -ceq 'microsoft' }).Count 'de lijst van Microsoft is niet aangeraakt'
+        Assert-Equal @($list.Entries).Count (46 + $riseNames.Count) 'alleen de bronnen microsoft en rise'
+        foreach ($entry in @($list.Entries | Where-Object { $_.source -ceq 'rise' })) {
+            Assert-True ([string] $entry.note -cmatch '\[(BRON|GEMETEN|AFGELEID)') "$($entry.fileName): een note met een bewijslabel"
+            Assert-True ([string] $entry.note -cmatch '\A[\x20-\x7e]+\z') "$($entry.fileName): de note is ASCII"
         }
         $raw = Get-Content -LiteralPath (Join-Path $policyRoot 'block-list.json') -Raw | ConvertFrom-Json
         foreach ($entry in $raw.entries) {
@@ -531,6 +542,13 @@ try {
         $shell = Join-Path $workspace 'block-shell.json'
         Set-Content -LiteralPath $shell -Encoding UTF8 -Value '{ "schemaVersion": 1, "entries": [ { "fileName": "PowerShell.exe" } ] }'
         Assert-Throws -Action { Get-RiseAppControlBlockList -Path $shell } -Pattern 'hoort niet in de verbodslijst' -Message 'powershell in de lijst'
+        $listWith = { param($Name, $Entry) $path = Join-Path $workspace $Name; Set-Content -LiteralPath $path -Encoding UTF8 -Value ('{ "schemaVersion": 1, "entries": [ ' + $Entry + ' ] }'); return $path }
+        Assert-Throws -Action { Get-RiseAppControlBlockList -Path (& $listWith 'block-nosource.json' '{ "fileName": "x.exe" }') } -Pattern 'geen bekende bron' -Message 'een vermelding zonder bron'
+        Assert-Throws -Action { Get-RiseAppControlBlockList -Path (& $listWith 'block-badsource.json' '{ "fileName": "x.exe", "source": "iemand" }') } -Pattern 'geen bekende bron' -Message 'een onbekende bron'
+        Assert-Throws -Action { Get-RiseAppControlBlockList -Path (& $listWith 'block-rise-nonote.json' '{ "fileName": "x.exe", "source": "rise" }') } -Pattern 'geen note' -Message 'een eigen toevoeging zonder note'
+        Assert-Throws -Action { Get-RiseAppControlBlockList -Path (& $listWith 'block-rise-blank.json' '{ "fileName": "x.exe", "source": "rise", "note": "  " }') } -Pattern 'geen note' -Message 'een eigen toevoeging met een lege note'
+        $riseOk = Get-RiseAppControlBlockList -Path (& $listWith 'block-rise-ok.json' '{ "fileName": "x.exe", "source": "rise", "note": "[GEMETEN test]" }, { "fileName": "y.exe", "source": "microsoft" }')
+        Assert-Equal 'x.exe,y.exe' (@($riseOk.FileNames) -join ',') 'een eigen toevoeging met een note en een van Microsoft zijn geldig'
         foreach ($compiler in 'csc.exe', 'VBC.EXE', 'jsc.exe') {
             $compilerList = Join-Path $workspace ('block-' + $compiler + '.json')
             Set-Content -LiteralPath $compilerList -Encoding UTF8 -Value ('{ "schemaVersion": 1, "entries": [ { "fileName": "' + $compiler + '" } ] }')
@@ -550,6 +568,9 @@ try {
             Assert-Equal '65535.65535.65535.65535' $deny.GetAttribute('MaximumFileVersion') "bovengrens van $($deny.GetAttribute('FileName'))"
             Assert-True (-not $ids.ContainsKey($deny.GetAttribute('ID'))) 'regel-ID is uniek'
             $ids[$deny.GetAttribute('ID')] = $true
+        }
+        foreach ($oneDriveName in 'OneDriveSetup.exe', 'OneDrive.exe') {
+            Assert-Equal 1 @($denies | Where-Object { $_.GetAttribute('FileName') -ceq $oneDriveName }).Count "$oneDriveName heeft een Deny-regel op de originele bestandsnaam"
         }
         $userRefs = @(Select-PolicyNodes -Doc $doc -XPath "//ci:SigningScenario[@Value='12']//ci:FileRuleRef" | ForEach-Object { $_.GetAttribute('RuleID') })
         foreach ($id in $ids.Keys) { Assert-True ($userRefs -contains $id) "regel $id hoort bij het scenario voor gebruikersmodus" }

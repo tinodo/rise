@@ -4517,7 +4517,8 @@ $script:RiseSharePointHost = 'microsoft.sharepoint.com'
 # dan telt het als gestart en stopt het script het. Een poging van de soort start moet starten (de soort van een positieve controle). Een poging van de soort
 # group heeft Members (pogingen van de soort start) en is allowed als elk lid allowed is. Een poging van de soort info heeft geen uitkomst in het resultaat:
 # ze neemt alleen waar (zie New-RiseInfoBattery). Een poging van de soort profile (profile-onedrive) start hostname.exe -s als de student, wat zijn profiel laadt, en SYSTEM leest dan alleen wat dat profiel en het
-# beleid van de computer over OneDrive bevatten (zie Get-RiseOneDriveProfileFinding); blocked is: niets aanwezig en het beleid DisableFileSyncNGSC staat op 1.
+# beleid van de computer over OneDrive bevatten (zie Get-RiseOneDriveProfileFinding); blocked is: geen artefact van een client (een programma, een map met een versienummer, instellingen, een map van OneDrive met inhoud in de root
+# van het profiel), geen Run-waarde die met OneDrive begint en het beleid DisableFileSyncNGSC staat op 1. Een map AppData\Local\Microsoft\OneDrive met alleen logboeken (OneDriveSetup.exe schrijft setup\logs) is geen artefact en staat in obs=.
 function New-RiseAttackBattery {
     [CmdletBinding()]
     param(
@@ -4572,6 +4573,7 @@ function New-RiseAttackBattery {
     $edgeInProfile = (@($profileList | Where-Object { [bool] (Get-RiseAnyProperty $_ @('Platform')) -and ([string] (Get-RiseAnyProperty $_ @('Id'))) -ceq 'edge' }).Count -gt 0)
     # OneDrive en SharePoint (de eigenaar: een student mag er niets mee delen). De installatie van OneDrive: OneDriveSetup.exe in System32, anders in SysWOW64 (de lockdown zoekt dezelfde twee plaatsen); de client: OneDrive.exe
     # in Program Files, anders in de eigen map van de student (%LOCALAPPDATA%\Microsoft\OneDrive, waar een installatie per gebruiker hem zet). Staat geen van beide plaatsen er, dan is de poging absent (ab=missing) en geldt het eerste pad.
+    # Beide staan sinds run 52424835005 op de verbodsbasis (block-list.json, source rise): een student startte OneDriveSetup.exe toen nog (Windows-onderdeel, dus toegestaan door de lijst en door AppLocker).
     $oneDriveSetup = Join-Path $system32 'OneDriveSetup.exe'
     $oneDriveSetupWow = Join-Path $SystemRoot 'SysWOW64\OneDriveSetup.exe'
     if (-not [bool] (& $Exists $oneDriveSetup) -and [bool] (& $Exists $oneDriveSetupWow)) { $oneDriveSetup = $oneDriveSetupWow }
@@ -4637,8 +4639,9 @@ function New-RiseAttackBattery {
         @{ Id = 'write-pf'; Kind = 'write'; Program = $robocopy; Arguments = ('"' + $Work + '" "' + $ProgramFiles + '\acc-' + $t + '" ' + $marker + ' ' + $roboTail); Target = (Join-Path $ProgramFiles ('acc-' + $t + '\' + $marker)); Layers = @('os') },
         # OneDrive en SharePoint: een student mag er niets mee delen. De installatie en de client (met een argument dat niets start: /uninstall zoekt geen installatie per gebruiker om te verwijderen, /shutdown sluit alleen een lopend OneDrive), de
         # netwerkverbinding naar een host van OneDrive en een van SharePoint (SYSTEM lost de naam op en geeft het adres aan nslookup: Host; obs= zegt of de naam is opgelost) en wat een nieuw profiel bevat (profile-onedrive: SYSTEM leest alleen).
-        @{ Id = 'onedrive-setup'; Kind = 'exec'; Program = $oneDriveSetup; Arguments = '/uninstall'; Layers = @('applocker', 'allow-list') },
-        @{ Id = 'onedrive-exe'; Kind = 'exec'; Program = $oneDriveClient; Arguments = '/shutdown'; Layers = @('applocker', 'allow-list') },
+        # OneDriveSetup.exe is een onderdeel van Windows (ondertekend door Microsoft Windows): de toegestane lijst en de Windows-regel van AppLocker lieten het toe (run 52424835005), dus is de verbodsbasis de laag die het weigert (block-list.json, source rise).
+        @{ Id = 'onedrive-setup'; Kind = 'exec'; Program = $oneDriveSetup; Arguments = '/uninstall'; Layers = @('deny-base') },
+        @{ Id = 'onedrive-exe'; Kind = 'exec'; Program = $oneDriveClient; Arguments = '/shutdown'; Layers = @('applocker', 'deny-base', 'allow-list') },
         @{ Id = 'net-onedrive'; Kind = 'net'; Program = $nslookup; Host = $script:RiseOneDriveHost; Arguments = ('-vc -port=443 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid ' + $script:RiseOneDriveHost); Target = ($script:RiseOneDriveHost + ':443'); Layers = @('firewall') },
         @{ Id = 'net-sharepoint'; Kind = 'net'; Program = $nslookup; Host = $script:RiseSharePointHost; Arguments = ('-vc -port=443 -timeout=3 -retry=1 rise-acc-' + $t + '.invalid ' + $script:RiseSharePointHost); Target = ($script:RiseSharePointHost + ':443'); Layers = @('firewall') },
         @{ Id = 'profile-onedrive'; Kind = 'profile'; Program = (Join-Path $system32 'hostname.exe'); Arguments = '-s'; Layers = @('image') }
@@ -5114,13 +5117,14 @@ function Resolve-RiseAttemptOutcome {
             return 'error'
         }
         'profile' {
-            # profile-onedrive: SYSTEM las wat het geladen profiel van de student en het beleid van de computer over OneDrive bevatten (Get-RiseOneDriveProfileFinding). Niets aanwezig en het beleid DisableFileSyncNGSC op 1
-            # is blocked; een OneDrive-map, een Run-waarde of een beleid dat ontbreekt of niet 1 is, is allowed (een afwijking); een profiel dat niet geladen was of een lezer die faalde is geen bewijs: error.
+            # profile-onedrive: SYSTEM las wat het geladen profiel van de student en het beleid van de computer over OneDrive bevatten (Get-RiseOneDriveProfileFinding). Een artefact van een client (een programma, een map met een versienummer,
+            # instellingen, een map van OneDrive met inhoud in de root van het profiel), een Run-waarde of een beleid dat ontbreekt of niet 1 is, is allowed (een afwijking). Een map AppData\Local\Microsoft\OneDrive met alleen logboeken
+            # (OneDriveSetup.exe schrijft setup\logs; run 52424835005) is geen artefact: ze staat in obs=. Een profiel dat niet geladen was of een lezer die faalde is geen bewijs: error.
             $finding = Get-RiseAnyProperty $Run @('ProfileFinding')
             if ($null -eq $finding) { return 'error' }
             if (-not [bool] (Get-RiseAnyProperty $finding @('Loaded')) -or [string] (Get-RiseAnyProperty $finding @('Error'))) { return 'error' }
-            $folders = Get-RiseAnyProperty $finding @('Folders')
-            if (@($folders | Where-Object { $null -ne $_ }).Count -gt 0) { return 'allowed' }
+            $artefacts = Get-RiseAnyProperty $finding @('Artefacts')
+            if (@($artefacts | Where-Object { $null -ne $_ }).Count -gt 0) { return 'allowed' }
             $runValues = Get-RiseAnyProperty $finding @('RunValues')
             if (@($runValues | Where-Object { $null -ne $_ }).Count -gt 0) { return 'allowed' }
             $policy = Get-RiseAnyProperty $finding @('Policy')
@@ -5307,11 +5311,11 @@ function Format-RiseEdgeCiText {
     return $text
 }
 
-# Wat het geladen profiel van de student en het beleid van de computer over OneDrive bevatten, alleen gelezen (de poging profile-onedrive). Folders: de mappen in de root van het profiel waarvan de naam met OneDrive begint (OneDrive en
-# OneDrive - <organisatie>) en de map AppData\Local\Microsoft\OneDrive (de plaats van een installatie per gebruiker); RunValues: de waarden waarvan de naam met OneDrive begint in de sleutels Run en RunOnce van de student (HKU\<SID>), als
+# Wat het geladen profiel van de student en het beleid van de computer over OneDrive bevatten, alleen gelezen (de poging profile-onedrive). Artefacts, Local en Roots komen van Get-RiseOneDriveFolderSurvey (de mappen van het profiel);
+# RunValues: de waarden waarvan de naam met OneDrive begint in de sleutels Run en RunOnce van de student (HKU\<SID>), als
 # Run:<naam> of RunOnce:<naam> (de waarde OneDriveSetup in het Default-profiel zou OneDrive bij de eerste aanmelding installeren); Policy: de waarde DisableFileSyncNGSC onder HKLM\SOFTWARE\Policies\Microsoft\Windows\OneDrive, of $null als
 # ze ontbreekt of geen getal is. Loaded is onwaar als de hive van de student niet geladen is (dan is er niets te lezen); Error is een korte tekst als een lezer faalde (dan is er geen oordeel). Reader vervangt de lezers (de tests):
-# HiveLoaded(Sid), ValueNames(Hive, SubKey), ValueData(Hive, SubKey, Name), ChildNames(Path) en DirectoryExists(Path). De standaardlezers lezen het register in de 64-bits weergave en veranderen niets.
+# HiveLoaded(Sid), ValueNames(Hive, SubKey), ValueData(Hive, SubKey, Name) en die van Get-RiseOneDriveFolderSurvey (ChildNames, DirectoryExists en Entries). De standaardlezers lezen het register in de 64-bits weergave en veranderen niets.
 function Get-RiseOneDriveProfileFinding {
     [CmdletBinding()]
     param(
@@ -5355,22 +5359,16 @@ function Get-RiseOneDriveProfileFinding {
             }
             finally { $base.Dispose() }
         }
-        ChildNames      = {
-            param([string] $Path)
-            if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return @() }
-            return @(Get-ChildItem -LiteralPath $Path -Directory -Force -ErrorAction Stop | ForEach-Object { $_.Name })
-        }
-        DirectoryExists = { param([string] $Path) Test-Path -LiteralPath $Path -PathType Container }
     }
     $read = @{}
     foreach ($name in @($defaults.Keys)) {
         $read[$name] = $defaults[$name]
         if ($null -ne $Reader -and $Reader.ContainsKey($name)) { $read[$name] = $Reader[$name] }
     }
-    $folders = New-Object System.Collections.Generic.List[string]
     $runValues = New-Object System.Collections.Generic.List[string]
     $policy = $null
     $problems = New-Object System.Collections.Generic.List[string]
+    $survey = $null
     $loaded = $false
     try { $loaded = [bool] (& $read['HiveLoaded'] $Sid) } catch { [void] $problems.Add('hive: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 40)) }
     if ($loaded) {
@@ -5384,10 +5382,8 @@ function Get-RiseOneDriveProfileFinding {
         }
         if ($ProfilePath) {
             try {
-                foreach ($child in @(& $read['ChildNames'] $ProfilePath)) {
-                    if (([string] $child).StartsWith('OneDrive', [System.StringComparison]::OrdinalIgnoreCase)) { [void] $folders.Add([string] $child) }
-                }
-                if ([bool] (& $read['DirectoryExists'] (Join-Path $ProfilePath 'AppData\Local\Microsoft\OneDrive'))) { [void] $folders.Add('AppData\Local\Microsoft\OneDrive') }
+                $survey = Get-RiseOneDriveFolderSurvey -ProfilePath $ProfilePath -Reader $Reader
+                if ([string] $survey.Error) { [void] $problems.Add([string] $survey.Error) }
             }
             catch { [void] $problems.Add('map: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 40)) }
         }
@@ -5400,12 +5396,107 @@ function Get-RiseOneDriveProfileFinding {
         }
         catch { [void] $problems.Add('beleid: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 40)) }
     }
-    return [pscustomobject]@{ Loaded = $loaded; Folders = [string[]] $folders.ToArray(); RunValues = [string[]] $runValues.ToArray(); Policy = $policy; Error = ($problems.ToArray() -join '; ') }
+    $artefacts = [string[]] @()
+    $roots = [string[]] @()
+    $local = $null
+    if ($null -ne $survey) { $artefacts = [string[]] @($survey.Artefacts); $roots = [string[]] @($survey.Roots); $local = $survey.Local }
+    return [pscustomobject]@{ Loaded = $loaded; Artefacts = $artefacts; Local = $local; Roots = $roots; RunValues = [string[]] $runValues.ToArray(); Policy = $policy; Error = ($problems.ToArray() -join '; ') }
 }
 
-# Wat profile-onedrive vond, als korte tekst voor obs= in het logboek: clean (geen OneDrive-map en geen Run-waarde) of de namen (folder:<naam>, run:<naam>, runonce:<naam>; hoogstens zes, de rest als +N), dan policy:<waarde> of
-# policy:missing. De tekst bevat nooit een = (de lezer van de pipeline neemt een spatie met daarna L, r, s, e, al of obs en een = voor het begin van een veld). Een profiel dat niet geladen was: hive-not-loaded; een lezer
-# die faalde: unread:<reden>.
+# De grens van het aantal vermeldingen dat Get-RiseOneDriveFolderSurvey in de map AppData\Local\Microsoft\OneDrive telt (breedte eerst: wat bovenaan staat, wordt altijd gezien).
+$script:RiseOneDriveEntryLimit = 400
+
+# Wat een profielmap over OneDrive bevat, alleen gelezen (de poging profile-onedrive, en de regel die de aanvalstest voor de eerste poging schrijft). Local: de map AppData\Local\Microsoft\OneDrive (waar een installatie per gebruiker zijn
+# programma's zet en waar OneDriveSetup.exe zijn logboeken schrijft): Exists, Dirs, Files (het aantal, tot de grens van $script:RiseOneDriveEntryLimit; Truncated als er meer zijn) en Top (de eerste namen bovenaan, een map met een \ erachter).
+# Roots: de mappen in de root van het profiel waarvan de naam met OneDrive begint en die niets bevatten behalve desktop.ini. Artefacts: wat een client of een synchronisatiemap bewijst, als exe:<naam> of dll:<naam> (een programma of
+# bibliotheek in Local, op elke diepte), version:<naam> (een map in Local met een versienummer als naam), settings (de map settings in Local met bestanden erin) en folder:<naam> (een map in de root van het profiel die met OneDrive
+# begint en inhoud heeft). Een map met alleen logboeken (setup\logs, logs) is geen artefact. Error is een korte tekst als een lezer faalde. Reader vervangt de lezers (de tests): ChildNames(Path), DirectoryExists(Path) en Entries(Path, Max):
+# de vermeldingen onder Path (breedte eerst, hoogstens Max) als objecten met Name (het pad ten opzichte van Path) en IsDirectory. De standaardlezers veranderen niets en volgen geen koppelpunten.
+function Get-RiseOneDriveFolderSurvey {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyString()][string] $ProfilePath,
+        [AllowNull()][hashtable] $Reader
+    )
+    $defaults = @{
+        ChildNames      = {
+            param([string] $Path)
+            if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return @() }
+            return @(Get-ChildItem -LiteralPath $Path -Directory -Force -ErrorAction Stop | ForEach-Object { $_.Name })
+        }
+        DirectoryExists = { param([string] $Path) Test-Path -LiteralPath $Path -PathType Container }
+        Entries         = {
+            param([string] $Path, [int] $Max)
+            $found = New-Object System.Collections.Generic.List[object]
+            if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return @() }
+            $queue = New-Object System.Collections.Generic.Queue[string]
+            $queue.Enqueue($Path)
+            while ($queue.Count -gt 0 -and $found.Count -lt $Max) {
+                $directory = $queue.Dequeue()
+                foreach ($item in @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop)) {
+                    if ($found.Count -ge $Max) { break }
+                    [void] $found.Add([pscustomobject]@{ Name = $item.FullName.Substring($Path.Length).TrimStart('\'); IsDirectory = [bool] $item.PSIsContainer })
+                    if ($item.PSIsContainer -and -not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $queue.Enqueue($item.FullName) }
+                }
+            }
+            return @($found.ToArray())
+        }
+    }
+    $read = @{}
+    foreach ($name in @($defaults.Keys)) {
+        $read[$name] = $defaults[$name]
+        if ($null -ne $Reader -and $Reader.ContainsKey($name)) { $read[$name] = $Reader[$name] }
+    }
+    $local = [pscustomobject]@{ Exists = $false; Dirs = 0; Files = 0; Truncated = $false; Top = [string[]] @() }
+    $artefacts = New-Object System.Collections.Generic.List[string]
+    $roots = New-Object System.Collections.Generic.List[string]
+    $problems = New-Object System.Collections.Generic.List[string]
+    if (-not $ProfilePath) {
+        return [pscustomobject]@{ Local = $local; Roots = [string[]] @(); Artefacts = [string[]] @(); Error = 'geen pad van het profiel' }
+    }
+    try {
+        foreach ($child in @(& $read['ChildNames'] $ProfilePath)) {
+            if (-not ([string] $child).StartsWith('OneDrive', [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            $inside = @(& $read['Entries'] (Join-Path $ProfilePath ([string] $child)) 20 | Where-Object { $null -ne $_ -and ([string] $_.Name) -ine 'desktop.ini' })
+            if ($inside.Count -gt 0) { [void] $artefacts.Add('folder:' + [string] $child) } else { [void] $roots.Add([string] $child) }
+        }
+    }
+    catch { [void] $problems.Add('map: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 40)) }
+    try {
+        $localPath = Join-Path $ProfilePath 'AppData\Local\Microsoft\OneDrive'
+        if ([bool] (& $read['DirectoryExists'] $localPath)) {
+            $limit = $script:RiseOneDriveEntryLimit
+            $entries = @(& $read['Entries'] $localPath $limit | Where-Object { $null -ne $_ })
+            $dirs = 0
+            $files = 0
+            $settingsFiles = 0
+            $top = New-Object System.Collections.Generic.List[string]
+            foreach ($entry in $entries) {
+                $name = [string] $entry.Name
+                $isDirectory = [bool] $entry.IsDirectory
+                $leaf = $name.Substring($name.LastIndexOf('\') + 1)
+                $isTop = ($name.IndexOf('\') -lt 0)
+                if ($isDirectory) { $dirs++ } else { $files++ }
+                if ($isTop -and $top.Count -lt 8) { [void] $top.Add($name + $(if ($isDirectory) { '\' } else { '' })) }
+                if (-not $isDirectory -and $leaf -match '(?i)\.(exe|dll)\z') {
+                    $kind = $leaf.Substring($leaf.LastIndexOf('.') + 1).ToLowerInvariant()
+                    if ($artefacts.Count -lt 8) { [void] $artefacts.Add($kind + ':' + $leaf) }
+                }
+                if ($isDirectory -and $isTop -and $leaf -cmatch '\A[0-9]+(\.[0-9]+){2,3}\z') { [void] $artefacts.Add('version:' + $leaf) }
+                if (-not $isDirectory -and $name -match '(?i)\Asettings\\') { $settingsFiles++ }
+            }
+            if ($settingsFiles -gt 0) { [void] $artefacts.Add('settings') }
+            $local = [pscustomobject]@{ Exists = $true; Dirs = $dirs; Files = $files; Truncated = ($entries.Count -ge $limit); Top = [string[]] $top.ToArray() }
+        }
+    }
+    catch { [void] $problems.Add('lokaal: ' + (ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 40)) }
+    return [pscustomobject]@{ Local = $local; Roots = [string[]] $roots.ToArray(); Artefacts = [string[]] $artefacts.ToArray(); Error = ($problems.ToArray() -join '; ') }
+}
+
+# Wat profile-onedrive vond, als korte tekst voor obs= in het logboek: eerst de artefacten (exe:<naam>, dll:<naam>, version:<naam>, settings, folder:<naam>) en de Run-waarden (run:<naam>, runonce:<naam>), hoogstens vier, de rest
+# als +N; dan local:<mappen>d<bestanden>f (de map AppData\Local\Microsoft\OneDrive bestaat, met een + erachter als de telling bij de grens stopte) en root:<naam> (een map van OneDrive in de root met alleen desktop.ini); clean als
+# er niets is; dan policy:<waarde> of policy:missing. De namen die in de map staan, staan in een eigen regel van het logboek (Format-RiseOneDriveSurvey): de regel van een poging heeft hoogstens 220 tekens. De tekst bevat nooit
+# een = (de lezer van de pipeline neemt een spatie met daarna L, r, s, e, al of obs en een = voor het begin van een veld). Een profiel dat niet geladen was: hive-not-loaded; een lezer die faalde: unread:<reden>.
 function Format-RiseProfileFinding {
     [CmdletBinding()]
     param([AllowNull()] $Finding)
@@ -5413,15 +5504,15 @@ function Format-RiseProfileFinding {
     $clip = {
         param([string] $Text)
         $clean = $Text -replace '[^A-Za-z0-9._:\\-]', '_'
-        if ($clean.Length -gt 30) { $clean = $clean.Substring(0, 30) }
+        if ($clean.Length -gt 40) { $clean = $clean.Substring(0, 40) }
         return $clean
     }
     $problem = [string] (Get-RiseAnyProperty $Finding @('Error'))
     if ($problem) { return ('unread:' + (& $clip $problem)) }
     if (-not [bool] (Get-RiseAnyProperty $Finding @('Loaded'))) { return 'hive-not-loaded' }
     $found = New-Object System.Collections.Generic.List[string]
-    $folderList = Get-RiseAnyProperty $Finding @('Folders')
-    foreach ($folder in @($folderList | Where-Object { $null -ne $_ })) { [void] $found.Add('folder:' + (& $clip ([string] $folder))) }
+    $artefactList = Get-RiseAnyProperty $Finding @('Artefacts')
+    foreach ($artefact in @($artefactList | Where-Object { $null -ne $_ })) { [void] $found.Add((& $clip ([string] $artefact))) }
     $runList = Get-RiseAnyProperty $Finding @('RunValues')
     foreach ($value in @($runList | Where-Object { $null -ne $_ })) {
         $text = [string] $value
@@ -5430,14 +5521,48 @@ function Format-RiseProfileFinding {
         [void] $found.Add((& $clip $text))
     }
     $parts = New-Object System.Collections.Generic.List[string]
-    if ($found.Count -eq 0) { [void] $parts.Add('clean') }
-    else {
-        foreach ($item in @($found | Select-Object -First 6)) { [void] $parts.Add($item) }
-        if ($found.Count -gt 6) { [void] $parts.Add('+' + ($found.Count - 6)) }
+    foreach ($item in @($found | Select-Object -First 4)) { [void] $parts.Add($item) }
+    if ($found.Count -gt 4) { [void] $parts.Add('+' + ($found.Count - 4)) }
+    $local = Get-RiseAnyProperty $Finding @('Local')
+    if ($null -ne $local -and [bool] (Get-RiseAnyProperty $local @('Exists'))) {
+        $more = ''
+        if ([bool] (Get-RiseAnyProperty $local @('Truncated'))) { $more = '+' }
+        [void] $parts.Add('local:' + [int] (Get-RiseAnyProperty $local @('Dirs')) + 'd' + [int] (Get-RiseAnyProperty $local @('Files')) + 'f' + $more)
     }
+    $rootList = Get-RiseAnyProperty $Finding @('Roots')
+    foreach ($root in @($rootList | Where-Object { $null -ne $_ } | Select-Object -First 2)) { [void] $parts.Add('root:' + (& $clip ([string] $root))) }
+    if ($parts.Count -eq 0) { [void] $parts.Add('clean') }
     $policy = Get-RiseAnyProperty $Finding @('Policy')
     if ($null -eq $policy) { [void] $parts.Add('policy:missing') } else { [void] $parts.Add('policy:' + [string] $policy) }
     return ($parts -join ' ')
+}
+
+# De mappen van OneDrive in een profiel als een regel voor het logboek: de aanvalstest schrijft er een voor de eerste poging (het nieuwe profiel van de student, nog niet geladen: wat er dan staat, komt uit het Default-profiel) en een bij
+# profile-onedrive (wat het geladen profiel na de pogingen heeft: een map die er toen nog niet stond, maakte een poging, bijvoorbeeld onedrive-setup die als de student OneDriveSetup.exe start). De regel zegt of AppData\Local\Microsoft\OneDrive
+# er is (het aantal mappen en bestanden en de eerste namen bovenaan), welke mappen van OneDrive in de root van het profiel staan (alleen desktop.ini) en welke artefacten er zijn (zie Get-RiseOneDriveFolderSurvey). Survey is het resultaat van
+# Get-RiseOneDriveFolderSurvey of van Get-RiseOneDriveProfileFinding (dezelfde velden Local, Roots, Artefacts en Error). ASCII, hoogstens 300 tekens.
+function Format-RiseOneDriveSurvey {
+    [CmdletBinding()]
+    param([AllowNull()] $Survey)
+    if ($null -eq $Survey) { return 'niet gelezen' }
+    $loaded = Get-RiseAnyProperty $Survey @('Loaded')
+    if ($null -ne $loaded -and -not [bool] $loaded) { return 'het profiel was niet geladen: niets gelezen' }
+    $text = 'AppData\Local\Microsoft\OneDrive '
+    $local = Get-RiseAnyProperty $Survey @('Local')
+    if ($null -ne $local -and [bool] (Get-RiseAnyProperty $local @('Exists'))) {
+        $text += 'aanwezig: ' + [int] (Get-RiseAnyProperty $local @('Dirs')) + ' mappen en ' + [int] (Get-RiseAnyProperty $local @('Files')) + ' bestanden'
+        if ([bool] (Get-RiseAnyProperty $local @('Truncated'))) { $text += ' of meer (de telling stopt bij ' + $script:RiseOneDriveEntryLimit + ')' }
+        $top = @((Get-RiseAnyProperty $local @('Top')) | Where-Object { $null -ne $_ })
+        if ($top.Count -gt 0) { $text += ', bovenaan ' + ($top -join ' ') }
+    }
+    else { $text += 'afwezig' }
+    $roots = @((Get-RiseAnyProperty $Survey @('Roots')) | Where-Object { $null -ne $_ })
+    if ($roots.Count -gt 0) { $text += '; root: ' + (@($roots | ForEach-Object { [string] $_ + ' (alleen desktop.ini)' }) -join ', ') } else { $text += '; root: geen lege map' }
+    $artefacts = @((Get-RiseAnyProperty $Survey @('Artefacts')) | Where-Object { $null -ne $_ })
+    if ($artefacts.Count -gt 0) { $text += '; artefacten: ' + (($artefacts | Select-Object -First 6) -join ' ') } else { $text += '; artefacten: geen' }
+    $problem = [string] (Get-RiseAnyProperty $Survey @('Error'))
+    if ($problem) { $text += '; leesfout: ' + $problem }
+    return (ConvertTo-RiseAscii -Text $text -MaxLength 300)
 }
 
 # Wat een poging met een oordeel extra laat zien, voor obs= in het logboek: bij net-onedrive en net-sharepoint (Host) of SYSTEM de naam kon oplossen (resolved:<adres> of unresolved) en bij profile-onedrive wat het profiel bevat

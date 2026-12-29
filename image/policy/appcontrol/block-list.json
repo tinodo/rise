@@ -1,13 +1,14 @@
 {
   "schemaVersion": 1,
-  "beschrijving": "Programma's die applicatiecontrole kunnen omzeilen, als verbodsregels op de originele bestandsnaam (FileName) voor alle versies. Dit is de tweede basis van applicatiecontrole (de verbodslijst). cmd.exe, powershell.exe en pwsh.exe staan er bewust niet in: het systeem, Run Command en de extensies hebben ze nodig. Studenten worden daarvoor door AppLocker geweigerd.",
+  "beschrijving": "Programma's die applicatiecontrole kunnen omzeilen, als verbodsregels op de originele bestandsnaam (FileName) voor alle versies. Dit is de tweede basis van applicatiecontrole (de verbodslijst). cmd.exe, powershell.exe en pwsh.exe staan er bewust niet in: het systeem, Run Command en de extensies hebben ze nodig. Studenten worden daarvoor door AppLocker geweigerd. Vermeldingen met source 'rise' zijn eigen toevoegingen van RISE en geen omzeilprogramma's van Microsoft: de OneDrive-client en zijn installatieprogramma, omdat een student niets mag delen via OneDrive of SharePoint. Elke heeft een note met de bron of de meting.",
   "sourceUrl": "https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/design/applications-that-can-bypass-appcontrol",
   "sourceDate": "2026-12-21",
   "sourceUpdated": "2026-05-13",
   "notInList": [
     "cmd.exe, powershell.exe, pwsh.exe: nodig voor het systeem (besluit 3, bijlage C); AppLocker weigert ze voor studenten.",
     "msxml3.dll, msxml6.dll en jscript9.dll: Microsoft geeft alleen regels met een oude versie als maximum; de huidige buildnummers van Windows 11 vallen daarbuiten en het zijn onderdelen van Windows zelf.",
-    "System.Management.Automation.dll (oude versies) en HVCIScan.exe: Microsoft verbiedt die met hashes, niet met een bestandsnaam. De ruim vierhonderd hashregels staan niet in deze lijst (open punt in README.md)."
+    "System.Management.Automation.dll (oude versies) en HVCIScan.exe: Microsoft verbiedt die met hashes, niet met een bestandsnaam. De ruim vierhonderd hashregels staan niet in deze lijst (open punt in README.md).",
+    "OneDriveFileLauncher.exe, OneDriveActionHelper.exe, OneDrivePatcher.exe, odcli.exe, Microsoft.SharePoint.NativeMessaging.exe en OneDriveWidgetHost.exe: hulpprogramma's van een installatie van de OneDrive-client die geen taak, service of opstartpunt zijn (gemeten op een werkplek, 29-12-2026); zonder de client is er niets om te starten. Niet opgenomen om niet meer te verbieden dan nodig is."
   ],
   "entries": [
     { "fileName": "AddInProcess.exe", "source": "microsoft" },
@@ -55,6 +56,17 @@
     { "fileName": "wscript.exe", "source": "microsoft", "note": "Microsoft begrenst dit verbod op 5.812.10240.0, onder de versie van Windows 11. Wij verbieden elke versie." },
     { "fileName": "wsl.exe", "source": "microsoft" },
     { "fileName": "wslconfig.exe", "source": "microsoft" },
-    { "fileName": "wslhost.exe", "source": "microsoft" }
+    { "fileName": "wslhost.exe", "source": "microsoft" },
+    { "fileName": "FileCoAuth.exe", "source": "rise", "note": "Gezamenlijk bewerken van gesynchroniseerde bestanden door de OneDrive-client (beschrijving in het bestand: Microsoft OneDriveFile Co-Authoring Executable). [GEMETEN werkplek 29-12-2026]" },
+    { "fileName": "FileSyncConfig.exe", "source": "rise", "note": "Configuratieprogramma van de OneDrive-client (beschrijving in het bestand: Microsoft OneDrive Configuration Application). [GEMETEN werkplek 29-12-2026]" },
+    { "fileName": "FileSyncHelper.exe", "source": "rise", "note": "De service FileSyncHelper van de OneDrive-client. [GEMETEN werkplek 29-12-2026]" },
+    { "fileName": "Groove.exe", "source": "rise", "note": "De vorige synchronisatie-app van OneDrive for Business; het pakket rise-office laat hem weg. [BRON learn.microsoft.com/en-us/sharepoint/per-machine-installation]" },
+    { "fileName": "OneDrive.App.exe", "source": "rise", "note": "Staat in elke installatie van de OneDrive-client, ook in de map per gebruiker; de rol is niet gedocumenteerd gevonden. [GEMETEN werkplek 29-12-2026]" },
+    { "fileName": "OneDrive.exe", "source": "rise", "note": "De synchronisatie-app van OneDrive, per computer onder Program Files of per gebruiker onder %LOCALAPPDATA%. [BRON learn.microsoft.com/en-us/sharepoint/sync-client-update-process en per-machine-installation] [GEMETEN werkplek 29-12-2026]" },
+    { "fileName": "OneDrive.Sync.Service.exe", "source": "rise", "note": "De synchronisatieservice van de OneDrive-client (beschrijving in het bestand: Microsoft OneDrive Sync Service). [GEMETEN werkplek 29-12-2026]" },
+    { "fileName": "OneDriveLauncher.exe", "source": "rise", "note": "Start OneDrive bij het aanmelden: de taak OneDrive Startup Task draait OneDriveLauncher.exe /startInstances. [GEMETEN werkplek 29-12-2026]" },
+    { "fileName": "OneDriveSetup.exe", "source": "rise", "note": "Installeert, werkt bij en verwijdert OneDrive. Ook een onderdeel van Windows (System32 en SysWOW64): dat is ondertekend door Microsoft Windows en dus toegestaan door DefaultWindows en de Windows-regel van AppLocker. [GEMETEN run 52424835005: een student startte het, AppLocker 8002, geen 3077] [BRON learn.microsoft.com/en-us/sharepoint/per-machine-installation]" },
+    { "fileName": "OneDriveStandaloneUpdater.exe", "source": "rise", "note": "Werkt OneDrive bij en meldt, ook als de app niet draait: de taken OneDrive Per-Machine Standalone Update Task en OneDrive Reporting Task draaien het. [GEMETEN werkplek 29-12-2026] [BRON learn.microsoft.com/en-us/sharepoint/sync-client-update-process: een taak van Windows werkt de app bij]" },
+    { "fileName": "OneDriveUpdaterService.exe", "source": "rise", "note": "De service OneDrive Updater Service van de OneDrive-client. [GEMETEN werkplek 29-12-2026]" }
   ]
 }

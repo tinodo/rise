@@ -15,7 +15,7 @@ Het ontwerp (besluiten 3, 4, 5 en 12, par. 6 en bijlage C) is leidend. De bronne
 | Bestand | Wat het is |
 | --- | --- |
 | `RiseAppControlPolicy.psm1` | De generators, de toets op aanvullingen en de controle op de modus. Windows PowerShell 5.1 en PowerShell 7. |
-| `block-list.json` | De programma's die App Control kunnen omzeilen, als verbodsregels op bestandsnaam. |
+| `block-list.json` | De programma's die App Control kunnen omzeilen (Microsoft) en de OneDrive-programma's van RISE, als verbodsregels op bestandsnaam. |
 | `platform-signers.json` | De ondertekenaars van de platformonderdelen (Azure-agent, AVD-agent, extensies) en, in het veld `paths`, de pad-regels voor wat ongetekend is en met elke versie van map verandert (de Azure-agent en zijn `SecAgent`, de handler van de Entra-extensie, drie bestanden van de oorspronkelijke Run Command-extensie en de aangepaste acties die Windows Installer bij de installatie van de AVD-agent onder `C:\Windows\Installer` uitpakt). Nog niet vastgesteld: zie *Platformonderdelen vaststellen*. |
 | `..\..\tools\Get-AppControlAuditSigners.ps1` | Haalt kandidaat-ondertekenaars uit auditgebeurtenissen (proef 2). PowerShell 7, zonder Azure. |
 | `..\..\tests\fixtures\appcontrol-audit\` | Gemeten voorbeeldgebeurtenissen van de runner (tekst-XML, zonder machinegegevens). |
@@ -90,13 +90,31 @@ De scan gebruikt een lege catroot. Dat scheelt minuten per aanroep. Een bestand 
 
 ## De verbodslijst
 
-`block-list.json` bevat 46 bestanden van de pagina *applications-that-can-bypass-appcontrol* van Microsoft Learn (gelezen op 2026-12-21, bijgewerkt door Microsoft op 2026-05-13). Elk is een Deny-regel op de originele bestandsnaam voor alle versies (`0.0.0.0` tot `65535.65535.65535.65535`), alleen voor gebruikersmodus.
+`block-list.json` bevat 57 vermeldingen. 46 komen van de pagina *applications-that-can-bypass-appcontrol* van Microsoft Learn (`source: microsoft`; gelezen op 2026-12-21, bijgewerkt door Microsoft op 2026-05-13). 11 zijn eigen toevoegingen van RISE (`source: rise`; zie "Eigen toevoegingen: OneDrive"). Elk is een Deny-regel op de originele bestandsnaam voor alle versies (`0.0.0.0` tot `65535.65535.65535.65535`), alleen voor gebruikersmodus.
 
 - Microsoft begrenst enkele regels op een oude versie (bijvoorbeeld BGInfo, de Intune-agent). Wij niet: elke versie is verboden. In het bestand staat een `note` bij die regels.
 - `cmd.exe`, `powershell.exe` en `pwsh.exe` staan er bewust niet in. SYSTEM, Run Command en de extensies hebben ze nodig. Studenten worden daarvoor door AppLocker geweigerd. De bron weigert ze ook als iemand ze toevoegt.
 - De bestandsnaam is de originele bestandsnaam uit de versie-informatie, niet de naam op schijf. De regels `.NET Host` en `.NET Core Host` zijn `dotnet.exe`.
-- De lijst bevat geen eigen toevoegingen. MSBuild, mshta, bash, wsl, de dotnet-host en InstallUtil staan al in de lijst van Microsoft.
+- Elke vermelding heeft een bron. `Get-RiseAppControlBlockList` weigert een vermelding zonder `source` (`microsoft` of `rise`) en een eigen toevoeging (`rise`) zonder `note`; `Test-AppControlPolicy.ps1` noemt de elf namen, zodat een toevoeging niet ongemerkt binnenkomt. MSBuild, mshta, bash, wsl, de dotnet-host en InstallUtil staan al in de lijst van Microsoft.
 - Wat bewust ontbreekt, staat in `notInList` in het bestand.
+
+### Eigen toevoegingen: OneDrive
+
+De eigenaar eist dat een student niets kan delen via OneDrive of SharePoint (besluit 8). De aanvalstest liet in run 52424835005 zien dat een student `OneDriveSetup.exe /uninstall` kon starten: AppLocker liet het toe met de standaardregel voor de map Windows (event 8002) en de toegestane lijst gaf geen 3077 [GEMETEN run 52424835005]. Het bestand komt met Windows mee (`System32` en `SysWOW64`) en is ondertekend door *Microsoft Windows* [GEMETEN werkplek, alleen lezen, 29-12-2026: de kopie van dit onderdeel in WinSxS heeft die handtekening; de kopie op de VM is niet gelezen]. Dat het daarom onder `DefaultWindows` valt, is [AFGELEID] uit het ontbreken van een 3077. Daarom staan het installatieprogramma, de client en wat OneDrive zelf als taak, service of opstartpunt gebruikt op de verbodsbasis. De namen komen uit een installatie van OneDrive 26.238.1206.0003 op een werkplek (originele bestandsnaam, bestandsbeschrijving, taken en services; alleen gelezen) en uit Microsoft Learn waar die ze noemt; `note` in `block-list.json` zegt per naam welke bron geldt.
+
+| Groep | Bestanden | Bron |
+|---|---|---|
+| Installatie | `OneDriveSetup.exe` | [BRON] Learn *per-machine-installation* (`OneDriveSetup.exe`, `/allusers`, per gebruiker onder `%localappdata%`); [GEMETEN run 52424835005] |
+| Client | `OneDrive.exe`, `OneDrive.App.exe` | [BRON] Learn *sync-client-update-process* en *per-machine-installation* (`OneDrive.exe`); `OneDrive.App.exe` [GEMETEN werkplek]: de rol is niet gedocumenteerd gevonden |
+| Opstart, bijwerken en services | `OneDriveLauncher.exe` (taak *OneDrive Startup Task*), `OneDriveStandaloneUpdater.exe` (taken *OneDrive Per-Machine Standalone Update Task* en *OneDrive Reporting Task*), `OneDriveUpdaterService.exe` (service *OneDrive Updater Service*), `FileSyncHelper.exe` (service *FileSyncHelper*) | [GEMETEN werkplek]; Learn *sync-client-update-process* zegt dat een taak van Windows de app bijwerkt, ook als hij niet draait |
+| Synchroniseren en gezamenlijk bewerken | `OneDrive.Sync.Service.exe`, `FileSyncConfig.exe`, `FileCoAuth.exe` | [GEMETEN werkplek]: de bestandsbeschrijving noemt ze (Sync Service, Configuration Application, File Co-Authoring Executable) |
+| De vorige client | `Groove.exe` | [BRON] Learn *per-machine-installation* ("previous OneDrive sync app"); het pakket `rise-office` sluit het uit met `ExcludeApp` |
+
+**Waarom de verbodsbasis en niet een uitzondering in AppLocker (`applocker.json`).** (1) De verbodsbasis geldt voor elk account, ook SYSTEM en beheerders; AppLocker geldt voor studenten (de standaardregels laten beheerders alles starten). (2) App Control beoordeelt een start voordat AppLocker dat doet: wat de verbodsbasis weigert (3077) bereikt AppLocker niet [GEMETEN run 52303837102: bij 14 pogingen schreef AppLocker geen event omdat App Control eerder blokkeerde]. Een uitzondering in AppLocker zou dus nooit een event krijgen waar de aanvalstest naar kan kijken; nu noemt `onedrive-setup` de laag `deny-base` en is het event een 3077. (3) De regel gaat op de originele bestandsnaam in de versie-informatie, niet op de naam op schijf: een kopie onder een andere naam wordt ook geweigerd, en een installatieprogramma dat een student van elders haalt heet dezelfde `OneDriveSetup.exe` [AFGELEID uit hoe de regel werkt; niet gemeten voor deze namen]. (4) Een lijst met een bron per naam, en geen tweede plek om bij te houden. (5) Een VM die de probe gereed meldt, heeft de verbodsbasis gehandhaafd (`appControlDenyEnforced`): daar staat de regel aan.
+
+**Heeft iets `OneDriveSetup.exe` nodig?** [AFGELEID, NIET gemeten] Alleen de lockdown (`image/build/vm/Lockdown.ps1`: `OneDriveSetup.exe /uninstall`). Die draait bij de bouw; de lijsten komen pas bij de eerste start op een VM in `CiPolicies\Active` (`apply-profile.ps1`) en zijn dan pas effectief (zie `image/build/README.md`, "Wanneer worden de lijsten effectief"). Een Run-waarde `OneDriveSetup` in het Default-profiel zou het bij elk nieuw profiel starten; de lockdown haalt die waarde weg en `profile-onedrive` leest of ze er nog is. Gaat een andere start toch een keer fout, dan staat er een 3077 met die bestandsnaam in het bewijs van Code Integrity.
+
+**Niet getoetst.** De vermeldingen zijn niet gemeten op een VM met het image: of de kopie van `OneDriveSetup.exe` in `System32` van de VM de originele bestandsnaam `OneDriveSetup.exe` heeft (de kopie in WinSxS van de werkplek heeft hem [GEMETEN werkplek]); de eerste run met deze lijst toont dat (`onedrive-setup`: `blocked`, 3077). In een ronde waarin de verbodsbasis in auditmodus staat, start het programma nog (3076) en telt `onedrive-setup` als bewust toegestaan (`by=audit-3076`). Een school die OneDrive wel wil, kan dit niet met een pakket oplossen: de verbodsbasis geldt voor elk programma, ook dat van een pakket.
 
 ## Platformonderdelen
 
