@@ -207,6 +207,23 @@ public sealed class WindowsExamVmTests
     }
 
     [TestMethod]
+    public async Task CreateAsync_ForARegionalPool_SendsNoZone()
+    {
+        var created = await CreateBodiesAsync(
+            Profile(),
+            size: new AzureSkuProfile(
+                "standardDSv5Family",
+                4,
+                true,
+                true,
+                false,
+                []),
+            zone: Candidate.RegionalZone);
+
+        Assert.IsFalse(created.Vm.RootElement.TryGetProperty("zones", out _));
+    }
+
+    [TestMethod]
     public async Task CreateAsync_WithExamProfile_RefusesASizeWithoutGeneration2()
     {
         await Assert.ThrowsAsync<InvalidOperationException>(
@@ -363,9 +380,10 @@ public sealed class WindowsExamVmTests
             AzureExamVmProfile profile,
             int seatNumber = 7,
             AzureSkuProfile? size = null,
-            WindowsAdminPasswordFactory? passwords = null)
+            WindowsAdminPasswordFactory? passwords = null,
+            string zone = "1")
     {
-        var pool = Pool();
+        var pool = Pool(zone);
         var profiles = new AzureSkuProfileStore();
         profiles.Set(pool, size ?? Sku(true, false));
         var handler = new QueueHandler(
@@ -454,11 +472,11 @@ public sealed class WindowsExamVmTests
             ["1"],
             null);
 
-    private static PoolKey Pool() =>
+    private static PoolKey Pool(string zone) =>
         new(
             SubscriptionId,
             "westeurope",
-            "1",
+            zone,
             "Standard_D4s_v5");
 
     private static string Password(

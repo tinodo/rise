@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>rise-engine</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Rise.Azure\Rise.Azure.csproj" />
+    <ProjectReference Include="..\Rise.Core\Rise.Core.csproj" />
+    <ProjectReference Include="..\Rise.Plan\Rise.Plan.csproj" />
+  </ItemGroup>
+</Project>

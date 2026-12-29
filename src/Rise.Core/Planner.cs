@@ -194,7 +194,8 @@ public static class Planner
             specification.SeatGroups.Count,
             buffer,
             unmatchedCohortKeys,
-            limitViolations);
+            limitViolations,
+            specification.RequiredPlaces);
         var dispositions = candidates
             .OrderBy(candidate => candidate.Pool.Key.StableId, StringComparer.Ordinal)
             .Select(candidate => new PoolDisposition(
@@ -261,15 +262,34 @@ public static class Planner
                 .ToArray());
         }
 
-        var byKey = new Dictionary<string, WorkingAllocation>(
-            StringComparer.Ordinal);
-        foreach (var order in orders)
+        // Regio- en maatplafonds zijn zacht en vervallen in dezelfde volgorde als in de verdeelplanner.
+        var ceilings = new[]
         {
-            var allocation = AllocatePlaces(
-                specification,
-                order,
-                parameters);
-            byKey.TryAdd(AllocationKey(allocation), allocation);
+            (Region: parameters.MaxRegionShare, Size: parameters.MaxSizeShare),
+            (null, parameters.MaxSizeShare),
+            (parameters.MaxRegionShare, null),
+            (null, null),
+        }.Distinct();
+        Dictionary<string, WorkingAllocation> byKey = [];
+        foreach (var (regionShare, sizeShare) in ceilings)
+        {
+            byKey = new Dictionary<string, WorkingAllocation>(
+                StringComparer.Ordinal);
+            foreach (var order in orders)
+            {
+                var allocation = AllocatePlaces(
+                    specification,
+                    order,
+                    parameters,
+                    regionShare,
+                    sizeShare);
+                byKey.TryAdd(AllocationKey(allocation), allocation);
+            }
+
+            if (byKey.Values.Any(allocation => allocation.RemainingPlaces == 0))
+            {
+                break;
+            }
         }
 
         return byKey.Values
@@ -280,7 +300,9 @@ public static class Planner
     private static WorkingAllocation AllocatePlaces(
         ExamSpecification specification,
         IReadOnlyList<WorkingPool> candidates,
-        PlannerParameters parameters)
+        PlannerParameters parameters,
+        double? maxRegionShare = null,
+        double? maxSizeShare = null)
     {
         if (specification.RequiredPlaces == 0)
         {
@@ -288,16 +310,23 @@ public static class Planner
         }
 
         var remaining = specification.RequiredPlaces;
+        // Geen verdeling haalt een aandeel kleiner dan één plaats: een pool mag er altijd één nemen.
         var shareLimit = candidates.Count == 1
             ? specification.RequiredPlaces
-            : (long)Math.Floor(
-                (decimal)specification.RequiredPlaces
-                * parameters.ExactMaxPoolShare);
+            : Math.Max(
+                1,
+                (long)Math.Floor(
+                    (decimal)specification.RequiredPlaces
+                    * parameters.ExactMaxPoolShare));
         var desiredPoolCount = (int)Math.Min(
             candidates.Count,
             Math.Min(
                 parameters.MinPools,
                 specification.RequiredPlaces));
+        var regionLimit = ShareCap(specification.RequiredPlaces, maxRegionShare);
+        var sizeLimit = ShareCap(specification.RequiredPlaces, maxSizeShare);
+        var placesByRegion = new Dictionary<string, long>(StringComparer.Ordinal);
+        var placesBySize = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 
         var selected = new List<WorkingPool>();
         var selectedCount = 0;
@@ -337,13 +366,23 @@ public static class Planner
                                         StringComparison.Ordinal)))));
             var maxCapacityPlaces = checked(
                 availableHosts * specification.PlacesPerHost);
+            var region = candidate.Pool.Key.Region;
+            var size = candidate.Pool.Key.VmSize;
+            var underCeilings = Math.Max(
+                0,
+                Math.Min(
+                    regionLimit - placesByRegion.GetValueOrDefault(region),
+                    sizeLimit - placesBySize.GetValueOrDefault(size)));
             var take = Math.Min(
-                Math.Min(maxForShare, maxCapacityPlaces),
+                Math.Min(Math.Min(maxForShare, maxCapacityPlaces), underCeilings),
                 Math.Max(0, remaining - poolsStillRequired));
             if (take == 0)
             {
                 continue;
             }
+
+            placesByRegion[region] = placesByRegion.GetValueOrDefault(region) + take;
+            placesBySize[size] = placesBySize.GetValueOrDefault(size) + take;
 
             candidate.PlannedPlaces = take;
             candidate.RequiredVms = CeilingDivide(
@@ -364,6 +403,43 @@ public static class Planner
                 .OrderBy(candidate => candidate.Pool.Key.StableId, StringComparer.Ordinal)
                 .ToArray(),
             remaining);
+    }
+
+    private static long ShareCap(long requiredPlaces, double? share) =>
+        share is { } value && value < 1
+            ? (long)Math.Ceiling((decimal)requiredPlaces * (decimal)value)
+            : long.MaxValue;
+
+    private static IEnumerable<UncoveredRisk> BuildCeilingRisks(
+        IReadOnlyList<PoolPlan> pools,
+        PlannerParameters parameters,
+        long requiredPlaces)
+    {
+        foreach (var (code, share, key) in new (string, double?, Func<PoolPlan, string>)[]
+        {
+            ("RegionShareCeilingExceeded", parameters.MaxRegionShare, pool => pool.Pool.Key.Region),
+            ("SizeShareCeilingExceeded", parameters.MaxSizeShare, pool => pool.Pool.Key.VmSize),
+        })
+        {
+            if (share is null || requiredPlaces == 0)
+            {
+                continue;
+            }
+
+            foreach (var group in pools
+                .GroupBy(key, StringComparer.OrdinalIgnoreCase)
+                .OrderBy(group => group.Key, StringComparer.Ordinal))
+            {
+                var places = group.Sum(pool => pool.PlannedPlaces);
+                if (places > ShareCap(requiredPlaces, share))
+                {
+                    yield return new UncoveredRisk(
+                        code,
+                        group.Key,
+                        Invariant($"{places} of {requiredPlaces} places are in {group.Key}, above the ceiling of {share}, because not all places fit below it."));
+                }
+            }
+        }
     }
 
     private static AllocationEvaluation EvaluateAllocation(
@@ -2841,9 +2917,11 @@ public static class Planner
         int seatGroupCount,
         BufferPlan buffer,
         IReadOnlyList<string> unmatchedCohortKeys,
-        IReadOnlyList<PlanLimitViolation> limitViolations)
+        IReadOnlyList<PlanLimitViolation> limitViolations,
+        long requiredPlaces)
     {
-        var risks = new List<UncoveredRisk>();
+        var risks = new List<UncoveredRisk>(
+            BuildCeilingRisks(pools, parameters, requiredPlaces));
         if (pools.Select(pool => pool.Pool.Key.Region)
             .Distinct(StringComparer.Ordinal)
             .Count() <= 1)

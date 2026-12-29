@@ -2,9 +2,8 @@ using System.Text.Json;
 using Azure;
 using Azure.Core;
 using Azure.Identity;
-using Rise.Azure;
 
-namespace Rise.Runner;
+namespace Rise.Azure;
 
 public static class RiseArmCredentialFactory
 {
