@@ -168,7 +168,7 @@ Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens 
 - `fInheritInitialProgram`, `InitialProgram` en `WorkDirectory` per gebruiker, in AVD met Entra-aanmelding: proef 1.
 - Edge Update-beleid staat op Learn als 'alleen AD-domein'. De werking op een Entra-VM is niet vastgesteld: proef 7.
 - `RemoveDefaultMicrosoftStorePackages` staat er alleen als blokkade tegen terugkeer (besluit 10): de build verwijdert de apps zelf, in de lockdown (`image/build/vm/Lockdown.ps1`; de lijst staat in `image/policy/lockdown.json`, de uitleg in `image/policy/lockdown.md`). Het beleid werkt alleen op Enterprise en Education vanaf 24H2. Voor een gegeneraliseerde Azure-VM is het niet gedocumenteerd. De namen van de pakketten komen uit het ADMX-bestand van Windows (`AppxPackageManager.admx`). Alleen de twee Copilot-apps en Teams staan erin.
-- VBS, geheugenintegriteit en Credential Guard: op Standard_D4s_v5 meldde de probe ready=true, dus VBS en HVCI draaiden, en de VM koppelde aan Entra en de host registreerde in AVD [GEMETEN runs 52459684480, 52470506762 en 52437452079]. Niet gemeten: andere toegestane VM-maten, of Credential Guard zelf draait (de probe controleert het niet) en de aanmelding van een student (proef 9).
+- VBS, geheugenintegriteit en Credential Guard: op Standard_D4s_v5 en Standard_D4s_v6 meldde de probe ready=true, dus VBS en HVCI draaiden [GEMETEN runs 52459684480, 52470506762 en 52568383488]; de VM koppelde aan Entra en de host registreerde in AVD [GEMETEN runs 52459684480, 52470506762 en 52437452079]. Niet gemeten: andere toegestane VM-maten, of Credential Guard zelf draait (de probe controleert het niet) en de aanmelding van een student (proef 9).
 
 ### Werking van Registry.pol
 
