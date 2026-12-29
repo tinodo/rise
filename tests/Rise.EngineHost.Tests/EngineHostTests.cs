@@ -25,7 +25,8 @@ public sealed class EngineHostTests
         Assert.AreEqual(EngineHostRun.Ready, run.ExitCode, run.Error + run.Output);
         using var report = JsonDocument.Parse(File.ReadAllText(folder.PathOf("report.json")));
         Assert.AreEqual("Ready", report.RootElement.GetProperty("outcome").GetString());
-        Assert.IsTrue(report.RootElement.GetProperty("readyPlaces").GetInt64() >= 4);
+        Assert.AreEqual(4, report.RootElement.GetProperty("readyPlaces").GetInt64(), "Reserve hosts are not extra places.");
+        Assert.IsTrue(report.RootElement.GetProperty("readyVms").GetInt64() > 4, run.Output);
         Assert.IsTrue(report.RootElement.GetProperty("secondsToReady").GetDouble() < 3_600, "The VMs are requested at once.");
         Assert.IsTrue(run.Compute!.ExistingVmCount is >= 4 and <= 12);
         Assert.IsTrue(new FileInfo(folder.PathOf("host-test-events.jsonl")).Length > 0);

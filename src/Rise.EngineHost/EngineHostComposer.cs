@@ -195,6 +195,7 @@ public static partial class EngineHostComposer
                 config.WaveStop.Enabled,
                 config.WaveStop.MinimumHosts,
                 config.WaveStop.BatchFraction),
+            RecoverDegradedHosts = config.RecoverDegradedHosts,
         };
     }
 

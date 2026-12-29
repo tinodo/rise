@@ -176,7 +176,7 @@ public sealed class ReconcilerTests
     }
 
     [TestMethod]
-    public void Decide_DegradedSeatDoesNotReturnToReady()
+    public void Decide_DegradedSeatStaysDegradedWithoutTimedEvidence()
     {
         var fixture = OnePoolFixture();
         var ready = Ready(
@@ -204,6 +204,56 @@ public sealed class ReconcilerTests
             fixture.Now);
 
         Assert.AreEqual(SeatState.Degraded, result.Seats.Single().State);
+    }
+
+    [TestMethod]
+    [DataRow(true, 10, SeatState.Ready)]
+    [DataRow(true, 30, SeatState.Ready)]
+    [DataRow(false, 10, SeatState.Degraded)]
+    public void Decide_ReturnsADegradedHostToReadyWhenItsEvidenceReturns(
+        bool recover,
+        int seconds,
+        SeatState expected)
+    {
+        var fixture = OnePoolFixture();
+        var ready = Ready(
+            fixture.Plan,
+            fixture.Plan.Pools[0].Pool.Key,
+            1);
+        var parameters = new ReconcileParameters(degradedWindowSeconds: 30)
+        {
+            RecoverDegradedHosts = recover,
+        };
+        var lost = Reconciler.Decide(
+            new ReconcileExamState(fixture.Plan, [ready]),
+            [],
+            GovernorSnapshot.Empty,
+            fixture.Now,
+            parameters);
+        var now = fixture.Now.AddSeconds(seconds);
+
+        var result = Reconciler.Decide(
+            new ReconcileExamState(fixture.Plan, lost.Seats),
+            [
+                new VmObservation(
+                    ready.Resources.VmName,
+                    "Succeeded",
+                    "Running",
+                    sessionHostReady: true,
+                    probeSucceeded: true,
+                    drainConfirmed: true,
+                    identityReady: true,
+                    drainModeEnabled: false,
+                    observedAtUtc: now),
+            ],
+            GovernorSnapshot.Empty,
+            now,
+            parameters);
+
+        Assert.AreEqual(SeatState.Degraded, lost.Seats.Single().State);
+        Assert.AreEqual(expected, result.Seats.Single().State);
+        Assert.IsFalse(result.Actions.Any(
+            action => action.Kind == ReconcileActionKind.DeleteCleanup));
     }
 
     [TestMethod]

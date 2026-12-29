@@ -228,8 +228,10 @@
   without AVD or probe observations.
 - **Ready protection is enforced by the state machine.** `Ready` cannot become
   `Failed`; observed loss first becomes `Degraded`, with a configurable recovery
-  window, and only then can the ladder replace it. Cleanup/deletion is never
-  emitted for a `Ready` seat because another seat failed (FR-K2-07).
+  window, and only then can the ladder replace it. A `Degraded` host whose
+  current evidence returns goes back to `Ready` (see below).
+  Cleanup/deletion is never emitted for a `Ready` seat because another seat
+  failed (FR-K2-07).
 - **Shortage is measured in places, not VM rows.** Reconciler multiplies ready
   examination VMs by `placesPerHost`; this preserves the planner's host/seat
   distinction while the B1c name registry remains one record per VM attempt.
@@ -269,11 +271,12 @@ changes the implementation (classification scope, create costs, state
 matrix, cleanup, tranche and governor semantics).
 
 - **The §5.4 matrix is the only transition API.** `SeatStateMachine` permits
-  exactly the 17 edges in the design table; `Degraded` can only progress to
-  `Failed`, and `Failed` can only become `Planned` (through a new issued
-  attempt) or `Abandoned`. Late observations use explicit `Adopt` operations
-  and can never replace a `Ready` current attempt. The AVD-off simulator path
-  uses the same explicit operation, not a generic state-machine jump.
+  18 edges: the 17 of the design table and `Degraded` -> `Ready` (recovery).
+  `Degraded` can only progress to `Ready` or `Failed`, and `Failed` can only
+  become `Planned` (through a new issued attempt) or `Abandoned`. Late
+  observations use explicit `Adopt` operations and can never replace a `Ready`
+  current attempt. The AVD-off simulator path uses the same explicit operation,
+  not a generic state-machine jump.
 - **Attempt identity is monotonic.** `Seat.HighestAttemptIssued` is independent
   of the active attempt. If an older late success is adopted, the next new
   attempt still uses `HighestAttemptIssued + 1`, so names are never reissued.
@@ -314,8 +317,13 @@ matrix, cleanup, tranche and governor semantics).
   prevented.
 - **Ready evidence is current evidence.** With AVD enabled, Ready requires a
   running VM, ready session host, successful probe and an explicit drain
-  read-back. Missing, failed or stale evidence becomes `Degraded`; the table's
-  only automatic exit from `Degraded` is `Failed` after the recovery window.
+  read-back. Missing, failed or stale evidence becomes `Degraded`. A `Degraded`
+  host goes back to `Ready` when its evidence is current again, also when the
+  recovery window has just passed (`recoverDegradedHosts`, default true). The
+  design table has no such edge; without it a healthy exam host is deleted and
+  rebuilt, which costs a place for the whole rebuild time. Without current
+  evidence it becomes `Failed` after the window, also when students are signed
+  in: the engine does not read the session count.
   The B1c-i evidence-age default is 60 seconds because the design fixes no
   numeric K3 evidence TTL; it is an L1 parameter, not an Azure timing claim.
   With host steps a host with only non-fatal failed checks is ready too, see
@@ -434,8 +442,8 @@ matrix, cleanup, tranche and governor semantics).
   time is not current. `Ready` requires identity/group membership, a
   successful probe, session-host readiness and a read-back of drain mode
   **off**. Registration/probing requires a read-back of drain mode **on**.
-  Degraded recovery, registration and probe deadlines are checked before a
-  running VM can advance.
+  Registration and probe deadlines are checked before a running VM can
+  advance.
 - **Pool use is checked at release and immediately before PUT.** The checks
   cover entitlement, policy, restriction, quota count, fresh K1, image,
   subnet, residency, allowed region and equivalence class. A stale answer
