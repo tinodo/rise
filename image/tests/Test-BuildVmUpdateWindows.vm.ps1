@@ -29,10 +29,12 @@ function New-FakeUpdate {
         [int] $DownloadCode = 2,
         [string] $DownloadHResult = '00000000',
         [int] $InstallCode = 2,
-        [string] $InstallHResult = '00000000'
+        [string] $InstallHResult = '00000000',
+        [string[]] $Kb = @()
     )
     $update = [pscustomobject]@{
         Title = $Title
+        KBArticleIDs = @($Kb)
         IsHidden = $Hidden
         IsDownloaded = $Downloaded
         EulaAccepted = $Eula
@@ -536,6 +538,81 @@ Invoke-ImageTest -Name 'Update-Windows: -Apply eist een beheerder en een plan ni
     Assert-ErrorLine $run 'not-elevated' 'zonder beheerder'
     Assert-Equal 0 @($world.Calls).Count 'er is niets aangeroepen'
     Assert-Counts (Invoke-Update -World $world) 0 0 1 $false 'een plan mag zonder beheerder'
+}
+
+Invoke-ImageTest -Name 'Update-Windows: per geinstalleerde update een regel GEINSTALLEERD met het KB-nummer en de ingekorte titel, vlak voor het resultaat (twaalf updates passen onder de 3500 bytes); een mislukte of overgeslagen update staat er niet in' -Action {
+    $cumulative = '2026-12 Cumulative Update for Windows 11 Version 25H2 for x64-based Systems (KB5070001)'
+    $defender = 'Security Intelligence Update for Microsoft Defender Antivirus with a very long title that goes on and on and on (KB5099999)'
+    $updates = @(
+        (New-FakeUpdate $cumulative -Kb @('5070001')),
+        (New-FakeUpdate 'Windows Malicious Software Removal Tool x64 - v5.140 (KB890830)' -Kb @('890830')),
+        (New-FakeUpdate $defender -Kb @('5099999')),
+        (New-FakeUpdate 'Een update zonder KB-nummer'),
+        (New-FakeUpdate 'Met fouten geinstalleerd (KB5070004)' -Kb @('5070004') -InstallCode 3 -InstallHResult '80070bc9'),
+        (New-FakeUpdate 'Mislukte update (KB5070005)' -Kb @('5070005') -InstallCode 4 -InstallHResult '800f0922'),
+        (New-FakeUpdate 'Overgeslagen update (KB5070006)' -Kb @('5070006') -InstallCode 4 -InstallHResult '80240024')
+    ) + @(7..13 | ForEach-Object { New-FakeUpdate ('Extra update ' + $_ + ' (KB50700' + $_ + ')') -Kb @('50700' + $_) })
+    $world = New-World @{ Updates = $updates }
+    $run = Invoke-Update -World $world -Parameters @{ Apply = $true }
+    Assert-Counts $run 12 1 2 $false 'twaalf geinstalleerd (een met fouten), een mislukt en een overgeslagen'
+    $list = @($run.Lines | Where-Object { $_.StartsWith('GEINSTALLEERD ') })
+    Assert-Equal 12 $list.Count 'een regel per geinstalleerde update, ook voor een update die met fouten is geinstalleerd'
+    foreach ($line in $list) {
+        Assert-True ($line -cmatch '\AGEINSTALLEERD (KB[0-9]{4,9}|-) \| [\x20-\x7E]{1,80}\z') ('de vorm van de regel: ' + $line)
+        Assert-True ($line.Length -le 110) ('hoogstens 110 tekens: ' + $line)
+    }
+    Assert-Equal 'GEINSTALLEERD KB5070001 | 2026-12 Cumulative Update for Windows 11 Version 25H2 for x64-based Systems' $list[0] 'het KB-nummer staat apart en valt achter de titel weg'
+    Assert-Equal 'GEINSTALLEERD KB890830 | Windows Malicious Software Removal Tool x64 - v5.140' $list[1] 'ook een KB-nummer van zes cijfers'
+    Assert-True ($list[2].StartsWith('GEINSTALLEERD KB5099999 | Security Intelligence Update for Microsoft Defender Antivirus') -and $list[2].EndsWith('...') -and $list[2].Substring(26).Length -eq 80) 'een lange titel is tot 80 tekens ingekort, met drie puntjes'
+    Assert-Equal 'GEINSTALLEERD - | Een update zonder KB-nummer' $list[3] 'een update zonder KB-nummer krijgt een streepje'
+    Assert-Equal 'GEINSTALLEERD KB5070004 | Met fouten geinstalleerd' $list[4] 'een update die met fouten is geinstalleerd, staat in de lijst'
+    Assert-Equal 0 @($list | Where-Object { $_ -match 'Mislukte|Overgeslagen' }).Count 'een mislukte en een overgeslagen update staan niet in de lijst'
+    $firstIndex = [array]::IndexOf($run.Lines, $list[0])
+    $resultIndex = [array]::IndexOf($run.Lines, @($run.Lines | Where-Object { $_.StartsWith('Resultaat: ') })[0])
+    Assert-Equal ($firstIndex + 12) $resultIndex 'de regels staan achter elkaar, vlak voor het resultaat'
+    $bytes = 0
+    foreach ($line in $run.Lines) { $bytes += $line.Length + 2 }
+    Assert-True ($bytes -lt 3500) ('de uitvoer is ' + $bytes + ' bytes: minder dan 3500')
+
+    # De pipeline herkent wat het echte script schrijft: de patronen staan in VmBuild.Lib.ps1 en de regels hierboven komen van het script.
+    $source = [IO.File]::ReadAllText((Join-Path (Get-ImageRoot) 'build\VmBuild.Lib.ps1'))
+    $itemPattern = [regex]::Match($source, "\`$script:VmWindowsUpdateItemPattern = '(?<p>[^']+)'").Groups['p'].Value
+    $morePattern = [regex]::Match($source, "\`$script:VmWindowsUpdateMorePattern = '(?<p>[^']+)'").Groups['p'].Value
+    Assert-True ($itemPattern.Length -gt 10 -and $morePattern.Length -gt 10) 'de patronen van de pipeline staan in VmBuild.Lib.ps1'
+    foreach ($line in $list) { Assert-True ([regex]::IsMatch($line, $itemPattern)) ('de pipeline herkent de regel: ' + $line) }
+
+    # Meer dan vijftien: de rest staat er als +N meer, en de lijst blijft staan als de uitvoer wordt ingekort.
+    $many = @(1..30 | ForEach-Object { New-FakeUpdate ('Update nummer ' + $_ + ' met een titel die in de lijst past (KB60000' + $_ + ')') -Kb @('60000' + $_) })
+    $world = New-World @{ Updates = $many }
+    $run = Invoke-Update -World $world -Parameters @{ Apply = $true; Limit = 30 }
+    Assert-Counts $run 30 0 0 $false 'dertig geinstalleerd'
+    $list = @($run.Lines | Where-Object { $_.StartsWith('GEINSTALLEERD ') })
+    Assert-Equal 16 $list.Count 'vijftien regels en een regel met de rest'
+    Assert-Equal 'GEINSTALLEERD KB600001 | Update nummer 1 met een titel die in de lijst past' $list[0] 'de eerste update staat bovenaan'
+    Assert-Equal 'GEINSTALLEERD +15 meer' $list[15] 'de rest staat als +N meer'
+    Assert-True ([regex]::IsMatch($list[15], $morePattern)) 'de pipeline herkent de regel met de rest'
+    Assert-True ($run.Lines[$run.Lines.Count - 3].StartsWith('Resultaat: geinstalleerd 30')) 'het resultaat volgt op de lijst'
+    $bytes = 0
+    foreach ($line in $run.Lines) { $bytes += $line.Length + 2 }
+    Assert-True ($bytes -lt 3500) ('de uitvoer is ' + $bytes + ' bytes: minder dan 3500')
+
+    # Zonder KB-nummer van WUA, met rommel in KBArticleIDs, zonder die eigenschap, zonder installatie en in het plan.
+    $odd = New-FakeUpdate 'Eerst rommel dan een nummer' -Kb @('abc', '12', '1234567')
+    $bare = New-FakeUpdate 'Zonder de eigenschap KBArticleIDs (KB7000001)'
+    $bare.PSObject.Properties.Remove('KBArticleIDs')
+    $world = New-World @{ Updates = @($odd, $bare, (New-FakeUpdate ('Titel met een teken buiten ASCII ' + [char] 0x2013 + ' erin'))) }
+    $run = Invoke-Update -World $world -Parameters @{ Apply = $true }
+    Assert-Counts $run 3 0 0 $false 'drie geinstalleerd'
+    Assert-True ($run.Lines -contains 'GEINSTALLEERD KB1234567 | Eerst rommel dan een nummer') 'een waarde die geen KB-nummer is, wordt overgeslagen'
+    Assert-True ($run.Lines -contains 'GEINSTALLEERD - | Zonder de eigenschap KBArticleIDs (KB7000001)') 'zonder de eigenschap staat de titel er volledig, met een streepje'
+    Assert-True ($run.Lines -contains 'GEINSTALLEERD - | Titel met een teken buiten ASCII ? erin') 'een teken buiten ASCII wordt een vraagteken'
+
+    $world = New-World @{ Updates = @((New-FakeUpdate 'Update die mislukt (KB7100001)' -Kb @('7100001') -InstallCode 4 -InstallHResult '800f0922')) }
+    $run = Invoke-Update -World $world -Parameters @{ Apply = $true }
+    Assert-Equal 0 @($run.Lines | Where-Object { $_.StartsWith('GEINSTALLEERD') }).Count 'zonder een geinstalleerde update geen regels, ook geen +0 meer'
+    $world = New-World @{ Updates = $updates }
+    $plan = Invoke-Update -World $world
+    Assert-Equal 0 @($plan.Lines | Where-Object { $_.StartsWith('GEINSTALLEERD') }).Count 'een plan installeert niets en meldt dus ook niets als geinstalleerd'
 }
 
 Invoke-ImageTest -Name 'Update-Windows: de uitvoer is ASCII en blijft onder de 3500 bytes, met het resultaat en EXIT= als laatste regels' -Action {

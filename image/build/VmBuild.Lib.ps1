@@ -950,6 +950,98 @@ function ConvertTo-VmWindowsUpdateLine {
         'exit $code')
 }
 
+# De regels van Update-Windows.ps1 over wat een pas installeerde: GEINSTALLEERD <KB-nummer of -> | <titel> (een regel per update) en GEINSTALLEERD +N meer
+# (het script heeft de lijst afgekapt). Een test (Test-BuildVmUpdateWindows.vm.ps1) houdt deze patronen en de uitvoer van het echte script bij elkaar.
+$script:VmWindowsUpdateItemPattern = '^GEINSTALLEERD (?<kb>KB[0-9]{4,9}|-) \| (?<title>.+)$'
+$script:VmWindowsUpdateMorePattern = '^GEINSTALLEERD \+(?<n>[0-9]{1,4}) meer$'
+
+# De lijst van wat een pas van Windows Update installeerde, uit de uitvoer van de pas: per update het KB-nummer (leeg als WUA er geen kent) en de titel, en More:
+# hoeveel updates het script niet in de lijst zette. De titels komen van de VM en gaan naar een openbare samenvatting: alleen ASCII, zonder ID's, zonder de tekens
+# < > en ` die de opmaak verstoren, en ingekort. Een Run Command geeft hoogstens de laatste 4 KB uitvoer terug (Learn): een regel die daarvoor stond, ontbreekt;
+# de aanroeper vergelijkt het aantal regels met installed uit RISE-WU.
+function Get-VmWindowsUpdateItem {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output,
+
+        [int] $MaxItems = 30,
+
+        [int] $MaxTitleLength = 90
+    )
+
+    $items = [System.Collections.Generic.List[object]]::new()
+    $more = 0
+    foreach ($raw in ([string] $Output -split "\r?\n")) {
+        $line = [regex]::Replace($raw, '[^\x20-\x7E]', '?').Trim()
+        $match = [regex]::Match($line, $script:VmWindowsUpdateItemPattern)
+        if ($match.Success) {
+            if ($items.Count -lt $MaxItems) {
+                $title = ConvertTo-SafeText -Text ([regex]::Replace($match.Groups['title'].Value.Trim(), '[<>`]', '?'))
+                if ($title.Length -gt $MaxTitleLength) {
+                    $title = $title.Substring(0, $MaxTitleLength - 3) + '...'
+                }
+                $kb = $match.Groups['kb'].Value
+                $items.Add([pscustomobject]@{ Kb = $(if ($kb -ceq '-') { '' } else { $kb }); Title = $title })
+            }
+            continue
+        }
+        $overflow = [regex]::Match($line, $script:VmWindowsUpdateMorePattern)
+        if ($overflow.Success) {
+            $more = [int] $overflow.Groups['n'].Value
+        }
+    }
+    return [pscustomobject]@{ Items = @($items); More = $more }
+}
+
+# Een update uit de lijst als tekst voor het log en de samenvatting: "KB5043080: titel", of "zonder KB: titel" als WUA geen KB-nummer kent.
+function Format-VmWindowsUpdateItem {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Item
+    )
+
+    if ($Item.Kb) {
+        return "$($Item.Kb): $($Item.Title)"
+    }
+    return "zonder KB: $($Item.Title)"
+}
+
+# De lijst van wat de passes installeerden, als geneste punten onder de regel 'Windows Update: ...' van de samenvatting: per pass de updates met KB-nummer en
+# titel. Een pass die niets installeerde, staat er niet in. De lijst kan onvolledig zijn (zie Get-VmWindowsUpdateItem); dan zegt de kop hoeveel regels er zijn.
+function Get-VmWindowsUpdateListLine {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()]
+        [object[]] $Report = @()
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($entry in $Report) {
+        if ($entry.Installed -le 0) {
+            continue
+        }
+        $count = @($entry.Items).Count
+        $listed = $count + [int] $entry.More
+        $heading = "  - pass $($entry.Pass): $($entry.Installed) geinstalleerd"
+        if ($count -eq 0) {
+            $heading += ', zonder lijst: de uitvoer van de pass had geen regels GEINSTALLEERD'
+        }
+        elseif ($listed -ne $entry.Installed) {
+            $heading += ", in de lijst $listed (de uitvoer van een Run Command is begrensd, dus een regel kan ontbreken)"
+        }
+        $lines.Add($heading)
+        foreach ($item in @($entry.Items)) {
+            $lines.Add("    - $(Format-VmWindowsUpdateItem -Item $item)")
+        }
+        if ([int] $entry.More -gt 0) {
+            $lines.Add("    - en $($entry.More) meer (niet in de lijst van het script)")
+        }
+    }
+    return @($lines)
+}
+
 # Windows Update in passes: een pass zoekt, downloadt en installeert (Update-Windows.ps1) en meldt als laatste regel
 # RISE-WU {"installed":N,"failed":M,"remaining":R,"rebootRequired":true|false}. Na een pass die een herstart vraagt, herstart de
 # pipeline en volgt een nieuwe pass. De stap is pas klaar na een pass die niets installeerde, geen werk overlaat (remaining 0) en geen
@@ -985,6 +1077,7 @@ function Invoke-VmWindowsUpdate {
             $message = "Windows Update, pass ${pass}: het script meldde geen regel RISE-WU met installed, failed, remaining en rebootRequired."
             throw (New-VmStepFailure -Message $message -Label 'windows-update' -ExitCode $null -Tail $tail)
         }
+        $list = Get-VmWindowsUpdateItem -Output $answer.Output
         $entry = [pscustomobject]@{
             Pass = $pass
             Installed = [int] $report.installed
@@ -992,9 +1085,17 @@ function Invoke-VmWindowsUpdate {
             Remaining = [int] $report.remaining
             RebootRequired = ($report.rebootRequired -eq $true)
             Seconds = $answer.Seconds
+            Items = @($list.Items)
+            More = [int] $list.More
         }
         $reports.Add($entry)
         Write-SafeLine "Windows Update, pass ${pass}: geinstalleerd $($entry.Installed), mislukt $($entry.Failed), nog te doen $($entry.Remaining), herstart nodig $($entry.RebootRequired)."
+        foreach ($item in @($entry.Items)) {
+            Write-SafeLine "  geinstalleerd: $(Format-VmWindowsUpdateItem -Item $item)"
+        }
+        if ($entry.More -gt 0) {
+            Write-SafeLine "  geinstalleerd: en $($entry.More) meer (niet in de lijst van het script)"
+        }
         if ($entry.Failed -gt 0) {
             $Session.Warnings.Add("Windows Update, pass ${pass}: $($entry.Failed) update(s) konden niet worden geinstalleerd.")
         }
@@ -1010,7 +1111,14 @@ function Invoke-VmWindowsUpdate {
             throw (New-VmStepFailure -Message $message -Label 'windows-update' -ExitCode $null -Tail @(Get-ShortText -Text $message -MaxLength 220))
         }
     }
-    $Session.Notes.Add("Windows Update: $($reports.Count) pass(es); " + ((@($reports | ForEach-Object { "pass $($_.Pass): $($_.Installed) geinstalleerd, $($_.Failed) mislukt" })) -join '; ') + '.')
+    # De regel van de samenvatting, met daaronder per pass de lijst van wat er is geinstalleerd (KB-nummer en titel) als geneste punten: de regel is een punt van de lijst
+    # in Invoke-ImageBuild.ps1 en de tekst na een regeleinde is er een kind van.
+    $note = "Windows Update: $($reports.Count) pass(es); " + ((@($reports | ForEach-Object { "pass $($_.Pass): $($_.Installed) geinstalleerd, $($_.Failed) mislukt" })) -join '; ') + '.'
+    $listLines = @(Get-VmWindowsUpdateListLine -Report @($reports))
+    if ($listLines.Count -gt 0) {
+        $note += "`n" + ($listLines -join "`n")
+    }
+    $Session.Notes.Add($note)
     return @($reports)
 }
 

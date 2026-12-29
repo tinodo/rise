@@ -80,7 +80,7 @@ Invoke-ImageTest -Name 'Live: Update-Windows zoekt zonder -Apply met de echte Wi
         Assert-True ($verdict -cmatch '\ARISE-WU \{"error":"[a-z0-9-]{1,48}"\}\z') ('een foutregel met een korte code: ' + $verdict)
         ('METING: de zoekopdracht gaf een fout; op een runner kan Windows Update uit staan: ' + $verdict) | Out-Host
     }
-    Assert-True (@($lines | Where-Object { $_ -match '^(TE INSTALLEREN|OK: update|MISLUKT|Gedownload)' }).Count -eq 0) 'er is niets gedownload of geinstalleerd'
+    Assert-True (@($lines | Where-Object { $_ -match '^(TE INSTALLEREN|OK: update|MISLUKT|Gedownload|GEINSTALLEERD)' }).Count -eq 0) 'er is niets gedownload of geinstalleerd'
     Assert-Equal $before (Get-UpdateSettings) 'de starttypes van de diensten en de Store-autoupdate zijn ongewijzigd'
 }
 
