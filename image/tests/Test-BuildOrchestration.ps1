@@ -83,6 +83,27 @@ function Invoke-BuildWithPostBuild {
     Invoke-ImageBuildAzure -Context $Context -Preflight $preflight
 }
 
+# De schijfcontrollers staan in rise-test-aib.json niet aan. Deze hulp zet ze voor een run aan, zoals een eigenaar dat in de configuratie doet (diskControllers: types en startsAtVersion).
+function Invoke-BuildWithDiskControllers {
+    param([Parameter(Mandatory)] [object] $Context, [string[]] $Types = @('SCSI'), [string] $StartsAtVersion = '')
+
+    Assert-ImageBuildContext -Context $Context
+    $preflight = Invoke-ImageBuildPreflight -Context $Context
+    $section = [ordered]@{ types = @($Types) }
+    if ($StartsAtVersion -ne '') { $section['startsAtVersion'] = $StartsAtVersion }
+    $preflight.Config | Add-Member -NotePropertyName diskControllers -NotePropertyValue ([pscustomobject] $section) -Force
+    Invoke-ImageBuildAzure -Context $Context -Preflight $preflight
+}
+
+# De waarde van diskControllerFeatures in het parameterbestand van de uitrol van een gallery (1 of 2), als lijst.
+function Get-GalleryFeature {
+    param([Parameter(Mandatory)] [string] $WorkDirectory, [Parameter(Mandatory)] [int] $Index)
+
+    $file = Join-Path $WorkDirectory "rise-gallery-$Index-1234567890.parameters.json"
+    Assert-True (Test-Path -LiteralPath $file) "het parameterbestand van gallery $Index bestaat"
+    return @((Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).parameters.diskControllerFeatures.value)
+}
+
 function New-BuildHandler {
     param(
         [hashtable] $Missing = @{},
@@ -92,10 +113,14 @@ function New-BuildHandler {
         [hashtable] $ProviderState = @{},
         [hashtable] $ValidateOutcome = @{},
         [hashtable] $GroupTags = @{},
+        [hashtable] $LiveFeatures = @{},
+        [switch] $VersionListMissing,
         [switch] $UnreadableActivityLog
     )
 
     $script:ValidateOutcome = $ValidateOutcome
+    $script:LiveFeatures = $LiveFeatures
+    $script:VersionListMissing = $VersionListMissing.IsPresent
     $script:GroupTags = $GroupTags
     $script:Existing = @{
         'rg-rise-gallery-primary' = (-not $Missing.ContainsKey('rg-rise-gallery-primary'))
@@ -181,8 +206,26 @@ function New-BuildHandler {
                 return $null
             }
             'sig image-version list' {
+                if ($script:VersionListMissing) {
+                    # De eerste run van de primaire gallery: de gallery of de definitie bestaat nog niet. De reservegallery heeft al een versie, zodat het volgende nummer 2026.12.2 blijft.
+                    if ((Get-OptionValue -Arguments $Arguments -Name '--gallery-name') -eq 'rise_exam_primary') {
+                        return New-Answer -ExitCode 3 -Error "ERROR: (ResourceNotFound) The Resource 'Microsoft.Compute/galleries/rise_exam_primary/images/rise-win11-exam' under resource group 'rg-rise-gallery-primary' was not found."
+                    }
+                    return New-Answer -Json '["2026.12.1"]'
+                }
                 if ((Get-OptionValue -Arguments $Arguments -Name '--gallery-name') -eq 'rise_exam_primary') { return New-Answer -Json '["2026.12.1","2026.11.4"]' }
                 return New-Answer -Json '[]'
+            }
+            'sig image-definition show' {
+                $galleryName = Get-OptionValue -Arguments $Arguments -Name '--gallery-name'
+                $live = if ($script:LiveFeatures.ContainsKey($galleryName)) { [string] $script:LiveFeatures[$galleryName] } else { '[{"name":"SecurityType","startsAtVersion":null,"value":"TrustedLaunchSupported"}]' }
+                if ($live -eq 'notfound') {
+                    return New-Answer -ExitCode 3 -Error "ERROR: (ResourceNotFound) The Resource 'Microsoft.Compute/galleries/$galleryName/images/rise-win11-exam' under resource group 'rg-rise-gallery' was not found."
+                }
+                if ($live -eq 'unreadable') {
+                    return New-Answer -ExitCode 1 -Error "ERROR: (AuthorizationFailed) The client does not have authorization to perform action 'Microsoft.Compute/galleries/images/read' over scope '/subscriptions/$subscription'."
+                }
+                return New-Answer -Json $live
             }
             'image builder run' { $script:RunStarted = $true; return $null }
             'image builder show' {
@@ -277,10 +320,11 @@ try {
         Assert-Equal '' $captured.Error 'de build slaagt'
 
         $groupShow = Get-FirstCallIndex 'group show'
+        $versions = Get-FirstCallIndex 'sig image-version list'
+        $definitions = Get-FirstCallIndex 'sig image-definition show'
         $network = Get-FirstCallIndex 'deployment group create'
         $galleryOne = Get-FirstCallIndex 'deployment group create' $network
         $galleryTwo = Get-FirstCallIndex 'deployment group create' $galleryOne
-        $versions = Get-FirstCallIndex 'sig image-version list'
         $runGroupExists = Get-FirstCallIndex 'group exists'
         $groupCreate = Get-FirstCallIndex 'group create'
         $template = Get-FirstCallIndex 'deployment group create' $galleryTwo
@@ -288,9 +332,13 @@ try {
         $show = Get-FirstCallIndex 'image builder show' $run
         $runs = Get-FirstCallIndex 'image builder show-runs'
         $update = Get-FirstCallIndex 'sig image-version update'
-        $order = @($groupShow, $network, $galleryOne, $galleryTwo, $versions, $runGroupExists, $groupCreate, $template, $run, $show, $runs, $update)
+        $order = @($groupShow, $versions, $definitions, $network, $galleryOne, $galleryTwo, $runGroupExists, $groupCreate, $template, $run, $show, $runs, $update)
         Assert-True (@($order | Where-Object { $_ -lt 0 }).Count -eq 0) 'elke stap komt voor'
         for ($i = 1; $i -lt $order.Count; $i++) { Assert-True ($order[$i] -gt $order[$i - 1]) "stap $i komt na stap $($i - 1)" }
+        Assert-Equal 2 @(0..($script:Calls.Count - 1) | Where-Object { $script:Calls[$_] -eq 'sig image-definition show' }).Count 'de definitie van elke gallery is gelezen, voordat er iets is uitgerold'
+        $definitionArgs = @($script:CallArgs[$definitions])
+        Assert-Equal 'rise-win11-exam' (Get-OptionValue -Arguments $definitionArgs -Name '--gallery-image-definition') 'de definitie uit de configuratie'
+        Assert-Equal 'features' (Get-OptionValue -Arguments $definitionArgs -Name '--query') 'alleen de features'
         Assert-Equal $runGroup (Get-OptionValue -Arguments $script:CallArgs[$runGroupExists] -Name '--name') 'de groep van de run wordt eerst gecontroleerd en pas daarna gemaakt'
         $shownGroups = @(for ($i = 0; $i -lt $script:Calls.Count; $i++) { if ($script:Calls[$i] -eq 'group show' -and $i -lt $groupCreate) { Get-OptionValue -Arguments $script:CallArgs[$i] -Name '--name' } })
         foreach ($expected in 'rg-rise-gallery-primary', 'rg-rise-gallery-standby', 'rg-rise-aibnet') {
@@ -313,6 +361,9 @@ try {
         $parameters = (Get-Content -LiteralPath $parameterFile -Raw | ConvertFrom-Json).parameters
         Assert-Equal '2026.12.2' $parameters.imageVersion.value 'het volgende nummer na 2026.12.1'
         Assert-True (-not (Test-TextContainsGuid -Text (Get-Content -LiteralPath $parameterFile -Raw))) 'geen ID''s in het parameterbestand'
+        foreach ($galleryIndex in 1, 2) {
+            Assert-Equal 0 @(Get-GalleryFeature -WorkDirectory (Join-Path $work 'a') -Index $galleryIndex).Count "definitie zonder NVMe en configuratie zonder NVMe: geen feature voor schijfcontrollers in gallery $galleryIndex"
+        }
 
         $summary = Get-Content -LiteralPath $summaryFile -Raw
         Assert-True (-not (Test-TextContainsGuid -Text $summary)) 'geen ID''s in de samenvatting'
@@ -328,6 +379,7 @@ try {
         Assert-Equal 2 $metadata.Count 'een einddatum per gallery'
         Assert-True (($metadata[0] -join ' ') -match 'endOfLifeDate=2027-01-20T00:00:00\+00:00') 'einddatum 30 dagen na vandaag'
         Assert-True ($summary -notmatch 'Waarschuwing') 'geen waarschuwingen'
+        Assert-True ($summary -notmatch 'Schijfcontrollers van de definitie') 'en geen regel over schijfcontrollers bij alleen SCSI'
 
         $validateCalls = @(for ($i = 0; $i -lt $script:Calls.Count; $i++) { if ($script:Calls[$i] -eq 'deployment group validate') { $i } })
         $createCalls = @(for ($i = 0; $i -lt $script:Calls.Count; $i++) { if ($script:Calls[$i] -eq 'deployment group create') { $i } })
@@ -373,6 +425,106 @@ try {
         Assert-True ($summary.Contains('Microsoft.ManagedIdentity/userAssignedIdentities/assign/action: gelukt')) 'het koppelen van de identiteit'
         Assert-True ($summary.Contains('Microsoft.Authorization/roleAssignments/write: gelukt')) 'het toewijzen van een rol door Image Builder'
         Assert-True (@([regex]::Matches($summary, 'subnets/join/action: gelukt')).Count -eq 1) 'een actie staat één keer in de lijst, ook als er meer gebeurtenissen zijn'
+    }
+
+    # Gemeten op 30 december 2026 (az rest, API 2026-03-03): NVMe erbij op een bestaande definitie lukt alleen met startsAtVersion, en een uitrol die een bestaande feature weglaat wordt geweigerd.
+    # De run leest daarom de definitie van elke gallery voor de uitrol en houdt wat er staat.
+    Invoke-ImageTest -Name 'Schijfcontrollers: de run leest de definitie voor de uitrol en schrijft de feature met startsAtVersion; wat de definitie al heeft blijft staan, een lagere start verlaagt en een hogere laat de bestaande staan' -Action {
+        $nvmeLive = '[{"name":"SecurityType","startsAtVersion":null,"value":"TrustedLaunchSupported"},{"name":"DiskControllerTypes","startsAtVersion":"2026.12.1","value":"SCSI, NVMe"}]'
+        $laterLive = '[{"name":"SecurityType","startsAtVersion":null,"value":"TrustedLaunchSupported"},{"name":"DiskControllerTypes","startsAtVersion":"2026.12.2","value":"SCSI, NVMe"}]'
+        $cases = @(
+            @{ Name = 'nieuw'; Why = 'definitie zonder NVMe en configuratie met NVMe vanaf deze versie'; Live = @{}; Types = @('SCSI', 'NVMe'); Start = '2026.12.2'
+                Expect = @(@{ Value = 'SCSI,NVMe'; Start = '2026.12.2' }, @{ Value = 'SCSI,NVMe'; Start = '2026.12.2' }); Warning = ''; Row = 'SCSI en NVMe vanaf 2026\.12\.2 \(uit de configuratie\)' },
+            @{ Name = 'behouden'; Why = 'definitie met NVMe en configuratie zonder NVMe: de feature blijft in de uitrol'; Live = @{ rise_exam_primary = $nvmeLive }; Types = @('SCSI'); Start = ''
+                Expect = @(@{ Value = 'SCSI,NVMe'; Start = '2026.12.1' }, $null); Warning = 'Gallery rise_exam_primary: de definitie houdt NVMe vanaf 2026\.12\.1: een feature is niet te verwijderen'; Row = 'SCSI en NVMe vanaf 2026\.12\.1 \(zo staat het in de definitie\)' },
+            @{ Name = 'lager'; Why = 'een eerdere start in de configuratie verlaagt de start van de definitie'; Live = @{ rise_exam_primary = $laterLive }; Types = @('SCSI', 'NVMe'); Start = '2026.12.1'
+                Expect = @(@{ Value = 'SCSI,NVMe'; Start = '2026.12.1' }, @{ Value = 'SCSI,NVMe'; Start = '2026.12.1' }); Warning = ''; Row = 'SCSI en NVMe vanaf 2026\.12\.1 \(uit de configuratie, de start is verlaagd van 2026\.12\.2\)' },
+            @{ Name = 'hoger'; Why = 'een latere start in de configuratie laat de bestaande start staan'; Live = @{ rise_exam_primary = $nvmeLive }; Types = @('SCSI', 'NVMe'); Start = '2026.12.2'
+                Expect = @(@{ Value = 'SCSI,NVMe'; Start = '2026.12.1' }, @{ Value = 'SCSI,NVMe'; Start = '2026.12.2' }); Warning = 'Gallery rise_exam_primary: de definitie houdt NVMe vanaf 2026\.12\.1; de configuratie noemt een latere start \(2026\.12\.2\)'; Row = 'SCSI en NVMe vanaf 2026\.12\.1 \(zo staat het in de definitie\)' }
+        )
+        foreach ($case in $cases) {
+            $summaryFile = Join-Path $work "summary-disk-$($case.Name).md"
+            $env:GITHUB_STEP_SUMMARY = $summaryFile
+            Reset-AzSafeState
+            Set-FakeAz -Handler (New-BuildHandler -LiveFeatures $case.Live)
+            $directory = Join-Path $work "disk-$($case.Name)"
+            $captured = Invoke-Capture -Action { Invoke-BuildWithDiskControllers -Context (New-TestContext -WorkDirectory $directory) -Types $case.Types -StartsAtVersion $case.Start }
+            Assert-Equal '' $captured.Error "$($case.Why): de build slaagt"
+            Assert-True ((Get-FirstCallIndex 'sig image-definition show') -ge 0 -and (Get-FirstCallIndex 'sig image-definition show') -lt (Get-FirstCallIndex 'deployment group create')) "$($case.Why): de definitie is gelezen voordat er iets is uitgerold"
+            for ($galleryIndex = 1; $galleryIndex -le 2; $galleryIndex++) {
+                $features = @(Get-GalleryFeature -WorkDirectory $directory -Index $galleryIndex)
+                $expected = $case.Expect[$galleryIndex - 1]
+                if ($null -eq $expected) {
+                    Assert-Equal 0 $features.Count "$($case.Why): gallery $galleryIndex krijgt geen feature"
+                    continue
+                }
+                Assert-Equal 1 $features.Count "$($case.Why): gallery $galleryIndex krijgt een feature"
+                Assert-Equal 'DiskControllerTypes' $features[0].name "$($case.Why): de naam in gallery $galleryIndex"
+                Assert-Equal $expected.Value $features[0].value "$($case.Why): de waarde in gallery $galleryIndex"
+                Assert-Equal $expected.Start $features[0].startsAtVersion "$($case.Why): de startversie in gallery $galleryIndex"
+            }
+            $summary = Get-Content -LiteralPath $summaryFile -Raw
+            if ($case.Warning -ne '') {
+                Assert-True ($captured.Output -match ('Waarschuwing: ' + $case.Warning.Replace('Gallery ', 'gallery '))) "$($case.Why): het log noemt de waarschuwing"
+                Assert-True ($summary -match ('- Waarschuwing: ' + $case.Warning)) "$($case.Why): de samenvatting noemt de waarschuwing"
+            }
+            else {
+                Assert-True ($summary -notmatch 'Waarschuwing') "$($case.Why): geen waarschuwing"
+            }
+            Assert-True ($summary -match ('\| Schijfcontrollers van de definitie in rise_exam_primary \| ' + $case.Row + ' \|')) "$($case.Why): de samenvatting noemt de schijfcontrollers"
+            Assert-True (-not (Test-TextContainsGuid -Text ($summary + $captured.Output))) "$($case.Why): geen ID's in de samenvatting en het log"
+        }
+    }
+
+    Invoke-ImageTest -Name 'Schijfcontrollers: een startversie die de run niet haalt, stopt de run voordat er iets is gemaakt' -Action {
+        $summaryFile = Join-Path $work 'summary-disk-early.md'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
+        Reset-AzSafeState
+        Set-FakeAz -Handler (New-BuildHandler)
+        $captured = Invoke-Capture -Action { Invoke-BuildWithDiskControllers -Context (New-TestContext -WorkDirectory (Join-Path $work 'disk-early')) -Types 'SCSI', 'NVMe' -StartsAtVersion '2026.12.3' }
+        Assert-True ($captured.Error -match 'rise_exam_primary: de configuratie laat NVMe beginnen bij versie 2026\.12\.3.*maakt versie 2026\.12\.2.*Er is niets gemaakt') 'de melding noemt de startversie en de versie van de run'
+        foreach ($forbidden in 'deployment group validate', 'deployment group create', 'group create', 'group exists', 'image builder run') {
+            Assert-Equal (-1) (Get-FirstCallIndex $forbidden) "geen aanroep van $forbidden"
+        }
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -match '\| Resultaat \| mislukt \|') 'de samenvatting meldt de mislukking'
+        Assert-True ($summary -match '\| Fout \|.*maakt versie 2026\.12\.2') 'met de reden'
+        Assert-True ($summary -match 'RISE-BUDGET vms=0 ') 'er is geen VM gemaakt'
+        Assert-True (-not (Test-TextContainsGuid -Text ($summary + $captured.Error))) 'geen ID''s'
+    }
+
+    Invoke-ImageTest -Name 'Schijfcontrollers: bestaat de gallery of de definitie nog niet (de eerste run), dan is er niets te lezen en volgt de run de configuratie' -Action {
+        $summaryFile = Join-Path $work 'summary-disk-first.md'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
+        Reset-AzSafeState
+        Set-FakeAz -Handler (New-BuildHandler -LiveFeatures @{ rise_exam_primary = 'notfound'; rise_exam_standby = 'notfound' } -VersionListMissing)
+        $directory = Join-Path $work 'disk-first'
+        $captured = Invoke-Capture -Action { Invoke-BuildWithDiskControllers -Context (New-TestContext -WorkDirectory $directory) -Types 'SCSI', 'NVMe' -StartsAtVersion '2026.12.2' }
+        Assert-Equal '' $captured.Error 'de build slaagt'
+        $parameters = (Get-Content -LiteralPath (Join-Path $directory 'rise-template-1234567890.parameters.json') -Raw | ConvertFrom-Json).parameters
+        Assert-Equal '2026.12.2' $parameters.imageVersion.value 'het versienummer volgt uit de gallery die wel versies heeft: de primaire gallery bestaat nog niet en geeft geen fout'
+        foreach ($galleryIndex in 1, 2) {
+            $features = @(Get-GalleryFeature -WorkDirectory $directory -Index $galleryIndex)
+            Assert-True ($features.Count -eq 1 -and $features[0].value -ceq 'SCSI,NVMe' -and $features[0].startsAtVersion -ceq '2026.12.2') "gallery ${galleryIndex}: de feature volgt de configuratie"
+        }
+        Assert-True ((Get-Content -LiteralPath $summaryFile -Raw) -notmatch 'Waarschuwing') 'geen waarschuwing'
+    }
+
+    Invoke-ImageTest -Name 'Schijfcontrollers: een definitie die niet te lezen is of een waarde heeft die de pipeline niet kent, stopt de run voordat er iets is uitgerold, zonder de tekst van Azure' -Action {
+        $summaryFile = Join-Path $work 'summary-disk-bad.md'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
+        Reset-AzSafeState
+        Set-FakeAz -Handler (New-BuildHandler -LiveFeatures @{ rise_exam_primary = 'unreadable' })
+        $unreadable = Invoke-Capture -Action { Invoke-BuildWithDiskControllers -Context (New-TestContext -WorkDirectory (Join-Path $work 'disk-bad-1')) }
+        Assert-True ($unreadable.Error -match 'De az-opdracht is mislukt: features van de definitie in gallery rise_exam_primary lezen \(exitcode 1\)') 'de melding noemt de aanroep'
+        Assert-True ($unreadable.Error -notmatch 'does not have authorization' -and -not (Test-TextContainsGuid -Text $unreadable.Error)) 'maar niet de tekst van Azure en geen ID''s'
+        Assert-Equal (-1) (Get-FirstCallIndex 'deployment group create') 'er is niets uitgerold'
+
+        Set-FakeAz -Handler (New-BuildHandler -LiveFeatures @{ rise_exam_primary = '[{"name":"DiskControllerTypes","startsAtVersion":"2026.12.1","value":"SCSI, Geheim"}]' })
+        $unknown = Invoke-Capture -Action { Invoke-BuildWithDiskControllers -Context (New-TestContext -WorkDirectory (Join-Path $work 'disk-bad-2')) }
+        Assert-True ($unknown.Error -match 'schijfcontroller die de pipeline niet kent' -and $unknown.Error -notmatch 'Geheim') 'een onbekende schijfcontroller stopt de run, zonder de waarde uit Azure te herhalen'
+        Assert-Equal (-1) (Get-FirstCallIndex 'deployment group create') 'er is niets uitgerold'
+        Assert-Equal (-1) (Get-FirstCallIndex 'group create') 'en geen groep gemaakt'
     }
 
     Invoke-ImageTest -Name 'Build: een resource provider die niet op Registered staat stopt de run vóór er iets is gemaakt' -Action {

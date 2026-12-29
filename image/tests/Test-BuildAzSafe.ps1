@@ -474,6 +474,33 @@ Invoke-ImageTest -Name 'Bouwmethode vm: Run Command, extensies, vastleggen en de
     }
 }
 
+Invoke-ImageTest -Name 'Definitie: de features van een image-definitie mag de keten alleen lezen (sig image-definition show); maken, wijzigen en verwijderen blijft geweigerd, ook voor de controle' -Action {
+    Reset-AzSafeState
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @('[]') }
+    $show = @('sig', 'image-definition', 'show', '--resource-group', 'rg-x', '--gallery-name', 'g', '--gallery-image-definition', 'd', '--query', 'features', '--output', 'json')
+    [void] (Invoke-AzSafe -Arguments $show -SubscriptionId $subscription -Quiet)
+    Assert-Equal 1 $script:Calls.Count 'de leesopdracht gaat door'
+    foreach ($words in @(
+            @('sig', 'image-definition', 'create', '--gallery-name', 'g'), @('sig', 'image-definition', 'update', '--gallery-name', 'g', '--allow-update-image', 'true'),
+            @('sig', 'image-definition', 'delete', '--gallery-name', 'g'), @('sig', 'image-definition', 'list', '--gallery-name', 'g'),
+            @('sig', '--name', 'image-definition', 'show'))) {
+        $thrown = $false
+        try { [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet) } catch { $thrown = $true }
+        Assert-True $thrown "geweigerd: $($words -join ' ')"
+    }
+    Assert-Equal 1 $script:Calls.Count 'geweigerde opdrachten bereiken az niet'
+    # De run leest de definitie vlak voor de uitrol, niet in mode check: die opdracht staat daar niet op de lijst.
+    Enable-AzSafeCheckOnly
+    try {
+        $thrown = $false
+        try { [void] (Invoke-AzSafe -Arguments $show -SubscriptionId $subscription -Quiet) } catch { $thrown = $true }
+        Assert-True $thrown 'in mode check geweigerd'
+    }
+    finally {
+        Disable-AzSafeCheckOnly
+    }
+}
+
 Invoke-ImageTest -Name 'Geen directe az-aanroep buiten Invoke-AzSafe.ps1 in de scripts van de keten' -Action {
     $buildRoot = Join-Path (Get-ImageRoot) 'build'
     $files = @(Get-ChildItem -LiteralPath $buildRoot -Filter '*.ps1' -File)

@@ -19,6 +19,7 @@ $script:AzSafeSecrets = [System.Collections.Generic.List[string]]::new()
 # van een Marketplace-image lezen (vm image show), de bouw-VM stilleggen en generaliseren (vm deallocate, vm generalize),
 # Run Command met een inline script (vm run-command create, show en delete) en de extensies op de bouw-VM lezen en verwijderen
 # (vm extension list en delete). Een VM maken, starten of wijzigen en een extensie zetten kan niet: dat gaat alleen via een uitrol.
+# De features van een image-definitie mag de pipeline alleen lezen (sig image-definition show): een definitie maken, wijzigen of verwijderen gaat alleen via de uitrol van gallery.bicep.
 # De teststap leest van een VM die niet meer antwoordt de seriele log en de leesadressen van de beheerde boot diagnostics (vm boot-diagnostics get-boot-log en get-boot-log-uris, BootEvidence.Lib.ps1);
 # boot diagnostics aan- of uitzetten (enable en disable) staat er niet op.
 $script:AllowedAzCommands = @(
@@ -26,6 +27,7 @@ $script:AllowedAzCommands = @(
     '^deployment group (create|show|validate)$',
     '^image builder (run|show|show-runs|cancel|delete|list)$',
     '^sig image-version (create|list|show|update)$',
+    '^sig image-definition show$',
     '^resource list$',
     '^provider show$',
     '^monitor activity-log list$',

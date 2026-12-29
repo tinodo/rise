@@ -222,7 +222,8 @@ function Invoke-ImageBuildPreflight {
     # Mode test schrijft de definitie niet (er is geen build): dan zegt diskControllers niets over de versie die wordt getest.
     $writesDefinition = ($Context.Mode -ne 'test')
     if ($writesDefinition) {
-        Write-SafeLine "Schijfcontrollers van de image-definitie: $($diskControllers -join ' en ') (diskControllers in de configuratie; de bouw schrijft de definitie opnieuw, dus een configuratie zonder NVMe haalt het label weg voor de versies die daarna komen)."
+        $diskText = if ($diskControllers -ccontains 'NVMe') { "SCSI en NVMe vanaf versie $(Get-DiskControllerStartVersion -Config $config)" } else { 'alleen SCSI' }
+        Write-SafeLine "Schijfcontrollers van de image-definitie volgens de configuratie: $diskText (diskControllers). De run leest de definitie voor de uitrol: een feature is niet te verwijderen (gemeten), dus heeft de definitie al NVMe, dan houdt de run dat en waarschuwt ze als de configuratie het niet noemt."
     }
     if ($postBuild.Enabled) {
         $nvmeNote = if ($writesDefinition -and $diskControllers -ccontains 'NVMe' -and $postBuild.DiskController -cne 'NVMe') { ' NVMe staat wel in de definitie maar de test-VM start op SCSI: dat NVMe werkt, is dan niet gemeten.' } else { '' }
@@ -493,6 +494,9 @@ function New-BuildSummaryLine {
     foreach ($version in @($Facts.Versions)) {
         $lines.Add("| Versie in $($version.Gallery) | $($version.Version) ($($version.State)) |")
     }
+    foreach ($row in @(Get-OptionalProperty -InputObject $Facts -Name 'DiskControllers' -Default @())) {
+        $lines.Add("| Schijfcontrollers van de definitie in $($row.Gallery) | $($row.Text) |")
+    }
     if ($Facts.Error) {
         $lines.Add("| Fout | $($Facts.Error) |")
     }
@@ -722,6 +726,7 @@ function Invoke-ImageBuildAzure {
         StepResults = @()
         SourceExactVersion = ''
         Versions = @()
+        DiskControllers = @()
         Staging = $null
         Activity = $null
         Locks = @()
@@ -765,37 +770,55 @@ function Invoke-ImageBuildAzure {
         if ($networkGroup) { $lockGroups.Add($networkGroup) }
         $facts.Locks = @(@($lockGroups | Select-Object -Unique) | ForEach-Object { Get-AzLockSummary -ResourceGroup $_ })
 
-        $stub = New-ImageBuildParameters -Config $config -RunId $Context.RunId -RunAttempt $Context.RunAttempt -Repository $Context.Repository `
-            -CommitSha $Context.CommitSha -ImageVersion '2000.1.1' -ManifestJson $Preflight.Manifest.Json -PayloadScriptSha256 $Preflight.PayloadSha `
-            -PostPackSteps $Preflight.PostPackSteps -VmScripts $vmScripts -Now $now
-
-        $collectActivity = $true
-        # Elke uitrol wordt eerst gevalideerd (deployment group validate): een sjabloonfout stopt de run voordat er iets is gemaakt.
-        if ($null -ne $stub.Network) {
-            Invoke-ValidatedAzDeployment -ResourceGroup $stub.Network.ResourceGroup -Name "rise-aibnet-$($Context.RunId)" `
-                -TemplateFile $Preflight.Compiled['build-network'] -Parameters $stub.Network.Parameters -WorkDirectory $Context.WorkDirectory
-        }
-        $index = 0
-        foreach ($gallery in $stub.Galleries) {
-            $index++
-            Invoke-ValidatedAzDeployment -ResourceGroup $gallery.ResourceGroup -Name "rise-gallery-$index-$($Context.RunId)" `
-                -TemplateFile $Preflight.Compiled['gallery'] -Parameters $gallery.Parameters -WorkDirectory $Context.WorkDirectory
-        }
-
+        # Alleen lezen, voordat er iets is gemaakt: de versies in de galleries (het versienummer van deze run) en de feature DiskControllerTypes van de definities. Bestaat de gallery of de definitie
+        # nog niet (de eerste run), dan is er niets te lezen. Azure weigert een uitrol van de definitie die een bestaande feature weglaat (gemeten op 30 december 2026), dus de uitrol hieronder houdt
+        # wat er staat (Resolve-DiskControllerFeature). Haalt de versie van de run de startversie van NVMe niet, dan stopt de run hier, voordat er iets is gemaakt.
         $existing = [System.Collections.Generic.List[string]]::new()
         foreach ($gallery in $config.galleries) {
+            $description = "versies van gallery $($gallery.name) lezen"
             $list = Invoke-AzSafe -Arguments @(
                 'sig', 'image-version', 'list', '--resource-group', $gallery.resourceGroup, '--gallery-name', $gallery.name,
-                '--gallery-image-definition', $config.imageDefinition, '--query', '[].name', '--output', 'json') -Quiet -Description "versies van gallery $($gallery.name) lezen"
-            foreach ($name in @(ConvertFrom-AzJson -Raw $list.Raw)) { $existing.Add([string] $name) }
+                '--gallery-image-definition', $config.imageDefinition, '--query', '[].name', '--output', 'json') -AllowFailure -Quiet -Description $description
+            if (Assert-AzReadAnswer -Answer $list -Description $description) {
+                foreach ($name in @(ConvertFrom-AzJson -Raw $list.Raw)) { $existing.Add([string] $name) }
+            }
         }
         $version = Get-NextImageVersion -ExistingVersions @($existing) -Now $now
         $facts.ImageVersion = $version
         Write-SafeLine "Nieuwe imageversie: $version"
 
+        $diskFeatures = @{}
+        foreach ($gallery in $config.galleries) {
+            $live = Get-LiveDiskControllerFeature -ResourceGroup $gallery.resourceGroup -Gallery $gallery.name -ImageDefinition $config.imageDefinition
+            $resolved = Resolve-DiskControllerFeature -Config $config -Live $live
+            Assert-DiskControllerStartReached -Resolution $resolved -ImageVersion $version -Gallery $gallery.name
+            if ($resolved.Text -ne '') {
+                $facts.DiskControllers = @($facts.DiskControllers) + [pscustomobject]@{ Gallery = $gallery.name; Text = $resolved.Text }
+                Write-SafeLine "Schijfcontrollers van de definitie in gallery $($gallery.name): $($resolved.Text)."
+            }
+            if ($resolved.Warning -ne '') {
+                $facts.Warnings = @($facts.Warnings) + "Gallery $($gallery.name): $($resolved.Warning)"
+                Write-SafeLine "Waarschuwing: gallery $($gallery.name): $($resolved.Warning)"
+            }
+            $diskFeatures[$gallery.name] = $resolved
+        }
+
         $parameters = New-ImageBuildParameters -Config $config -RunId $Context.RunId -RunAttempt $Context.RunAttempt -Repository $Context.Repository `
             -CommitSha $Context.CommitSha -ImageVersion $version -ManifestJson $Preflight.Manifest.Json -PayloadScriptSha256 $Preflight.PayloadSha `
-            -PostPackSteps $Preflight.PostPackSteps -VmScripts $vmScripts -Now $now
+            -PostPackSteps $Preflight.PostPackSteps -VmScripts $vmScripts -Now $now -DiskControllerFeature $diskFeatures
+
+        $collectActivity = $true
+        # Elke uitrol wordt eerst gevalideerd (deployment group validate): een sjabloonfout stopt de run voordat er iets is gemaakt.
+        if ($null -ne $parameters.Network) {
+            Invoke-ValidatedAzDeployment -ResourceGroup $parameters.Network.ResourceGroup -Name "rise-aibnet-$($Context.RunId)" `
+                -TemplateFile $Preflight.Compiled['build-network'] -Parameters $parameters.Network.Parameters -WorkDirectory $Context.WorkDirectory
+        }
+        $index = 0
+        foreach ($gallery in $parameters.Galleries) {
+            $index++
+            Invoke-ValidatedAzDeployment -ResourceGroup $gallery.ResourceGroup -Name "rise-gallery-$index-$($Context.RunId)" `
+                -TemplateFile $Preflight.Compiled['gallery'] -Parameters $gallery.Parameters -WorkDirectory $Context.WorkDirectory
+        }
 
         # De groep van de run is van deze run: New-AzRunResourceGroup maakt hem alleen als hij nog niet bestaat en controleert de tags.
         New-AzRunResourceGroup -Parameters $parameters -RunId $Context.RunId

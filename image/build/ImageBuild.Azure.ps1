@@ -41,6 +41,52 @@ function Get-ShortText {
     return $flat
 }
 
+# Het antwoord van een leesaanroep die 'bestaat niet' mag zeggen omdat de run nog niets heeft gemaakt (de gallery of de definitie van de eerste run). Gelukt geeft $true,
+# ResourceNotFound geeft $false, elke andere fout geeft dezelfde fout als Invoke-AzSafe zonder -AllowFailure. De aanroep zelf staat bij de aanroeper, zodat de test van de az-vlaggen hem ziet.
+function Assert-AzReadAnswer {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Answer,
+
+        [Parameter(Mandatory)]
+        [string] $Description
+    )
+
+    if ($Answer.Success) {
+        return $true
+    }
+    if ($Answer.NotFound) {
+        return $false
+    }
+    throw "De az-opdracht is mislukt: $Description (exitcode $($Answer.ExitCode))$(if ($Answer.SafeError) { ': ' + $Answer.SafeError } else { '.' })"
+}
+
+# Alleen lezen: de feature DiskControllerTypes van de definitie zoals ze nu in de gallery staat, voordat de run de gallery uitrolt. $null als de gallery, de definitie of de feature er
+# niet is (de eerste run). Elke andere fout stopt de run: zonder te weten wat er staat kan de pipeline de feature niet behouden, en Azure weigert een uitrol die haar weglaat.
+function Get-LiveDiskControllerFeature {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $Gallery,
+
+        [Parameter(Mandatory)]
+        [string] $ImageDefinition
+    )
+
+    $description = "features van de definitie in gallery $Gallery lezen"
+    $answer = Invoke-AzSafe -Arguments @(
+        'sig', 'image-definition', 'show', '--resource-group', $ResourceGroup, '--gallery-name', $Gallery,
+        '--gallery-image-definition', $ImageDefinition, '--query', 'features', '--output', 'json') -AllowFailure -Quiet -Description $description
+    if (-not (Assert-AzReadAnswer -Answer $answer -Description $description)) {
+        return $null
+    }
+    return (ConvertTo-DiskControllerFeatureState -Features (ConvertFrom-AzJson -Raw $answer.Raw))
+}
+
 # De tags die de pipeline toont, met een vaste lijst van namen: de eigen tags van het project en de tags die Image Builder op zijn
 # staging-groep zet. Een andere tag kan van beleid of van iemand anders komen en wordt alleen geteld. Een waarde die niet de vorm van
 # een korte, gewone waarde heeft, wordt niet getoond (zie Get-SafeTagValue).
