@@ -79,7 +79,7 @@
       "name": "InitialProgram",
       "type": "String",
       "value": "C:\\Program Files\\RISE\\Shell\\RiseShell.exe",
-      "note": "Pad van de RISE-shell: vast pad onder Program Files, waar alleen beheerders kunnen schrijven. Besluit 2; in-box ADMX [BRON]. De shell zelf moet nog worden gebouwd."
+      "note": "Pad van de RISE-shell: vast pad onder Program Files, waar alleen beheerders kunnen schrijven. Besluit 2; in-box ADMX [BRON]. De shell is gebouwd en start als student onder de gehandhaafde lijst [GEMETEN runs 52459684480 en 52470506762]; in een AVD-sessie niet gemeten."
     },
     {
       "scope": "nonadmin",

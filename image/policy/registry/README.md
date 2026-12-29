@@ -161,14 +161,14 @@ Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens 
 
 - Het watermerk (`fEnableWatermarking` en vijf andere waarden): de namen en waarden komen uit een kopie van het AVD-beleidsbestand. Controleer ze tegen het officiële beleidsbestand.
 - Alle waarden van Office met de status `[ANECDOTE]`: controleer ze tegen de officiële ADMX van Office. De privacywaarden (`disconnectedstate`, `usercontentdisabled`, `downloadcontentdisabled`, `controllerconnectedservicesenabled`, `sendtelemetry`) zijn sinds de beoordeling voor het pakket `rise-office` `[BRON]` (Learn, *manage-privacy-controls*, 2026-12-17). `vbaoff` staat zowel per gebruiker als per computer, omdat de bronnen elkaar tegenspreken.
-- De hoofdschakelaar `ExploitGuard_ASR_Rules` komt alleen uit het ADMX-bestand van Windows. Het registerpad van de ASR-regels is afgeleid. Controleer het na het toepassen met `Get-MpPreference`.
+- De hoofdschakelaar `ExploitGuard_ASR_Rules` komt alleen uit het ADMX-bestand van Windows. Het registerpad van de ASR-regels was afgeleid: `Get-MpPreference` op de test-VM toonde na het toepassen alle 18 regels met de verwachte actie (15 Block, 3 Disabled) [GEMETEN runs 52459684480 en 52470506762].
 - `PackagerPrompt`: de waarde is betwist (2 volgens ASD ISM-1542, 0 volgens een GitHub-gids). Proef 6 beslist. De waarde staat buiten een Policies-sleutel. Een student kan zo'n waarde wijzigen en de engine ruimt hem niet op (beide live gemeten, met een testwaarde).
-- `d1e49aac-...` (PSExec en WMI) staat in blokmodus. De baseline voor 25H2 adviseert audit. Proef 9 meet het.
+- `d1e49aac-...` (PSExec en WMI) staat in blokmodus. De baseline voor 25H2 adviseert audit. In de bouwen van 2026.12.12 en 2026.12.13 toont `Get-MpPreference` Block [GEMETEN runs 52459684480 en 52470506762]; of Block ander beheer via WMI of PsExec hindert, is niet gemeten (proef 9).
 - Sessielimieten (`MaxConnectionTime` 8 uur, `MaxIdleTime` en `MaxDisconnectionTime` 1 uur): aannames. Het examen bepaalt de echte waarden.
 - `fInheritInitialProgram`, `InitialProgram` en `WorkDirectory` per gebruiker, in AVD met Entra-aanmelding: proef 1.
 - Edge Update-beleid staat op Learn als 'alleen AD-domein'. De werking op een Entra-VM is niet vastgesteld: proef 7.
 - `RemoveDefaultMicrosoftStorePackages` staat er alleen als blokkade tegen terugkeer (besluit 10): de build verwijdert de apps zelf, in de lockdown (`image/build/vm/Lockdown.ps1`; de lijst staat in `image/policy/lockdown.json`, de uitleg in `image/policy/lockdown.md`). Het beleid werkt alleen op Enterprise en Education vanaf 24H2. Voor een gegeneraliseerde Azure-VM is het niet gedocumenteerd. De namen van de pakketten komen uit het ADMX-bestand van Windows (`AppxPackageManager.admx`). Alleen de twee Copilot-apps en Teams staan erin.
-- VBS, geheugenintegriteit en Credential Guard: of ze op elke toegestane VM-maat echt draaien en wat het doet met de Entra-aanmelding: proef 9.
+- VBS, geheugenintegriteit en Credential Guard: op Standard_D4s_v5 meldde de probe ready=true, dus VBS en HVCI draaiden, en de VM koppelde aan Entra en de host registreerde in AVD [GEMETEN runs 52459684480, 52470506762 en 52437452079]. Niet gemeten: andere toegestane VM-maten, of Credential Guard zelf draait (de probe controleert het niet) en de aanmelding van een student (proef 9).
 
 ### Werking van Registry.pol
 

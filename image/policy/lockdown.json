@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "description": "Gegevens voor image/build/vm/Lockdown.ps1, de laatste stap van de build voordat Image Builder sysprep draait. Een naam in een lijst 'remove' of 'disable' wordt aangepakt als hij bestaat; een naam die niet bestaat is geen fout. Wat in geen enkele lijst staat, blijft ongemoeid. De lijsten 'keep' vormen de lijst 'niet aanraken': geen punt van een andere lijst mag erin vallen. Elk punt heeft een reden, een bron en een bewijsstatus: BRON (Microsoft-documentatie of in-box ADMX), AFGELEID (volgt uit een bron en het ontwerp), ANECDOTE (alleen een bron van een derde) of AANNAME (geen bron; een VM moet het bevestigen). Toelichting: image/policy/lockdown.md.",
+  "description": "Gegevens voor image/build/vm/Lockdown.ps1, de laatste stap van de build voor het vastleggen: bij de bouwmethode vm (de standaard) volgen daarna de markering, een herstart en sysprep (Prepare-Capture.ps1), bij aib draait Image Builder sysprep. Een naam in een lijst 'remove' of 'disable' wordt aangepakt als hij bestaat; een naam die niet bestaat is geen fout. Wat in geen enkele lijst staat, blijft ongemoeid. De lijsten 'keep' vormen de lijst 'niet aanraken': geen punt van een andere lijst mag erin vallen. Elk punt heeft een reden, een bron en een bewijsstatus: BRON (Microsoft-documentatie of in-box ADMX), AFGELEID (volgt uit een bron en het ontwerp), ANECDOTE (alleen een bron van een derde) of AANNAME (geen bron; een VM moet het bevestigen). Toelichting: image/policy/lockdown.md.",
   "appx": {
     "remove": [
       {
@@ -299,8 +299,8 @@
     "uninstall": {
       "setupPaths": ["SysWOW64\\OneDriveSetup.exe", "System32\\OneDriveSetup.exe"],
       "arguments": "/uninstall",
-      "reason": "OneDrive is uit het image (besluit 8). De deinstallatie haalt een bestaande installatie weg. Het beleid DisableFileSyncNGSC in windows.json staat daar los van en wordt hier niet herhaald.",
-      "source": "ontwerp besluit 8; notitie i3 par. 6 (verwijderen van OneDrive [OPEN]); Learn sharepoint/per-machine-installation beschrijft alleen het installeren met /allusers",
+      "reason": "OneDrive is uit het image (besluit 8). De deinstallatie haalt een bestaande installatie weg. OneDriveSetup.exe staat sinds image 2026.12.12 ook op de verbodsbasis (block-list.json). Het beleid DisableFileSyncNGSC in windows.json staat daar los van en wordt hier niet herhaald.",
+      "source": "ontwerp besluit 8; notitie i3 par. 6 (verwijderen van OneDrive [OPEN]); Learn sharepoint/per-machine-installation beschrijft alleen het installeren met /allusers; GEMETEN run 52459684480 en 52470506762: afsluitcode -2147219813 (0x8004069B), betekenis niet gemeten, daarna OneDrive.exe afwezig en een vers profiel schoon",
       "evidence": "AANNAME"
     },
     "defaultUser": {
@@ -328,13 +328,13 @@
     "keep": [
       {
         "name": "RdAgent",
-        "reason": "Azure-agent. De verborgen laatste stap van Image Builder wacht tot deze dienst draait.",
+        "reason": "Azure-agent. De verborgen laatste stap van Image Builder wacht tot deze dienst draait. Bij de bouwmethode vm stuurt de pipeline de bouw-VM met Run Command en is de agent ook nodig [GEMETEN run 52470506762: 26 Run Commands].",
         "source": "notitie i5 par. 3 (S4, S9)",
         "evidence": "BRON"
       },
       {
         "name": "WindowsAzureGuestAgent",
-        "reason": "Azure-agent. De verborgen laatste stap van Image Builder wacht tot deze dienst draait.",
+        "reason": "Azure-agent. De verborgen laatste stap van Image Builder wacht tot deze dienst draait. Bij de bouwmethode vm stuurt de pipeline de bouw-VM met Run Command en is de agent ook nodig [GEMETEN run 52470506762: 26 Run Commands].",
         "source": "notitie i5 par. 3 (S4, S9)",
         "evidence": "BRON"
       },
