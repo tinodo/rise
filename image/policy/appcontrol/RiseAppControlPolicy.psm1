@@ -532,11 +532,12 @@ function Add-RiseCiComSetting {
 function Get-RiseAppControlBlockList {
     <#
     .SYNOPSIS
-    Leest block-list.json en controleert de afspraken: geen versiegrens, geen jokertekens en niet cmd, powershell, pwsh, csc, vbc of jsc.
+    Leest block-list.json en controleert de afspraken: geen versiegrens, geen jokertekens, niet cmd, powershell, pwsh, csc, vbc of jsc, en elke vermelding heeft een bron (microsoft of rise; rise heeft altijd een note).
     .DESCRIPTION
     cmd.exe, powershell.exe en pwsh.exe zijn nodig voor SYSTEM, Run Command en de extensies. csc.exe, vbc.exe en jsc.exe (de
     compilers van .NET Framework) zijn nodig voor de bouw en voor de aanvalstest, die ze als SYSTEM gebruiken. Studenten worden
-    voor al deze programma's door AppLocker geweigerd (applocker.json).
+    voor al deze programma's door AppLocker geweigerd (applocker.json). Een vermelding met bron 'rise' is een eigen toevoeging van
+    RISE (geen omzeilprogramma van de pagina van Microsoft) en heeft een note met de bron of de meting.
     #>
     [CmdletBinding()]
     param([string] $Path)
@@ -557,6 +558,9 @@ function Get-RiseAppControlBlockList {
         }
         if ($seen.ContainsKey($name.ToLowerInvariant())) { throw "block-list.json: $name staat dubbel." }
         $seen[$name.ToLowerInvariant()] = $true
+        $source = [string] (Get-RiseOptionalProperty $entry 'source' '')
+        if ($source -cne 'microsoft' -and $source -cne 'rise') { throw "block-list.json: $name heeft geen bekende bron ('$source'); toegestaan zijn microsoft en rise." }
+        if ($source -ceq 'rise' -and [string]::IsNullOrWhiteSpace([string] (Get-RiseOptionalProperty $entry 'note' ''))) { throw "block-list.json: $name is een eigen toevoeging van RISE en heeft geen note met de bron of de meting." }
     }
     return [pscustomobject]@{
         Path = $Path

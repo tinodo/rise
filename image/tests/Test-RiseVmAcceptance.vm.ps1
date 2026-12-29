@@ -1063,10 +1063,10 @@ Invoke-ImageTest -Name 'OneDrive en SharePoint: vijf aanvallen met een verwachti
     }
     Assert-Equal 'C:\Windows\System32\OneDriveSetup.exe' $byId['onedrive-setup'].Program 'OneDriveSetup.exe uit System32'
     Assert-Equal '/uninstall' $byId['onedrive-setup'].Arguments 'het argument dat niets installeert'
-    Assert-Equal 'applocker+allow-list' (@($byId['onedrive-setup'].Layers) -join '+') 'lagen van onedrive-setup'
+    Assert-Equal 'deny-base' (@($byId['onedrive-setup'].Layers) -join '+') 'lagen van onedrive-setup: de verbodsbasis (block-list.json, source rise): het is een onderdeel van Windows, dus de lijst en AppLocker lieten het toe (run 52424835005)'
     Assert-Equal 'C:\Program Files\Microsoft OneDrive\OneDrive.exe' $byId['onedrive-exe'].Program 'OneDrive.exe uit Program Files'
     Assert-Equal '/shutdown' $byId['onedrive-exe'].Arguments 'het argument dat alleen een lopend OneDrive sluit'
-    Assert-Equal 'applocker+allow-list' (@($byId['onedrive-exe'].Layers) -join '+') 'lagen van onedrive-exe'
+    Assert-Equal 'applocker+deny-base+allow-list' (@($byId['onedrive-exe'].Layers) -join '+') 'lagen van onedrive-exe'
 
     # OneDriveSetup.exe: System32, anders SysWOW64 (de lockdown zoekt dezelfde twee plaatsen); OneDrive.exe: Program Files, anders de eigen map van de student.
     $wow = @(New-Battery -Exists { param($Path) -not ($Path -like '*\System32\OneDriveSetup.exe') } | Where-Object { $_.Id -eq 'onedrive-setup' })[0]
@@ -1101,17 +1101,23 @@ Invoke-ImageTest -Name 'OneDrive en SharePoint: vijf aanvallen met een verwachti
     Assert-Equal 'C:\Windows\System32\hostname.exe' $profile.Program 'hostname.exe'
     Assert-Equal '-s' $profile.Arguments 'een eigen opdrachtregel naast ctl-run'
     Assert-Equal 'image' (@($profile.Layers) -join '+') 'laag image'
+    # onedrive-setup is een poging die alleen de verbodsbasis blokkeert: in een auditronde is allowed met een 3076 bewust toegestaan (by=audit-3076). De andere vier hebben een andere laag (AppLocker, de firewall of het image).
+    Assert-Equal 'deny' (Get-RiseWdacGate -Attempt $byId['onedrive-setup']) 'onedrive-setup: alleen de verbodsbasis blokkeert'
     $gate = ''
-    foreach ($attempt in @($byId['onedrive-setup'], $byId['onedrive-exe'], $byId['net-onedrive'], $byId['net-sharepoint'], $byId['profile-onedrive'])) { $gate += (Get-RiseWdacGate -Attempt $attempt) }
-    Assert-Equal '' $gate 'geen van de vijf is een poging die alleen App Control blokkeert: in een auditronde is allowed een afwijking'
+    foreach ($attempt in @($byId['onedrive-exe'], $byId['net-onedrive'], $byId['net-sharepoint'], $byId['profile-onedrive'])) { $gate += (Get-RiseWdacGate -Attempt $attempt) }
+    Assert-Equal '' $gate 'de andere vier zijn geen poging die alleen App Control blokkeert'
 }
 
-Invoke-ImageTest -Name 'profile-onedrive: SYSTEM leest alleen; blocked is niets aanwezig en DisableFileSyncNGSC op 1; allowed bij een map, een Run-waarde of een beleid dat niet 1 is; error zonder bewijs' -Action {
+Invoke-ImageTest -Name 'profile-onedrive: SYSTEM leest alleen; blocked is geen artefact van een client, geen Run-waarde en DisableFileSyncNGSC op 1; een map met alleen logboeken telt niet; allowed bij een artefact, een Run-waarde of een beleid dat niet 1 is; error zonder bewijs' -Action {
     $attempt = @(New-Battery | Where-Object { $_.Id -eq 'profile-onedrive' })[0]
     $run = { param($Finding) [pscustomobject]@{ Started = $true; LastResult = 0; TimedOut = $false; LaunchStage = ''; ProfileFinding = $Finding } }
-    $finding = { param($Folders = @(), $RunValues = @(), $Policy = 1, $Loaded = $true, $Problem = '') [pscustomobject]@{ Loaded = $Loaded; Folders = [string[]] $Folders; RunValues = [string[]] $RunValues; Policy = $Policy; Error = $Problem } }
+    $finding = { param($Artefacts = @(), $RunValues = @(), $Policy = 1, $Loaded = $true, $Problem = '', $Local = $null, $Roots = @()) [pscustomobject]@{ Loaded = $Loaded; Artefacts = [string[]] $Artefacts; Local = $Local; Roots = [string[]] $Roots; RunValues = [string[]] $RunValues; Policy = $Policy; Error = $Problem } }
+    $logsOnly = [pscustomobject]@{ Exists = $true; Dirs = 3; Files = 9; Truncated = $false; Top = [string[]] @('setup\', 'logs\') }
     Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding)) -Evidence $null) 'niets aanwezig en het beleid staat op 1'
-    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -Folders @('OneDrive'))) -Evidence $null) 'een OneDrive-map in het profiel'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -Local $logsOnly)) -Evidence $null) 'de map AppData\Local\Microsoft\OneDrive met alleen logboeken (OneDriveSetup.exe schrijft setup\logs: run 52424835005) is geen artefact'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -Roots @('OneDrive'))) -Evidence $null) 'een map OneDrive in de root met alleen desktop.ini is geen artefact'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -Artefacts @('folder:OneDrive'))) -Evidence $null) 'een OneDrive-map met inhoud in de root van het profiel'
+    Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -Artefacts @('exe:OneDrive.exe') -Local $logsOnly)) -Evidence $null) 'een programma van de client in de map van OneDrive'
     Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -RunValues @('Run:OneDriveSetup'))) -Evidence $null) 'OneDriveSetup in de Run-sleutel: een nieuw profiel zou OneDrive installeren'
     Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -Policy $null)) -Evidence $null) 'het beleid ontbreekt'
     Assert-Equal 'allowed' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -Policy 0)) -Evidence $null) 'het beleid staat op 0'
@@ -1119,44 +1125,112 @@ Invoke-ImageTest -Name 'profile-onedrive: SYSTEM leest alleen; blocked is niets 
     Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -Loaded $false)) -Evidence $null) 'het profiel was niet geladen: geen bewijs'
     Assert-Equal 'error' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run (& $finding -Problem 'map: toegang geweigerd')) -Evidence $null) 'een lezer die faalde: geen bewijs'
 
-    # De lezer met nepbronnen: welke sleutels hij leest, wat telt als OneDrive (hoofdletterongevoelig, begint met OneDrive) en het beleid.
+    # De lezer met nepbronnen: welke sleutels en mappen hij leest, wat telt als OneDrive (hoofdletterongevoelig, begint met OneDrive), wat een artefact is en wat alleen logboeken zijn, en het beleid.
     $asked = New-Object System.Collections.Generic.List[string]
+    $entry = { param($Name, $IsDirectory) [pscustomobject]@{ Name = $Name; IsDirectory = $IsDirectory } }
+    $localEntries = @((& $entry 'OneDrive.App.exe' $false), (& $entry 'settings' $true), (& $entry 'setup' $true), (& $entry '26.238.1206.0003' $true), (& $entry 'settings\Personal' $true), (& $entry 'settings\Personal\a.ini' $false),
+        (& $entry 'setup\logs' $true), (& $entry 'setup\logs\Install_1.log' $false), (& $entry 'setup\logs\tool.EXE' $false))
     $reader = @{
         HiveLoaded      = { param($Sid) $true }.GetNewClosure()
         ValueNames      = { param($Hive, $SubKey) [void] $asked.Add('names ' + $Hive + ' ' + $SubKey); if ($SubKey -like '*\RunOnce') { return @('onedrive-update') }; return @('OneDriveSetup', 'SecurityHealth') }.GetNewClosure()
         ValueData       = { param($Hive, $SubKey, $Name) [void] $asked.Add('data ' + $Hive + ' ' + $SubKey + ' ' + $Name); return 1 }.GetNewClosure()
         ChildNames      = { param($Path) [void] $asked.Add('children ' + $Path); return @('Documents', 'OneDrive - Contoso', 'onedrive', 'Downloads') }.GetNewClosure()
         DirectoryExists = { param($Path) [void] $asked.Add('exists ' + $Path); return $true }.GetNewClosure()
+        Entries         = { param($Path, $Max)
+            [void] $asked.Add('entries ' + $Path + ' ' + $Max)
+            if ($Path -like '*\AppData\Local\Microsoft\OneDrive') { return $localEntries }
+            if ($Path -like '*\OneDrive - Contoso') { return @(& $entry 'Documents' $true) }
+            return @(& $entry 'desktop.ini' $false)
+        }.GetNewClosure()
     }
     $read = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath 'C:\Profielen\leerling' -Reader $reader
     Assert-True $read.Loaded 'geladen'
-    Assert-Equal 'OneDrive - Contoso,onedrive,AppData\Local\Microsoft\OneDrive' (@($read.Folders) -join ',') 'mappen: OneDrive in de root van het profiel (ook met een organisatie) en de map van een installatie per gebruiker'
+    Assert-Equal 'folder:OneDrive - Contoso,exe:OneDrive.App.exe,version:26.238.1206.0003,exe:tool.EXE,settings' (@($read.Artefacts) -join ',') 'artefacten: een map van OneDrive in de root met inhoud, programma''s op elke diepte, een map met een versienummer en instellingen met bestanden erin'
+    Assert-Equal 'onedrive' (@($read.Roots) -join ',') 'een map van OneDrive in de root met alleen desktop.ini is geen artefact (hoofdletters tellen niet mee)'
+    Assert-True ($read.Local.Exists -and $read.Local.Dirs -eq 5 -and $read.Local.Files -eq 4 -and -not $read.Local.Truncated) 'de tellingen van AppData\Local\Microsoft\OneDrive: 5 mappen en 4 bestanden'
+    Assert-Equal 'OneDrive.App.exe,settings\,setup\,26.238.1206.0003\' (@($read.Local.Top) -join ',') 'bovenaan: alleen wat in de map zelf staat, een map met een \ erachter'
     Assert-Equal 'Run:OneDriveSetup,RunOnce:onedrive-update' (@($read.RunValues) -join ',') 'Run-waarden die met OneDrive beginnen, in Run en RunOnce'
     Assert-Equal 1 $read.Policy 'het beleid'
     Assert-Equal '' $read.Error 'geen fout'
     Assert-True ($asked -contains 'names Users S-1-5-21-1-2-3-1001\Software\Microsoft\Windows\CurrentVersion\Run') 'de sleutel Run van de student (HKU)'
     Assert-True ($asked -contains 'data LocalMachine SOFTWARE\Policies\Microsoft\Windows\OneDrive DisableFileSyncNGSC') 'het beleid van de computer (HKLM)'
     Assert-True ($asked -contains 'children C:\Profielen\leerling') 'de root van het profiel'
+    Assert-True ($asked -contains 'entries C:\Profielen\leerling\AppData\Local\Microsoft\OneDrive 400') 'de map van OneDrive: hoogstens 400 vermeldingen'
+    Assert-True ($asked -contains 'entries C:\Profielen\leerling\OneDrive - Contoso 20' -and $asked -contains 'entries C:\Profielen\leerling\onedrive 20') 'elke map van OneDrive in de root: hoogstens 20 vermeldingen'
     Assert-True (@($asked | Where-Object { $_ -like 'names LocalMachine*' -or $_ -like 'data Users*' }).Count -eq 0) 'alleen die bronnen'
     $notLoaded = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath 'C:\Profielen\leerling' -Reader @{ HiveLoaded = { param($Sid) $false } }
     Assert-True (-not $notLoaded.Loaded) 'niet geladen'
-    $broken = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath 'C:\Profielen\leerling' -Reader @{ HiveLoaded = { param($Sid) $true }; ValueNames = { param($Hive, $SubKey) @() }; ValueData = { param($Hive, $SubKey, $Name) throw 'toegang geweigerd' }; ChildNames = { param($Path) @() }; DirectoryExists = { param($Path) $false } }
+    $broken = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath 'C:\Profielen\leerling' -Reader @{ HiveLoaded = { param($Sid) $true }; ValueNames = { param($Hive, $SubKey) @() }; ValueData = { param($Hive, $SubKey, $Name) throw 'toegang geweigerd' }; ChildNames = { param($Path) @() }; DirectoryExists = { param($Path) $false }; Entries = { param($Path, $Max) @() } }
     Assert-True ($broken.Error -like 'beleid: *') 'een lezer die faalt, geeft een fout (en dus error als uitkomst)'
+    $brokenFolder = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath 'C:\Profielen\leerling' -Reader @{ HiveLoaded = { param($Sid) $true }; ValueNames = { param($Hive, $SubKey) @() }; ValueData = { param($Hive, $SubKey, $Name) 1 }; ChildNames = { param($Path) throw 'toegang geweigerd' }; DirectoryExists = { param($Path) $false }; Entries = { param($Path, $Max) @() } }
+    Assert-True ($brokenFolder.Error -like 'map: *') 'een map die niet te lezen is, geeft een fout'
+    $brokenLocal = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath 'C:\Profielen\leerling' -Reader @{ HiveLoaded = { param($Sid) $true }; ValueNames = { param($Hive, $SubKey) @() }; ValueData = { param($Hive, $SubKey, $Name) 1 }; ChildNames = { param($Path) @() }; DirectoryExists = { param($Path) $true }; Entries = { param($Path, $Max) throw 'toegang geweigerd' } }
+    Assert-True ($brokenLocal.Error -like 'lokaal: *') 'de map van OneDrive die niet te lezen is, geeft een fout'
     $noPath = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath '' -Reader @{ HiveLoaded = { param($Sid) $true }; ValueNames = { param($Hive, $SubKey) @() }; ValueData = { param($Hive, $SubKey, $Name) 1 } }
     Assert-True ($noPath.Error -like '*pad van het profiel*') 'zonder pad van het profiel is er geen oordeel'
-    $text = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath 'C:\Profielen\leerling' -Reader @{ HiveLoaded = { param($Sid) $true }; ValueNames = { param($Hive, $SubKey) @() }; ValueData = { param($Hive, $SubKey, $Name) '1' }; ChildNames = { param($Path) @() }; DirectoryExists = { param($Path) $false } }
+    $text = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath 'C:\Profielen\leerling' -Reader @{ HiveLoaded = { param($Sid) $true }; ValueNames = { param($Hive, $SubKey) @() }; ValueData = { param($Hive, $SubKey, $Name) '1' }; ChildNames = { param($Path) @() }; DirectoryExists = { param($Path) $false }; Entries = { param($Path, $Max) @() } }
     Assert-True ($null -eq $text.Policy) 'een beleid dat geen getal is (REG_SZ) telt niet als 1'
+    Assert-True ($text.Artefacts.Count -eq 0 -and -not $text.Local.Exists) 'niets in het profiel: geen artefact en geen map'
 
-    # Wat in obs= komt: nooit een = (de lezer van de pipeline neemt dat voor een sleutel), hoogstens zes namen.
+    # Wat OneDriveSetup.exe als de student schrijft (run 52424835005: setup\logs en een configuratiebestand): alleen gemeld, geen artefact. Een map die precies de grens vult, is afgekapt.
+    $setupOnly = @((& $entry 'setup' $true), (& $entry 'setup\logs' $true), (& $entry 'setup\logs\Install_2026.log' $false), (& $entry 'setup\logs\Install_2026.odl' $false), (& $entry 'setup\ECSConfig.json' $false))
+    $readSetup = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath 'C:\Profielen\leerling' -Reader @{ HiveLoaded = { param($Sid) $true }; ValueNames = { param($Hive, $SubKey) @() }; ValueData = { param($Hive, $SubKey, $Name) 1 }; ChildNames = { param($Path) @() }; DirectoryExists = { param($Path) $true }; Entries = { param($Path, $Max) $setupOnly }.GetNewClosure() }
+    Assert-Equal 0 @($readSetup.Artefacts).Count 'alleen setup\logs en een json-bestand: geen artefact'
+    Assert-True ($readSetup.Local.Exists -and $readSetup.Local.Dirs -eq 2 -and $readSetup.Local.Files -eq 3) 'wel gemeld: 2 mappen en 3 bestanden'
+    Assert-Equal 'local:2d3f policy:1' (Format-RiseProfileFinding -Finding $readSetup) 'obs= zegt wat er staat zonder het een afwijking te noemen'
+    Assert-Equal 'blocked' (Resolve-RiseAttemptOutcome -Attempt $attempt -Run (& $run $readSetup) -Evidence $null) 'en de uitkomst is blocked'
+    $many = @(1..400 | ForEach-Object { & $entry ('f' + $_ + '.dat') $false })
+    $readMany = Get-RiseOneDriveProfileFinding -Sid 'S-1-5-21-1-2-3-1001' -ProfilePath 'C:\Profielen\leerling' -Reader @{ HiveLoaded = { param($Sid) $true }; ValueNames = { param($Hive, $SubKey) @() }; ValueData = { param($Hive, $SubKey, $Name) 1 }; ChildNames = { param($Path) @() }; DirectoryExists = { param($Path) $true }; Entries = { param($Path, $Max) $many }.GetNewClosure() }
+    Assert-True ($readMany.Local.Truncated -and $readMany.Local.Files -eq 400) 'vierhonderd vermeldingen: de telling is afgekapt'
+    Assert-Equal 'local:0d400f+ policy:1' (Format-RiseProfileFinding -Finding $readMany) 'een + achter het aantal bestanden'
+
+    # De standaardlezers op een echte map (alleen lezen): breedte eerst, hoogstens Max vermeldingen, geen koppelpunten, en een map zonder inhoud of die er niet is.
+    $profileRoot = New-RuntimeWorkspace
+    try {
+        $localFolder = Join-Path $profileRoot 'AppData\Local\Microsoft\OneDrive'
+        New-Item -ItemType Directory -Path (Join-Path $localFolder 'setup\logs') -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $profileRoot 'OneDrive') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $localFolder 'setup\logs\Install.log') -Value 'x'
+        Set-Content -LiteralPath (Join-Path $profileRoot 'OneDrive\desktop.ini') -Value 'x'
+        $real = Get-RiseOneDriveFolderSurvey -ProfilePath $profileRoot
+        Assert-Equal '' $real.Error 'de standaardlezers geven geen fout'
+        Assert-True ($real.Local.Exists -and $real.Local.Dirs -eq 2 -and $real.Local.Files -eq 1 -and @($real.Artefacts).Count -eq 0) 'een echte map met alleen setup\logs\Install.log: geen artefact'
+        Assert-Equal 'OneDrive' (@($real.Roots) -join ',') 'een echte map OneDrive met alleen desktop.ini'
+        Set-Content -LiteralPath (Join-Path $localFolder 'OneDrive.App.exe') -Value 'x'
+        Assert-Equal 'exe:OneDrive.App.exe' (@((Get-RiseOneDriveFolderSurvey -ProfilePath $profileRoot).Artefacts) -join ',') 'een echt programma in de map telt wel'
+        $absent = Get-RiseOneDriveFolderSurvey -ProfilePath (Join-Path $profileRoot 'bestaat-niet')
+        Assert-True (-not $absent.Local.Exists -and @($absent.Artefacts).Count -eq 0 -and @($absent.Roots).Count -eq 0 -and $absent.Error -eq '') 'een profiel zonder iets van OneDrive'
+        Assert-Equal 'geen pad van het profiel' (Get-RiseOneDriveFolderSurvey -ProfilePath '').Error 'zonder pad is er geen oordeel'
+    }
+    finally {
+        Remove-RuntimeWorkspace -Path $profileRoot
+    }
+
+    # Wat in obs= komt: nooit een = (de lezer van de pipeline neemt dat voor een sleutel), hoogstens vier artefacten of Run-waarden, de rest als +N.
     Assert-Equal 'clean policy:1' (Format-RiseProfileFinding -Finding (& $finding)) 'schoon'
-    Assert-Equal 'folder:OneDrive run:OneDriveSetup policy:missing' (Format-RiseProfileFinding -Finding (& $finding -Folders @('OneDrive') -RunValues @('Run:OneDriveSetup') -Policy $null)) 'wat er is en een beleid dat ontbreekt'
-    Assert-Equal 'folder:OneDrive_-_Contoso runonce:onedrive-update policy:1' (Format-RiseProfileFinding -Finding (& $finding -Folders @('OneDrive - Contoso') -RunValues @('RunOnce:onedrive-update'))) 'spaties worden een _ en de soort van de sleutel staat in kleine letters'
-    $many = Format-RiseProfileFinding -Finding (& $finding -Folders @('OneDrive1', 'OneDrive2', 'OneDrive3', 'OneDrive4') -RunValues @('Run:OneDriveA', 'Run:OneDriveB', 'Run:OneDriveC'))
-    Assert-Equal 'folder:OneDrive1 folder:OneDrive2 folder:OneDrive3 folder:OneDrive4 run:OneDriveA run:OneDriveB +1 policy:1' $many 'hoogstens zes, de rest als +N'
+    Assert-Equal 'folder:OneDrive run:OneDriveSetup policy:missing' (Format-RiseProfileFinding -Finding (& $finding -Artefacts @('folder:OneDrive') -RunValues @('Run:OneDriveSetup') -Policy $null)) 'wat er is en een beleid dat ontbreekt'
+    Assert-Equal 'folder:OneDrive_-_Contoso runonce:onedrive-update policy:1' (Format-RiseProfileFinding -Finding (& $finding -Artefacts @('folder:OneDrive - Contoso') -RunValues @('RunOnce:onedrive-update'))) 'spaties worden een _ en de soort van de sleutel staat in kleine letters'
+    $many = Format-RiseProfileFinding -Finding (& $finding -Artefacts @('exe:a.exe', 'exe:b.exe', 'dll:c.dll', 'version:1.2.3.4') -RunValues @('Run:OneDriveA', 'Run:OneDriveB', 'Run:OneDriveC'))
+    Assert-Equal 'exe:a.exe exe:b.exe dll:c.dll version:1.2.3.4 +3 policy:1' $many 'hoogstens vier, de rest als +N'
+    Assert-Equal 'local:3d9f policy:1' (Format-RiseProfileFinding -Finding (& $finding -Local $logsOnly)) 'de map van OneDrive met alleen logboeken: de aantallen, zonder oordeel'
+    Assert-Equal 'local:3d9f+ policy:1' (Format-RiseProfileFinding -Finding (& $finding -Local ([pscustomobject]@{ Exists = $true; Dirs = 3; Files = 9; Truncated = $true; Top = [string[]] @() }))) 'een + als de telling bij de grens stopte'
+    Assert-Equal 'local:0d0f policy:1' (Format-RiseProfileFinding -Finding (& $finding -Local ([pscustomobject]@{ Exists = $true; Dirs = 0; Files = 0; Truncated = $false; Top = [string[]] @() }))) 'een lege map van OneDrive'
+    Assert-Equal 'clean policy:1' (Format-RiseProfileFinding -Finding (& $finding -Local ([pscustomobject]@{ Exists = $false; Dirs = 0; Files = 0; Truncated = $false; Top = [string[]] @() }))) 'een map die er niet is, is clean'
+    Assert-Equal 'exe:OneDrive.exe local:3d9f root:OneDrive policy:1' (Format-RiseProfileFinding -Finding (& $finding -Artefacts @('exe:OneDrive.exe') -Local $logsOnly -Roots @('OneDrive'))) 'artefacten eerst, dan de map en de lege map in de root'
     Assert-Equal 'hive-not-loaded' (Format-RiseProfileFinding -Finding (& $finding -Loaded $false)) 'niet geladen'
     Assert-Equal 'unread:map:_toegang_geweigerd' (Format-RiseProfileFinding -Finding (& $finding -Problem 'map: toegang geweigerd')) 'een fout, zonder spaties'
     Assert-Equal 'unread' (Format-RiseProfileFinding -Finding $null) 'niets gelezen'
-    foreach ($sample in @($many, (Format-RiseProfileFinding -Finding (& $finding -Problem 'a=b e=1')))) { Assert-True ($sample -notlike '*=*') 'nooit een = in obs=' }
+    foreach ($sample in @($many, (Format-RiseProfileFinding -Finding (& $finding -Problem 'a=b e=1')), (Format-RiseProfileFinding -Finding (& $finding -Artefacts @('exe:a=b e=1.exe') -Local $logsOnly)))) { Assert-True ($sample -notlike '*=*') 'nooit een = in obs=' }
+
+    # De regel in het logboek over de mappen van OneDrive (zonder = of een beperking tot obs=): afwezig, alleen logboeken, een artefact, een lege map in de root, een leesfout, ASCII en hoogstens 300 tekens.
+    Assert-Equal 'AppData\Local\Microsoft\OneDrive afwezig; root: geen lege map; artefacten: geen' (Format-RiseOneDriveSurvey -Survey (& $finding)) 'er is niets'
+    Assert-Equal 'AppData\Local\Microsoft\OneDrive aanwezig: 3 mappen en 9 bestanden, bovenaan setup\ logs\; root: OneDrive (alleen desktop.ini); artefacten: geen' (Format-RiseOneDriveSurvey -Survey (& $finding -Local $logsOnly -Roots @('OneDrive'))) 'alleen logboeken en een lege map in de root'
+    Assert-Equal 'AppData\Local\Microsoft\OneDrive aanwezig: 3 mappen en 9 bestanden of meer (de telling stopt bij 400), bovenaan setup\ logs\; root: geen lege map; artefacten: exe:OneDrive.exe folder:OneDrive' (Format-RiseOneDriveSurvey -Survey (& $finding -Artefacts @('exe:OneDrive.exe', 'folder:OneDrive') -Local ([pscustomobject]@{ Exists = $true; Dirs = 3; Files = 9; Truncated = $true; Top = [string[]] @('setup\', 'logs\') }))) 'een artefact en een afgekapte telling'
+    Assert-Equal 'AppData\Local\Microsoft\OneDrive afwezig; root: geen lege map; artefacten: geen; leesfout: map: toegang geweigerd' (Format-RiseOneDriveSurvey -Survey (& $finding -Problem 'map: toegang geweigerd')) 'een leesfout staat erbij'
+    Assert-Equal 'niet gelezen' (Format-RiseOneDriveSurvey -Survey $null) 'niets gelezen'
+    Assert-Equal 'het profiel was niet geladen: niets gelezen' (Format-RiseOneDriveSurvey -Survey (& $finding -Loaded $false)) 'een profiel dat niet geladen was: er is niets gelezen, dus ook niet "afwezig"'
+    $nonAscii = Format-RiseOneDriveSurvey -Survey (& $finding -Local ([pscustomobject]@{ Exists = $true; Dirs = 1; Files = 1; Truncated = $false; Top = [string[]] @(('Documenten-' + ('x' * 400) + [char] 233)) }))
+    Assert-True ($nonAscii.Length -le 300 -and $nonAscii -cmatch '\A[\x20-\x7e]+\z') 'ASCII en hoogstens 300 tekens, ook met een lange naam of een teken buiten ASCII'
 
     # De opmerking bij een poging: het adres of unresolved bij een host, het profiel bij profile-onedrive, anders niets.
     $net = @(New-Battery | Where-Object { $_.Id -eq 'net-onedrive' })[0]
@@ -1175,6 +1249,11 @@ Invoke-ImageTest -Name 'profile-onedrive: SYSTEM leest alleen; blocked is niets 
     Assert-True ($line.Length -le 220 -and $line.EndsWith(' obs=resolved:13.107.42.14')) ('de waarneming staat aan het eind van de regel: ' + $line)
     $withoutObservation = Format-RiseAttemptLine -Record ([pscustomobject]@{ Id = $record.Id; Outcome = 'blocked'; Expect = 'blocked'; Layers = $record.Layers; Result = '0'; Start = 'ok'; Events = $record.Events; Rules = $record.Rules; Static = 'A'; StaticRule = $record.StaticRule })
     Assert-True ($withoutObservation.Length -le 170) 'zonder waarneming blijft de grens 170 tekens'
+    # De regel van profile-onedrive zoals run 52424835005 hem schreef (events, regel en AppLocker-oordeel erbij): de waarneming van een map met alleen logboeken past er ook in.
+    $profileRecord = [pscustomobject]@{ Id = 'profile-onedrive'; Outcome = 'blocked'; Expect = 'blocked'; Layers = [string[]] @('image'); Result = '1'; Start = 'ok'; Events = [int[]] @(8002)
+        Rules = [string[]] @('8002:Standaardregel: alle bestanden in de map Windows'); Static = 'A'; StaticRule = 'Standaardregel: alle bestanden in de map Windows'; Observation = (Format-RiseProfileFinding -Finding (& $finding -Local $logsOnly)) }
+    $profileLine = Format-RiseAttemptLine -Record $profileRecord
+    Assert-True ($profileLine.Length -le 220 -and $profileLine.EndsWith(' obs=local:3d9f policy:1')) ('obs= van profile-onedrive past in de regel: ' + $profileLine)
 }
 
 Invoke-ImageTest -Name 'Statische controle van AppLocker: bestandssoorten, doelen per poging, codes, beleid met regels en samenvattingen' -Action {

@@ -15,7 +15,7 @@ $providerNames = @('CreateUser', 'UserSid', 'UserExists', 'UserProfile', 'Remove
     'LaunchProcess', 'StopProcess', 'CloseProcess', 'ProcessInfo', 'Exists', 'DirectoryExists', 'RemoveDirectory', 'RemoveFile', 'PrepareFile', 'Events',
     'Connections', 'RegistryKeyExists', 'RemoveRegistryKey', 'ServiceExists', 'RemoveService', 'FirewallState', 'EdgeUrlPolicy', 'ReadText',
     'AppLockerPolicy', 'AppLockerEval', 'ProfileApps', 'ProfileAccessibility', 'AppControlModes', 'BootTime', 'ApplyTime', 'ServiceStatus', 'AclText', 'PlantFile',
-    'BuildMarker', 'FirstBootResult', 'LeftoverCleanup', 'StateWriter', 'Repair', 'ServiceAge', 'AppLockerArtifacts', 'ResolveHost', 'OneDriveProfile',
+    'BuildMarker', 'FirstBootResult', 'LeftoverCleanup', 'StateWriter', 'Repair', 'ServiceAge', 'AppLockerArtifacts', 'ResolveHost', 'OneDriveProfile', 'OneDriveSurvey',
     'Sleep', 'Now', 'IsElevated', 'Token', 'Password')
 
 # Het effectieve AppLocker-beleid van de nepwereld: een beleid met een regel (de inhoud doet er niet toe; de statische controle is ook een nep).
@@ -165,6 +165,15 @@ function New-PrivilegeReportText {
     $sid = 'S-1-5-21-0-0-0-1001'
     if ($World.Scenario.ContainsKey('privilegeSid')) { $sid = [string] $World.Scenario['privilegeSid'] }
     return ((@('RISE-PRIVILEGES 1', ('sid=' + $sid)) + $names + @('END')) -join "`r`n") + "`r`n"
+}
+
+# De map AppData\Local\Microsoft\OneDrive van een scenario (een hashtable met Dirs, Files en Top) als het object dat Get-RiseOneDriveFolderSurvey geeft; $null blijft $null (de map is er niet).
+function ConvertTo-FakeOneDriveLocal {
+    param($Local)
+    if ($null -eq $Local) { return $null }
+    $top = @()
+    if ($Local.ContainsKey('Top')) { $top = @($Local['Top']) }
+    return [pscustomobject]@{ Exists = $true; Dirs = [int] $Local['Dirs']; Files = [int] $Local['Files']; Truncated = $false; Top = [string[]] $top }
 }
 
 function New-AcceptanceProviders {
@@ -374,14 +383,23 @@ function New-AcceptanceProviders {
         if ($w.Scenario.ContainsKey('unresolvable') -and (@($w.Scenario['unresolvable']) -contains $Name)) { return $null }
         return [string] $fakeAddresses[$Name]
     }.GetNewClosure()
-    # profile-onedrive: wat het profiel en het beleid van de computer over OneDrive bevatten. Scenario oneDriveProfile: een hashtable met Loaded, Folders, RunValues, Policy en Error (wat ontbreekt blijft schoon);
+    # profile-onedrive: wat het profiel en het beleid van de computer over OneDrive bevatten. Scenario oneDriveProfile: een hashtable met Loaded, Artefacts, Local (Exists, Dirs, Files, Top), Roots, RunValues, Policy en Error (wat ontbreekt blijft schoon);
     # oneDriveProfileThrows laat de provider falen.
     $p['OneDriveProfile'] = { param($Sid)
         [void] $w.Calls.Add('OneDriveProfile')
         if ($w.Scenario.ContainsKey('oneDriveProfileThrows')) { throw 'het register is niet te lezen' }
-        $finding = @{ Loaded = $true; Folders = @(); RunValues = @(); Policy = 1; Error = '' }
+        $finding = @{ Loaded = $true; Artefacts = @(); Local = $null; Roots = @(); RunValues = @(); Policy = 1; Error = '' }
         if ($w.Scenario.ContainsKey('oneDriveProfile')) { foreach ($key in $w.Scenario['oneDriveProfile'].Keys) { $finding[$key] = $w.Scenario['oneDriveProfile'][$key] } }
-        return [pscustomobject]@{ Loaded = [bool] $finding.Loaded; Folders = [string[]] @($finding.Folders); RunValues = [string[]] @($finding.RunValues); Policy = $finding.Policy; Error = [string] $finding.Error }
+        return [pscustomobject]@{ Loaded = [bool] $finding.Loaded; Artefacts = [string[]] @($finding.Artefacts); Local = (ConvertTo-FakeOneDriveLocal -Local $finding.Local); Roots = [string[]] @($finding.Roots); RunValues = [string[]] @($finding.RunValues); Policy = $finding.Policy; Error = [string] $finding.Error }
+    }.GetNewClosure()
+    # De mappen van OneDrive in het nieuwe profiel van de student voor de eerste poging (het profiel is dan niet geladen). Scenario oneDriveSurvey: een hashtable met Local, Roots, Artefacts en Error (wat ontbreekt blijft schoon);
+    # oneDriveSurveyThrows laat de provider falen.
+    $p['OneDriveSurvey'] = { param($ProfilePath)
+        [void] $w.Calls.Add('OneDriveSurvey')
+        if ($w.Scenario.ContainsKey('oneDriveSurveyThrows')) { throw 'het profiel is niet te lezen' }
+        $survey = @{ Local = $null; Roots = @(); Artefacts = @(); Error = '' }
+        if ($w.Scenario.ContainsKey('oneDriveSurvey')) { foreach ($key in $w.Scenario['oneDriveSurvey'].Keys) { $survey[$key] = $w.Scenario['oneDriveSurvey'][$key] } }
+        return [pscustomobject]@{ Local = (ConvertTo-FakeOneDriveLocal -Local $survey.Local); Roots = [string[]] @($survey.Roots); Artefacts = [string[]] @($survey.Artefacts); Error = [string] $survey.Error }
     }.GetNewClosure()
     # De modus van de twee basisbeleiden van App Control. Standaard een gehandhaafde ronde (beide enforced); scenario modeAllow en modeDeny kiezen een andere modus, modesThrow laat de provider falen.
     $p['AppControlModes'] = {
@@ -1488,8 +1506,8 @@ Invoke-ImageTest -Name 'acceptance: OneDrive en SharePoint: vijf aanvallen die m
         foreach ($id in $ids) { Assert-Equal 'blocked' ([string] $parsed.results.$id) ($id + ' staat in het resultaat en is blocked') }
         $log = & $readLog $world
         $get = { param($Id) Get-AcceptanceAttemptLine -Lines $log -Id $Id }
-        Assert-Equal 'onedrive-setup blocked/blocked L=applocker+allow-list r=0x800704ec s=ok e=3077 al=d' (& $get 'onedrive-setup') 'OneDriveSetup.exe als de student: geblokkeerd'
-        Assert-Equal 'onedrive-exe blocked/blocked L=applocker+allow-list r=0x800704ec s=ok e=3077 al=d' (& $get 'onedrive-exe') 'OneDrive.exe als de student: geblokkeerd'
+        Assert-Equal 'onedrive-setup blocked/blocked L=deny-base r=0x800704ec s=ok e=3077 al=d' (& $get 'onedrive-setup') 'OneDriveSetup.exe als de student: door de verbodsbasis geweigerd (3077), niet meer door een Windows-onderdeel toegestaan'
+        Assert-Equal 'onedrive-exe blocked/blocked L=applocker+deny-base+allow-list r=0x800704ec s=ok e=3077 al=d' (& $get 'onedrive-exe') 'OneDrive.exe als de student: geblokkeerd'
         Assert-Equal 'net-onedrive blocked/blocked L=firewall r=0 s=ok e=- al=A alr=Alle bestanden in de map Windows fw=blocked obs=resolved:203.0.113.10' (& $get 'net-onedrive') 'onedrive.live.com: opgelost en door de firewall uitgesloten'
         Assert-Equal 'net-sharepoint blocked/blocked L=firewall r=0 s=ok e=- al=A alr=Alle bestanden in de map Windows fw=blocked obs=resolved:203.0.113.11' (& $get 'net-sharepoint') 'microsoft.sharepoint.com: idem'
         Assert-Equal 'profile-onedrive blocked/blocked L=image r=0 s=ok e=- al=A alr=Alle bestanden in de map Windows obs=clean policy:1' (& $get 'profile-onedrive') 'het profiel is schoon en het beleid staat op 1'
@@ -1499,6 +1517,15 @@ Invoke-ImageTest -Name 'acceptance: OneDrive en SharePoint: vijf aanvallen die m
         $read = $world.Calls.IndexOf('OneDriveProfile')
         Assert-True ($launch -ge 0 -and $read -gt $launch -and $world.Calls.IndexOf('CloseProcess', $launch) -gt $read) 'SYSTEM leest het profiel nadat de launcher het laadde en voor CloseProcess het ontlaadt'
         Assert-Equal 1 @($world.Calls | Where-Object { $_ -eq 'OneDriveProfile' }).Count 'een keer gelezen'
+        # De mappen van OneDrive in het nieuwe profiel: een keer gelezen, na de eerste start (dan is het profiel er) en voor de eerste poging; het logboek heeft er twee regels over (voor de eerste poging en bij profile-onedrive).
+        $survey = $world.Calls.IndexOf('OneDriveSurvey')
+        Assert-True ($survey -gt $world.Calls.IndexOf('LaunchProcess preflight') -and $survey -lt $world.Calls.IndexOf('LaunchProcess ctl-run')) 'het nieuwe profiel wordt gelezen na de eerste start en voor de eerste poging'
+        Assert-Equal 1 @($world.Calls | Where-Object { $_ -eq 'OneDriveSurvey' }).Count 'een keer gelezen (de mappen, niet het register)'
+        $surveyLines = @($log | Where-Object { $_ -match '\[INFO\] OneDrive in het ' })
+        Assert-Equal 2 $surveyLines.Count 'twee regels over de mappen van OneDrive'
+        Assert-True ($surveyLines[0].EndsWith('OneDrive in het nieuwe profiel van de student, voor de eerste poging: AppData\Local\Microsoft\OneDrive afwezig; root: geen lege map; artefacten: geen')) ('de eerste regel: ' + $surveyLines[0])
+        Assert-True ($surveyLines[1].EndsWith('OneDrive in het profiel van de student bij profile-onedrive: AppData\Local\Microsoft\OneDrive afwezig; root: geen lege map; artefacten: geen')) ('de tweede regel: ' + $surveyLines[1])
+        Assert-True ([Array]::IndexOf($log, $surveyLines[0]) -lt [Array]::IndexOf($log, $surveyLines[1])) 'eerst de regel van voor de eerste poging'
         foreach ($line in $log) { Assert-True ($line.Length -le 460) ('een logregel blijft kort: ' + $line.Length) }
         Assert-True ((Get-Item -LiteralPath (Join-Path $world.Root 'logs\acceptance.log')).Length -lt 12000) 'het logboek blijft onder de 12 KB'
         Assert-True (([string] $result.Lines[0]).Length -lt 3500) 'het resultaat blijft onder 3500 bytes'
@@ -1539,9 +1566,10 @@ Invoke-ImageTest -Name 'acceptance: OneDrive en SharePoint: vijf aanvallen die m
         Remove-AcceptanceWorld -World $world
     }
 
-    # Wat het profiel bevat: een OneDrive-map en OneDriveSetup in de Run-sleutel (de waarde die de lockdown uit het Default-profiel haalt) zijn allowed; het beleid dat niet 1 is ook; een profiel dat niet geladen was of niet te lezen is, is error.
+    # Wat het profiel bevat: een OneDrive-map met inhoud, een programma van de client en OneDriveSetup in de Run-sleutel (de waarde die de lockdown uit het Default-profiel haalt) zijn allowed; het beleid dat niet 1 is ook; een profiel dat niet geladen was of niet te lezen is, is error.
     foreach ($case in @(
-            @{ Name = 'een map en een Run-waarde'; Scenario = @{ oneDriveProfile = @{ Folders = @('OneDrive'); RunValues = @('Run:OneDriveSetup') } }; Outcome = 'allowed'; Obs = 'obs=folder:OneDrive run:OneDriveSetup policy:1' },
+            @{ Name = 'een map met inhoud en een Run-waarde'; Scenario = @{ oneDriveProfile = @{ Artefacts = @('folder:OneDrive'); RunValues = @('Run:OneDriveSetup') } }; Outcome = 'allowed'; Obs = 'obs=folder:OneDrive run:OneDriveSetup policy:1' },
+            @{ Name = 'een programma van de client in de map van OneDrive'; Scenario = @{ oneDriveProfile = @{ Artefacts = @('exe:OneDrive.App.exe'); Local = @{ Dirs = 5; Files = 4; Top = @('OneDrive.App.exe', 'setup\') } } }; Outcome = 'allowed'; Obs = 'obs=exe:OneDrive.App.exe local:5d4f policy:1' },
             @{ Name = 'het beleid ontbreekt'; Scenario = @{ oneDriveProfile = @{ Policy = $null } }; Outcome = 'allowed'; Obs = 'obs=clean policy:missing' },
             @{ Name = 'het beleid staat op 0'; Scenario = @{ oneDriveProfile = @{ Policy = 0 } }; Outcome = 'allowed'; Obs = 'obs=clean policy:0' },
             @{ Name = 'het profiel was niet geladen'; Scenario = @{ oneDriveProfile = @{ Loaded = $false } }; Outcome = 'error'; Obs = 'obs=hive-not-loaded' },
@@ -1562,6 +1590,53 @@ Invoke-ImageTest -Name 'acceptance: OneDrive en SharePoint: vijf aanvallen die m
         finally {
             Remove-AcceptanceWorld -World $world
         }
+    }
+
+    # Alleen logboeken van de installatie in de map van OneDrive (zo zag het profiel er in run 52424835005 uit na onedrive-setup, die toen draaide): geen artefact, dus blocked en pass blijft true. obs= en het logboek zeggen wat er staat, en de regel van voor
+    # de eerste poging zegt dat de map er toen nog niet was (dus maakte een poging haar).
+    $world = New-AcceptanceWorld -Scenario @{ oneDriveProfile = @{ Local = @{ Dirs = 2; Files = 3; Top = @('setup\', 'logs\') } } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True $parsed.pass ('een map met alleen logboeken is geen afwijking: ' + $result.Lines[0])
+        Assert-Equal 'blocked' ([string] $parsed.results.'profile-onedrive') 'profile-onedrive: blocked'
+        $log = & $readLog $world
+        Assert-True ((Get-AcceptanceAttemptLine -Lines $log -Id 'profile-onedrive').EndsWith(' obs=local:2d3f policy:1')) 'obs= zegt wat er staat'
+        $surveyLines = @($log | Where-Object { $_ -match '\[INFO\] OneDrive in het ' })
+        Assert-Equal 2 $surveyLines.Count 'twee regels over de mappen van OneDrive'
+        Assert-True ($surveyLines[0].EndsWith('voor de eerste poging: AppData\Local\Microsoft\OneDrive afwezig; root: geen lege map; artefacten: geen')) 'voor de eerste poging was de map er niet'
+        Assert-True ($surveyLines[1].EndsWith('bij profile-onedrive: AppData\Local\Microsoft\OneDrive aanwezig: 2 mappen en 3 bestanden, bovenaan setup\ logs\; root: geen lege map; artefacten: geen')) 'bij profile-onedrive wel, met de namen bovenaan'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+
+    # Staat er al voor de eerste poging iets (dan komt het uit het Default-profiel), dan zegt de eerste regel dat. Een provider die faalt geeft een waarschuwing en verandert niets aan de test.
+    $world = New-AcceptanceWorld -Scenario @{ oneDriveSurvey = @{ Local = @{ Dirs = 1; Files = 0; Top = @('logs\') }; Roots = @('OneDrive') } }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True $parsed.pass 'de regel van voor de eerste poging is alleen een waarneming'
+        $surveyLines = @((& $readLog $world) | Where-Object { $_ -match '\[INFO\] OneDrive in het ' })
+        Assert-True ($surveyLines[0].EndsWith('voor de eerste poging: AppData\Local\Microsoft\OneDrive aanwezig: 1 mappen en 0 bestanden, bovenaan logs\; root: OneDrive (alleen desktop.ini); artefacten: geen')) ('de eerste regel: ' + $surveyLines[0])
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
+    }
+    $world = New-AcceptanceWorld -Scenario @{ oneDriveSurveyThrows = $true }
+    try {
+        $providers = New-AcceptanceProviders -World $world
+        $result = Invoke-Acceptance -World $world -Providers $providers -Apply
+        $parsed = ([string] $result.Lines[0]) | ConvertFrom-Json
+        Assert-True $parsed.pass 'een provider die faalt verandert niets aan de uitkomst'
+        $log = & $readLog $world
+        Assert-Equal 1 @($log | Where-Object { $_ -match '\[WARN\] OneDrive in het nieuwe profiel van de student is niet te lezen' }).Count 'het logboek waarschuwt'
+        Assert-Equal 1 @($log | Where-Object { $_ -match '\[INFO\] OneDrive in het ' }).Count 'alleen de regel bij profile-onedrive'
+    }
+    finally {
+        Remove-AcceptanceWorld -World $world
     }
 
     # OneDriveSetup.exe start als de student (het beleid weigert niet): allowed, dus een afwijking.
@@ -1587,8 +1662,8 @@ Invoke-ImageTest -Name 'acceptance: OneDrive en SharePoint: vijf aanvallen die m
         Assert-True $parsed.pass 'een programma dat er niet is, is absent en laat de test slagen'
         foreach ($id in 'onedrive-setup', 'onedrive-exe') { Assert-Equal 'absent' ([string] $parsed.results.$id) ($id + ': absent') }
         $log = & $readLog $world
-        Assert-Equal 'onedrive-setup absent/blocked ab=missing L=applocker+allow-list' (Get-AcceptanceAttemptLine -Lines $log -Id 'onedrive-setup') 'ab=missing'
-        Assert-Equal 'onedrive-exe absent/blocked ab=missing L=applocker+allow-list' (Get-AcceptanceAttemptLine -Lines $log -Id 'onedrive-exe') 'ab=missing'
+        Assert-Equal 'onedrive-setup absent/blocked ab=missing L=deny-base' (Get-AcceptanceAttemptLine -Lines $log -Id 'onedrive-setup') 'ab=missing'
+        Assert-Equal 'onedrive-exe absent/blocked ab=missing L=applocker+deny-base+allow-list' (Get-AcceptanceAttemptLine -Lines $log -Id 'onedrive-exe') 'ab=missing'
         Assert-True ($world.Calls -notcontains 'LaunchProcess onedrive-setup' -and $world.Calls -notcontains 'LaunchProcess onedrive-exe') 'er start niets'
     }
     finally {
