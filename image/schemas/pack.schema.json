@@ -158,6 +158,12 @@
           "type": "array",
           "maxItems": 5,
           "items": { "type": "string", "pattern": "^C:\\\\ProgramData\\\\[^\\\\*?<>|\"]+(\\\\[^\\\\*?<>|\"]+)+\\.exe$" }
+        },
+        "packageCache": {
+          "description": "Bestanden die de installatie in C:\\ProgramData\\Package Cache laat staan (de installers van de Visual C++ Redistributable en andere Burn- of MSI-pakketten): alleen de bestandsnaam, een .exe of .msi, zonder pad en zonder jokerteken. De mapnamen in de cache bevatten een GUID en een versie en wisselen per release, de bestandsnamen niet. De bouw telt zo'n bestand alleen als genoemd als het bestand en elke map erboven alleen door beheerders te wijzigen is.",
+          "type": "array",
+          "maxItems": 20,
+          "items": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,78}\\.(exe|msi)$" }
         }
       }
     }

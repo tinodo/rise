@@ -291,6 +291,23 @@ Invoke-ImageTest -Name 'Pakkettoets: declares.executables noemt alleen het exact
     Assert-Refused -Pack $pack -Code 'schema' -MessagePattern 'schema' -Reason 'te veel programma''s'
 }
 
+Invoke-ImageTest -Name 'Pakkettoets: declares.packageCache noemt alleen de bestandsnaam van een .exe of .msi in de Package Cache, zonder pad en zonder jokerteken' -Action {
+    $pack = New-CleanPack
+    $pack.declares = [pscustomobject]@{ packageCache = @('VC_redist.x64.exe', 'vc_runtimeMinimum_x64.msi', 'dotnet-runtime-8.0.11-win-x64.exe', 'a.msi') }
+    Assert-True (Test-RisePack -Pack $pack).Valid 'de bestandsnamen van de Visual C++ Redistributable en van een .NET-installer mogen'
+    foreach ($name in @('C:\ProgramData\Package Cache\x\vc.msi', 'x\vc.msi', '..\vc.msi', 'vc.dll', 'vc.cab', 'vc', '.msi', 'vc msi.msi', 'vc.MSI', ('a' * 80 + '.msi'), '')) {
+        $pack = New-CleanPack
+        $pack.declares = [pscustomobject]@{ packageCache = @($name) }
+        Assert-Refused -Pack $pack -Code 'declares-pakketcache' -MessagePattern 'bestandsnaam' -Reason "packageCache '$name'"
+    }
+    $pack = New-CleanPack
+    $pack.declares = [pscustomobject]@{ packageCache = @('vc_runtime*.msi') }
+    Assert-Refused -Pack $pack -Code 'declares-jokerteken' -MessagePattern 'exacte namen' -Reason 'jokerteken in packageCache'
+    $pack = New-CleanPack
+    $pack.declares = [pscustomobject]@{ packageCache = @(1..21 | ForEach-Object { "tool$_.msi" }) }
+    Assert-Refused -Pack $pack -Code 'schema' -MessagePattern 'schema' -Reason 'te veel bestandsnamen'
+}
+
 Invoke-ImageTest -Name 'Pakkettoets: het schema wordt ook toegepast en een kapotte JSON wordt gemeld' -Action {
     $pack = New-CleanPack
     $pack.schemaVersion = 2

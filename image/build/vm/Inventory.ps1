@@ -35,6 +35,21 @@ $script:RiseCategoryLabel = @{
     RiseAcls = 'bestanden en rechten in de RISE-mappen'
 }
 
+# De Package Cache van Windows Installer en Burn (de installers van onder meer de Visual C++ Redistributable, die Office als vereiste installeert).
+# De mapnamen in de cache bevatten een GUID en een versie en wisselen per release; de bestandsnamen niet. Een pakket noemt daarom alleen de
+# bestandsnaam (declares.packageCache), en alleen als het bestand en elke map erboven door niemand anders dan beheerders te wijzigen is.
+# Dit is een vangnet tegen vergissingen, geen grens: dat een student zo'n bestand niet kan starten, regelen AppLocker en de toegestane lijst.
+$script:RisePackageCacheRoot = 'C:\ProgramData\Package Cache\'
+$script:RiseAdminOnlySids = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$script:RiseSidName = @{
+    'S-1-1-0' = 'Everyone'; 'S-1-5-11' = 'Authenticated Users'; 'S-1-5-32-545' = 'Users'; 'S-1-5-4' = 'INTERACTIVE'
+    'S-1-5-2' = 'NETWORK'; 'S-1-5-14' = 'REMOTE INTERACTIVE LOGON'; 'S-1-5-32-555' = 'Remote Desktop Users'
+    'S-1-5-32-544' = 'Administrators'; 'S-1-5-18' = 'SYSTEM'; 'S-1-3-0' = 'CREATOR OWNER'
+}
+# De rechten die inhoud of rechten van een bestand of map kunnen veranderen: GenericAll, GenericWrite, TakeOwnership, ChangePermissions, Delete,
+# DeleteSubdirectoriesAndFiles, WriteExtendedAttributes, AppendData (map aanmaken) en WriteData (bestand aanmaken). WriteAttributes telt niet.
+$script:RiseWriteRightsMask = 0x500D0056
+
 # Werk van Windows zelf dat tijdens een build verschijnt en geen pakket is. Dit is een eerste inschatting,
 # niet gemeten op een echte build-VM.
 # Ook de VM-agent van Azure en de extensies die Azure op de build-VM zet (bijvoorbeeld door een beleid van de tenant) zijn
@@ -449,6 +464,244 @@ function Test-RiseItemDeclared {
     return $false
 }
 
+function Get-RiseAclSnapshot {
+    # Leest de eigenaar en de toegangsregels van een bestand of map als eenvoudige gegevens. Dit is de enige plek die Get-Acl aanroept,
+    # zodat de tests een nepleeser kunnen geven.
+    param([Parameter(Mandatory)] [string] $Path)
+
+    $acl = Get-Acl -LiteralPath $Path
+    $owner = ''
+    try { $owner = [string] $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value }
+    catch { $owner = '' }
+    $rules = New-Object System.Collections.Generic.List[object]
+    foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+        $rules.Add([pscustomobject]@{
+                Sid = [string] $rule.IdentityReference.Value
+                Allow = ($rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow)
+                Rights = [int] $rule.FileSystemRights
+                InheritOnly = (($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0)
+                Text = [string] $rule.FileSystemRights
+            })
+    }
+    return [pscustomobject]@{ Owner = $owner; Rules = $rules.ToArray() }
+}
+
+function Get-RiseAdminOnlyProblem {
+    # Geeft de problemen (leeg = goed) voor een bestand en elke map erboven tot en met -Root: een eigenaar die geen beheerder, SYSTEM of TrustedInstaller is,
+    # of een toegangsregel die een ander een schrijfrecht geeft (ook via een groep zoals Users of Everyone). Een regel die alleen voor onderliggende
+    # objecten geldt (InheritOnly) telt niet: elk object in de keten heeft zijn eigen lijst. Een lijst die niet te lezen is, is een probleem.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Path,
+
+        [Parameter(Mandatory)]
+        [string] $Root,
+
+        [scriptblock] $Reader
+    )
+
+    if ($null -eq $Reader) { $Reader = { param($Target) Get-RiseAclSnapshot -Path $Target } }
+    $problems = New-Object System.Collections.Generic.List[string]
+    $rootText = $Root.TrimEnd('\')
+    $current = $Path.TrimEnd('\')
+    for ($depth = 0; $depth -lt 16; $depth++) {
+        $snapshot = $null
+        try { $snapshot = & $Reader $current }
+        catch { $problems.Add($current + ': niet te lezen (' + ([string] $_.Exception.Message -replace '[^\x20-\x7E]', '?') + ')') }
+        if ($null -ne $snapshot) {
+            if ($script:RiseAdminOnlySids -notcontains [string] $snapshot.Owner) {
+                $ownerName = [string] $snapshot.Owner
+                if ($script:RiseSidName.ContainsKey($ownerName)) { $ownerName = $script:RiseSidName[$ownerName] }
+                if ($ownerName -eq '') { $ownerName = 'onbekend' }
+                $problems.Add($current + ': de eigenaar is ' + $ownerName)
+            }
+            foreach ($rule in @($snapshot.Rules)) {
+                if (-not $rule.Allow -or $rule.InheritOnly) { continue }
+                if (($rule.Rights -band $script:RiseWriteRightsMask) -eq 0) { continue }
+                if ($script:RiseAdminOnlySids -contains [string] $rule.Sid) { continue }
+                $name = [string] $rule.Sid
+                if ($script:RiseSidName.ContainsKey($name)) { $name = $script:RiseSidName[$name] }
+                $problems.Add($current + ': ' + $name + ' kan schrijven (' + [string] $rule.Text + ')')
+            }
+        }
+        if ([string]::Equals($current, $rootText, [StringComparison]::OrdinalIgnoreCase)) {
+            return $problems.ToArray()
+        }
+        $parent = [System.IO.Path]::GetDirectoryName($current)
+        if ([string]::IsNullOrEmpty($parent)) {
+            $problems.Add($current + ': ligt niet onder ' + $rootText)
+            return $problems.ToArray()
+        }
+        $current = $parent
+    }
+    $problems.Add($Path + ': te diep onder ' + $rootText)
+    return $problems.ToArray()
+}
+
+function Get-RisePackageCacheDecision {
+    # Hoort dit programma in de Package Cache, staat zijn bestandsnaam in declares.packageCache en kunnen alleen beheerders het (en elke map erboven)
+    # wijzigen? InCache: het pad ligt minstens een map diep onder C:\ProgramData\Package Cache. NameDeclared: de bestandsnaam is genoemd.
+    # Problems: wat de rechten tegenhoudt (leeg = goed). Alleen een genoemde bestandsnaam leest de rechten.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Identity,
+
+        [AllowNull()]
+        [object] $Declares,
+
+        [scriptblock] $AclCheck
+    )
+
+    $decision = [pscustomobject]@{ InCache = $false; NameDeclared = $false; Problems = @() }
+    $root = $script:RisePackageCacheRoot
+    if (-not $Identity.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+        return $decision
+    }
+    $segments = @($Identity.Substring($root.Length).Split('\'))
+    if ($segments.Count -lt 2 -or @($segments | Where-Object { $_ -ceq '' -or $_ -ceq '.' -or $_ -ceq '..' }).Count -gt 0) {
+        return $decision
+    }
+    $decision.InCache = $true
+    $leaf = $segments[$segments.Count - 1]
+    foreach ($declared in @(Get-RiseDeclaredName -Declares $Declares -Key 'packageCache')) {
+        if ($declared.Length -gt 0 -and [string]::Equals($leaf, $declared, [StringComparison]::OrdinalIgnoreCase)) {
+            $decision.NameDeclared = $true
+        }
+    }
+    if (-not $decision.NameDeclared) {
+        return $decision
+    }
+    $check = $AclCheck
+    if ($null -eq $check) { $check = { param($Path, $Root) Get-RiseAdminOnlyProblem -Path $Path -Root $Root } }
+    $decision.Problems = @(@(& $check $Identity $root.TrimEnd('\')) | Where-Object { $_ })
+    return $decision
+}
+
+function Format-RiseSummaryText {
+    # Maakt een tekst geschikt voor het overzicht: alleen ASCII, geen GUID (die wisselt per run en zegt de lezer niets), ingekort tot -Max tekens.
+    param(
+        [AllowEmptyString()]
+        [string] $Text,
+
+        [int] $Max = 200
+    )
+
+    $clean = [regex]::Replace($Text, '[^\x20-\x7E]', '?')
+    $clean = [regex]::Replace($clean, '\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?', '{id}')
+    if ($clean.Length -gt $Max) {
+        $clean = $clean.Substring(0, $Max - 3) + '...'
+    }
+    return $clean
+}
+
+function Get-RiseUndeclaredPart {
+    # De map en de naam van een ongenoemde wijziging, voor het overzicht. Een taak heeft zijn taakmap, een programma de eerste vier niveaus van zijn map
+    # (voor de eerste map met een GUID erin), een opstartsleutel zijn sleutel. Een dienst, gebruiker, firewallregel of driver heeft geen map.
+    param(
+        [Parameter(Mandatory)]
+        [string] $Category,
+
+        [Parameter(Mandatory)]
+        [string] $Item
+    )
+
+    $identity = Get-RiseItemIdentity -Category $Category -Item $Item
+    $suffix = ''
+    if ($Category -eq 'Executables' -and $identity.StartsWith('dir:', [StringComparison]::Ordinal)) {
+        $identity = $identity.Substring(4)
+        $suffix = ' (map)'
+    }
+    if (@('ScheduledTasks', 'StartupKeys', 'Executables', 'PolicyFiles', 'RiseAcls') -notcontains $Category) {
+        return [pscustomobject]@{ Folder = ''; Name = (Format-RiseSummaryText -Text $identity -Max 60) }
+    }
+    $segments = @($identity.Split('\'))
+    $name = $segments[$segments.Count - 1]
+    $parents = @()
+    if ($segments.Count -gt 1) { $parents = @($segments[0..($segments.Count - 2)]) }
+    if ($Category -eq 'Executables') {
+        for ($index = 0; $index -lt $parents.Count; $index++) {
+            if ($parents[$index] -match '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}') {
+                $parents = @($parents | Select-Object -First $index)
+                break
+            }
+        }
+        $parents = @($parents | Select-Object -First 4)
+    }
+    $folder = $parents -join '\'
+    if ($folder -eq '') { $folder = '\' }
+    elseif ($parents.Count -eq 1 -and $folder -match '^[A-Za-z]:$') { $folder = $folder + '\' }
+    return [pscustomobject]@{ Folder = (Format-RiseSummaryText -Text $folder -Max 80); Name = ((Format-RiseSummaryText -Text $name -Max 40) + $suffix) }
+}
+
+function Get-RiseUndeclaredSummary {
+    # Een kort overzicht van ALLE ongenoemde wijzigingen, per groep van categorie, soort en map: het aantal en een paar namen. De pijplijn laat van een mislukte
+    # stap alleen de laatste regels zien (de Run Command geeft hoogstens 4 KB terug, het overzicht van de pijplijn 12 regels waarvan de laatste zes van de
+    # uitvoerder zijn). Dit overzicht past daarom in -MaxLines regels (standaard zes): zo toont een mislukte bouw de hele lijst die nog ontbreekt, ook als de
+    # regels per stuk erboven zijn weggevallen. Alleen ASCII, geen GUID.
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object[]] $Undeclared,
+
+        [int] $MaxLines = 6,
+
+        [int] $MaxNames = 3,
+
+        [int] $MaxLength = 200
+    )
+
+    $changes = @($Undeclared | Where-Object { $null -ne $_ })
+    if ($changes.Count -eq 0) {
+        return @()
+    }
+    $groups = @{}
+    foreach ($change in $changes) {
+        $part = Get-RiseUndeclaredPart -Category $change.Category -Item $change.Item
+        $key = ('{0}|{1}|{2}' -f $change.Category, $change.Kind, $part.Folder)
+        if (-not $groups.ContainsKey($key)) {
+            $groups[$key] = [pscustomobject]@{
+                Category = [string] $change.Category
+                Kind = [string] $change.Kind
+                Folder = [string] $part.Folder
+                Names = (New-Object System.Collections.Generic.List[string])
+                Count = 0
+            }
+        }
+        $group = $groups[$key]
+        $group.Count++
+        if (-not $group.Names.Contains($part.Name)) { $group.Names.Add($part.Name) }
+    }
+    $order = @{}
+    for ($index = 0; $index -lt $script:RiseInventoryCategories.Count; $index++) { $order[$script:RiseInventoryCategories[$index]] = $index }
+    $sorted = @($groups.Values | Sort-Object -Property @{ Expression = { -$_.Count } }, @{ Expression = { $order[$_.Category] } }, @{ Expression = { $_.Folder } })
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $noun = 'groepen'
+    if ($sorted.Count -eq 1) { $noun = 'groep' }
+    $lines.Add((Format-RiseSummaryText -Text ('OVERZICHT ongenoemd (alles in een keer): {0} stuks in {1} {2}' -f $changes.Count, $sorted.Count, $noun) -Max $MaxLength))
+    $room = [Math]::Max(1, $MaxLines - 1)
+    $shown = $sorted
+    if ($sorted.Count -gt $room) { $shown = @($sorted | Select-Object -First ([Math]::Max(1, $room - 1))) }
+    foreach ($group in $shown) {
+        $names = @($group.Names | Select-Object -First $MaxNames)
+        $text = '  {0} {1}' -f $script:RiseCategoryLabel[$group.Category], $group.Kind
+        if ($group.Folder -ne '') { $text += ', ' + $group.Folder }
+        $text += ' (' + $group.Count + '): ' + ($names -join '; ')
+        if ($group.Names.Count -gt $names.Count) { $text += '; en ' + ($group.Names.Count - $names.Count) + ' meer' }
+        $lines.Add((Format-RiseSummaryText -Text $text -Max $MaxLength))
+    }
+    if ($sorted.Count -gt $shown.Count) {
+        $rest = @($sorted | Select-Object -Skip $shown.Count)
+        $restCount = 0
+        foreach ($group in $rest) { $restCount += $group.Count }
+        $labels = @($rest | ForEach-Object { $script:RiseCategoryLabel[$_.Category] } | Select-Object -Unique)
+        $lines.Add((Format-RiseSummaryText -Text ('  en {0} stuks in {1} andere groepen: {2}' -f $restCount, $rest.Count, ($labels -join ', ')) -Max $MaxLength))
+    }
+    return $lines.ToArray()
+}
+
 function Get-RiseInventoryText {
     # Kort een tekst in voor een melding en laat het einde staan: bij een bestand of een recht zit het verschil achteraan (de hash).
     param(
@@ -599,7 +852,11 @@ function Compare-RiseInventory {
         [AllowNull()]
         [object] $Declares,
 
-        [string[]] $IgnorePath = @()
+        [string[]] $IgnorePath = @(),
+
+        # Leest de rechten van een bestand in de Package Cache: geeft de problemen terug (leeg = alleen beheerders kunnen het wijzigen). Zonder deze haak leest
+        # Get-Acl de echte rechten (Get-RiseAdminOnlyProblem). Voor de tests.
+        [scriptblock] $PackageCacheAcl
     )
 
     $changes = New-Object System.Collections.Generic.List[object]
@@ -660,12 +917,23 @@ function Compare-RiseInventory {
                 $other = @($entry.Other | Where-Object {
                         [string]::Equals((Get-RiseItemIdentity -Category $category -Item $_), $identity, [StringComparison]::OrdinalIgnoreCase)
                     })
+                $declared = Test-RiseItemDeclared -Category $category -Item $item -Declares $Declares
+                # Een bestand in de Package Cache is ook genoemd met zijn bestandsnaam (declares.packageCache), als alleen beheerders het kunnen wijzigen.
+                $cache = $null
+                if (-not $declared -and $category -eq 'Executables' -and $item.StartsWith('exe:', [StringComparison]::Ordinal)) {
+                    # Van een verdwenen bestand zijn er geen rechten meer om te lezen, en er is niets meer dat iemand kan gebruiken.
+                    $aclCheck = $PackageCacheAcl
+                    if ($entry.Kind -eq 'verwijderd') { $aclCheck = { param($Path, $Root) return @() } }
+                    $cache = Get-RisePackageCacheDecision -Identity $identity -Declares $Declares -AclCheck $aclCheck
+                    if ($cache.NameDeclared -and @($cache.Problems).Count -eq 0) { $declared = $true }
+                }
                 $changes.Add([pscustomobject]@{
                         Category = $category
                         Kind = $entry.Kind
                         Item = $item
                         Other = $other
-                        Declared = (Test-RiseItemDeclared -Category $category -Item $item -Declares $Declares)
+                        Declared = $declared
+                        Cache = $cache
                     })
             }
         }
@@ -681,9 +949,19 @@ function Compare-RiseInventory {
             $otherText = (@($change.Other | ForEach-Object { Get-RiseInventoryText -Text $_ }) -join ' ; ')
         }
         $hint = ''
-        if ($change.Category -eq 'Executables' -and $change.Kind -eq 'toegevoegd' -and
-            (Get-RiseItemIdentity -Category 'Executables' -Item $change.Item).StartsWith('C:\ProgramData\', [StringComparison]::OrdinalIgnoreCase)) {
-            $hint = ' Een programma onder C:\ProgramData noem je met het exacte pad in declares.executables van pack.json.'
+        if ($change.Category -eq 'Executables' -and $change.Kind -eq 'toegevoegd') {
+            if ($null -ne $change.Cache -and $change.Cache.InCache) {
+                if ($change.Cache.NameDeclared) {
+                    $hint = ' De bestandsnaam staat in declares.packageCache, maar niet alleen beheerders kunnen dit bestand of een map erboven wijzigen: ' +
+                    ((@($change.Cache.Problems | Select-Object -First 2)) -join '; ') + '.'
+                }
+                else {
+                    $hint = ' Een bestand in C:\ProgramData\Package Cache noem je met alleen de bestandsnaam in declares.packageCache van pack.json (de mapnamen wisselen per versie).'
+                }
+            }
+            elseif ((Get-RiseItemIdentity -Category 'Executables' -Item $change.Item).StartsWith('C:\ProgramData\', [StringComparison]::OrdinalIgnoreCase)) {
+                $hint = ' Een programma onder C:\ProgramData noem je met het exacte pad in declares.executables van pack.json.'
+            }
         }
         $messages.Add(('Ongenoemde wijziging in {0}: {1} {2} ({3}: {4}){5}' -f
                 $script:RiseCategoryLabel[$change.Category], $change.Kind, (Get-RiseInventoryText -Text $change.Item), $side, $otherText, $hint))

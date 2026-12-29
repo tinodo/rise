@@ -221,6 +221,11 @@ $sfcRunner = $SfcRunner
 if ($null -eq $sfcRunner) {
     $sfcRunner = { Invoke-RiseSfcVerify }
 }
+# De haak voor de rechten van bestanden in de Package Cache (declares.packageCache) zit in -Provider onder PackageCacheAcl; zonder haak leest Inventory.ps1 de echte rechten.
+$packageCacheAcl = $null
+if ($null -ne $Provider -and $Provider.ContainsKey('PackageCacheAcl')) {
+    $packageCacheAcl = $Provider['PackageCacheAcl']
+}
 
 foreach ($name in $Packs) {
     if ($name -notmatch '^[a-z][a-z0-9-]{1,38}[a-z0-9]$') {
@@ -275,7 +280,7 @@ foreach ($name in $Packs) {
     if ($null -ne $declaresProperty) {
         $declares = $declaresProperty.Value
     }
-    $comparison = Compare-RiseInventory -Before $before -After $after -Declares $declares -IgnorePath $IgnorePath
+    $comparison = Compare-RiseInventory -Before $before -After $after -Declares $declares -IgnorePath $IgnorePath -PackageCacheAcl $packageCacheAcl
     # Werk van Windows zelf dat exact bij een regel van Inventory.ps1 past, telt niet mee. Het staat wel in de uitvoer, met de ruwe
     # tekst van voor en na, zodat te zien is wat er is genegeerd.
     foreach ($driftLine in @($comparison.Allowed)) {
@@ -284,6 +289,10 @@ foreach ($name in $Packs) {
     if (-not $comparison.Ok) {
         foreach ($message in $comparison.Messages) {
             Write-RiseLine "FOUT: $message"
+        }
+        # Het overzicht staat als laatste, vlak voor de fout: de pijplijn toont van een mislukte stap alleen de laatste regels (Run Command: hoogstens 4 KB).
+        foreach ($summaryLine in @(Get-RiseUndeclaredSummary -Undeclared $comparison.Undeclared)) {
+            Write-RiseLine $summaryLine
         }
         throw "Pakket $name heeft wijzigingen gedaan die het niet noemt: $(@($comparison.Undeclared).Count) stuks. De build stopt."
     }

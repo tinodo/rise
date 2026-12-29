@@ -48,13 +48,64 @@ try {
         Assert-Equal @($hosts | Select-Object -Unique).Count $hosts.Count 'elke host een keer'
     }
 
-    Invoke-ImageTest -Name 'Office-pakket: declares noemt de dienst, de taken en het ene programma onder ProgramData, zonder jokertekens' -Action {
+    Invoke-ImageTest -Name 'Office-pakket: declares noemt de dienst, de twaalf taken van Click-to-Run, het ene programma onder ProgramData en de zes bestanden van de Visual C++ Redistributable in de Package Cache, zonder jokertekens' -Action {
         $declares = $realPack.declares
         Assert-True (@($declares.services) -contains 'ClickToRunSvc') 'de dienst ClickToRunSvc'
         foreach ($task in $declares.scheduledTasks) { Assert-True ($task.StartsWith('\Microsoft\Office\')) "taak onder \Microsoft\Office\: $task" }
-        Assert-True (@($declares.scheduledTasks) -contains '\Microsoft\Office\Office Automatic Updates 2.0') 'de taak voor updates (Learn)'
+        # De twaalf taken die een Microsoft 365-installatie in \Microsoft\Office zet (gemeten op een werkplek, versie 16.0.20729); 'Office Automatic Updates 2.0' staat ook op Learn.
+        foreach ($name in 'Office Actions Server', 'Office Automatic Updates 2.0', 'Office Background Push Maintenance', 'Office ClickToRun Service Monitor', 'Office Feature Updates', 'Office Feature Updates C2R Client',
+            'Office Feature Updates C2R Client Logon', 'Office Feature Updates Logon', 'Office Performance Monitor', 'Office Serviceability Manager', 'Office Startup Maintenance', 'Office Subscription Maintenance') {
+            Assert-True (@($declares.scheduledTasks) -contains ('\Microsoft\Office\' + $name)) "de taak $name"
+        }
+        Assert-True (@($declares.scheduledTasks).Count -le 20) 'binnen de grens van het schema (20)'
         foreach ($executable in $declares.executables) { Assert-True ($executable -cmatch '^C:\\ProgramData\\[^\\*?]+(\\[^\\*?]+)+\.exe$') "exact pad van een .exe onder ProgramData: $executable" }
+        Assert-Equal 6 @($declares.packageCache).Count 'zes bestanden in de Package Cache'
+        foreach ($name in 'VC_redist.x64.exe', 'VC_redist.x86.exe', 'vc_runtimeAdditional_x64.msi', 'vc_runtimeAdditional_x86.msi', 'vc_runtimeMinimum_x64.msi', 'vc_runtimeMinimum_x86.msi') {
+            Assert-True (@($declares.packageCache) -ccontains $name) "de Package Cache noemt $name (run 52412232208)"
+        }
+        foreach ($name in $declares.packageCache) { Assert-True ($name -cmatch '^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,78}\.(exe|msi)$') "alleen een bestandsnaam: $name" }
         foreach ($property in $declares.PSObject.Properties) { foreach ($entry in @($property.Value)) { Assert-True (([string] $entry) -notmatch '[*?]') "geen jokerteken in declares.$($property.Name)" } }
+    }
+
+    Invoke-ImageTest -Name 'Office-pakket: de veertien ongenoemde wijzigingen van de eerste bouw (run 52412232208: zes bestanden in de Package Cache en acht taken) zijn nu genoemd; zonder die verklaring noemt het overzicht ze in drie regels' -Action {
+        . (Join-Path (Get-ImageRoot) 'build\vm\Inventory.ps1')
+        $before = [pscustomobject]@{ Services = @(); ScheduledTasks = @(); StartupKeys = @(); LocalUsers = @(); FirewallRules = @(); PolicyFiles = @(); Drivers = @(); WmiSubscriptions = @(); Executables = @(); RiseAcls = @() }
+        $integrator = 'C:\ProgramData\Microsoft\ClickToRun\{9AC08E99-230B-47e8-9721-4577B7F124EA}\integrator.exe'
+        $taskNames = @('Office Actions Server', 'Office Automatic Updates 2.0', 'Office Background Push Maintenance', 'Office ClickToRun Service Monitor', 'Office Feature Updates', 'Office Feature Updates C2R Client',
+            'Office Feature Updates C2R Client Logon', 'Office Feature Updates Logon', 'Office Performance Monitor', 'Office Serviceability Manager', 'Office Startup Maintenance', 'Office Subscription Maintenance')
+        $cacheItems = @(
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000101}\VC_redist.x86.exe|629528',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000102}\VC_redist.x64.exe|630176',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000201}v14.50.35719\packages\vcRuntimeMinimum_x86\vc_runtimeMinimum_x86.msi|204800',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000202}v14.50.35719\packages\vcRuntimeMinimum_amd64\vc_runtimeMinimum_x64.msi|212992',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000203}v14.50.35719\packages\vcRuntimeAdditional_x86\vc_runtimeAdditional_x86.msi|204800',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000204}v14.50.35719\packages\vcRuntimeAdditional_amd64\vc_runtimeAdditional_x64.msi|212992')
+        $after = [pscustomobject]@{
+            Services = @('ClickToRunSvc|Auto|"C:\Program Files\Common Files\Microsoft Shared\ClickToRun\OfficeClickToRun.exe" /service|LocalSystem')
+            ScheduledTasks = @($taskNames | ForEach-Object { '\Microsoft\Office\' + $_ + '|C:\Program Files\Common Files\Microsoft Shared\ClickToRun\OfficeC2RClient.exe' })
+            StartupKeys = @(); LocalUsers = @(); FirewallRules = @(); PolicyFiles = @(); Drivers = @(); WmiSubscriptions = @()
+            Executables = @(@(('exe:' + $integrator + '|6844752')) + $cacheItems)
+            RiseAcls = @()
+        }
+        $adminOnly = { param($Path, $Root) return @() }
+        $comparison = Compare-RiseInventory -Before $before -After $after -Declares $realPack.declares -PackageCacheAcl $adminOnly
+        Assert-True $comparison.Ok ('alles wat Click-to-Run neerzet, is genoemd: ' + ($comparison.Messages -join ' | '))
+        Assert-Equal 20 @($comparison.Changes).Count 'een dienst, twaalf taken, het programma en zes bestanden in de Package Cache'
+
+        # Zonder de twee nieuwe verklaringen (de declares van de eerste versie van het pakket) blijven precies die veertien over, en het overzicht noemt ze in drie regels.
+        $first = [pscustomobject]@{
+            services = @('ClickToRunSvc')
+            scheduledTasks = @('\Microsoft\Office\Office Automatic Updates 2.0', '\Microsoft\Office\Office ClickToRun Service Monitor', '\Microsoft\Office\Office Feature Updates', '\Microsoft\Office\Office Feature Updates Logon',
+                '\Microsoft\Office\OfficeTelemetryAgentFallBack2016', '\Microsoft\Office\OfficeTelemetryAgentLogOn2016')
+            executables = @($integrator)
+        }
+        $old = Compare-RiseInventory -Before $before -After $after -Declares $first -PackageCacheAcl $adminOnly
+        Assert-Equal 14 @($old.Undeclared).Count 'veertien ongenoemde wijzigingen, zoals in run 52412232208'
+        $lines = @(Get-RiseUndeclaredSummary -Undeclared $old.Undeclared)
+        Assert-Equal 3 $lines.Count 'een kopregel en twee groepen'
+        Assert-True ($lines[0] -eq 'OVERZICHT ongenoemd (alles in een keer): 14 stuks in 2 groepen') 'het totaal'
+        Assert-True ($lines[1] -match '\(8\): ' -and $lines[1] -match 'geplande taken toegevoegd, \\Microsoft\\Office') 'acht taken'
+        Assert-True ($lines[2] -match '\(6\): ' -and $lines[2] -match 'C:\\ProgramData\\Package Cache \(6\)') 'zes bestanden in de Package Cache'
     }
 
     Invoke-ImageTest -Name 'Office-pakket: een mislukte bouw noemt alle ongenoemde wijzigingen in een keer en de genoemde niet (Compare-RiseInventory met de declares van pack.json)' -Action {

@@ -78,6 +78,12 @@ Invoke-ImageTest -Name 'Build-Policy -Apply (audit): de boom van het runtime-con
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $policy 'firewall\packs\rise-testapp.json'))) 'rise-testapp heeft geen eindpunten, dus geen firewallbestand'
         Assert-Equal 'base-allow.xml,base-deny.xml,rise-testapp.xml' ($hooks.State.Compiled -join ',') 'drie beleidsbestanden gecompileerd'
         Assert-Equal 'rise,pack' ($hooks.State.Scans -join ',') 'de RISE-bestanden en de map van het pakket zijn gescand'
+        # De omvang van de aanvulling per pakket staat in de uitvoer, en als regel die met WAARSCHUWING begint: alleen die regels komen van een geslaagde stap in de samenvatting van de pijplijn.
+        Assert-True ($result.Text -match '(?m)^- aanvulling rise-testapp: \d+ hashregels, \d+ ondertekenaarsregels, \d+ bestandsregels \(naam en versie\); mappen erbij: geen; XML \d+ bytes, \.cip \d+ bytes; scan \d+ s, regels maken \d+ s \(met de mappen erbij\), compileren \d+ s\r?$') ('de aanvulling staat in de uitvoer: ' + $result.Text)
+        $infoLines = @($result.Lines | Where-Object { $_ -cmatch '\AWAARSCHUWING: informatie, geen fout: aanvulling rise-testapp: \d+ hashregels, \d+ ondertekenaarsregels, \d+ bestandsregels, 0 map\(pen\) erbij, XML \d+ bytes, \.cip \d+ bytes, scan \d+ s, regels maken \d+ s, compileren \d+ s\z' })
+        Assert-Equal 1 $infoLines.Count 'een WAARSCHUWING-regel met de omvang per pakket'
+        Assert-True ($infoLines[0].Length -le 240) 'kort genoeg voor de samenvatting'
+        Assert-True ($result.Lines.IndexOf($infoLines[0]) -gt $result.Lines.IndexOf('Build-Policy.ps1 klaar.') - 3) 'helemaal aan het eind, binnen de laatste 4 KB van de uitvoer'
 
         $work = Join-Path $environment.BuildRoot 'work\appcontrol'
         $modes = @(Test-RiseAppControlPolicyMode -Path @((Join-Path $work 'base-allow.xml'), (Join-Path $work 'base-deny.xml')))

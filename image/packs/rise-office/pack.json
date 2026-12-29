@@ -112,15 +112,31 @@
       "ClickToRunSvc"
     ],
     "scheduledTasks": [
+      "\\Microsoft\\Office\\Office Actions Server",
       "\\Microsoft\\Office\\Office Automatic Updates 2.0",
+      "\\Microsoft\\Office\\Office Background Push Maintenance",
       "\\Microsoft\\Office\\Office ClickToRun Service Monitor",
       "\\Microsoft\\Office\\Office Feature Updates",
+      "\\Microsoft\\Office\\Office Feature Updates C2R Client",
+      "\\Microsoft\\Office\\Office Feature Updates C2R Client Logon",
       "\\Microsoft\\Office\\Office Feature Updates Logon",
+      "\\Microsoft\\Office\\Office Performance Monitor",
+      "\\Microsoft\\Office\\Office Serviceability Manager",
+      "\\Microsoft\\Office\\Office Startup Maintenance",
+      "\\Microsoft\\Office\\Office Subscription Maintenance",
       "\\Microsoft\\Office\\OfficeTelemetryAgentFallBack2016",
       "\\Microsoft\\Office\\OfficeTelemetryAgentLogOn2016"
     ],
     "executables": [
       "C:\\ProgramData\\Microsoft\\ClickToRun\\{9AC08E99-230B-47e8-9721-4577B7F124EA}\\integrator.exe"
+    ],
+    "packageCache": [
+      "VC_redist.x64.exe",
+      "VC_redist.x86.exe",
+      "vc_runtimeAdditional_x64.msi",
+      "vc_runtimeAdditional_x86.msi",
+      "vc_runtimeMinimum_x64.msi",
+      "vc_runtimeMinimum_x86.msi"
     ]
   }
 }

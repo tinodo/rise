@@ -29,6 +29,7 @@ $script:CiBlockExpectedFolders = @(
     [pscustomobject]@{ Text = 'WindowsAzure\SecAgent (pad-regel)'; Prefix = 'windowsazure\secagent\' }
     [pscustomobject]@{ Text = 'Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows (de Entra-extensie, pad-regel)'; Prefix = 'packages\plugins\microsoft.azure.activedirectory.aadloginforwindows\' }
     [pscustomobject]@{ Text = 'Microsoft.CPlat.Core.RunCommandWindows (de originele Run Command-extensie van onze test-VM, pad-regel)'; Prefix = 'packages\plugins\microsoft.cplat.core.runcommandwindows\' }
+    [pscustomobject]@{ Text = 'Windows\Installer\MSI*.tmp (de aangepaste acties van de MSI''s van de AVD-agent, pad-regels)'; Prefix = 'windows\installer\msi' }
 )
 $script:CiBlockRunCommandFolder = 'packages\plugins\microsoft.cplat.core.runcommandhandlerwindows\'
 $script:CiBlockRunCommandFiles = @('runcommandhandler.exe', 'runcommandhandler.common.dll', 'utils.dll', 'extensioneventlogger.dll', 'microsoft.azure.storage.blob.dll', 'microsoft.azure.storage.common.dll', 'newtonsoft.json.dll')
