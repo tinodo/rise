@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace Rise.Core;
 
 public enum ReconcileActionKind
@@ -1004,6 +1006,12 @@ public sealed record ReconcileParameters
     /// gone and its Entra device, if any, is left for a person.
     /// </summary>
     public bool EntraDevicesRemovedByPerson { get; init; }
+
+    /// <summary>
+    /// A Degraded host whose evidence returns goes back to Ready. Without it a
+    /// Degraded host is replaced once the degraded window has passed.
+    /// </summary>
+    public bool RecoverDegradedHosts { get; init; } = true;
 
     /// <summary>
     /// Set to have running VMs go through the host steps (guest scripts,
@@ -2522,18 +2530,7 @@ public static class Reconciler
 
         if (original.State == SeatState.Ready)
         {
-            if (observation is null
-                || observation.IsTerminalFailure
-                || !observation.IsOperational
-                || context.Parameters.AvdEnabled
-                    && !(context.Parameters.HostSteps is null
-                        ? observation.HasReadyEvidenceAt(
-                            nowUtc,
-                            context.Parameters.ReadinessEvidenceMaxAge)
-                        : observation.HasAvdReadyEvidenceAt(
-                            nowUtc,
-                            context.Parameters.ReadinessEvidenceMaxAge,
-                            context.Parameters.HostSteps.AcceptNonFatalFailures)))
+            if (!HasReadyHostEvidence(observation, nowUtc, context.Parameters))
             {
                 var reason = observation is null
                     || !observation.IsOperational
@@ -2601,6 +2598,34 @@ public static class Reconciler
                 blocked,
                 nowUtc,
                 context);
+            return;
+        }
+
+        // A short loss of evidence (a missed heartbeat, an agent update) does not
+        // break a host, so it returns to Ready instead of being replaced.
+        if (original.State == SeatState.Degraded
+            && context.Parameters.RecoverDegradedHosts
+            && HasReadyHostEvidence(observation, nowUtc, context.Parameters))
+        {
+            var recovered = SeatStateMachine.Transition(
+                original,
+                SeatState.Ready,
+                nowUtc);
+            ReplaceSeat(seats, recovered);
+            AddAction(
+                Action(
+                    ReconcileActionKind.Transition,
+                    input.State.ExamId,
+                    recovered.SeatNumber,
+                    recovered.Pool,
+                    recovered.Resources,
+                    recovered.Version,
+                    rule: "§5.4 Degraded -> Ready / current evidence restored",
+                    context: context),
+                nowUtc,
+                context,
+                recovered.State,
+                null);
             return;
         }
 
@@ -3271,6 +3296,22 @@ public static class Reconciler
             submitted.LadderStep,
             action.RuleOrParameter);
     }
+
+    // What a host needs to stay Ready, and to return to Ready from Degraded.
+    private static bool HasReadyHostEvidence(
+        [NotNullWhen(true)] VmObservation? observation,
+        DateTimeOffset nowUtc,
+        ReconcileParameters parameters) =>
+        observation is { IsTerminalFailure: false, IsOperational: true }
+        && (!parameters.AvdEnabled
+            || (parameters.HostSteps is { } hostSteps
+                ? observation.HasAvdReadyEvidenceAt(
+                    nowUtc,
+                    parameters.ReadinessEvidenceMaxAge,
+                    hostSteps.AcceptNonFatalFailures)
+                : observation.HasReadyEvidenceAt(
+                    nowUtc,
+                    parameters.ReadinessEvidenceMaxAge)));
 
     private static void ProcessReadyLoss(
         ReconcileExamState exam,
@@ -4264,7 +4305,8 @@ public static class Reconciler
             return relevant.All(seat => seat.State is not (SeatState.Planned or SeatState.Creating));
         }
 
-        // A Degraded host was Ready once and has no way back, so it counts as Ready here.
+        // A Degraded host reached Ready once and recovers or is replaced, so it
+        // does not hold back the next batch.
         var ready = relevant.Count(seat => seat.State is SeatState.Ready or SeatState.Degraded);
         return ready >= Math.Ceiling(relevant.Length * (decimal)fraction)
             || relevant.All(seat => seat.State is SeatState.Ready

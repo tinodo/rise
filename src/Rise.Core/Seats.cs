@@ -704,6 +704,7 @@ public static class SeatStateMachine
         (SeatState.Probing, SeatState.Failed),
         (SeatState.Ready, SeatState.Degraded),
         (SeatState.Ready, SeatState.Releasing),
+        (SeatState.Degraded, SeatState.Ready),
         (SeatState.Degraded, SeatState.Failed),
         (SeatState.Failed, SeatState.Planned),
         (SeatState.Failed, SeatState.Abandoned),

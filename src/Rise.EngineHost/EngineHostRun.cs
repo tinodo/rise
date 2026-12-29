@@ -113,6 +113,9 @@ public static partial class EngineHostRun
 
         private long ReadyVms => state?.Seats.LongCount(seat => seat.State == SeatState.Ready) ?? 0;
 
+        // Ready reserve hosts are not extra places.
+        private long ReadyPlaces => Math.Min(ReadyVms * PlacesPerHost, RequiredPlaces);
+
         public async Task<EngineHostReport> ExecuteAsync(CancellationToken cancellationToken)
         {
             startedAt = await NowAsync(cancellationToken).ConfigureAwait(false);
@@ -259,7 +262,7 @@ public static partial class EngineHostRun
                     ?? state;
                 var now = await NowAsync(cancellationToken).ConfigureAwait(false);
                 LogStatus(now);
-                var enough = ReadyVms * PlacesPerHost >= RequiredPlaces;
+                var enough = ReadyPlaces >= RequiredPlaces;
                 if (enough)
                 {
                     readyAt ??= now;
@@ -394,7 +397,7 @@ public static partial class EngineHostRun
             lastStatus = status;
             log(string.Create(
                 CultureInfo.InvariantCulture,
-                $"t={(now - startedAt).TotalSeconds:F0}s ready {ReadyVms * PlacesPerHost}/{RequiredPlaces} {status}"));
+                $"t={(now - startedAt).TotalSeconds:F0}s ready {ReadyPlaces}/{RequiredPlaces} {status}"));
         }
 
         private SortedDictionary<string, int> SeatCounts()
@@ -441,7 +444,7 @@ public static partial class EngineHostRun
                 outcome,
                 exitCode,
                 RequiredPlaces,
-                ReadyVms * PlacesPerHost,
+                ReadyPlaces,
                 plan?.RequiredVms ?? setup.Input.RequiredVms,
                 ReadyVms,
                 readyAt is { } at ? (at - startedAt).TotalSeconds : null,

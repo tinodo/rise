@@ -67,6 +67,13 @@ public sealed record EngineHostConfig
     /// </summary>
     public bool WaitForReserves { get; init; } = true;
 
+    /// <summary>
+    /// A host whose checks fail briefly after it was ready returns to ready when
+    /// they pass again. Off: once the checks have failed it is replaced, even if
+    /// they pass again.
+    /// </summary>
+    public bool RecoverDegradedHosts { get; init; } = true;
+
     public required EngineHostAvdConfig Avd { get; init; }
 
     /// <summary>Resource group for the VMs per region; default the group of the subnet.</summary>
