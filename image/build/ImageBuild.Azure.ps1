@@ -62,8 +62,12 @@ function Assert-AzReadAnswer {
     throw "De az-opdracht is mislukt: $Description (exitcode $($Answer.ExitCode))$(if ($Answer.SafeError) { ': ' + $Answer.SafeError } else { '.' })"
 }
 
-# Alleen lezen: de feature DiskControllerTypes van de definitie zoals ze nu in de gallery staat, voordat de run de gallery uitrolt. $null als de gallery, de definitie of de feature er
-# niet is (de eerste run). Elke andere fout stopt de run: zonder te weten wat er staat kan de pipeline de feature niet behouden, en Azure weigert een uitrol die haar weglaat.
+# Alleen lezen: de feature DiskControllerTypes van de definitie zoals ze nu in de gallery staat, voordat de run de gallery uitrolt. $null als de gallery, de definitie of de feature er niet is (de eerste run).
+# De lezing is een GET op de definitie (az rest, Gallery Images - Get, API 2026-03-03, zoals gallery.bicep) en niet `az sig image-definition show`: de CLI vraagt de definitie met een oudere API-versie en laat
+# startsAtVersion van een feature weg (gemeten op 30 december 2026, na run 52612572441), en een uitrol die op die lezing steunt, wist de startversie van NVMe. Elke andere fout dan 'bestaat niet' stopt de run,
+# en ook een antwoord dat niet de definitie is: zonder te weten wat er staat kan de pipeline niets behouden, en Azure weigert een uitrol die een feature weglaat.
+$script:GalleryImageApiVersion = '2026-03-03'
+
 function Get-LiveDiskControllerFeature {
     [CmdletBinding()]
     param(
@@ -78,13 +82,18 @@ function Get-LiveDiskControllerFeature {
     )
 
     $description = "features van de definitie in gallery $Gallery lezen"
-    $answer = Invoke-AzSafe -Arguments @(
-        'sig', 'image-definition', 'show', '--resource-group', $ResourceGroup, '--gallery-name', $Gallery,
-        '--gallery-image-definition', $ImageDefinition, '--query', 'features', '--output', 'json') -AllowFailure -Quiet -Description $description
+    # {subscriptionId} vult Invoke-AzSafe in.
+    $url = "https://management.azure.com/subscriptions/{subscriptionId}/resourceGroups/$ResourceGroup/providers/Microsoft.Compute/galleries/$Gallery/images/${ImageDefinition}?api-version=$script:GalleryImageApiVersion"
+    $answer = Invoke-AzSafe -Arguments @('rest', '--method', 'get', '--url', $url, '--output', 'json') -AllowFailure -Quiet -Description $description
     if (-not (Assert-AzReadAnswer -Answer $answer -Description $description)) {
         return $null
     }
-    return (ConvertTo-DiskControllerFeatureState -Features (ConvertFrom-AzJson -Raw $answer.Raw))
+    $definition = ConvertFrom-AzJson -Raw $answer.Raw
+    $properties = Get-OptionalProperty -InputObject $definition -Name 'properties'
+    if ($null -eq $properties -or [string] (Get-OptionalProperty -InputObject $definition -Name 'name' -Default '') -ine $ImageDefinition) {
+        throw "De az-opdracht gaf voor gallery $Gallery niet de definitie $ImageDefinition terug (geen properties of een andere naam): de pipeline weet niet wat ze moet behouden. Er is niets gemaakt."
+    }
+    return (ConvertTo-DiskControllerFeatureState -Features (Get-OptionalProperty -InputObject $properties -Name 'features'))
 }
 
 # De tags die de pipeline toont, met een vaste lijst van namen: de eigen tags van het project en de tags die Image Builder op zijn

@@ -770,9 +770,10 @@ function Invoke-ImageBuildAzure {
         if ($networkGroup) { $lockGroups.Add($networkGroup) }
         $facts.Locks = @(@($lockGroups | Select-Object -Unique) | ForEach-Object { Get-AzLockSummary -ResourceGroup $_ })
 
-        # Alleen lezen, voordat er iets is gemaakt: de versies in de galleries (het versienummer van deze run) en de feature DiskControllerTypes van de definities. Bestaat de gallery of de definitie
-        # nog niet (de eerste run), dan is er niets te lezen. Azure weigert een uitrol van de definitie die een bestaande feature weglaat (gemeten op 30 december 2026), dus de uitrol hieronder houdt
-        # wat er staat (Resolve-DiskControllerFeature). Haalt de versie van de run de startversie van NVMe niet, dan stopt de run hier, voordat er iets is gemaakt.
+        # Alleen lezen, voordat er iets is gemaakt: de versies in de galleries (het versienummer van deze run) en de feature DiskControllerTypes van de definities (een GET met az rest, zie Get-LiveDiskControllerFeature:
+        # de CLI laat startsAtVersion weg). Bestaat de gallery of de definitie nog niet (de eerste run), dan is er niets te lezen. Azure weigert een uitrol van de definitie die een bestaande feature weglaat en wist de
+        # startversie van een feature die zonder die waarde wordt gestuurd (gemeten op 30 december 2026), dus de uitrol hieronder houdt wat er staat, ook de startversie (Resolve-DiskControllerFeature).
+        # Haalt de versie van de run de startversie van NVMe niet, dan stopt de run hier, voordat er iets is gemaakt.
         $existing = [System.Collections.Generic.List[string]]::new()
         foreach ($gallery in $config.galleries) {
             $description = "versies van gallery $($gallery.name) lezen"
@@ -790,7 +791,7 @@ function Invoke-ImageBuildAzure {
         $diskFeatures = @{}
         foreach ($gallery in $config.galleries) {
             $live = Get-LiveDiskControllerFeature -ResourceGroup $gallery.resourceGroup -Gallery $gallery.name -ImageDefinition $config.imageDefinition
-            $resolved = Resolve-DiskControllerFeature -Config $config -Live $live
+            $resolved = Resolve-DiskControllerFeature -Config $config -Live $live -Gallery $gallery.name
             Assert-DiskControllerStartReached -Resolution $resolved -ImageVersion $version -Gallery $gallery.name
             if ($resolved.Text -ne '') {
                 $facts.DiskControllers = @($facts.DiskControllers) + [pscustomobject]@{ Gallery = $gallery.name; Text = $resolved.Text }

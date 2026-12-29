@@ -211,8 +211,8 @@ Invoke-ImageTest -Name 'Parameters: de schijfcontrollers van de definitie komen 
 }
 
 # Gemeten op 30 december 2026 (az rest, API 2026-03-03, op een weggooidefinitie): NVMe zonder startsAtVersion wordt geweigerd, met startsAtVersion lukt het (ook nog eens, en met een hogere of lagere waarde),
-# en een uitrol die de feature weglaat wordt geweigerd. Daarom laat de pipeline nooit iets weg.
-Invoke-ImageTest -Name 'Resolve-DiskControllerFeature: wat de definitie heeft, blijft staan; een eerdere start verlaagt; een latere start of een configuratie zonder NVMe laat de definitie ongemoeid, met een waarschuwing' -Action {
+# en een uitrol die de feature weglaat wordt geweigerd. En na run 52612572441: een uitrol die de feature zonder startsAtVersion stuurt wordt geaccepteerd en wist de start. Daarom laat de pipeline nooit iets verloren gaan.
+Invoke-ImageTest -Name 'Resolve-DiskControllerFeature: wat de definitie heeft, ook haar startversie, blijft exact staan; een eerdere start verlaagt; een latere start of een configuratie zonder NVMe laat de definitie ongemoeid, met een waarschuwing; NVMe zonder startversie stopt de run' -Action {
     function New-DiskConfig {
         param([string[]] $Types = @(), [string] $Start = '')
         $config = [pscustomobject]@{}
@@ -268,13 +268,18 @@ Invoke-ImageTest -Name 'Resolve-DiskControllerFeature: wat de definitie heeft, b
     Assert-True ($keptOnlyScsi.Warning -match 'niet te verwijderen') 'met een waarschuwing'
     $added = Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI', 'NVMe' -Start '2026.12.15') -Live $scsiFeature
     Assert-True ($added.FromConfig -and $added.Features[0]['value'] -ceq 'SCSI,NVMe' -and $added.Features[0]['startsAtVersion'] -ceq '2026.12.15') 'NVMe erbij op een feature met alleen SCSI: de configuratie bepaalt'
-    $noStart = Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI', 'NVMe' -Start '2026.12.15') -Live (New-LiveFeature -Value 'SCSI,NVMe')
-    Assert-True (-not $noStart.FromConfig -and -not $noStart.Features[0].Contains('startsAtVersion') -and $noStart.Warning -match 'geen startversie') 'NVMe zonder startversie in de definitie: de pipeline voegt er geen toe'
+    $noStartLive = New-LiveFeature -Value 'SCSI,NVMe'
+    Assert-Throws { Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI', 'NVMe' -Start '2026.12.15') -Live $noStartLive } 'noemt NVMe zonder startversie' 'NVMe zonder startversie in de definitie: de run stopt, want een uitrol zonder startversie wist die van de definitie en de pipeline weet niet wat ze moet behouden (run 52612572441)'
+    Assert-Throws { Resolve-DiskControllerFeature -Config (New-DiskConfig) -Live $noStartLive } 'noemt NVMe zonder startversie' 'ook als de configuratie geen NVMe noemt'
+    Assert-Throws { Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI') -Live $noStartLive -Gallery 'rise_exam_primary' } 'Gallery rise_exam_primary: de definitie noemt NVMe zonder startversie.*Er is niets gemaakt' 'met de gallery in de melding'
+    Assert-Equal '2026.12.15' $same.Features[0]['startsAtVersion'] 'dezelfde start: de uitrol stuurt hem mee (na run 52612572441 bleek een uitrol zonder startversie hem te wissen)'
+    Assert-Equal '2026.12.15' $kept.Features[0]['startsAtVersion'] 'een configuratie zonder NVMe: de start van de definitie gaat exact mee'
+    Assert-Equal '2026.12.15' $higher.Features[0]['startsAtVersion'] 'een latere start in de configuratie: de bestaande start gaat mee'
 
     Assert-Throws { Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI', 'NVMe') -Live $null } 'startsAtVersion ontbreekt' 'NVMe zonder startversie is een fout'
 }
 
-Invoke-ImageTest -Name 'ConvertTo-DiskControllerFeatureState: leest de lijst features van az, zonder hoofdletters te verwachten, en weigert wat de pipeline niet kent' -Action {
+Invoke-ImageTest -Name 'ConvertTo-DiskControllerFeatureState: leest de lijst features van de definitie (properties.features van de REST-lezing), zonder hoofdletters te verwachten, en weigert wat de pipeline niet kent' -Action {
     Assert-True ($null -eq (ConvertTo-DiskControllerFeatureState -Features $null)) 'geen lijst: geen feature'
     Assert-True ($null -eq (ConvertTo-DiskControllerFeatureState -Features @([pscustomobject]@{ name = 'SecurityType'; value = 'TrustedLaunchSupported'; startsAtVersion = $null }))) 'zonder DiskControllerTypes: geen feature'
     $state = ConvertTo-DiskControllerFeatureState -Features @([pscustomobject]@{ name = 'diskcontrollertypes'; value = 'nvme, scsi'; startsAtVersion = '2026.12.15' })

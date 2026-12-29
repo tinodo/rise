@@ -19,7 +19,8 @@ $script:AzSafeSecrets = [System.Collections.Generic.List[string]]::new()
 # van een Marketplace-image lezen (vm image show), de bouw-VM stilleggen en generaliseren (vm deallocate, vm generalize),
 # Run Command met een inline script (vm run-command create, show en delete) en de extensies op de bouw-VM lezen en verwijderen
 # (vm extension list en delete). Een VM maken, starten of wijzigen en een extensie zetten kan niet: dat gaat alleen via een uitrol.
-# De features van een image-definitie mag de pipeline alleen lezen (sig image-definition show): een definitie maken, wijzigen of verwijderen gaat alleen via de uitrol van gallery.bicep.
+# De features van een image-definitie mag de pipeline alleen lezen, met een az rest-GET op precies die definitie (Test-AzSafeRestRead): een definitie maken, wijzigen of verwijderen gaat alleen via de uitrol van
+# gallery.bicep. `sig image-definition show` staat er bewust niet op: de CLI laat startsAtVersion van een feature weg (gemeten op 30 december 2026) en een uitrol die op die lezing steunt, wist de startversie van NVMe.
 # De teststap leest van een VM die niet meer antwoordt de seriele log en de leesadressen van de beheerde boot diagnostics (vm boot-diagnostics get-boot-log en get-boot-log-uris, BootEvidence.Lib.ps1);
 # boot diagnostics aan- of uitzetten (enable en disable) staat er niet op.
 $script:AllowedAzCommands = @(
@@ -27,7 +28,6 @@ $script:AllowedAzCommands = @(
     '^deployment group (create|show|validate)$',
     '^image builder (run|show|show-runs|cancel|delete|list)$',
     '^sig image-version (create|list|show|update)$',
-    '^sig image-definition show$',
     '^resource list$',
     '^provider show$',
     '^monitor activity-log list$',
@@ -54,6 +54,11 @@ $script:CheckOnlyAzCommands = @(
     '^vm image show$'
 )
 $script:AzSafeCheckOnly = $false
+
+# De enige az rest-aanroep van de keten: een GET op de definitie van een image in een gallery (Gallery Images - Get, API 2026-03-03; dezelfde API-versie als gallery.bicep). De URL heeft een vaste vorm met de
+# plaatshouder {subscriptionId}, die Invoke-AzSafe invult met het abonnement van de aanroep. Elke andere methode, URL of optie (--body, --headers, --output-file, --resource, een tweede --url, een afkorting als -m)
+# wordt geweigerd, ook een GET op een andere resource. Het eerste teken van elk deel van de naam is een letter of cijfer, zodat een pad niet uit de definitie kan klimmen.
+$script:AzRestGalleryImageUrlPattern = '^https://management\.azure\.com/subscriptions/\{subscriptionId\}/resourceGroups/[A-Za-z0-9][A-Za-z0-9._-]{0,89}/providers/Microsoft\.Compute/galleries/[A-Za-z0-9][A-Za-z0-9._-]{0,79}/images/[A-Za-z0-9][A-Za-z0-9._-]{0,79}\?api-version=2026-03-03\z'
 
 function ConvertTo-SafeText {
     [CmdletBinding()]
@@ -451,6 +456,36 @@ function Invoke-AzProcessWithLimit {
     }
 }
 
+function Test-AzSafeRestRead {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string[]] $Arguments
+    )
+
+    # rest, dan paren van een optie en zijn waarde: --method get en --url zijn verplicht, --output json mag erbij, elke optie hoogstens een keer en niets anders.
+    if ($Arguments.Count -lt 5 -or $Arguments.Count -gt 7 -or ($Arguments.Count % 2) -eq 0 -or $Arguments[0] -cne 'rest') {
+        return $false
+    }
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    for ($i = 1; $i -lt $Arguments.Count; $i += 2) {
+        $value = $Arguments[$i + 1]
+        if (-not $seen.Add($Arguments[$i])) {
+            return $false
+        }
+        $valid = switch -CaseSensitive ($Arguments[$i]) {
+            '--method' { $value -ceq 'get' }
+            '--url' { $value -match $script:AzRestGalleryImageUrlPattern }
+            '--output' { $value -ceq 'json' }
+            default { $false }
+        }
+        if (-not $valid) {
+            return $false
+        }
+    }
+    return ($seen.Contains('--method') -and $seen.Contains('--url'))
+}
+
 function Test-AzSafeCommand {
     [CmdletBinding()]
     param(
@@ -459,6 +494,11 @@ function Test-AzSafeCommand {
 
         [switch] $CheckOnly
     )
+
+    # az rest is een opdracht van een woord en staat niet in de lijsten hieronder: alleen de ene GET van Test-AzSafeRestRead, en niet in mode check.
+    if ($Arguments.Count -gt 0 -and $Arguments[0] -ceq 'rest') {
+        return ((-not $CheckOnly) -and (Test-AzSafeRestRead -Arguments $Arguments))
+    }
 
     # Alleen de woorden vóór de eerste optie vormen de opdracht. Zo kan een waarde achter een optie (--name list)
     # nooit voor een deel van de opdracht doorgaan.
@@ -530,6 +570,11 @@ function Invoke-AzSafe {
         $Description
     }
     $finalArguments = @($Arguments) + @('--subscription', $SubscriptionId, '--only-show-errors')
+    if ($Arguments[0] -ceq 'rest') {
+        # De plaatshouder is gecontroleerd (Test-AzSafeRestRead). De helptekst van az rest zegt dat az hem invult met het abonnement van `az account set`: de pipeline vult hem hier zelf in met dat van de aanroep,
+        # zodat de URL en --subscription hetzelfde zeggen en de aanroep niet van de standaard van de runner afhangt.
+        $finalArguments = @($Arguments | ForEach-Object { $_.Replace('{subscriptionId}', $SubscriptionId) }) + @('--subscription', $SubscriptionId, '--only-show-errors')
+    }
 
     $result = if ($null -ne $script:AzRunner) {
         & $script:AzRunner $finalArguments
