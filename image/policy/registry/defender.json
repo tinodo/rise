@@ -159,7 +159,7 @@
       "name": "EnableVirtualizationBasedSecurity",
       "type": "DWord",
       "value": 1,
-      "note": "VBS aan. Learn: geheugenintegriteit en Credential Guard configureren, notitie i3 §2.3 [BRON]. Werkt pas na een herstart. VBS draaide op Standard_D4s_v5: de probe meldde ready=true, dus vbsRunning waar [GEMETEN runs 52459684480 en 52470506762]; andere VM-maten niet gemeten."
+      "note": "VBS aan. Learn: geheugenintegriteit en Credential Guard configureren, notitie i3 §2.3 [BRON]. Werkt pas na een herstart. De probe meldde ready=true op Standard_D4s_v5 en Standard_D4s_v6, dus vbsRunning waar [GEMETEN runs 52459684480, 52470506762 en 52568383488]; andere maten niet gemeten."
     },
     {
       "scope": "machine",
@@ -183,7 +183,7 @@
       "name": "Enabled",
       "type": "DWord",
       "value": 1,
-      "note": "Geheugenintegriteit (HVCI) aan. Learn, notitie i3 §2.3 [BRON]. HVCI draaide op Standard_D4s_v5: de probe meldde ready=true, dus hvciRunning waar [GEMETEN runs 52459684480 en 52470506762]; andere toegestane VM-maten niet gemeten."
+      "note": "Geheugenintegriteit (HVCI) aan. Learn, notitie i3 §2.3 [BRON]. De probe meldde ready=true op Standard_D4s_v5 en Standard_D4s_v6, dus hvciRunning waar [GEMETEN runs 52459684480, 52470506762 en 52568383488]; andere toegestane maten niet gemeten."
     },
     {
       "scope": "machine",
