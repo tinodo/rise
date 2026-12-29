@@ -199,6 +199,53 @@ Invoke-ImageTest -Name 'Configuratie rise-smoke-enforced-nvme.json (de gehandhaa
     Assert-True ($script:VmHourlyPriceEur.ContainsKey('Standard_D4s_v6')) 'de prijs van de maat staat in de kostenraming'
 }
 
+# De referentiebouw (rise-exam-reference.json): alles wat los is gemeten in een bouw. Een kopie van de gehandhaafde Office-configuratie met NVMe in de definitie en in de test-VM, Windows Update aan,
+# een bouw die bij de eerste mislukte stap stopt (zonder sysprep-lab: dat werkt alleen met de diagnosemodus) en een tweede doelregio voor de weerbaarheid.
+Invoke-ImageTest -Name 'Configuratie rise-exam-reference.json (de referentiebouw: alles samen): gelijk aan rise-smoke-enforced-office.json op NVMe in de definitie en in de test-VM, Windows Update, de bouw die bij de eerste mislukte stap stopt (zonder sysprep-lab) en de tweede doelregio na; gehandhaafd, geen experiment, variant of overlay' -Action {
+    $referenceText = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-exam-reference.json') -Raw
+    $reference = $referenceText | ConvertFrom-Json
+    $office = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-enforced-office.json') -Raw | ConvertFrom-Json
+    Assert-Equal 'SCSI,NVMe' (@($reference.diskControllers.types) -join ',') 'de definitie noemt SCSI en NVMe'
+    Assert-True (Test-ImageVersionName -Version ([string] $reference.diskControllers.startsAtVersion)) 'met de eerste versie die NVMe ondersteunt (Azure weigert NVMe op een bestaande definitie zonder, gemeten op 30 december 2026)'
+    Assert-True ($reference.windowsUpdate.enabled -eq $true -and [int] $reference.windowsUpdate.maxPasses -eq 6) 'Windows Update aan, hoogstens 6 passes'
+    Assert-Equal 180 ([int] $reference.buildVm.buildTimeoutMinutes) 'de bouwtijd van 180 minuten: Windows Update en Office samen'
+    Assert-True ($null -ne $reference.buildVm.PSObject.Properties['continueAfterStepFailure'] -and $reference.buildVm.continueAfterStepFailure -eq $false) 'de diagnosemodus staat er uitdrukkelijk uit: een referentiebouw stopt bij de eerste mislukte stap'
+    Assert-True ($null -eq $reference.buildVm.PSObject.Properties['sysprepLab']) 'zonder sysprep-lab: het lab werkt alleen met de diagnosemodus'
+    Assert-Equal 1 @($reference.galleries).Count 'een gallery'
+    Assert-Equal 'rise_exam_primary' $reference.galleries[0].name 'de primaire gallery'
+    Assert-Equal 'westeurope=3,swedencentral=1' (@($reference.galleries[0].targetRegions | ForEach-Object { "$($_.name)=$($_.replicaCount)" }) -join ',') 'twee doelregio''s: westeurope eerst (de regio van de bouw-VM en van de test-VM) met 3 replica''s, swedencentral met 1'
+    Assert-Equal 'rise-testapp,rise-office' (@($reference.packs) -join ',') 'het testpakket en Office'
+    Assert-True ($reference.postBuild.vmSize -ceq 'Standard_D4s_v6' -and $reference.postBuild.diskController -ceq 'NVMe' -and $reference.postBuild.acceleratedNetworking -eq $true) 'de test-VM start op NVMe, op een v6-maat met versnelde netwerkverbinding'
+    $reference.PSObject.Properties.Remove('diskControllers')
+    $reference.windowsUpdate = $office.windowsUpdate
+    $reference.buildVm.continueAfterStepFailure = $true
+    $reference.buildVm | Add-Member -NotePropertyName sysprepLab -NotePropertyValue $office.buildVm.sysprepLab
+    $reference.galleries[0].targetRegions = @($reference.galleries[0].targetRegions[0])
+    $reference.postBuild.PSObject.Properties.Remove('diskController')
+    $reference.postBuild.PSObject.Properties.Remove('acceleratedNetworking')
+    $reference.postBuild.vmSize = $office.postBuild.vmSize
+    Assert-Equal ($office | ConvertTo-Json -Depth 20) ($reference | ConvertTo-Json -Depth 20) 'verder gelijk aan rise-smoke-enforced-office.json'
+    Assert-ImageConfig -ConfigText $referenceText -CheckPacks
+    $config = Read-ImageConfig -Path 'image/config/rise-exam-reference.json' -CheckPacks
+    $mode = Get-AppControlMode -Config $config
+    Assert-True ($mode.Mode -eq 'enforced' -and $mode.DenyBase -eq 'enforced' -and $mode.AllowList -eq 'enforced' -and -not $mode.Mixed) 'beide beleidsregels gehandhaafd'
+    Assert-True (-not (Test-AuditVersion -Config $config)) 'geen auditversie'
+    $update = Get-WindowsUpdateSettings -Config $config
+    Assert-True ($update.Enabled -and $update.MaxPasses -eq 6) 'de instellingen van de bouwstap: Windows Update aan, 6 passes'
+    Assert-True ([int] $config.buildVm.buildTimeoutMinutes -le $script:MaxBuildTimeoutMinutes) "de bouwtijd past in de bouwstap (hoogstens $($script:MaxBuildTimeoutMinutes) minuten)"
+    Assert-Equal 'SCSI,NVMe' (@(Get-DiskControllerSetting -Config $config) -join ',') 'de instelling van de definitie'
+    $settings = Get-PostBuildSettings -Config $config
+    Assert-True ($settings.DiskController -ceq 'NVMe' -and $settings.AcceleratedNetworking -and $settings.VmSize -ceq 'Standard_D4s_v6') 'de instellingen van de test-VM'
+    Assert-Equal '' $settings.Experiment 'geen foutinjectie'
+    Assert-True (-not $settings.AppControlVariant.Active -and -not $settings.PayloadOverlay) 'geen variant en geen overlay: een gehandhaafd image test je er niet mee'
+    Assert-Equal 'rise-testapp,office-word,office-excel,office-powerpoint,edge' (@((New-PostBuildProfile -Config $config).Profile.apps) -join ',') 'het testprofiel: de apps van beide pakketten en daarna edge'
+    Assert-Equal 'westeurope' (@(Get-TestVmPlan -Config $config -Settings $settings)[0].Region) 'de test-VM staat in de eerste doelregio, niet in de reserveregio'
+    Assert-True ($script:VmHourlyPriceEur.ContainsKey('Standard_D4s_v6') -and $script:VmHourlyPriceEur.ContainsKey('Standard_D4ds_v5')) 'de prijzen van beide maten staan in de kostenraming'
+    $withLab = $referenceText | ConvertFrom-Json
+    $withLab.buildVm | Add-Member -NotePropertyName sysprepLab -NotePropertyValue $office.buildVm.sysprepLab
+    Assert-Throws { Assert-ImageConfig -ConfigText ($withLab | ConvertTo-Json -Depth 20) -CheckPacks } 'sysprepLab werkt alleen met buildVm\.continueAfterStepFailure true' 'een sysprep-lab zonder de diagnosemodus wordt geweigerd: daarom heeft de referentiebouw er geen'
+}
+
 # De regels van de preflight voor de schijfcontrollers: SCSI hoort er altijd bij, NVMe vraagt een startversie (en een startversie hoort alleen bij NVMe), en een test-VM op NVMe vraagt een definitie met NVMe.
 Invoke-ImageTest -Name 'Preflight en schema: diskControllers (types en startsAtVersion) noemt SCSI altijd, kent alleen SCSI en NVMe en vraagt bij NVMe een startversie; postBuild.diskController NVMe vraagt NVMe in diskControllers; de waarden van postBuild kloppen met het schema' -Action {
     $nvmeText = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-enforced-nvme.json') -Raw
