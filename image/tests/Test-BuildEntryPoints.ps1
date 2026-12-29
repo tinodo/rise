@@ -269,7 +269,7 @@ Invoke-ImageTest -Name 'Scripts: Invoke-ImageBuild.ps1 -Mode check draait als ei
         [IO.File]::WriteAllText((Join-Path $setup.Shims 'az.cmd'), (($lines -join "`r`n") + "`r`n"))
         $calls = Join-Path $setup.Shims 'calls.txt'
         $summaryFile = Join-Path $workspace 'summary.md'
-        $environment = @{ AZURE_SUBSCRIPTION_ID = $subscription; GITHUB_STEP_SUMMARY = $summaryFile; RISE_DISK_CONTROLLERS = $null }
+        $environment = @{ AZURE_SUBSCRIPTION_ID = $subscription; GITHUB_STEP_SUMMARY = $summaryFile }
         $work = Join-Path $workspace 'work'
         $arguments = @('-File', $setup.Script, '-Config', 'image/config/rise-test-aib.json', '-Repository', 'tinodo/rise', '-RunId', '1234567890',
             '-WorkDirectory', $work, '-Ref', 'refs/heads/main', '-Mode', 'check')

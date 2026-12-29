@@ -20,7 +20,14 @@ param vmName string
 @description('De Windows-computernaam: uniek per run, poging en index (rt, de laatste 8 cijfers van het run-id, a, de poging, i, de index). Een VM die aan Entra joint, laat een apparaat met deze naam achter; een volgende VM met dezelfde naam kan dan niet joinen (0x801c0083).')
 param computerName string
 param vmSize string = 'Standard_D4s_v5'
-
+@allowed([
+  'SCSI'
+  'NVMe'
+])
+@description('De schijfcontroller van de VM (storageProfile.diskControllerType). SCSI is de standaard; een maat die alleen NVMe kent (de v6- en v7-maten) vraagt NVMe en een versie uit een definitie die NVMe noemt (diskControllers in de configuratie).')
+param diskControllerType string = 'SCSI'
+@description('Versnelde netwerkverbinding op de netwerkkaart. De Dsv6-maten vereisen het (Learn, kenmerkentabel van de Dsv6-serie: Accelerated Networking: Required). Standaard uit, zoals voor de maten van de v5-serie.')
+param enableAcceleratedNetworking bool = false
 param networkName string
 param addressSpace string = '10.240.0.0/24'
 param subnetName string = 'snet-test'
@@ -124,6 +131,7 @@ resource networkInterface 'Microsoft.Network/networkInterfaces@2025-05-01' = if 
   location: location
   tags: tags
   properties: {
+    enableAcceleratedNetworking: enableAcceleratedNetworking
     ipConfigurations: [
       {
         name: 'ipconfig1'
@@ -154,6 +162,7 @@ resource virtualMachine 'Microsoft.Compute/virtualMachines@2025-04-01' = if (dep
       vmSize: vmSize
     }
     storageProfile: {
+      diskControllerType: diskControllerType
       imageReference: {
         id: resourceId(subscription().subscriptionId, galleryResourceGroup, 'Microsoft.Compute/galleries/images/versions', galleryName, imageDefinitionName, imageVersion)
       }

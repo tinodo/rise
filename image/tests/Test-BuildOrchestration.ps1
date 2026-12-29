@@ -265,9 +265,7 @@ function Get-FirstCallIndex {
 $work = New-TestWorkspace
 $previousSubscription = $env:AZURE_SUBSCRIPTION_ID
 $previousSummary = $env:GITHUB_STEP_SUMMARY
-$previousDisk = $env:RISE_DISK_CONTROLLERS
 $env:AZURE_SUBSCRIPTION_ID = $subscription
-$env:RISE_DISK_CONTROLLERS = ''
 try {
     Invoke-ImageTest -Name 'Build: de volgorde van de Azure-stappen, het versienummer en de samenvatting zonder ID''s' -Action {
         $summaryFile = Join-Path $work 'summary.md'
@@ -1016,7 +1014,6 @@ finally {
     Set-AzSafeRunner -Runner $null
     $env:AZURE_SUBSCRIPTION_ID = $previousSubscription
     $env:GITHUB_STEP_SUMMARY = $previousSummary
-    $env:RISE_DISK_CONTROLLERS = $previousDisk
     Remove-TestWorkspace -Path $work
 }
 

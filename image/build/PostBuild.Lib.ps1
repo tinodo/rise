@@ -1386,7 +1386,7 @@ function Invoke-SignerTool {
     return [pscustomobject]@{ Status = 'ok'; Lines = @($lines); File = $saved; Length = $text.Length; Sha256 = $sha }
 }
 
-# --- Controle van het image op de test-VM (bouwaccounts, extensies, resten van het vastleggen, de service cdrom en de XAML-pakketten van Windows) ---
+# --- Controle van het image op de test-VM (bouwaccounts, extensies, resten van het vastleggen, de service cdrom, de XAML-pakketten van Windows en de schijfcontroller) ---
 
 # De regels voor een Run Command op de test-VM, in een taal die ook onder Constrained Language Mode draait (de gehandhaafde ronde): alleen
 # cmdlets, operatoren en net.exe, geen .NET-aanroepen. De test-VM krijgt van een beleid van het subscription ook extensies, maar die komen
@@ -1487,7 +1487,16 @@ function New-TestVmHygieneLine {
         '    $xamlPackages[$xamlName] = $xamlEntry',
         '}',
         '$xaml = @{ build = $xamlBuild; revision = $xamlRevision; packages = $xamlPackages }',
-        '$result = @{ computerName = $env:COMPUTERNAME; buildAdminListed = $buildListed; buildAccounts = $buildAccounts; buildMembers = $buildMembers; buildFolders = $buildFolders; adminRid = $adminRid; users = $extraUsers; admins = $extraAdmins; folders = $folders; cdrom = $cdrom; riseFolders = $riseFolders; buildMarker = $buildMarker; xaml = $xaml }',
+        # De schijfcontroller zoals de gast hem ziet: het BusType van de schijf met de systeemvolume (NVMe op een NVMe-VM), de staat van de service stornvme en de wachttijd van de NVMe-driver (alleen gemeld).
+        '$diskBus = $null',
+        '$diskName = $null',
+        'try { $osLetter = ([string] $env:SystemDrive).Substring(0, 1); $osPartition = Get-Partition -DriveLetter $osLetter -ErrorAction Stop; $osDisk = Get-Disk -Number $osPartition.DiskNumber -ErrorAction Stop; $diskBus = [string] $osDisk.BusType; $diskName = ([string] $osDisk.FriendlyName) -replace ''[^\x20-\x7E]'', ''?''; if ($diskName.Length -gt 40) { $diskName = $diskName.Substring(0, 40) } } catch { $diskBus = $null; $diskName = $null }',
+        '$nvmeDriver = $null',
+        'try { $nvmeText = (@(& sc.exe query stornvme 2>&1) | ForEach-Object { [string] $_ }) -join '' ''; if ($nvmeText -match ''STATE\s*:\s*\d+\s+([A-Z_]+)'') { $nvmeDriver = $Matches[1] } elseif ($nvmeText -match ''1060'') { $nvmeDriver = ''ontbreekt'' } } catch { $nvmeDriver = $null }',
+        '$ioTimeout = $null',
+        'try { $ioTimeout = [int] (Get-ItemProperty -LiteralPath ''HKLM:\SYSTEM\CurrentControlSet\Services\stornvme\Parameters'' -Name IoTimeoutValue -ErrorAction Stop).IoTimeoutValue } catch { $ioTimeout = $null }',
+        '$disk = @{ bus = $diskBus; name = $diskName; driver = $nvmeDriver; ioTimeout = $ioTimeout }',
+        '$result = @{ computerName = $env:COMPUTERNAME; buildAdminListed = $buildListed; buildAccounts = $buildAccounts; buildMembers = $buildMembers; buildFolders = $buildFolders; adminRid = $adminRid; users = $extraUsers; admins = $extraAdmins; folders = $folders; cdrom = $cdrom; riseFolders = $riseFolders; buildMarker = $buildMarker; xaml = $xaml; disk = $disk }',
         # Windows PowerShell 5.1 kapt ConvertTo-Json standaard af op diepte 2: een pakket (result, xaml, packages, pakket) is dan de tekst System.Collections.Hashtable.
         'Write-Output (''RISE-HYGIENE '' + (ConvertTo-Json -InputObject $result -Compress -Depth 6))')
 }
@@ -1847,6 +1856,56 @@ function Get-TestVmHygienePoint {
     return @($points)
 }
 
+# Het achtste punt van de controle van het image: de schijfcontroller van de test-VM zoals de gast hem ziet (het veld disk van de regel RISE-HYGIENE: het BusType van de
+# schijf met de systeemvolume, de staat van de service stornvme en de IoTimeoutValue van de NVMe-driver). Bij een test op NVMe (postBuild.diskController) is het BusType NVMe een
+# voorwaarde: een ander BusType is een afwijking, en een BusType dat niet is gelezen is niet gemeten (de test op NVMe telt dan niet als geslaagd, zie Invoke-PostBuildTests.ps1). Bij SCSI wordt
+# alleen vastgelegd wat de gast meldt. Het BusType is voor een SCSI-schijf van Azure niet vastgesteld (Windows meldt voor de Hyper-V-SCSI-schijven vermoedelijk SAS); het wordt daarom niet vergeleken met een
+# verwachting. Dat een NVMe-VM BusType NVMe meldt, is [AFGELEID] uit Learn (NVMe-FAQ voor externe schijven: Get-PhysicalDisk ... BusType) en nog niet in een echte test gemeten.
+function Get-DiskControllerPoint {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output,
+
+        [ValidateSet('SCSI', 'NVMe')]
+        [string] $Expected = 'SCSI'
+    )
+
+    $name = 'Schijfcontroller van de test-VM (BusType van de systeemschijf in de gast en de driver stornvme; bij NVMe een voorwaarde, bij SCSI alleen vastgelegd)'
+    $disk = $null
+    foreach ($line in ([string] $Output -split "\r?\n")) {
+        $match = [regex]::Match($line.Trim(), '^RISE-HYGIENE (?<json>\{.*\})$')
+        if ($match.Success) {
+            try { $disk = Get-OptionalProperty -InputObject ($match.Groups['json'].Value | ConvertFrom-Json -ErrorAction Stop) -Name 'disk' } catch { $disk = $null }
+        }
+    }
+    # De waarden komen uit de gast: alleen gewone tekens gaan door.
+    $show = { param([object] $Value, [string] $Pattern) $text = [string] $Value; if ($text -match $Pattern) { $text } else { '(niet getoond)' } }
+    $bus = [string] (Get-OptionalProperty -InputObject $disk -Name 'bus' -Default '')
+    $model = [string] (Get-OptionalProperty -InputObject $disk -Name 'name' -Default '')
+    $driver = [string] (Get-OptionalProperty -InputObject $disk -Name 'driver' -Default '')
+    $timeout = Get-OptionalProperty -InputObject $disk -Name 'ioTimeout'
+    $modelText = if ($model) { " (Get-Disk: '$(& $show $model '^[A-Za-z0-9 ._()-]{1,40}$')')" } else { '' }
+    $driverText = if ($driver) { & $show $driver '^[A-Za-z_]{1,20}$' } else { 'niet gelezen' }
+    $timeoutText = if ($null -ne $timeout -and "$timeout" -match '^[0-9]{1,6}$') { "$timeout" } else { 'niet ingesteld of niet gelezen' }
+    if ([string]::IsNullOrEmpty($bus)) {
+        $why = 'het BusType van de systeemschijf is niet gelezen (Get-Partition en Get-Disk in de gast gaven niets)'
+        $note = if ($Expected -ceq 'NVMe') { ': een test op NVMe bewijst niets zonder deze meting' } else { '' }
+        return [pscustomobject]@{ Name = $name; State = 'niet gemeten'; Detail = "$why$note" }
+    }
+    $facts = "BusType van de systeemschijf in de gast: $(& $show $bus '^[A-Za-z0-9 ]{1,20}$')$modelText; service stornvme: $driverText; IoTimeoutValue van stornvme: $timeoutText"
+    if ($Expected -cne 'NVMe') {
+        return [pscustomobject]@{ Name = $name; State = 'ok'; Detail = "vastgelegd, geen voorwaarde bij SCSI: $facts" }
+    }
+    if ($bus -cne 'NVMe') {
+        return [pscustomobject]@{ Name = $name; State = 'afwijking'; Detail = "$facts. De test vroeg NVMe (postBuild.diskController): de gast meldt een ander BusType, dus de VM startte niet op NVMe of de gast meldt het anders dan verwacht" }
+    }
+    if ($driver -and $driver -cne 'RUNNING') {
+        return [pscustomobject]@{ Name = $name; State = 'afwijking'; Detail = "$facts. De systeemschijf is een NVMe-schijf, maar de service stornvme draait niet" }
+    }
+    return [pscustomobject]@{ Name = $name; State = 'ok'; Detail = "$facts. De VM startte op NVMe, zoals de test vroeg" }
+}
+
 # Draait de controle op de test-VM met één Run Command. Mislukt de Run Command, dan zijn alle punten niet gemeten (geen afwijking), op een
 # afwijking in de probe na: die heeft de Run Command niet nodig.
 function Get-TestVmHygiene {
@@ -1875,6 +1934,7 @@ function Get-TestVmHygiene {
         -ScriptText (($lines -join "`n") + "`n") -Description 'controle van het image op de test-VM'
     $output = if ($run.Success) { $run.StdOut } else { '' }
     $points = @(Get-TestVmHygienePoint -Output $output -ExpectedComputerName $Plan.ComputerName -BuildComputerName $script:BuildComputerName -Probe $Probe)
+    $points += Get-DiskControllerPoint -Output $output -Expected ([string] (Get-OptionalProperty -InputObject $Settings -Name 'DiskController' -Default 'SCSI'))
     if (-not $run.Success) {
         $points = @($points | ForEach-Object {
                 if ($_.State -eq 'afwijking') { $_ } else { [pscustomobject]@{ Name = $_.Name; State = 'niet gemeten'; Detail = "de Run Command mislukte: $($run.Detail)" } }

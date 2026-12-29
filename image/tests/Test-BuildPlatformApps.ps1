@@ -169,4 +169,57 @@ Invoke-ImageTest -Name 'Configuratie rise-smoke-enforced-wu.json (de gehandhaafd
     Assert-True (-not $settings.AppControlVariant.Active -and -not $settings.PayloadOverlay) 'geen variant en geen overlay: een gehandhaafd image test je er niet mee'
 }
 
+# De configuratie die NVMe voor het image meet (de andere rooktests draaien op SCSI): een kopie van de gehandhaafde configuratie met NVMe in de definitie en een test-VM op een v6-maat met NVMe.
+Invoke-ImageTest -Name 'Configuratie rise-smoke-enforced-nvme.json (de gehandhaafde bouw met NVMe): gelijk aan rise-smoke-enforced.json op diskControllers, de maat en de schijfcontroller van de test-VM na, Windows Update uit, de bouwtijd als de basis, geen experiment, variant of overlay' -Action {
+    $nvmeText = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-enforced-nvme.json') -Raw
+    $nvme = $nvmeText | ConvertFrom-Json
+    Assert-Equal 'SCSI,NVMe' (@($nvme.diskControllers) -join ',') 'de definitie noemt SCSI en NVMe'
+    Assert-Equal 'NVMe' $nvme.postBuild.diskController 'de test-VM start op NVMe'
+    Assert-Equal 'Standard_D4s_v6' $nvme.postBuild.vmSize 'op de v6-maat die de v5-maat van de basis (4 vCPU, 16 GiB, geen tijdelijke schijf) het best vervangt'
+    Assert-True ($nvme.postBuild.acceleratedNetworking -eq $true) 'met versnelde netwerkverbinding: de Dsv6-maten vereisen het (Learn)'
+    Assert-True ($nvme.windowsUpdate.enabled -eq $false) 'Windows Update uit, zodat de uitkomst niet van de Windows Update-meting afhangt'
+    $nvme.PSObject.Properties.Remove('diskControllers')
+    $nvme.postBuild.PSObject.Properties.Remove('diskController')
+    $nvme.postBuild.PSObject.Properties.Remove('acceleratedNetworking')
+    $nvme.postBuild.vmSize = 'Standard_D4s_v5'
+    $enforced = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-enforced.json') -Raw | ConvertFrom-Json
+    Assert-Equal ($enforced | ConvertTo-Json -Depth 20) ($nvme | ConvertTo-Json -Depth 20) 'verder gelijk aan rise-smoke-enforced.json (ook de bouwtijd)'
+    Assert-ImageConfig -ConfigText $nvmeText -CheckPacks
+    $config = Read-ImageConfig -Path 'image/config/rise-smoke-enforced-nvme.json' -CheckPacks
+    $mode = Get-AppControlMode -Config $config
+    Assert-True ($mode.Mode -eq 'enforced' -and $mode.DenyBase -eq 'enforced' -and $mode.AllowList -eq 'enforced' -and -not $mode.Mixed) 'beide beleidsregels gehandhaafd'
+    Assert-True (-not (Test-AuditVersion -Config $config)) 'geen auditversie'
+    Assert-Equal 'SCSI,NVMe' (@(Get-DiskControllerSetting -Config $config) -join ',') 'de instelling van de definitie'
+    $settings = Get-PostBuildSettings -Config $config
+    Assert-True ($settings.DiskController -ceq 'NVMe' -and $settings.AcceleratedNetworking -and $settings.VmSize -ceq 'Standard_D4s_v6') 'de instellingen van de test-VM'
+    Assert-Equal '' $settings.Experiment 'geen foutinjectie'
+    Assert-True (-not $settings.AppControlVariant.Active -and -not $settings.PayloadOverlay) 'geen variant en geen overlay: een gehandhaafd image test je er niet mee'
+    Assert-True ($script:VmHourlyPriceEur.ContainsKey('Standard_D4s_v6')) 'de prijs van de maat staat in de kostenraming'
+}
+
+# De regels van de preflight voor de schijfcontrollers: SCSI hoort er altijd bij, en een test-VM op NVMe vraagt een definitie met NVMe.
+Invoke-ImageTest -Name 'Preflight en schema: diskControllers noemt SCSI altijd en kent alleen SCSI en NVMe; postBuild.diskController NVMe vraagt NVMe in diskControllers; de waarden van postBuild kloppen met het schema' -Action {
+    $nvmeText = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-enforced-nvme.json') -Raw
+    $listText = '"diskControllers": ["SCSI", "NVMe"],'
+    Assert-True $nvmeText.Contains($listText) 'de configuratie noemt de lijst'
+    Assert-ImageConfig -ConfigText $nvmeText.Replace($listText, '"diskControllers": ["NVMe", "SCSI"],') -CheckPacks
+    Assert-ImageConfig -ConfigText $nvmeText.Replace($listText, '"diskControllers": ["SCSI"],').Replace('"diskController": "NVMe"', '"diskController": "SCSI"') -CheckPacks
+    Assert-Throws { Assert-ImageConfig -ConfigText $nvmeText.Replace($listText, '"diskControllers": ["NVMe"],') -CheckPacks } 'diskControllers noemt SCSI niet' 'SCSI hoort er altijd bij'
+    Assert-Throws { Assert-ImageConfig -ConfigText $nvmeText.Replace($listText, '"diskControllers": ["SCSI"],') -CheckPacks } 'postBuild\.diskController is NVMe, maar diskControllers noemt NVMe niet' 'een test-VM op NVMe zonder NVMe in de definitie'
+    Assert-Throws { Assert-ImageConfig -ConfigText $nvmeText.Replace($listText, '') -CheckPacks } 'postBuild\.diskController is NVMe, maar diskControllers noemt NVMe niet' 'zonder diskControllers is het alleen SCSI'
+    foreach ($invalid in '["SCSI", "IDE"]', '["SCSI", "SCSI"]', '[]', '"SCSI"', '["scsi"]') {
+        Assert-Throws { Assert-ImageConfig -ConfigText $nvmeText.Replace($listText, "`"diskControllers`": $invalid,") -CheckPacks } 'schema' "het schema weigert diskControllers $invalid"
+    }
+    foreach ($invalid in '"IDE"', '"nvme"', '1') {
+        Assert-Throws { Assert-ImageConfig -ConfigText $nvmeText.Replace('"diskController": "NVMe"', "`"diskController`": $invalid") -CheckPacks } 'schema' "het schema weigert postBuild.diskController $invalid"
+    }
+    foreach ($invalid in '"ja"', '1') {
+        Assert-Throws { Assert-ImageConfig -ConfigText $nvmeText.Replace('"acceleratedNetworking": true', "`"acceleratedNetworking`": $invalid") -CheckPacks } 'schema' "het schema weigert postBuild.acceleratedNetworking $invalid"
+    }
+    $plain = Read-ImageConfig -Path 'image/config/rise-smoke-enforced.json' -CheckPacks
+    Assert-Equal 'SCSI' (@(Get-DiskControllerSetting -Config $plain) -join ',') 'zonder de sleutel alleen SCSI'
+    $plainSettings = Get-PostBuildSettings -Config $plain
+    Assert-True ($plainSettings.DiskController -ceq 'SCSI' -and -not $plainSettings.AcceleratedNetworking) 'de test-VM heeft zonder de sleutels SCSI en geen versnelde netwerkverbinding'
+}
+
 Write-TestSummary

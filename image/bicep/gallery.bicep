@@ -12,13 +12,10 @@ param imagePublisher string = 'RISE'
 param imageOffer string = imageDefinitionName
 param imageSku string
 
-@description('Schijfcontrollers die de definitie noemt: SCSI of SCSI en NVMe. Voeg NVMe pas toe als de versie er in een test mee is gestart (besluit 16). Bij alleen SCSI schrijft dit bestand geen eigenschap voor schijfcontrollers.')
+@description('Schijfcontrollers die de definitie noemt: SCSI of SCSI en NVMe. De pipeline vult dit uit de configuratie (diskControllers). Bij alleen SCSI schrijft dit bestand geen eigenschap voor schijfcontrollers. De eigenschap heet DiskControllerTypes en de waarde SCSI,NVMe (Learn, NVMe-FAQ voor externe schijven; de Windows 11-image van het Marketplace toont dezelfde eigenschap met de waarde SCSI, NVMe, gemeten op 29 december 2026).')
 param diskControllerTypes array = [ 'SCSI' ]
 
-@description('Naam van de eigenschap voor schijfcontrollers in features. De NVMe-FAQ van Learn noemt DiskControllerTypes, de pagina over Compute Galleries noemt DiskControllerType. Niet vastgesteld; de eerste uitrol met NVMe controleert de naam.')
-param diskControllerFeatureName string = 'DiskControllerTypes'
-
-@description('Moet true zijn als een bestaande definitie nieuwe features krijgt.')
+@description('Moet true zijn als een bestaande definitie andere features krijgt (REST-referentie van galleries/images). De pipeline zet het altijd op true: de definitie volgt de configuratie.')
 param allowUpdateImage bool = false
 
 var withNvme = contains(diskControllerTypes, 'NVMe')
@@ -30,7 +27,7 @@ var securityFeature = [
 ]
 var diskControllerFeature = withNvme ? [
   {
-    name: diskControllerFeatureName
+    name: 'DiskControllerTypes'
     value: join(diskControllerTypes, ',')
   }
 ] : []

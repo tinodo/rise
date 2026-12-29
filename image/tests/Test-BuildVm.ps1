@@ -526,11 +526,9 @@ function Invoke-FakeCommand {
 $work = New-TestWorkspace
 $previousSubscription = $env:AZURE_SUBSCRIPTION_ID
 $previousSummary = $env:GITHUB_STEP_SUMMARY
-$previousDisk = $env:RISE_DISK_CONTROLLERS
 $previousTemp = $env:TEMP
 $previousTmp = $env:TMP
 $env:AZURE_SUBSCRIPTION_ID = $subscription
-$env:RISE_DISK_CONTROLLERS = ''
 $env:GITHUB_STEP_SUMMARY = ''
 # Een eigen tijdelijke map voor deze run (ook voor de kindprocessen): het omhulsel schrijft elke stap naar rise-run.ps1 in de tijdelijke
 # map. Op een gedeelde werkplek kunnen twee testruns tegelijk draaien; dan zou het kindproces van de ene run de stap van de andere draaien.
@@ -3239,7 +3237,6 @@ finally {
     Reset-AzSafeState
     $env:AZURE_SUBSCRIPTION_ID = $previousSubscription
     $env:GITHUB_STEP_SUMMARY = $previousSummary
-    $env:RISE_DISK_CONTROLLERS = $previousDisk
     $env:TEMP = $previousTemp
     $env:TMP = $previousTmp
     Remove-TestWorkspace -Path $work
