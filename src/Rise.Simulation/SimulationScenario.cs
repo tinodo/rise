@@ -102,17 +102,31 @@ public static class SimulationScenarios
         "high-q",
         "slow-control-plane",
         "infeasible-deadline",
+        "guest-healthy",
+        "restart-hangs-5",
+        "restart-hangs-20",
+        "hanging-host",
+        "all-slow",
+        "registration-refused",
+        "bad-image",
+        "stuck-run-command",
+        "lost-response",
+        "late-registration",
+        "missing-heartbeat",
+        "observation-loss",
     ];
 
     public static IReadOnlyList<string> All =>
         Array.AsReadOnly(Names.ToArray());
 
-    public static SimulationScenario Create(string name)
+    public static SimulationScenario Create(
+        string name,
+        bool withReserves = true)
     {
         var normalized = (name ?? string.Empty)
             .Trim()
             .ToLowerInvariant();
-        return normalized switch
+        var scenario = normalized switch
         {
             "healthy" => Healthy(),
             "pool-outage" => PoolOutage(),
@@ -124,11 +138,72 @@ public static class SimulationScenarios
             "high-q" => HighQ(),
             "slow-control-plane" => SlowControlPlane(),
             "infeasible-deadline" => InfeasibleDeadline(),
+            "guest-healthy" => Guest(normalized, new()),
+            "restart-hangs-5" => Guest(normalized, new() { RestartHangProbability = 0.05 }),
+            "restart-hangs-20" => Guest(normalized, new() { RestartHangProbability = 0.2 }),
+            "hanging-host" => Guest(normalized, new() { HangingFirstStarts = 1 }),
+            "all-slow" => Guest(normalized, new() { SlowHostProbability = 1 }),
+            "registration-refused" =>
+                Guest(normalized, new() { RegistrationRefusedProbability = 0.05 }),
+            "bad-image" => Guest(
+                normalized,
+                new() { ImageFailureReason = "profile-missing" },
+                expectedToMeetDeadline: false),
+            "stuck-run-command" => Guest(normalized, new() { StuckRunCommands = 1 }),
+            "lost-response" => Guest(normalized, new() { LostResponseProbability = 0.05 }),
+            "late-registration" =>
+                Guest(normalized, new() { LateRegistrationProbability = 0.05 }),
+            "missing-heartbeat" =>
+                Guest(normalized, new() { MissingHeartbeatProbability = 0.03 }),
+            "observation-loss" => Guest(
+                normalized,
+                new() { ObservationOutageAfter = TimeSpan.FromMinutes(15) }),
             _ => throw new ArgumentException(
                 $"Unknown scenario '{name}'. Available scenarios: "
                 + string.Join(", ", Names),
                 nameof(name)),
         };
+        return withReserves ? scenario : WithoutReserves(scenario);
+    }
+
+    private static SimulationScenario Guest(
+        string name,
+        GuestFaultProfile faults,
+        bool expectedToMeetDeadline = true) =>
+        Scenario(
+            name,
+            [
+                Pool($"sub-{name}-a", "westeurope", "1"),
+                Pool($"sub-{name}-b", "swedencentral", "1"),
+            ],
+            new ScenarioFaults { Guest = faults },
+            expectedToMeetDeadline,
+            deadlineOffsetMinutes: 240,
+            l99Seconds: 2_400,
+            reconcile: Reconcile(new HostStepSettings("00000000-0000-0000-0000-000000000001")));
+
+    private static SimulationScenario WithoutReserves(SimulationScenario scenario)
+    {
+        var planner = scenario.PlannerParameters;
+        return new SimulationScenario(
+            scenario.Name,
+            scenario.RequiredPlaces,
+            scenario.Specification,
+            scenario.Pools,
+            scenario.Faults,
+            new PlannerParameters(
+                maxPoolShare: planner.MaxPoolShare,
+                minPools: planner.MinPools,
+                batchSizeFraction: planner.BatchSizeFraction,
+                l99Seconds: planner.L99Seconds,
+                headroomSeconds: planner.HeadroomSeconds,
+                planningTimeUtc: planner.PlanningTimeUtc,
+                buffer: new BufferParameters(BufferMode.FixedPercentage, fixedExtraVms: 0)),
+            scenario.ReconcileParameters,
+            scenario.PlanningTimeUtc,
+            scenario.TickInterval,
+            scenario.RestartAfter,
+            scenario.ExpectedToMeetDeadline);
     }
 
     private static SimulationScenario Healthy() =>
@@ -332,7 +407,9 @@ public static class SimulationScenarios
         TimeSpan? restartAfter = null,
         long headroomSeconds = 2_400,
         int placesPerHost = 10,
-        double batchSizeFraction = 0.05)
+        double batchSizeFraction = 0.05,
+        long l99Seconds = 600,
+        ReconcileParameters? reconcile = null)
     {
         var deadline = BasePlanningTime.AddMinutes(
             deadlineOffsetMinutes);
@@ -342,6 +419,7 @@ public static class SimulationScenarios
             placesPerHost);
         var planner = PlannerParametersFor(
             BasePlanningTime,
+            l99Seconds: l99Seconds,
             maxPoolShare: plannerMaxShare,
             minPools: minPools,
             headroomSeconds: headroomSeconds,
@@ -353,7 +431,7 @@ public static class SimulationScenarios
             pools,
             faults ?? ScenarioFaults.None,
             planner,
-            Reconcile(),
+            reconcile ?? Reconcile(),
             BasePlanningTime,
             TimeSpan.FromSeconds(15),
             restartAfter,
@@ -399,15 +477,18 @@ public static class SimulationScenarios
             headroomSeconds: headroomSeconds,
             planningTimeUtc: planningTimeUtc);
 
-    private static ReconcileParameters Reconcile() =>
+    private static ReconcileParameters Reconcile(HostStepSettings? hostSteps = null) =>
         new(
-            avdEnabled: false,
+            avdEnabled: hostSteps is not null,
             maxActionsPerTick: 32,
             createTimeoutSeconds: 600,
             maxRetries: 3,
             backoff: new BackoffParameters(2, 60, 0),
             requireFreshK1: true,
-            readinessEvidenceMaxAgeSeconds: 300);
+            readinessEvidenceMaxAgeSeconds: 300)
+        {
+            HostSteps = hostSteps,
+        };
 
     private static PoolCapacityAnswer[] TwoZones(
         string subscriptionId,

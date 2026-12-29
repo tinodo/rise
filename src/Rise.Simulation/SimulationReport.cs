@@ -298,6 +298,12 @@ public sealed record SimulationBatchReport
             .ToArray();
         DuplicateVmCount = runs.Sum(report => report.DuplicateVmCount);
         ThrottleCount = runs.Sum(report => report.ThrottleCount);
+        LowestReadyAtDeadline = runs.Min(report => report.ReadyAtDeadline);
+        WaveStopRuns = runs.Count(
+            report => report.HumanNotifications.Any(
+                notification => notification.ReasonCode.Contains(
+                    "wave stop",
+                    StringComparison.Ordinal)));
         Reports = runs;
     }
 
@@ -314,6 +320,10 @@ public sealed record SimulationBatchReport
     public long DuplicateVmCount { get; }
 
     public long ThrottleCount { get; }
+
+    public long LowestReadyAtDeadline { get; }
+
+    public int WaveStopRuns { get; }
 
     public IReadOnlyList<SimulationReport> Reports { get; }
 

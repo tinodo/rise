@@ -45,6 +45,45 @@ public sealed class PriorityScenarioTests
         Assert.AreEqual(0, report.DuplicateVmCount);
     }
 
+    [TestMethod]
+    public async Task OneHangingHost_DoesNotDelayTheExam()
+    {
+        var report = await new ExamSimulation().RunAsync(
+            SimulationScenarios.Create("hanging-host", withReserves: false),
+            23);
+
+        Assert.IsTrue(report.MetDeadline, Summary(report));
+    }
+
+    [TestMethod]
+    [DataRow("restart-hangs-20")]
+    [DataRow("observation-loss")]
+    public async Task GuestTrouble_NeitherStopsTheWaveNorReplacesHosts(string scenario)
+    {
+        var report = await new ExamSimulation().RunAsync(
+            SimulationScenarios.Create(scenario, withReserves: false),
+            23);
+
+        Assert.IsTrue(report.MetDeadline, Summary(report));
+        Assert.IsFalse(HasWaveStop(report), Summary(report));
+        Assert.IsFalse(report.LadderSteps.Any(item => item.Step >= 7 && item.Count > 0), Summary(report));
+    }
+
+    [TestMethod]
+    public async Task BadImage_StopsTheWave()
+    {
+        var report = await new ExamSimulation().RunAsync(
+            SimulationScenarios.Create("bad-image"),
+            23);
+
+        Assert.IsTrue(HasWaveStop(report), Summary(report));
+        Assert.AreEqual(0, report.ReadyAtDeadline, Summary(report));
+    }
+
+    private static bool HasWaveStop(SimulationReport report) =>
+        report.HumanNotifications.Any(notification =>
+            notification.ReasonCode.Contains("wave stop", StringComparison.Ordinal));
+
     private static string Summary(SimulationReport report) =>
         $"Ready={report.ReadyAtDeadline}; "
         + $"events={report.Events.Count}; "

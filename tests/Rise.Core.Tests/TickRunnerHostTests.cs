@@ -57,6 +57,26 @@ public sealed partial class TickRunnerTests
     }
 
     [TestMethod]
+    public async Task RunAsync_KeepsAHostWhileAvdCannotBeRead()
+    {
+        var fixture = Fixture(1);
+        var world = new HostWorld(fixture.Clock);
+        var runner = HostRunner(fixture, world);
+        await TickUntilAsync(runner, fixture, seat => seat.Host?.Step == HostStep.SessionHost);
+
+        // Longer than the ten minutes the session host step allows.
+        world.AvdUnavailable = true;
+        for (var tick = 0; tick < 12; tick++)
+        {
+            await HostTickAsync(runner, fixture);
+        }
+
+        world.AvdUnavailable = false;
+        var ready = await TickUntilAsync(runner, fixture, seat => seat.State == SeatState.Ready);
+        Assert.AreEqual(1, ready.Attempt);
+    }
+
+    [TestMethod]
     public async Task RunAsync_RefusesHostModeWithoutTheHostPorts()
     {
         var fixture = Fixture(1);
@@ -132,6 +152,8 @@ public sealed partial class TickRunnerTests
         public List<string> Calls { get; } = [];
 
         public Queue<int> ExtensionRefusals { get; } = new();
+
+        public bool AvdUnavailable { get; set; }
 
         public Task<PortCallResult<LoginExtensionObservation>> AddLoginExtensionAsync(
             LoginExtensionRequest request,
@@ -235,18 +257,20 @@ public sealed partial class TickRunnerTests
         public Task<PortCallResult<IReadOnlyList<AvdObservation>>> ObserveAsync(
             AvdObservationRequest request,
             CancellationToken cancellationToken) =>
-            Answer<IReadOnlyList<AvdObservation>>(registered
-                ? request.Seats
-                    .Select(seat => new AvdObservation(
-                        seat.Resources.VmName,
-                        !draining,
-                        true,
-                        clock.UtcNow,
-                        $"sessionhosts/{seat.SeatNumber}",
-                        draining,
-                        clock.UtcNow))
-                    .ToArray()
-                : []);
+            AvdUnavailable
+                ? Task.FromResult(new PortCallResult<IReadOnlyList<AvdObservation>>(false, httpStatus: 503))
+                : Answer<IReadOnlyList<AvdObservation>>(registered
+                    ? request.Seats
+                        .Select(seat => new AvdObservation(
+                            seat.Resources.VmName,
+                            !draining,
+                            true,
+                            clock.UtcNow,
+                            $"sessionhosts/{seat.SeatNumber}",
+                            draining,
+                            clock.UtcNow))
+                        .ToArray()
+                    : []);
 
         private LoginExtensionObservation Extension() =>
             new(extensionInstalled ? LoginExtensionState.Succeeded : LoginExtensionState.NotFound, clock.UtcNow);

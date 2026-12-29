@@ -1908,6 +1908,10 @@ public static class Reconciler
             .GroupBy(batch => batch.Tranche)
             .OrderBy(group => group.Key)
             .ToArray();
+        // Without host steps a VM is only done once Ready, so every tranche waits for all of them.
+        var proving = context.Parameters is { AvdEnabled: true, HostSteps: { } hostSteps } ? hostSteps : null;
+        var provingTranches = proving?.ProvingTranches ?? int.MaxValue;
+        var provingReadyFraction = proving?.ProvingReadyFraction ?? 1;
         foreach (var tranche in tranches)
         {
             if (context.IsFull)
@@ -1967,7 +1971,10 @@ public static class Reconciler
                         input.State.Plan,
                         seats,
                         previousSequences,
-                        batchReleases))
+                        batchReleases,
+                        readyFraction: tranches.Count(item => item.Key < tranche.Key) <= provingTranches
+                            ? provingReadyFraction
+                            : null))
                 {
                     break;
                 }
@@ -3343,9 +3350,10 @@ public static class Reconciler
         DateTimeOffset nowUtc)
     {
         var scope = stop.Pool is null ? "" : $" in pool {stop.Pool}";
+        var reason = stop.Reason is { } failed ? $" ({failed})" : "";
         return Human(
             $"§3.4 wave stop / {stop.HostCount} hosts failed with "
-                + $"'{stop.ReasonCode}' on image {stop.Image.Name} "
+                + $"'{stop.ReasonCode}'{reason} on image {stop.Image.Name} "
                 + $"{stop.Image.GalleryVersion}{scope}; no new attempts",
             state.Plan.Specification.DeadlineUtc - nowUtc,
             null,
@@ -4224,7 +4232,8 @@ public static class Reconciler
         ExaminationPlan plan,
         IReadOnlyList<Seat> seats,
         IReadOnlySet<int> previousSequences,
-        IReadOnlyList<ReconcileBatchRelease> releases)
+        IReadOnlyList<ReconcileBatchRelease> releases,
+        double? readyFraction)
     {
         var skipped = releases
             .Where(release =>
@@ -4245,12 +4254,26 @@ public static class Reconciler
         var expected = plan.Batches
             .Where(batch => evaluatedSequences.Contains(batch.Sequence))
             .Sum(batch => batch.AttemptVms);
-        return relevant.Length == expected
-            && relevant.All(seat =>
-                seat.State is SeatState.Ready
-                    or SeatState.Failed
-                    or SeatState.Abandoned
-                    or SeatState.Released);
+        if (relevant.Length != expected)
+        {
+            return false;
+        }
+
+        if (readyFraction is not { } fraction)
+        {
+            return relevant.All(seat => seat.State is not (SeatState.Planned or SeatState.Creating));
+        }
+
+        // A Degraded host was Ready once and has no way back, so it counts as Ready here.
+        var ready = relevant.Count(seat => seat.State is SeatState.Ready or SeatState.Degraded);
+        return ready >= Math.Ceiling(relevant.Length * (decimal)fraction)
+            || relevant.All(seat => seat.State is SeatState.Ready
+                or SeatState.Degraded
+                or SeatState.Failed
+                or SeatState.Abandoned
+                or SeatState.Releasing
+                or SeatState.Released
+                or SeatState.Cancelled);
     }
 
     private static bool BatchIsDue(

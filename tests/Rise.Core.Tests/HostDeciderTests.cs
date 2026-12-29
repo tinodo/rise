@@ -262,6 +262,26 @@ public sealed class HostDeciderTests
     }
 
     [TestMethod]
+    public void Decide_GivesAStepThatCannotBeReadUntilTheHostBudget()
+    {
+        // The session host step was entered at minute 9 with ten minutes; the host started at minute 0.
+        var seat = Walk(HostStep.SessionHost);
+        var unreadable = new HostEvidence(Unreadable: true);
+
+        var waiting = Decide(seat, 30, unreadable);
+        Assert.IsNull(waiting.Failure);
+        Assert.IsNull(waiting.Call);
+
+        // Once it can be read again the step has its time again, and a healthy host goes on.
+        Expect(
+            Decide(waiting.Seat, 31, Avd(waiting.Seat, 31, ready: true, drain: false)),
+            HostStep.SessionHost,
+            HostCallKind.SetDrainOn);
+        Assert.AreEqual("host-budget-exceeded", Decide(waiting.Seat, 60, unreadable).Failure!.Signal!.Code);
+        Assert.AreEqual("session-host-unhealthy", Decide(seat, 30).Failure!.Signal!.Code);
+    }
+
+    [TestMethod]
     public void Decide_FailsAHostThatUsesUpItsBudget()
     {
         var seat = Walk(HostStep.Enforcement);

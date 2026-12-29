@@ -1054,8 +1054,8 @@ public sealed class ReconcilerTests
     }
 
     [TestMethod]
-    [DataRow(5, false)]
-    [DataRow(6, true)]
+    [DataRow(25, false)]
+    [DataRow(26, true)]
     public void Find_ScalesTheThresholdWithTheReleasedHosts(int failures, bool stopped)
     {
         var fixture = TwoPoolFixture();
@@ -1081,6 +1081,62 @@ public sealed class ReconcilerTests
         Assert.AreEqual(stopped, findings.Count == 1);
     }
 
+    [TestMethod]
+    [DataRow(10, 10, null)]
+    [DataRow(11, 1, "first")]
+    [DataRow(31, 1, "first")]
+    [DataRow(11, 11, "exam")]
+    public void Find_StopsOnlyTheBrokenPoolUntilASecondOneFailsTheSameWay(
+        int inFirst,
+        int inSecond,
+        string? scope)
+    {
+        var fixture = TwoPoolFixture();
+        var first = fixture.Plan.Pools[0].Pool.Key;
+        var second = fixture.Plan.Pools[1].Pool.Key;
+        var seats = Hosts(first, 1, inFirst).Concat(Hosts(second, 41, inSecond)).ToArray();
+        var releases = new[] { first, second }
+            .Select(pool => fixture.Plan.Batches.First(item => item.Pool == pool).Sequence)
+            .Select(batch => new ReconcileBatchRelease(batch, fixture.Now.AddMinutes(-10)))
+            .ToArray();
+
+        var findings = WaveStop.Find(fixture.Plan, seats, releases, new WaveStopSettings());
+
+        Assert.AreEqual(
+            scope,
+            findings.Count == 0 ? null : findings.Single().Pool is null ? "exam" : "first");
+        Assert.IsTrue(findings.All(finding => finding.Pool is null || finding.Pool == first));
+
+        // 40 released hosts per pool, of which the first `failed` ones failed.
+        IEnumerable<Seat> Hosts(PoolKey pool, int firstNumber, int failed) =>
+            Enumerable.Range(0, 40).Select(index => index < failed
+                ? GuestFailed(fixture.Plan, pool, firstNumber + index, fixture.Now)
+                : Seat.Planned(
+                    fixture.Plan.ExamId,
+                    firstNumber + index,
+                    SeatRole.Exam,
+                    pool,
+                    batchSequence: fixture.Plan.Batches.First(item => item.Pool == pool).Sequence));
+    }
+
+    [TestMethod]
+    public void Find_CountsTheSameCodeOfTwoStepsSeparately()
+    {
+        var fixture = TwoPoolFixture();
+        var pool = fixture.Plan.Pools[0].Pool.Key;
+        var seats = Enumerable.Range(1, 6)
+            .Select(number => GuestFailed(
+                fixture.Plan,
+                pool,
+                number,
+                fixture.Now,
+                number <= 3 ? HostStep.FirstStart : HostStep.Restart,
+                "step-timeout"))
+            .ToArray();
+
+        Assert.IsEmpty(WaveStop.Find(fixture.Plan, seats, [], new WaveStopSettings()));
+    }
+
     private static bool IsWaveStopNotice(ReconcileAction action) =>
         action.SeatNumber is null
         && action.HumanNotification is { } notification
@@ -1090,9 +1146,11 @@ public sealed class ReconcilerTests
         ExaminationPlan plan,
         PoolKey pool,
         int seatNumber,
-        DateTimeOffset failedAtUtc)
+        DateTimeOffset failedAtUtc,
+        HostStep step = HostStep.Register,
+        string code = "register-failed")
     {
-        var failure = FailureClassifier.ClassifyHostStep(HostStep.Register, "register-failed");
+        var failure = FailureClassifier.ClassifyHostStep(step, code);
         return SeatStateMachine.Transition(
             Creating(plan, pool, seatNumber),
             SeatState.Failed,

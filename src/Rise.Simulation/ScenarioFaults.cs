@@ -118,6 +118,66 @@ public sealed record PoolFaultProfile
     }
 }
 
+// Faults of the simulated guest steps. Chances are per VM and follow the seed.
+public sealed record GuestFaultProfile
+{
+    public double ExtensionFailureProbability { get; init; }
+
+    // A restart that takes about ten minutes (measured: 552 and 613 s).
+    public double RestartHangProbability { get; init; }
+
+    public double RegistrationRefusedProbability { get; init; }
+
+    // A registration that only completes after the register timeout.
+    public double LateRegistrationProbability { get; init; }
+
+    public double MissingHeartbeatProbability { get; init; }
+
+    // A request that Azure carries out while the response is lost.
+    public double LostResponseProbability { get; init; }
+
+    public double SlowHostProbability { get; init; }
+
+    public double SlowHostFactor { get; init; } = 2;
+
+    // Seats 1..n hang in the first start, or in the enforcement Run Command, on their first attempt.
+    public int HangingFirstStarts { get; init; }
+
+    public int StuckRunCommands { get; init; }
+
+    // Every first start reports this reason, as with a broken image.
+    public string? ImageFailureReason { get; init; }
+
+    // AVD observations fail in this window after the rollout starts.
+    public TimeSpan? ObservationOutageAfter { get; init; }
+
+    public TimeSpan ObservationOutageDuration { get; init; } = TimeSpan.FromMinutes(10);
+
+    internal void Validate()
+    {
+        double[] probabilities =
+        [
+            ExtensionFailureProbability,
+            RestartHangProbability,
+            RegistrationRefusedProbability,
+            LateRegistrationProbability,
+            MissingHeartbeatProbability,
+            LostResponseProbability,
+            SlowHostProbability,
+        ];
+        if (probabilities.Any(value => !double.IsFinite(value) || value is < 0 or > 1)
+            || !(SlowHostFactor >= 1)
+            || HangingFirstStarts < 0
+            || StuckRunCommands < 0
+            || ObservationOutageDuration <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(GuestFaultProfile),
+                "Guest fault chances, factors and counts must be valid.");
+        }
+    }
+}
+
 public sealed record ScenarioFaults
 {
     private readonly IReadOnlyDictionary<string, PoolFaultProfile> pools;
@@ -174,6 +234,8 @@ public sealed record ScenarioFaults
     public double AvdRegistrationFailureProbability { get; }
 
     public double IdentityFailureProbability { get; }
+
+    public GuestFaultProfile? Guest { get; init; }
 
     public static ScenarioFaults None { get; } = new();
 

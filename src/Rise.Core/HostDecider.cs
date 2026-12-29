@@ -5,12 +5,14 @@ namespace Rise.Core;
 // The guest evidence names the call whose Run Command was read.
 public sealed record GuestEvidence(int Call, GuestObservation Observation);
 
-// What was read for the current host step.
+// What was read for the current host step. Unreadable means that the read itself failed, which says
+// nothing about the host.
 public sealed record HostEvidence(
     LoginExtensionObservation? LoginExtension = null,
     VmOperationObservation? Restart = null,
     GuestEvidence? Guest = null,
-    AvdObservation? Avd = null)
+    AvdObservation? Avd = null,
+    bool Unreadable = false)
 {
     public static HostEvidence None { get; } = new();
 }
@@ -42,14 +44,25 @@ public sealed record HostStepSettings
         TimeSpan? pendingRetryDelay = null,
         int maximumCalls = 3,
         bool acceptNonFatalFailures = true,
-        TimeSpan? fullHealthWait = null)
+        TimeSpan? fullHealthWait = null,
+        int provingTranches = 1,
+        double provingReadyFraction = 0.5)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(expectedTenantId);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumCalls);
+        ArgumentOutOfRangeException.ThrowIfNegative(provingTranches);
+        if (!(provingReadyFraction > 0 && provingReadyFraction <= 1))
+        {
+            throw new ArgumentOutOfRangeException(nameof(provingReadyFraction));
+        }
+
         ExpectedTenantId = expectedTenantId.Trim();
+        ProvingTranches = provingTranches;
+        ProvingReadyFraction = provingReadyFraction;
         LoginExtensionTimeout = Positive(loginExtensionTimeout, TimeSpan.FromMinutes(10), nameof(loginExtensionTimeout));
         FirstStartTimeout = Positive(firstStartTimeout, TimeSpan.FromMinutes(30), nameof(firstStartTimeout));
-        RestartTimeout = Positive(restartTimeout, TimeSpan.FromMinutes(10), nameof(restartTimeout));
+        // Restarts of 9 and 10 minutes that still finished were measured.
+        RestartTimeout = Positive(restartTimeout, TimeSpan.FromMinutes(15), nameof(restartTimeout));
         EnforcementTimeout = Positive(enforcementTimeout, TimeSpan.FromMinutes(15), nameof(enforcementTimeout));
         RegisterTimeout = Positive(registerTimeout, TimeSpan.FromMinutes(10), nameof(registerTimeout));
         SessionHostTimeout = Positive(sessionHostTimeout, TimeSpan.FromMinutes(10), nameof(sessionHostTimeout));
@@ -111,6 +124,14 @@ public sealed record HostStepSettings
 
     // How long a registered host gets to become fully healthy before that lesser state is accepted.
     public TimeSpan FullHealthWait { get; }
+
+    // The first tranches show that image and configuration work before hundreds of VMs follow: the next
+    // tranche is released once ProvingReadyFraction of their hosts is Ready, or all of them have ended.
+    // Later tranches only wait until the VMs of the previous one exist or failed, so hosts start in parallel.
+    public int ProvingTranches { get; }
+
+    // Below 1, one slow or hanging host does not delay the exam; 1 waits for every host.
+    public double ProvingReadyFraction { get; }
 
     public TimeSpan TimeoutFor(HostStep step) => step switch
     {
@@ -177,19 +198,30 @@ public static class HostDecider
             return Plan(HostCallKind.AddLoginExtension);
         }
 
-        public HostDecision Next() => Host.Step switch
+        public HostDecision Next()
         {
-            HostStep.LoginExtension => LoginExtension(),
-            HostStep.FirstStart => Guest(GuestStep.FirstStart),
-            HostStep.Restart => Restart(),
-            HostStep.Enforcement => Guest(GuestStep.Enforcement),
-            HostStep.Register => Guest(GuestStep.Register),
-            HostStep.SessionHost => SessionHost(),
-            HostStep.Probe => Host.LastCall(HostCallKind.SetDrainOff) is { } drain
-                ? DrainOff(drain)
-                : Guest(GuestStep.Probe),
-            _ => throw new InvalidOperationException($"Unknown host step {Host.Step}."),
-        };
+            // While the step cannot be read its deadline does not run; the host budget still does.
+            if (evidence.Unreadable)
+            {
+                var budgetEnd = Host.HostStartedAtUtc + settings.HostBudget;
+                var deadline = now + settings.TimeoutFor(Host.Step);
+                current = SeatStateMachine.DeferHostStepDeadline(current, deadline < budgetEnd ? deadline : budgetEnd);
+            }
+
+            return Host.Step switch
+            {
+                HostStep.LoginExtension => LoginExtension(),
+                HostStep.FirstStart => Guest(GuestStep.FirstStart),
+                HostStep.Restart => Restart(),
+                HostStep.Enforcement => Guest(GuestStep.Enforcement),
+                HostStep.Register => Guest(GuestStep.Register),
+                HostStep.SessionHost => SessionHost(),
+                HostStep.Probe => Host.LastCall(HostCallKind.SetDrainOff) is { } drain
+                    ? DrainOff(drain)
+                    : Guest(GuestStep.Probe),
+                _ => throw new InvalidOperationException($"Unknown host step {Host.Step}."),
+            };
+        }
 
         private HostDecision LoginExtension()
         {
@@ -594,7 +626,9 @@ public static class HostDecider
         }
 
         private HostDecision Wait(string? deadlineReason = null) =>
-            TimedOut ? Fail(deadlineReason ?? TimeoutReason) : new(current);
+            TimedOut
+                ? Fail(evidence.Unreadable ? TimeoutReason : deadlineReason ?? TimeoutReason)
+                : new(current);
 
         private HostDecision Fail(string reason) =>
             new(current, Failure: FailureClassifier.ClassifyHostStep(Host.Step, reason));

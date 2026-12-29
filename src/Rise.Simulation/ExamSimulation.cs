@@ -62,11 +62,20 @@ public sealed class ExamSimulation
             scenario.Faults,
             seed);
         var events = new SimulatedEventSink();
+        var guests = scenario.ReconcileParameters is { AvdEnabled: true, HostSteps: { } hostSteps }
+            ? new SimulatedGuestWorld(
+                clock,
+                compute,
+                hostSteps.ExpectedTenantId,
+                scenario.Faults.Guest,
+                seed)
+            : null;
         var runner = NewRunner(
             clock,
             store,
             compute,
             avd,
+            guests,
             probe,
             identity,
             events,
@@ -112,6 +121,7 @@ public sealed class ExamSimulation
                     store,
                     compute,
                     avd,
+                    guests,
                     probe,
                     identity,
                     events,
@@ -148,8 +158,10 @@ public sealed class ExamSimulation
                 nextMinute = nextMinute.AddMinutes(1);
             }
 
+            // Host steps keep running after the target is met, so tick to the deadline.
             if (readyReachedAt is not null
-                && scenario.ExpectedToMeetDeadline)
+                && scenario.ExpectedToMeetDeadline
+                && guests is null)
             {
                 if (clock.UtcNow
                     < scenario.Specification.DeadlineUtc)
@@ -293,17 +305,26 @@ public sealed class ExamSimulation
             humanNotifications.Values);
     }
 
-    public async Task<SimulationBatchReport> RunAsync(
+    public Task<SimulationBatchReport> RunAsync(
         string scenarioName,
+        int seeds,
+        CancellationToken cancellationToken = default) =>
+        RunBatchAsync(
+            SimulationScenarios.Create(scenarioName),
+            seeds,
+            cancellationToken);
+
+    public async Task<SimulationBatchReport> RunBatchAsync(
+        SimulationScenario scenario,
         int seeds,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(scenario);
         if (seeds <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(seeds));
         }
 
-        var scenario = SimulationScenarios.Create(scenarioName);
         var reports = new SimulationReport[seeds];
         await Parallel.ForEachAsync(
             Enumerable.Range(0, seeds),
@@ -333,6 +354,7 @@ public sealed class ExamSimulation
         InMemorySeatStore store,
         SimulatedAzure compute,
         SimulatedAvdGateway avd,
+        SimulatedGuestWorld? guests,
         SimulatedProbeGateway probe,
         SimulatedIdentityGateway identity,
         SimulatedEventSink events,
@@ -342,14 +364,15 @@ public sealed class ExamSimulation
             store,
             compute,
             compute,
-            avd,
+            guests is null ? avd : guests,
             probe,
             identity,
             events,
             new TickRunnerOptions(
                 maxConcurrentCalls: 1,
                 tickBudgetSeconds: 25),
-            initialGovernor);
+            initialGovernor,
+            guests is null ? null : new HostStepPorts(guests, guests, guests));
 
     private static GovernorSnapshot PrimeGovernor(
         IReadOnlyList<PoolCapacityAnswer> pools,

@@ -58,8 +58,8 @@ public static class RiseSimApplication
             }
 
             var report = await new ExamSimulation()
-                .RunAsync(
-                    options.Scenario,
+                .RunBatchAsync(
+                    SimulationScenarios.Create(options.Scenario, !options.NoReserves),
                     options.Seeds,
                     cancellationToken)
                 .ConfigureAwait(false);
@@ -84,7 +84,8 @@ public static class RiseSimApplication
                 or InvalidOperationException)
         {
             error.WriteLine(exception.Message);
-            error.WriteLine("Gebruik: rise-sim --scenario <naam> --seeds <n> [--format text|json]");
+            error.WriteLine(
+                "Gebruik: rise-sim --scenario <naam> --seeds <n> [--no-reserves] [--format text|json]");
             return 2;
         }
     }
@@ -97,6 +98,7 @@ public static class RiseSimApplication
         long seedStart = 1;
         var fuzz = false;
         var help = false;
+        var noReserves = false;
         for (var index = 0; index < args.Length; index++)
         {
             var argument = args[index];
@@ -109,6 +111,12 @@ public static class RiseSimApplication
             if (argument == "--fuzz")
             {
                 fuzz = true;
+                continue;
+            }
+
+            if (argument == "--no-reserves")
+            {
+                noReserves = true;
                 continue;
             }
 
@@ -193,7 +201,8 @@ public static class RiseSimApplication
                 StringComparison.Ordinal),
             false,
             fuzz,
-            seedStart);
+            seedStart,
+            noReserves);
     }
 
     private static void WriteText(
@@ -207,6 +216,14 @@ public static class RiseSimApplication
             + report.DeadlineSuccessFraction.ToString(
                 "P2",
                 CultureInfo.GetCultureInfo("nl-NL")));
+        output.WriteLine(
+            "Laagste aantal gereed op deadline: "
+            + report.LowestReadyAtDeadline.ToString(
+                CultureInfo.InvariantCulture));
+        output.WriteLine(
+            "Runs met golfstop: "
+            + report.WaveStopRuns.ToString(
+                CultureInfo.InvariantCulture));
         foreach (var percentile in report.Percentiles)
         {
             output.WriteLine(
@@ -242,7 +259,7 @@ public static class RiseSimApplication
     {
         output.WriteLine(
             "Gebruik: rise-sim --scenario <naam> --seeds <n> "
-            + "[--format text|json]");
+            + "[--no-reserves] [--format text|json]");
         output.WriteLine(
             "Fuzz: rise-sim --fuzz --seeds <n> "
             + "[--seed-start <s>] [--format text|json]");
@@ -263,7 +280,8 @@ public static class RiseSimApplication
         bool Json,
         bool Help,
         bool Fuzz,
-        long SeedStart);
+        long SeedStart,
+        bool NoReserves = false);
 
     private static void WriteFuzzText(
         FuzzBatchReport report,
@@ -387,6 +405,10 @@ public static class RiseSimApplication
 
         public required long ThrottleCount { get; init; }
 
+        public required long LowestReadyAtDeadline { get; init; }
+
+        public required int WaveStopRuns { get; init; }
+
         public static BatchJson From(SimulationBatchReport report) =>
             new()
             {
@@ -398,6 +420,8 @@ public static class RiseSimApplication
                 LadderSteps = report.LadderSteps,
                 DuplicateVmCount = report.DuplicateVmCount,
                 ThrottleCount = report.ThrottleCount,
+                LowestReadyAtDeadline = report.LowestReadyAtDeadline,
+                WaveStopRuns = report.WaveStopRuns,
             };
     }
 

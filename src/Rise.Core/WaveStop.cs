@@ -7,7 +7,7 @@ public sealed record WaveStopSettings
     public WaveStopSettings(
         bool enabled = true,
         int minimumHosts = 3,
-        decimal batchFraction = 0.05m,
+        decimal batchFraction = 0.25m,
         TimeSpan? window = null,
         DateTimeOffset? ignoreFailuresBeforeUtc = null)
     {
@@ -30,7 +30,10 @@ public sealed record WaveStopSettings
 
     public bool Enabled { get; }
 
-    // More failed hosts than the higher of MinimumHosts and BatchFraction of the released hosts stop the wave.
+    // More failures of one step and code within the window than the higher of MinimumHosts and BatchFraction
+    // of the released hosts stop new attempts: in that pool, or in the whole exam when a second pool fails the
+    // same way. A systematic fault fails nearly every host; the fraction stays far above the random failures
+    // that replacements absorb.
     public int MinimumHosts { get; }
 
     public decimal BatchFraction { get; }
@@ -45,7 +48,8 @@ public sealed record WaveStopFinding(
     string ReasonCode,
     int HostCount,
     ExamImageProfile Image,
-    PoolKey? Pool)
+    PoolKey? Pool,
+    FailureReason? Reason = null)
 {
     // Without one common pool the whole exam is stopped.
     public bool Covers(PoolKey pool) => Pool is null || Pool == pool;
@@ -77,19 +81,19 @@ public static class WaveStop
             return [];
         }
 
-        var hostsPerBatch = hosts
-            .Where(seat => seat.BatchSequence is not null)
-            .CountBy(seat => seat.BatchSequence!.Value)
-            .ToDictionary(pair => pair.Key, pair => pair.Value);
         var released = releases
             .Where(release => release.Disposition == ReconcileBatchDisposition.Released)
             .ToArray();
         var findings = new List<WaveStopFinding>();
         foreach (var group in failures
-            .GroupBy(failure => failure.Code, StringComparer.Ordinal)
-            .OrderBy(group => group.Key, StringComparer.Ordinal))
+            .GroupBy(failure => (failure.Code, failure.Reason))
+            .OrderBy(group => group.Key.Code, StringComparer.Ordinal)
+            .ThenBy(group => group.Key.Reason))
         {
             var ordered = group.OrderBy(failure => failure.AtUtc).ToArray();
+            var stoppedPools = new HashSet<PoolKey>();
+            var spread = false;
+            int? first = null;
             var end = 0;
             for (var start = 0; start < ordered.Length; start++)
             {
@@ -99,28 +103,57 @@ public static class WaveStop
                     end++;
                 }
 
-                var releasedHosts = released
+                var releasedBatches = released
                     .Where(release => release.ReleasedAtUtc <= windowEnd)
-                    .Sum(release => hostsPerBatch.GetValueOrDefault(release.BatchSequence));
-                if (end - start <= Math.Max(settings.MinimumHosts, settings.BatchFraction * releasedHosts))
+                    .Select(release => release.BatchSequence)
+                    .ToHashSet();
+                var releasedSeats = hosts
+                    .Where(seat => seat.BatchSequence is { } batch && releasedBatches.Contains(batch))
+                    .ToArray();
+                // A seat counts in every pool it was tried in.
+                var releasedPerPool = releasedSeats
+                    .SelectMany(seat => seat.AttemptHistory.Select(record => record.Pool).Append(seat.Pool).Distinct())
+                    .CountBy(pool => pool)
+                    .ToDictionary(pair => pair.Key, pair => pair.Value);
+                var window = ordered[start..end];
+                foreach (var pool in window.GroupBy(failure => failure.Pool))
                 {
-                    continue;
+                    if (Exceeds(pool.Count(), releasedPerPool.GetValueOrDefault(pool.Key), settings)
+                        && stoppedPools.Add(pool.Key))
+                    {
+                        first ??= start;
+                    }
                 }
 
-                // Once triggered the stop stays: every later failure with this code counts.
-                var relevant = ordered[start..];
-                var pools = relevant.Select(failure => failure.Pool).Distinct().ToArray();
-                findings.Add(new WaveStopFinding(
-                    group.Key,
-                    relevant.Length,
-                    plan.Specification.Image,
-                    pools.Length == 1 ? pools[0] : null));
-                break;
+                // Failures spread over pools that each stay under their own threshold.
+                var rest = window.Count(failure => !stoppedPools.Contains(failure.Pool));
+                if (Exceeds(rest, releasedSeats.Count(seat => !stoppedPools.Contains(seat.Pool)), settings))
+                {
+                    spread = true;
+                    first ??= start;
+                }
             }
+
+            if (first is not { } from)
+            {
+                continue;
+            }
+
+            // A second stopped pool points to a shared cause, such as the image.
+            var pools = spread || stoppedPools.Count > 1 ? null : stoppedPools.Single();
+            findings.Add(new WaveStopFinding(
+                group.Key.Code,
+                ordered[from..].Count(failure => pools is null || failure.Pool == pools),
+                plan.Specification.Image,
+                pools,
+                group.Key.Reason));
         }
 
         return findings;
     }
+
+    private static bool Exceeds(int failures, int releasedHosts, WaveStopSettings settings) =>
+        failures > Math.Max(settings.MinimumHosts, settings.BatchFraction * releasedHosts);
 
     private static IEnumerable<GuestFailure> Failures(IEnumerable<Seat> seats)
     {
@@ -133,7 +166,7 @@ public static class WaveStop
                     && record.FailedAtUtc is { } failedAt
                     && seen.Add((seat.SeatNumber, record.Attempt, record.Pool.StableId)))
                 {
-                    yield return new(Code(classification), record.Pool, failedAt);
+                    yield return new(Code(classification), classification.Reason, record.Pool, failedAt);
                 }
             }
 
@@ -141,7 +174,7 @@ public static class WaveStop
                 && seat.StateEnteredAtUtc is { } enteredAt
                 && seen.Add((seat.SeatNumber, seat.Attempt, seat.Pool.StableId)))
             {
-                yield return new(Code(current), seat.Pool, enteredAt);
+                yield return new(Code(current), current.Reason, seat.Pool, enteredAt);
             }
         }
     }
@@ -149,5 +182,5 @@ public static class WaveStop
     private static string Code(FailureClassification classification) =>
         classification.Signal?.Code ?? classification.Reason?.ToString() ?? "unknown";
 
-    private sealed record GuestFailure(string Code, PoolKey Pool, DateTimeOffset AtUtc);
+    private sealed record GuestFailure(string Code, FailureReason? Reason, PoolKey Pool, DateTimeOffset AtUtc);
 }

@@ -843,6 +843,18 @@ public static class SeatStateMachine
             host: host);
     }
 
+    // Time in which a step could not be read does not count against it.
+    public static Seat DeferHostStepDeadline(Seat seat, DateTimeOffset stepDeadlineUtc)
+    {
+        ArgumentNullException.ThrowIfNull(seat);
+        RequireUtc(stepDeadlineUtc, nameof(stepDeadlineUtc));
+        var host = seat.Host
+            ?? throw new InvalidOperationException("The seat has no host step.");
+        return stepDeadlineUtc > host.StepDeadlineUtc
+            ? CopyWith(seat, host: host.WithStepDeadline(stepDeadlineUtc))
+            : seat;
+    }
+
     // Stored before the call leaves. The number is per kind within the step.
     public static Seat PlanHostCall(
         Seat seat,
