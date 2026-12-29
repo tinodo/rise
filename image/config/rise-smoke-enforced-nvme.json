@@ -8,7 +8,10 @@
     "sku": "win11-25h2-ent",
     "version": "latest"
   },
-  "diskControllers": ["SCSI", "NVMe"],
+  "diskControllers": {
+    "types": ["SCSI", "NVMe"],
+    "startsAtVersion": "2026.12.15"
+  },
   "windowsUpdate": {
     "enabled": false
   },

@@ -172,9 +172,9 @@ function Get-WindowsUpdateSettings {
     }
 }
 
-# De schijfcontrollers die de image-definitie noemt (diskControllers): standaard alleen SCSI. De configuratie is de enige bron; de definitie volgt haar bij elke bouw
-# (gallery.bicep schrijft haar opnieuw). SCSI hoort er altijd bij en de volgorde is vast (SCSI, dan NVMe), zodat de waarde van de eigenschap niet van de volgorde in de
-# configuratie afhangt.
+# De schijfcontrollers die de image-definitie noemt (diskControllers.types): standaard alleen SCSI. De configuratie is de bron, maar de definitie wint als ze al NVMe heeft:
+# Azure weigert een uitrol die een bestaande feature DiskControllerTypes weglaat (gemeten op 30 december 2026), zie Resolve-DiskControllerFeature. SCSI hoort er altijd bij en de
+# volgorde is vast (SCSI, dan NVMe), zodat de waarde van de eigenschap niet van de volgorde in de configuratie afhangt.
 function Get-DiskControllerSetting {
     [CmdletBinding()]
     param(
@@ -182,7 +182,8 @@ function Get-DiskControllerSetting {
         [object] $Config
     )
 
-    $types = @(@(Get-OptionalProperty -InputObject $Config -Name 'diskControllers' -Default @('SCSI')) | ForEach-Object { [string] $_ })
+    $section = Get-OptionalProperty -InputObject $Config -Name 'diskControllers'
+    $types = @(@(Get-OptionalProperty -InputObject $section -Name 'types' -Default @('SCSI')) | ForEach-Object { [string] $_ })
     foreach ($type in $types) {
         if ($type -cnotin 'SCSI', 'NVMe') {
             throw "Onbekende schijfcontroller: $type. Toegestaan zijn SCSI en NVMe."
@@ -192,6 +193,165 @@ function Get-DiskControllerSetting {
         throw 'SCSI hoort altijd bij de schijfcontrollers.'
     }
     return @(@('SCSI', 'NVMe') | Where-Object { $types -ccontains $_ })
+}
+
+# De eerste versie die NVMe ondersteunt (diskControllers.startsAtVersion): leeg als de configuratie hem niet noemt.
+function Get-DiskControllerStartVersion {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Config
+    )
+
+    $section = Get-OptionalProperty -InputObject $Config -Name 'diskControllers'
+    return [string] (Get-OptionalProperty -InputObject $section -Name 'startsAtVersion' -Default '')
+}
+
+$script:DiskControllerFeatureName = 'DiskControllerTypes'
+
+# Wat de definitie nu aan schijfcontrollers heeft, uit de lijst features die `az sig image-definition show --query features` geeft: $null zonder de feature
+# DiskControllerTypes, anders de typen (SCSI, NVMe) en de eerste versie die ze ondersteunt ('' als de definitie er geen noemt). Een waarde die de pipeline niet kent, is een fout:
+# wat ze niet begrijpt, kan ze niet behouden, en een uitrol die de feature weglaat, weigert Azure.
+function ConvertTo-DiskControllerFeatureState {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Features
+    )
+
+    $feature = $null
+    foreach ($item in @($Features)) {
+        if ($null -ne $item -and [string] (Get-OptionalProperty -InputObject $item -Name 'name' -Default '') -ieq $script:DiskControllerFeatureName) {
+            $feature = $item
+            break
+        }
+    }
+    if ($null -eq $feature) {
+        return $null
+    }
+    $types = [System.Collections.Generic.List[string]]::new()
+    foreach ($token in @(([string] (Get-OptionalProperty -InputObject $feature -Name 'value' -Default '')) -split '[,\s]+' | Where-Object { $_ })) {
+        $known = @('SCSI', 'NVMe') | Where-Object { $_ -ieq $token } | Select-Object -First 1
+        if ($null -eq $known) {
+            throw 'De feature DiskControllerTypes van de definitie noemt een schijfcontroller die de pipeline niet kent (alleen SCSI en NVMe). De pipeline kan de feature dan niet behouden en Azure weigert een uitrol die haar weglaat: pas de configuratie of de pipeline aan.'
+        }
+        if (-not $types.Contains($known)) { $types.Add($known) }
+    }
+    if ($types.Count -eq 0) {
+        throw 'De feature DiskControllerTypes van de definitie heeft geen waarde die de pipeline kan lezen.'
+    }
+    $start = [string] (Get-OptionalProperty -InputObject $feature -Name 'startsAtVersion' -Default '')
+    if ($start -ne '' -and $null -eq (ConvertTo-ImageVersionNumbers -Version $start)) {
+        throw 'De feature DiskControllerTypes van de definitie noemt een startversie die de pipeline niet kan lezen (jjjj.m.n).'
+    }
+    return [pscustomobject]@{
+        Types = @(@('SCSI', 'NVMe') | Where-Object { $types -ccontains $_ })
+        StartsAtVersion = $start
+    }
+}
+
+# De feature DiskControllerTypes voor de uitrol van de definitie in een gallery: wat de configuratie vraagt (diskControllers) samengevoegd met wat de definitie al heeft
+# ($Live, zie ConvertTo-DiskControllerFeatureState; $null als de definitie of de feature er niet is). Gemeten op 30 december 2026 (az rest, API 2026-03-03, op een weggooidefinitie):
+# NVMe toevoegen aan een bestaande definitie lukt alleen met startsAtVersion; dezelfde uitrol nog eens, en startsAtVersion verhogen of verlagen, lukken; een uitrol die de feature
+# WEGLAAT wordt geweigerd, ook met allowUpdateImage. Daarom wordt er nooit iets weggelaten:
+# - de definitie heeft de feature niet: de configuratie bepaalt (alleen SCSI geeft geen feature, NVMe geeft SCSI,NVMe vanaf de startversie van de configuratie);
+# - de definitie heeft de feature en de configuratie noemt geen NVMe of een latere start: de definitie wint, met een waarschuwing; de pipeline verhoogt de start nooit;
+# - de configuratie noemt een eerdere start: de start wordt verlaagd.
+# FromConfig is waar als de start uit de configuratie komt: de versie van de run moet hem halen (Assert-DiskControllerStartReached). Features is de lijst voor gallery.bicep.
+function Resolve-DiskControllerFeature {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Config,
+
+        [AllowNull()]
+        [object] $Live = $null
+    )
+
+    $wanted = @(Get-DiskControllerSetting -Config $Config)
+    $wantedStart = Get-DiskControllerStartVersion -Config $Config
+    $wantsNvme = $wanted -ccontains 'NVMe'
+    if ($wantsNvme -and $wantedStart -eq '') {
+        throw 'diskControllers.types noemt NVMe, maar diskControllers.startsAtVersion ontbreekt: Azure weigert NVMe op een bestaande definitie zonder de eerste versie die NVMe ondersteunt.'
+    }
+    $types = $wanted
+    $start = $(if ($wantsNvme) { $wantedStart } else { '' })
+    $include = $wantsNvme
+    $fromConfig = $wantsNvme
+    $source = $(if ($wantsNvme) { 'uit de configuratie' } else { '' })
+    $warning = ''
+    if ($null -ne $Live) {
+        $include = $true
+        $liveStart = [string] $Live.StartsAtVersion
+        $liveText = $(if ($liveStart -ne '') { "NVMe vanaf $liveStart" } else { 'NVMe vanaf de eerste versie (de definitie noemt geen startversie)' })
+        $liveHasNvme = @($Live.Types) -ccontains 'NVMe'
+        if (-not $wantsNvme) {
+            $types = @($Live.Types)
+            $start = $liveStart
+            $fromConfig = $false
+            $source = 'zo staat het in de definitie'
+            $warning = $(if ($liveHasNvme) { "de definitie houdt ${liveText}: een feature is niet te verwijderen (de configuratie noemt geen NVMe)." } else { 'de definitie heeft de feature DiskControllerTypes al (alleen SCSI): een feature is niet te verwijderen, dus de pipeline laat haar staan.' })
+        }
+        elseif ($liveHasNvme) {
+            if ($liveStart -eq '') {
+                $start = ''
+                $fromConfig = $false
+                $source = 'zo staat het in de definitie'
+                $warning = "de definitie houdt $liveText; de configuratie noemt NVMe vanaf $wantedStart en de pipeline voegt daar geen startversie aan toe."
+            }
+            else {
+                $order = Compare-ImageVersion -Left $wantedStart -Right $liveStart
+                if ($order -lt 0) {
+                    $source = "uit de configuratie, de start is verlaagd van $liveStart"
+                }
+                elseif ($order -gt 0) {
+                    $start = $liveStart
+                    $fromConfig = $false
+                    $source = 'zo staat het in de definitie'
+                    $warning = "de definitie houdt NVMe vanaf $liveStart; de configuratie noemt een latere start ($wantedStart) en de pipeline verhoogt de start nooit."
+                }
+            }
+        }
+    }
+    $features = @()
+    if ($include) {
+        $entry = [ordered]@{ name = $script:DiskControllerFeatureName; value = ($types -join ',') }
+        if ($start -ne '') { $entry['startsAtVersion'] = $start }
+        $features = @($entry)
+    }
+    $text = ''
+    if ($include) {
+        $text = "$($types -join ' en ')$(if ($start -ne '') { " vanaf $start" })$(if ($source -ne '') { " ($source)" })"
+    }
+    return [pscustomobject]@{
+        Types = @($types)
+        StartsAtVersion = $start
+        Include = $include
+        FromConfig = $fromConfig
+        Features = @($features)
+        Text = $text
+        Warning = $warning
+    }
+}
+
+# Een run die NVMe vraagt vanaf versie X maakt een versie die X haalt: een lagere versie krijgt geen NVMe en een test-VM op NVMe zou weigeren te starten. De fout komt voordat er iets is
+# gemaakt. Komt de start niet uit de configuratie (de definitie hield wat ze had), dan is er niets te halen.
+function Assert-DiskControllerStartReached {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Resolution,
+
+        [Parameter(Mandatory)]
+        [string] $ImageVersion,
+
+        [Parameter(Mandatory)]
+        [string] $Gallery
+    )
+
+    if ($Resolution.FromConfig -and $Resolution.StartsAtVersion -ne '' -and (Compare-ImageVersion -Left $ImageVersion -Right $Resolution.StartsAtVersion) -lt 0) {
+        throw "Gallery ${Gallery}: de configuratie laat NVMe beginnen bij versie $($Resolution.StartsAtVersion) (diskControllers.startsAtVersion), maar deze run maakt versie ${ImageVersion}. Die is lager en krijgt dus geen NVMe: een test-VM op NVMe weigert te starten. Zet startsAtVersion op ${ImageVersion} of lager; ${ImageVersion} is de volgende versie. Er is niets gemaakt."
+    }
 }
 
 # Sysprep bij de bouwmethode vm (buildVm.sysprepStrategy, buildVm.sysprepTimeoutMinutes en buildVm.sysprepLab). TimeoutMinutes is $null als de configuratie geen
@@ -371,10 +531,22 @@ function Assert-ImageConfig {
     }
 
     $postBuild = Get-OptionalProperty -InputObject $config -Name 'postBuild'
-    # De schijfcontrollers van de image-definitie (diskControllers): het schema bewaakt de waarden, deze regel bewaakt dat SCSI er altijd bij hoort.
-    $diskControllers = @(Get-OptionalProperty -InputObject $config -Name 'diskControllers' -Default @('SCSI'))
+    # De schijfcontrollers van de image-definitie (diskControllers): het schema bewaakt de vorm en de waarden. Deze regels bewaken dat SCSI er altijd bij hoort en dat startsAtVersion er is
+    # als en alleen als NVMe erbij staat (Azure weigert NVMe op een bestaande definitie zonder die waarde, gemeten op 30 december 2026).
+    $diskSection = Get-OptionalProperty -InputObject $config -Name 'diskControllers'
+    $diskControllers = @(Get-OptionalProperty -InputObject $diskSection -Name 'types' -Default @('SCSI'))
+    $diskStart = [string] (Get-OptionalProperty -InputObject $diskSection -Name 'startsAtVersion' -Default '')
     if ($diskControllers -cnotcontains 'SCSI') {
-        $problems.Add('diskControllers noemt SCSI niet. SCSI hoort er altijd bij: een definitie met alleen NVMe kan geen VM van een SCSI-maat starten.')
+        $problems.Add('diskControllers.types noemt SCSI niet. SCSI hoort er altijd bij: een definitie met alleen NVMe kan geen VM van een SCSI-maat starten.')
+    }
+    if ($diskControllers -ccontains 'NVMe' -and $diskStart -eq '') {
+        $problems.Add('diskControllers.types noemt NVMe, maar diskControllers.startsAtVersion ontbreekt. Azure weigert NVMe op een bestaande definitie zonder de eerste versie die NVMe ondersteunt (gemeten op 30 december 2026). Zet startsAtVersion op de volgende versie, bijvoorbeeld 2026.12.15.')
+    }
+    if ($diskControllers -cnotcontains 'NVMe' -and $diskStart -ne '') {
+        $problems.Add('diskControllers.startsAtVersion hoort bij NVMe, maar diskControllers.types noemt NVMe niet. Haal startsAtVersion weg of voeg NVMe toe.')
+    }
+    if ($diskStart -ne '' -and -not (Test-ImageVersionName -Version $diskStart)) {
+        $problems.Add('diskControllers.startsAtVersion is de naam van een imageversie in de vorm jjjj.m.n, bijvoorbeeld 2026.12.15.')
     }
     if ($null -ne $postBuild) {
         foreach ($galleryName in @(Get-OptionalProperty -InputObject $postBuild -Name 'galleries' -Default @())) {
@@ -647,6 +819,43 @@ function Test-ImageVersionName {
     )
 
     return (-not [string]::IsNullOrEmpty($Version)) -and ($Version -cmatch $script:ImageVersionNamePattern)
+}
+
+# Een imageversie jjjj.m.n als drie getallen, of $null als de tekst die vorm niet heeft. Elk deel telt als getal: 2026.12.9 is lager dan 2026.12.10.
+function ConvertTo-ImageVersionNumbers {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Version
+    )
+
+    if ([string]::IsNullOrEmpty($Version) -or $Version -cnotmatch '^([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})\z') {
+        return $null
+    }
+    return , @([int64] $Matches[1], [int64] $Matches[2], [int64] $Matches[3])
+}
+
+# -1, 0 of 1: de eerste versie is lager dan, gelijk aan of hoger dan de tweede. Een tekst die geen versie jjjj.m.n is, is een fout.
+function Compare-ImageVersion {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Left,
+
+        [Parameter(Mandatory)]
+        [string] $Right
+    )
+
+    $a = ConvertTo-ImageVersionNumbers -Version $Left
+    $b = ConvertTo-ImageVersionNumbers -Version $Right
+    if ($null -eq $a -or $null -eq $b) {
+        throw 'Een imageversie heeft de vorm jjjj.m.n; alleen die zijn te vergelijken.'
+    }
+    for ($index = 0; $index -lt 3; $index++) {
+        if ($a[$index] -lt $b[$index]) { return -1 }
+        if ($a[$index] -gt $b[$index]) { return 1 }
+    }
+    return 0
 }
 
 # De invoer van de run: bij mode test hoort een exacte versie, bij elke andere mode is die leeg. De ongeldige invoer zelf komt nooit in de
@@ -1650,7 +1859,11 @@ function New-ImageBuildParameters {
 
         [bool] $ExcludeFromLatest = $true,
 
-        [int] $DeleteAfterHours = 8
+        [int] $DeleteAfterHours = 8,
+
+        # Per gallery (op de naam van de gallery) de feature DiskControllerTypes uit Resolve-DiskControllerFeature, samengevoegd met wat de definitie al heeft.
+        # Een gallery zonder invoer krijgt wat de configuratie vraagt, zonder iets over de definitie te weten.
+        [System.Collections.IDictionary] $DiskControllerFeature = @{}
     )
 
     if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
@@ -1665,8 +1878,8 @@ function New-ImageBuildParameters {
     if ($PayloadScriptSha256 -notmatch '^[0-9a-f]{64}$') {
         throw 'De SHA-256 van het script voor de VM bestaat uit 64 kleine hexadecimale tekens.'
     }
-    # De schijfcontrollers van de definitie komen uit de configuratie (diskControllers), nergens anders vandaan.
-    $diskControllerTypes = @(Get-DiskControllerSetting -Config $Config)
+    # De schijfcontrollers van de definitie komen uit de configuratie (diskControllers), samengevoegd met wat de definitie al heeft (Resolve-DiskControllerFeature).
+    $configFeature = Resolve-DiskControllerFeature -Config $Config
     foreach ($pack in $Config.packs) {
         if ($pack -notmatch '^[a-z][a-z0-9-]{1,38}[a-z0-9]$') {
             throw "Ongeldige pakketnaam: $pack"
@@ -1704,12 +1917,14 @@ function New-ImageBuildParameters {
     $galleryParameters = [System.Collections.Generic.List[object]]::new()
     $templateGalleries = [System.Collections.Generic.List[object]]::new()
     foreach ($gallery in $Config.galleries) {
+        $resolved = $configFeature
+        if ($DiskControllerFeature.Contains($gallery.name)) { $resolved = $DiskControllerFeature[$gallery.name] }
         $parameters = [ordered]@{
             location = $gallery.location
             galleryName = $gallery.name
             imageDefinitionName = $Config.imageDefinition
             imageSku = $Config.windows.sku
-            diskControllerTypes = @($diskControllerTypes)
+            diskControllerFeatures = @($resolved.Features)
             allowUpdateImage = $true
             tags = $projectTags
         }

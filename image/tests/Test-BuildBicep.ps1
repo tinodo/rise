@@ -23,19 +23,21 @@ function Get-BicepParameter {
 }
 
 function New-TestParameterSet {
-    param([object] $Config, [int] $RunAttempt = 1, [string[]] $DiskControllers = @(), [object[]] $PostPackSteps = @())
+    param([object] $Config, [int] $RunAttempt = 1, [string[]] $DiskControllers = @(), [string] $StartsAtVersion = '', [object[]] $PostPackSteps = @(), [hashtable] $DiskControllerFeature = @{})
 
     if ($null -eq $Config) {
         $Config = Read-ImageConfig -Path 'image/config/rise-test-aib.json'
     }
-    # De schijfcontrollers van de definitie komen uit de configuratie (diskControllers).
+    # De schijfcontrollers van de definitie komen uit de configuratie (diskControllers: types en startsAtVersion).
     if (@($DiskControllers).Count -gt 0) {
-        $Config | Add-Member -NotePropertyName diskControllers -NotePropertyValue @($DiskControllers) -Force
+        $section = [ordered]@{ types = @($DiskControllers) }
+        if ($StartsAtVersion -ne '') { $section['startsAtVersion'] = $StartsAtVersion }
+        $Config | Add-Member -NotePropertyName diskControllers -NotePropertyValue ([pscustomobject] $section) -Force
     }
     $manifest = '{"schemaVersion":1,"commit":"' + $sha + '","generatedUtc":"2026-12-21T20:00:00Z","files":[]}'
     return New-ImageBuildParameters -Config $Config -RunId '1234567890' -RunAttempt $RunAttempt -Repository 'tinodo/rise' `
         -CommitSha $sha -ImageVersion '2026.12.2' -ManifestJson $manifest -PayloadScriptSha256 ('b' * 64) -Now $now `
-        -PostPackSteps $PostPackSteps
+        -PostPackSteps $PostPackSteps -DiskControllerFeature $DiskControllerFeature
 }
 
 Invoke-ImageTest -Name 'Bicep: elk bestand compileert met bicep build' -Action {
@@ -169,30 +171,137 @@ Invoke-ImageTest -Name 'Parameters: netwerk managed laat het netwerk weg en SCSI
     $set = New-TestParameterSet -Config $config
     Assert-True ($null -eq $set.Network) 'geen netwerk bij mode managed'
     Assert-True (-not $set.Template.Contains('virtualNetworkName')) 'geen subnets in het sjabloon'
-    Assert-Equal 'SCSI' ($set.Galleries[0].Parameters.diskControllerTypes -join ',') 'standaard alleen SCSI'
+    Assert-Equal 0 @($set.Galleries[0].Parameters.diskControllerFeatures).Count 'standaard alleen SCSI: geen feature voor schijfcontrollers'
 }
 
-Invoke-ImageTest -Name 'Parameters: de schijfcontrollers van de definitie komen uit diskControllers in de configuratie, voor elke gallery, met een vaste volgorde, en de definitie mag nieuwe features krijgen' -Action {
+Invoke-ImageTest -Name 'Parameters: de schijfcontrollers van de definitie komen uit diskControllers (types en startsAtVersion) in de configuratie, voor elke gallery, met een vaste volgorde, en de definitie mag nieuwe features krijgen' -Action {
     $default = New-TestParameterSet
     foreach ($gallery in $default.Galleries) {
-        Assert-Equal 'SCSI' ($gallery.Parameters.diskControllerTypes -join ',') "zonder diskControllers alleen SCSI ($($gallery.Name))"
-        Assert-True ($gallery.Parameters.allowUpdateImage -eq $true) "de definitie volgt de configuratie: een wijziging van de features is toegestaan ($($gallery.Name))"
+        Assert-Equal 0 @($gallery.Parameters.diskControllerFeatures).Count "zonder diskControllers geen feature voor schijfcontrollers ($($gallery.Name))"
+        Assert-True ($gallery.Parameters.allowUpdateImage -eq $true) "een wijziging van de features is toegestaan ($($gallery.Name))"
     }
-    $nvme = New-TestParameterSet -DiskControllers @('SCSI', 'NVMe')
+    $nvme = New-TestParameterSet -DiskControllers @('SCSI', 'NVMe') -StartsAtVersion '2026.12.15'
     Assert-Equal 2 $nvme.Galleries.Count 'twee galleries'
     foreach ($gallery in $nvme.Galleries) {
-        Assert-Equal 'SCSI,NVMe' ($gallery.Parameters.diskControllerTypes -join ',') "NVMe alleen als de configuratie het zegt, in elke gallery ($($gallery.Name))"
+        $features = @($gallery.Parameters.diskControllerFeatures)
+        Assert-Equal 1 $features.Count "een feature voor schijfcontrollers in elke gallery ($($gallery.Name))"
+        Assert-Equal 'DiskControllerTypes' $features[0]['name'] 'de eigenschap heet DiskControllerTypes'
+        Assert-Equal 'SCSI,NVMe' $features[0]['value'] 'de waarde is SCSI,NVMe'
+        Assert-Equal '2026.12.15' $features[0]['startsAtVersion'] 'met de eerste versie die NVMe ondersteunt: Azure weigert NVMe op een bestaande definitie zonder (gemeten op 30 december 2026)'
     }
-    Assert-Equal 'SCSI,NVMe' ((New-TestParameterSet -DiskControllers @('NVMe', 'SCSI')).Galleries[0].Parameters.diskControllerTypes -join ',') 'de volgorde in de configuratie maakt voor de waarde van de eigenschap niets uit'
-    Assert-Throws { New-TestParameterSet -DiskControllers @('NVMe') } 'SCSI hoort altijd' 'SCSI blijft verplicht'
+    Assert-Equal 'SCSI,NVMe' (@((New-TestParameterSet -DiskControllers @('NVMe', 'SCSI') -StartsAtVersion '2026.12.15').Galleries[0].Parameters.diskControllerFeatures)[0]['value']) 'de volgorde in de configuratie maakt voor de waarde van de eigenschap niets uit'
+    Assert-Throws { New-TestParameterSet -DiskControllers @('NVMe') -StartsAtVersion '2026.12.15' } 'SCSI hoort altijd' 'SCSI blijft verplicht'
     Assert-Throws { New-TestParameterSet -DiskControllers @('SCSI', 'IDE') } 'Onbekende schijfcontroller' 'onbekende controller'
+    Assert-Throws { New-TestParameterSet -DiskControllers @('SCSI', 'NVMe') } 'startsAtVersion ontbreekt' 'NVMe zonder startversie'
+    $perGallery = New-TestParameterSet -DiskControllerFeature @{
+        rise_exam_primary = [pscustomobject]@{ Features = @([ordered]@{ name = 'DiskControllerTypes'; value = 'SCSI,NVMe'; startsAtVersion = '2026.12.9' }) }
+    }
+    Assert-Equal '2026.12.9' (@($perGallery.Galleries[0].Parameters.diskControllerFeatures)[0]['startsAtVersion']) 'de uitkomst van Resolve-DiskControllerFeature voor een gallery gaat naar die gallery'
+    Assert-Equal 0 @($perGallery.Galleries[1].Parameters.diskControllerFeatures).Count 'een gallery zonder invoer krijgt wat de configuratie vraagt'
+    $plainJson = ConvertTo-DeploymentParameterFile -Parameters $default.Galleries[0].Parameters
+    Assert-True ($plainJson -match '"diskControllerFeatures":\s*\{\s*"value":\s*\[\s*\]') 'een lege lijst blijft een lijst in het parameterbestand'
+    $nvmeValue = @((ConvertTo-DeploymentParameterFile -Parameters $nvme.Galleries[0].Parameters | ConvertFrom-Json).parameters.diskControllerFeatures.value)
+    Assert-Equal '2026.12.15' $nvmeValue[0].startsAtVersion 'de startversie staat in het parameterbestand'
     $text = (Get-Content -LiteralPath (Join-Path $bicepDirectory 'gallery.bicep') | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
-    Assert-True ($text -match "name: 'DiskControllerTypes'") 'de eigenschap heet DiskControllerTypes (gemeten op de Windows 11-image van het Marketplace, en de NVMe-FAQ van Learn)'
-    Assert-True ($text -match "join\(diskControllerTypes, ','\)") 'de waarde is SCSI,NVMe zoals in het voorbeeld van Learn'
-    Assert-True ($text -notmatch 'diskControllerFeatureName') 'de naam van de eigenschap is vastgesteld en geen parameter meer'
-    Assert-True ($text -match 'features: concat\(securityFeature, diskControllerFeature\)' -and $text -match 'withNvme \? \[') 'bij alleen SCSI schrijft het bestand geen eigenschap voor schijfcontrollers'
+    Assert-True ($text -match 'param diskControllerFeatures array = \[\]') 'de definitie krijgt de lijst van de pipeline, standaard leeg'
+    Assert-True ($text -match 'features: concat\(securityFeature, diskControllerFeatures\)' -and $text -match "name: 'SecurityType'") 'SecurityType staat er altijd, de features voor schijfcontrollers komen erbij'
+    Assert-True ($text -cnotmatch 'join\(' -and $text -cnotmatch 'diskControllerTypes' -and $text -cnotmatch 'diskControllerFeatureName') 'de Bicep beslist niets over de waarde: dat doet Resolve-DiskControllerFeature, die ook leest wat de definitie al heeft'
     $environmentText = (Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'build\Invoke-ImageBuild.ps1') -Raw) + (Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'build\ImageBuild.Lib.ps1') -Raw)
     Assert-True ($environmentText -notmatch 'RISE_DISK_CONTROLLERS') 'de configuratie is de enige bron: geen omgevingsvariabele meer'
+}
+
+# Gemeten op 30 december 2026 (az rest, API 2026-03-03, op een weggooidefinitie): NVMe zonder startsAtVersion wordt geweigerd, met startsAtVersion lukt het (ook nog eens, en met een hogere of lagere waarde),
+# en een uitrol die de feature weglaat wordt geweigerd. Daarom laat de pipeline nooit iets weg.
+Invoke-ImageTest -Name 'Resolve-DiskControllerFeature: wat de definitie heeft, blijft staan; een eerdere start verlaagt; een latere start of een configuratie zonder NVMe laat de definitie ongemoeid, met een waarschuwing' -Action {
+    function New-DiskConfig {
+        param([string[]] $Types = @(), [string] $Start = '')
+        $config = [pscustomobject]@{}
+        if ($Types.Count -gt 0) {
+            $section = [ordered]@{ types = @($Types) }
+            if ($Start -ne '') { $section['startsAtVersion'] = $Start }
+            $config | Add-Member -NotePropertyName diskControllers -NotePropertyValue ([pscustomobject] $section)
+        }
+        return $config
+    }
+    function New-LiveFeature {
+        param([string] $Value, [string] $Start = '')
+        $feature = [pscustomobject]@{ name = 'DiskControllerTypes'; value = $Value; startsAtVersion = $(if ($Start -ne '') { $Start } else { $null }) }
+        return ConvertTo-DiskControllerFeatureState -Features @([pscustomobject]@{ name = 'SecurityType'; value = 'TrustedLaunchSupported'; startsAtVersion = $null }, $feature)
+    }
+
+    $none = Resolve-DiskControllerFeature -Config (New-DiskConfig) -Live $null
+    Assert-True (-not $none.Include -and @($none.Features).Count -eq 0 -and $none.Warning -eq '' -and $none.Text -eq '') 'definitie zonder feature en configuratie zonder NVMe: geen feature, niets te melden'
+    Assert-Equal 'SCSI' ($none.Types -join ',') 'alleen SCSI'
+    $scsiOnly = Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI') -Live (ConvertTo-DiskControllerFeatureState -Features @([pscustomobject]@{ name = 'SecurityType'; value = 'TrustedLaunchSupported' }))
+    Assert-True (-not $scsiOnly.Include) 'een definitie met alleen een andere feature (SecurityType) telt als zonder feature'
+
+    $new = Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI', 'NVMe' -Start '2026.12.15') -Live $null
+    Assert-True ($new.Include -and $new.FromConfig -and $new.Warning -eq '') 'definitie zonder feature en configuratie met NVMe: de configuratie bepaalt'
+    Assert-Equal 'SCSI,NVMe' $new.Features[0]['value'] 'de waarde'
+    Assert-Equal '2026.12.15' $new.Features[0]['startsAtVersion'] 'de startversie van de configuratie'
+    Assert-Equal 'SCSI en NVMe vanaf 2026.12.15 (uit de configuratie)' $new.Text 'de tekst voor de samenvatting'
+
+    $live = New-LiveFeature -Value 'SCSI, NVMe' -Start '2026.12.15'
+    Assert-Equal 'SCSI,NVMe' ($live.Types -join ',') 'de waarde met spatie, zoals de dienst haar bewaart, wordt gelezen'
+    $kept = Resolve-DiskControllerFeature -Config (New-DiskConfig) -Live $live
+    Assert-True ($kept.Include -and -not $kept.FromConfig) 'definitie met NVMe en configuratie zonder diskControllers: de feature blijft in de uitrol'
+    Assert-Equal 'SCSI,NVMe' $kept.Features[0]['value'] 'met dezelfde waarde'
+    Assert-Equal '2026.12.15' $kept.Features[0]['startsAtVersion'] 'en dezelfde start'
+    Assert-Equal 'de definitie houdt NVMe vanaf 2026.12.15: een feature is niet te verwijderen (de configuratie noemt geen NVMe).' $kept.Warning 'met de waarschuwing'
+    $keptScsi = Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI') -Live $live
+    Assert-True ($keptScsi.Include -and $keptScsi.Warning -match 'houdt NVMe vanaf 2026\.12\.15') 'ook als de configuratie alleen SCSI noemt'
+
+    $same = Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI', 'NVMe' -Start '2026.12.15') -Live $live
+    Assert-True ($same.Include -and $same.FromConfig -and $same.Warning -eq '' -and $same.StartsAtVersion -eq '2026.12.15') 'dezelfde start: dezelfde uitrol nog eens, zonder waarschuwing (gemeten: lukt)'
+    $lower = Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI', 'NVMe' -Start '2026.12.10') -Live $live
+    Assert-True ($lower.FromConfig -and $lower.StartsAtVersion -eq '2026.12.10' -and $lower.Warning -eq '') 'een eerdere start verlaagt de start van de definitie'
+    Assert-True ($lower.Text -match 'verlaagd van 2026\.12\.15') 'en de tekst zegt het'
+    $higher = Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI', 'NVMe' -Start '2026.12.20') -Live $live
+    Assert-True (-not $higher.FromConfig -and $higher.StartsAtVersion -eq '2026.12.15') 'een latere start laat de bestaande staan'
+    Assert-True ($higher.Warning -match 'houdt NVMe vanaf 2026\.12\.15' -and $higher.Warning -match 'latere start \(2026\.12\.20\)' -and $higher.Warning -match 'verhoogt de start nooit') 'met een waarschuwing'
+    $numeric = Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI', 'NVMe' -Start '2026.12.10') -Live (New-LiveFeature -Value 'SCSI, NVMe' -Start '2026.12.9')
+    Assert-Equal '2026.12.9' $numeric.StartsAtVersion '2026.12.10 is later dan 2026.12.9: de delen tellen als getal, niet als tekst'
+
+    $scsiFeature = New-LiveFeature -Value 'SCSI'
+    $keptOnlyScsi = Resolve-DiskControllerFeature -Config (New-DiskConfig) -Live $scsiFeature
+    Assert-True ($keptOnlyScsi.Include -and $keptOnlyScsi.Features[0]['value'] -ceq 'SCSI' -and -not $keptOnlyScsi.Features[0].Contains('startsAtVersion')) 'een bestaande feature met alleen SCSI blijft ook staan, zonder startversie'
+    Assert-True ($keptOnlyScsi.Warning -match 'niet te verwijderen') 'met een waarschuwing'
+    $added = Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI', 'NVMe' -Start '2026.12.15') -Live $scsiFeature
+    Assert-True ($added.FromConfig -and $added.Features[0]['value'] -ceq 'SCSI,NVMe' -and $added.Features[0]['startsAtVersion'] -ceq '2026.12.15') 'NVMe erbij op een feature met alleen SCSI: de configuratie bepaalt'
+    $noStart = Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI', 'NVMe' -Start '2026.12.15') -Live (New-LiveFeature -Value 'SCSI,NVMe')
+    Assert-True (-not $noStart.FromConfig -and -not $noStart.Features[0].Contains('startsAtVersion') -and $noStart.Warning -match 'geen startversie') 'NVMe zonder startversie in de definitie: de pipeline voegt er geen toe'
+
+    Assert-Throws { Resolve-DiskControllerFeature -Config (New-DiskConfig -Types 'SCSI', 'NVMe') -Live $null } 'startsAtVersion ontbreekt' 'NVMe zonder startversie is een fout'
+}
+
+Invoke-ImageTest -Name 'ConvertTo-DiskControllerFeatureState: leest de lijst features van az, zonder hoofdletters te verwachten, en weigert wat de pipeline niet kent' -Action {
+    Assert-True ($null -eq (ConvertTo-DiskControllerFeatureState -Features $null)) 'geen lijst: geen feature'
+    Assert-True ($null -eq (ConvertTo-DiskControllerFeatureState -Features @([pscustomobject]@{ name = 'SecurityType'; value = 'TrustedLaunchSupported'; startsAtVersion = $null }))) 'zonder DiskControllerTypes: geen feature'
+    $state = ConvertTo-DiskControllerFeatureState -Features @([pscustomobject]@{ name = 'diskcontrollertypes'; value = 'nvme, scsi'; startsAtVersion = '2026.12.15' })
+    Assert-Equal 'SCSI,NVMe' ($state.Types -join ',') 'de naam en de waarde zijn niet hoofdlettergevoelig; de volgorde is vast'
+    Assert-Equal '2026.12.15' $state.StartsAtVersion 'de startversie'
+    $single = ConvertTo-DiskControllerFeatureState -Features ([pscustomobject]@{ name = 'DiskControllerTypes'; value = 'SCSI' })
+    Assert-True ($null -ne $single -and $single.StartsAtVersion -eq '') 'een enkel object in plaats van een lijst, zonder startversie'
+    Assert-Throws { ConvertTo-DiskControllerFeatureState -Features @([pscustomobject]@{ name = 'DiskControllerTypes'; value = 'SCSI, IDE' }) } 'niet kent' 'een onbekende schijfcontroller'
+    Assert-Throws { ConvertTo-DiskControllerFeatureState -Features @([pscustomobject]@{ name = 'DiskControllerTypes'; value = '' }) } 'geen waarde' 'een lege waarde'
+    Assert-Throws { ConvertTo-DiskControllerFeatureState -Features @([pscustomobject]@{ name = 'DiskControllerTypes'; value = 'SCSI,NVMe'; startsAtVersion = 'volgende' }) } 'startversie' 'een startversie die geen versie is'
+    $message = ''
+    try { ConvertTo-DiskControllerFeatureState -Features @([pscustomobject]@{ name = 'DiskControllerTypes'; value = 'SCSI, Geheim' }) } catch { $message = $_.Exception.Message }
+    Assert-True ($message -notmatch 'Geheim') 'de melding herhaalt de waarde uit Azure niet'
+}
+
+Invoke-ImageTest -Name 'Versies vergelijken en de start van NVMe: de run maakt een versie die de start haalt, anders stopt ze vooraf; de delen tellen als getal' -Action {
+    Assert-Equal (-1) (Compare-ImageVersion -Left '2026.12.9' -Right '2026.12.10') '9 is lager dan 10'
+    Assert-Equal 0 (Compare-ImageVersion -Left '2026.12.15' -Right '2026.12.15') 'gelijk'
+    Assert-Equal 1 (Compare-ImageVersion -Left '2027.1.1' -Right '2026.12.99') 'een nieuw jaar is hoger'
+    Assert-Equal 1 (Compare-ImageVersion -Left '2026.12.1' -Right '2026.2.9') 'december is hoger dan februari'
+    Assert-Throws { Compare-ImageVersion -Left 'latest' -Right '2026.12.1' } 'jjjj.m.n' 'latest is geen versie'
+    $fromConfig = [pscustomobject]@{ FromConfig = $true; StartsAtVersion = '2026.12.15' }
+    Assert-DiskControllerStartReached -Resolution $fromConfig -ImageVersion '2026.12.15' -Gallery 'g'
+    Assert-DiskControllerStartReached -Resolution $fromConfig -ImageVersion '2026.12.16' -Gallery 'g'
+    Assert-Throws { Assert-DiskControllerStartReached -Resolution $fromConfig -ImageVersion '2026.12.14' -Gallery 'rise_exam_primary' } 'rise_exam_primary: de configuratie laat NVMe beginnen bij versie 2026\.12\.15.*maakt versie 2026\.12\.14.*Er is niets gemaakt' 'een lagere versie stopt vooraf'
+    Assert-DiskControllerStartReached -Resolution ([pscustomobject]@{ FromConfig = $false; StartsAtVersion = '2026.12.20' }) -ImageVersion '2026.12.14' -Gallery 'g'
+    Assert-DiskControllerStartReached -Resolution ([pscustomobject]@{ FromConfig = $false; StartsAtVersion = '' }) -ImageVersion '2026.12.14' -Gallery 'g'
 }
 
 Invoke-ImageTest -Name 'Bicep: de test-VM kent de schijfcontroller (SCSI of NVMe, standaard SCSI) en versnelde netwerkverbinding (standaard uit), en de parameters komen uit postBuild' -Action {

@@ -39,12 +39,25 @@
       }
     },
     "diskControllers": {
-      "description": "Optioneel. De schijfcontrollers die de image-definitie noemt (de eigenschap DiskControllerTypes van de definitie): SCSI of SCSI en NVMe. Zonder deze sleutel is het alleen SCSI en schrijft de pipeline geen eigenschap voor schijfcontrollers. SCSI hoort er altijd bij. De definitie volgt de configuratie: elke bouw schrijft haar opnieuw, dus een configuratie zonder NVMe haalt het label weg voor de versies die daarna komen. NVMe is nodig voor de VM-maten van de v6- en v7-serie, die alleen NVMe kennen (zie image/build/README.md, 'NVMe').",
-      "type": "array",
-      "minItems": 1,
-      "maxItems": 2,
-      "uniqueItems": true,
-      "items": { "enum": ["SCSI", "NVMe"] }
+      "description": "Optioneel. De schijfcontrollers die de image-definitie noemt (de eigenschap DiskControllerTypes van de definitie). Zonder deze sleutel is het alleen SCSI en schrijft de pipeline geen eigenschap voor schijfcontrollers. NVMe is nodig voor de VM-maten van de v6- en v7-serie, die alleen NVMe kennen (zie image/build/README.md, 'NVMe'). Een feature is niet te verwijderen (gemeten op 30 december 2026): heeft de definitie NVMe eenmaal, dan houdt de pipeline het, ook bij een configuratie zonder diskControllers, en meldt ze dat als waarschuwing.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["types"],
+      "properties": {
+        "types": {
+          "description": "SCSI of SCSI en NVMe. SCSI hoort er altijd bij.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": { "enum": ["SCSI", "NVMe"] }
+        },
+        "startsAtVersion": {
+          "description": "De eerste imageversie die NVMe ondersteunt (startsAtVersion van de feature). Verplicht zodra types NVMe noemt, en niet toegestaan zonder NVMe: Azure weigert NVMe op een bestaande definitie zonder deze waarde (gemeten op 30 december 2026). De naam van een versie, jjjj.m.n, bijvoorbeeld de volgende versie. De run maakt een versie die gelijk of hoger is, anders stopt de pipeline voordat er iets is gemaakt. Een latere start dan de definitie al heeft, laat de pipeline staan (waarschuwing); een eerdere start verlaagt hem.",
+          "type": "string",
+          "pattern": "^[0-9]{4}\\.(?:[1-9]|1[0-2])\\.[1-9][0-9]{0,5}$"
+        }
+      }
     },
     "windowsUpdate": {
       "description": "Windows Update tijdens de build. Alleen voor buildMethod vm: de stap draait in passes met een herstart ertussen tot er niets meer te installeren is. Bij aib voert het sjabloon Windows Update altijd uit.",

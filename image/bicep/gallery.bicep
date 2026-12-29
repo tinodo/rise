@@ -12,25 +12,18 @@ param imagePublisher string = 'RISE'
 param imageOffer string = imageDefinitionName
 param imageSku string
 
-@description('Schijfcontrollers die de definitie noemt: SCSI of SCSI en NVMe. De pipeline vult dit uit de configuratie (diskControllers). Bij alleen SCSI schrijft dit bestand geen eigenschap voor schijfcontrollers. De eigenschap heet DiskControllerTypes en de waarde SCSI,NVMe (Learn, NVMe-FAQ voor externe schijven; de Windows 11-image van het Marketplace toont dezelfde eigenschap met de waarde SCSI, NVMe, gemeten op 29 december 2026).')
-param diskControllerTypes array = [ 'SCSI' ]
+@description('De features voor schijfcontrollers van de definitie, door de pipeline gevuld (zie Resolve-DiskControllerFeature in image/build/ImageBuild.Lib.ps1): een lege lijst bij alleen SCSI, anders een object met name DiskControllerTypes, value SCSI,NVMe en startsAtVersion (de eerste versie die NVMe ondersteunt). Gemeten op 30 december 2026 (az rest, API 2026-03-03): NVMe toevoegen aan een bestaande definitie lukt alleen met startsAtVersion, en een uitrol die een bestaande feature weglaat wordt geweigerd, dus de pipeline behoudt wat de definitie al heeft. De waarde SCSI,NVMe slaat de dienst op als SCSI, NVMe. De eigenschap heet DiskControllerTypes (Learn, NVMe-FAQ voor externe schijven; de Windows 11-image van het Marketplace toont dezelfde eigenschap).')
+param diskControllerFeatures array = []
 
-@description('Moet true zijn als een bestaande definitie andere features krijgt (REST-referentie van galleries/images). De pipeline zet het altijd op true: de definitie volgt de configuratie.')
+@description('Moet true zijn als een bestaande definitie andere features krijgt (REST-referentie van galleries/images). De pipeline zet het altijd op true.')
 param allowUpdateImage bool = false
 
-var withNvme = contains(diskControllerTypes, 'NVMe')
 var securityFeature = [
   {
     name: 'SecurityType'
     value: 'TrustedLaunchSupported'
   }
 ]
-var diskControllerFeature = withNvme ? [
-  {
-    name: 'DiskControllerTypes'
-    value: join(diskControllerTypes, ',')
-  }
-] : []
 
 resource gallery 'Microsoft.Compute/galleries@2026-03-03' = {
   name: galleryName
@@ -56,7 +49,7 @@ resource imageDefinition 'Microsoft.Compute/galleries/images@2026-03-03' = {
       offer: imageOffer
       sku: imageSku
     }
-    features: concat(securityFeature, diskControllerFeature)
+    features: concat(securityFeature, diskControllerFeatures)
     allowUpdateImage: allowUpdateImage
   }
 }
