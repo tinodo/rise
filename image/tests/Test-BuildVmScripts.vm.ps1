@@ -462,6 +462,54 @@ try {
         Assert-Equal 0 $global:TestSfcCalls 'sfc draait niet na een mislukte inventaris'
     }
 
+    Invoke-ImageTest -Name 'Pakketten: bestanden in de Package Cache (declares.packageCache) slagen als alleen beheerders ze kunnen wijzigen; anders mislukt de build met alle regels en daarna een overzicht van alles in een keer' -Action {
+        $names = @('VC_redist.x86.exe', 'VC_redist.x64.exe', 'vc_runtimeMinimum_x86.msi', 'vc_runtimeMinimum_x64.msi', 'vc_runtimeAdditional_x86.msi', 'vc_runtimeAdditional_x64.msi')
+        $global:TestCacheItems = @(
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000101}\VC_redist.x86.exe|629528',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000102}\VC_redist.x64.exe|630176',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000201}v14.50.35719\packages\vcRuntimeMinimum_x86\vc_runtimeMinimum_x86.msi|204800',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000202}v14.50.35719\packages\vcRuntimeMinimum_amd64\vc_runtimeMinimum_x64.msi|212992',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000203}v14.50.35719\packages\vcRuntimeAdditional_x86\vc_runtimeAdditional_x86.msi|204800',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000204}v14.50.35719\packages\vcRuntimeAdditional_amd64\vc_runtimeAdditional_x64.msi|212992')
+
+        # Alleen beheerders kunnen de bestanden wijzigen: het pakket slaagt, ook met de bestandsnamen in andere hoofdletters.
+        Reset-FakeMachine
+        $case = New-PackCase 'pcache' -Pack @{ declares = @{ packageCache = @($names | ForEach-Object { $_.ToUpperInvariant() }) } }
+        $global:TestInstallEffect = { $global:TestMachine['Executables'] = $global:TestCacheItems }
+        $provider = Get-FakeProvider
+        $provider['PackageCacheAcl'] = { param($Path, $Root) return @() }
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true; Provider = $provider })
+        Assert-Equal '' $result.Error ('het pakket slaagt: ' + $result.Output)
+        Assert-True ($result.Output -match 'alleen genoemde wijzigingen gedaan \(6 genoemd\)') 'zes genoemde wijzigingen'
+        Assert-Equal 1 $global:TestSfcCalls 'sfc draait daarna'
+
+        # Zonder verklaring: elke melding per stuk, daarna het overzicht (als laatste, vlak voor de fout).
+        Reset-FakeMachine
+        $case = New-PackCase 'pcache2'
+        $global:TestInstallEffect = { $global:TestMachine['Executables'] = $global:TestCacheItems }
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true })
+        Assert-True ($result.Error -match 'wijzigingen gedaan die het niet noemt: 6 stuks') 'zes ongenoemde wijzigingen'
+        Assert-Equal 6 ([regex]::Matches($result.Output, 'FOUT: Ongenoemde wijziging in programma''s buiten Program Files: toegevoegd exe:C:\\ProgramData\\Package Cache\\')).Count 'een regel per stuk'
+        Assert-True ($result.Output -match 'declares\.packageCache van pack\.json') 'de melding zegt hoe je het noemt'
+        $lastItem = $result.Output.LastIndexOf('FOUT: Ongenoemde wijziging')
+        $summary = $result.Output.IndexOf('OVERZICHT ongenoemd (alles in een keer): 6 stuks in 1 groep')
+        Assert-True ($summary -gt $lastItem) 'het overzicht staat na de laatste regel per stuk'
+        Assert-True ($result.Output -match "(?m)^  programma's buiten Program Files toegevoegd, C:\\ProgramData\\Package Cache \(6\): [^;\r\n]+; [^;\r\n]+; [^;\r\n]+; en 3 meer\r?$") "de groep met het aantal en een paar namen`n$($result.Output)"
+        Assert-True ($result.Output.Substring($summary) -notmatch '0000-0000') 'geen GUID in het overzicht'
+        Assert-Equal 0 $global:TestSfcCalls 'sfc draait niet na een mislukte inventaris'
+
+        # Een schrijfrecht voor Users op de map: de bestandsnaam is genoemd, maar het bestand telt niet als genoemd, en de melding zegt waarom.
+        Reset-FakeMachine
+        $case = New-PackCase 'pcache3' -Pack @{ declares = @{ packageCache = $names } }
+        $global:TestInstallEffect = { $global:TestMachine['Executables'] = $global:TestCacheItems }
+        $provider = Get-FakeProvider
+        $provider['PackageCacheAcl'] = { param($Path, $Root) return @(($Root + ': Users kan schrijven (Modify)')) }
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true; Provider = $provider })
+        Assert-True ($result.Error -match 'wijzigingen gedaan die het niet noemt: 6 stuks') 'zes ongenoemde wijzigingen door de rechten'
+        Assert-True ($result.Output -match 'declares\.packageCache, maar niet alleen beheerders kunnen dit bestand of een map erboven wijzigen: C:\\ProgramData\\Package Cache: Users kan schrijven \(Modify\)') 'de melding noemt het probleem met de rechten'
+        Assert-Equal 0 $global:TestSfcCalls 'sfc draait niet na een mislukte inventaris'
+    }
+
     Invoke-ImageTest -Name 'Pakketten: werk van Windows zelf (BITS wisselt van starttype) laat de build niet mislukken en staat als INFO in de uitvoer, met voor en na' -Action {
         Reset-FakeMachine
         $bits = 'BITS|{0}|C:\Windows\System32\svchost.exe -k netsvcs -p|LocalSystem'

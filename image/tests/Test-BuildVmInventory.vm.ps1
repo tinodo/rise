@@ -148,6 +148,241 @@ Invoke-ImageTest -Name 'Vergelijking: een programma onder C:\ProgramData (Office
     $tools = Compare-RiseInventory -Before $before -After (New-Snapshot -Items @{ Executables = @('exe:C:\Tools\x.exe|1') }) -Declares (New-Declares @{ executables = @($integrator) })
     Assert-True (-not $tools.Ok -and $tools.Messages[0] -notmatch 'declares\.executables') 'een programma buiten ProgramData wijst niet naar een sleutel die het niet kan noemen'
 }
+function New-CacheItem {
+    param([string] $Relative, [int] $Size = 100)
+    return ('exe:C:\ProgramData\Package Cache\' + $Relative + '|' + $Size)
+}
+
+Invoke-ImageTest -Name 'Package Cache: een bestand is genoemd met alleen zijn bestandsnaam (declares.packageCache), in elke map eronder, zonder letters te onderscheiden en alleen als beheerders het kunnen wijzigen' -Action {
+    $exe = New-CacheItem '{00000000-0000-0000-0000-000000000101}\VC_redist.x64.exe' 630176
+    $msi = New-CacheItem '{00000000-0000-0000-0000-000000000201}v14.50.35719\packages\vcRuntimeMinimum_amd64\vc_runtimeMinimum_x64.msi' 212992
+    $before = New-Snapshot
+    $after = New-Snapshot -Items @{ Executables = @($exe, $msi) }
+
+    $undeclared = Compare-RiseInventory -Before $before -After $after -Declares (New-Declares)
+    Assert-True (-not $undeclared.Ok) 'zonder verklaring zijn het ongenoemde programma''s'
+    Assert-Equal 2 @($undeclared.Undeclared).Count 'twee ongenoemde bestanden'
+    Assert-True ($undeclared.Messages[0] -match 'declares\.packageCache van pack\.json' -and $undeclared.Messages[0] -notmatch 'declares\.executables') 'de melding wijst naar declares.packageCache en niet naar het exacte pad'
+
+    $reads = New-Object System.Collections.Generic.List[string]
+    $adminOnly = { param($Path, $Root) $reads.Add($Path + '|' + $Root); return @() }.GetNewClosure()
+    $declares = New-Declares @{ packageCache = @('vc_redist.x64.EXE', 'VC_RUNTIMEMINIMUM_X64.MSI') }
+    $declared = Compare-RiseInventory -Before $before -After $after -Declares $declares -PackageCacheAcl $adminOnly
+    Assert-True $declared.Ok 'de bestandsnamen zijn genoemd, ook met andere hoofdletters, in elke map eronder'
+    Assert-Equal 2 @($declared.Changes).Count 'twee genoemde wijzigingen'
+    Assert-Equal 2 $reads.Count 'de rechten zijn voor elk genoemd bestand gelezen'
+    Assert-Equal ($exe.Substring(4).Split('|')[0] + '|C:\ProgramData\Package Cache') $reads[0] 'het volledige pad van het bestand en de map van de cache als grens'
+
+    # De rechten: een schrijfrecht voor Users maakt het bestand ongenoemd, en de melding zegt waarom.
+    $writable = { param($Path, $Root) return @(($Root + '\x: Users kan schrijven (Modify, Synchronize)')) }
+    $blocked = Compare-RiseInventory -Before $before -After $after -Declares $declares -PackageCacheAcl $writable
+    Assert-True (-not $blocked.Ok) 'een schrijfrecht voor Users: niet genoemd'
+    Assert-Equal 2 @($blocked.Undeclared).Count 'beide bestanden'
+    Assert-True ($blocked.Messages[0] -match 'declares\.packageCache, maar niet alleen beheerders kunnen dit bestand of een map erboven wijzigen: C:\\ProgramData\\Package Cache\\x: Users kan schrijven') 'de melding noemt het probleem met de rechten'
+}
+
+Invoke-ImageTest -Name 'Package Cache: wat niet genoemd is, buiten de cache ligt, direct onder de cache staat of een .. bevat, blijft ongenoemd; de rechten worden alleen voor een genoemde naam gelezen' -Action {
+    $before = New-Snapshot
+    $reads = New-Object System.Collections.Generic.List[string]
+    $adminOnly = { param($Path, $Root) $reads.Add($Path); return @() }.GetNewClosure()
+    $declares = New-Declares @{ packageCache = @('vc_runtimeMinimum_x64.msi'); executables = @('C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000301}\exact.exe') }
+    $cases = @(
+        @{ Label = 'een andere naam in de cache'; Item = (New-CacheItem '{00000000-0000-0000-0000-000000000101}\evil.exe'); Hint = 'alleen de bestandsnaam in declares\.packageCache' },
+        @{ Label = 'een genoemde naam direct onder de cache (geen map erboven)'; Item = (New-CacheItem 'vc_runtimeMinimum_x64.msi'); Hint = 'declares\.executables' },
+        @{ Label = 'een genoemde naam buiten de cache'; Item = 'exe:C:\ProgramData\Vendor\x\vc_runtimeMinimum_x64.msi|1'; Hint = 'declares\.executables' },
+        @{ Label = 'een genoemde naam met een .. in het pad'; Item = (New-CacheItem 'x\..\vc_runtimeMinimum_x64.msi'); Hint = 'declares\.executables' },
+        @{ Label = 'een genoemde naam met een lege deel in het pad'; Item = (New-CacheItem 'x\\vc_runtimeMinimum_x64.msi'); Hint = 'declares\.executables' },
+        @{ Label = 'een andere map met dezelfde beginletters'; Item = 'exe:C:\ProgramData\Package Cache2\x\vc_runtimeMinimum_x64.msi|1'; Hint = 'declares\.executables' },
+        @{ Label = 'een map in de cache'; Item = 'dir:C:\ProgramData\Package Cache\x\vc_runtimeMinimum_x64.msi'; Hint = '' }
+    )
+    foreach ($case in $cases) {
+        $result = Compare-RiseInventory -Before $before -After (New-Snapshot -Items @{ Executables = @($case.Item) }) -Declares $declares -PackageCacheAcl $adminOnly
+        Assert-True (-not $result.Ok) "ongenoemd: $($case.Label)"
+        if ($case.Hint) { Assert-True ($result.Messages[0] -match $case.Hint) "de melding voor $($case.Label): $($result.Messages[0])" }
+    }
+    Assert-Equal 0 $reads.Count 'de rechten zijn voor geen van deze bestanden gelezen'
+
+    # Het exacte pad van declares.executables blijft werken voor een bestand in de cache, zonder de rechten te lezen.
+    $exact = Compare-RiseInventory -Before $before -After (New-Snapshot -Items @{ Executables = @((New-CacheItem '{00000000-0000-0000-0000-000000000301}\exact.exe')) }) -Declares $declares -PackageCacheAcl $adminOnly
+    Assert-True $exact.Ok 'het exacte pad is genoemd'
+    Assert-Equal 0 $reads.Count 'en dan zijn de rechten niet gelezen'
+
+    # Vervangt het pakket een genoemd bestand (nieuwe grootte) of verdwijnt een genoemd bestand, dan zijn beide kanten genoemd; een bestand dat er niet meer is, heeft geen rechten om te lezen.
+    $old = New-CacheItem '{00000000-0000-0000-0000-000000000401}\x\vc_runtimeMinimum_x64.msi' 100
+    $new = New-CacheItem '{00000000-0000-0000-0000-000000000402}\x\vc_runtimeMinimum_x64.msi' 200
+    $replaced = Compare-RiseInventory -Before (New-Snapshot -Items @{ Executables = @($old) }) -After (New-Snapshot -Items @{ Executables = @($new) }) -Declares $declares -PackageCacheAcl $adminOnly
+    Assert-True $replaced.Ok 'een vervangen bestand: het oude (verwijderd) en het nieuwe (toegevoegd) zijn genoemd'
+    Assert-Equal 2 @($replaced.Changes).Count 'twee kanten'
+    Assert-Equal 1 $reads.Count 'alleen het nieuwe bestand heeft rechten om te lezen'
+}
+
+Invoke-ImageTest -Name 'Package Cache: Get-RiseAdminOnlyProblem keurt een bestand alleen goed als het en elke map erboven tot de cache alleen door beheerders, SYSTEM en TrustedInstaller te wijzigen is' -Action {
+    $root = 'C:\ProgramData\Package Cache'
+    $folder = $root + '\{00000000-0000-0000-0000-000000000101}v14.50'
+    $file = $folder + '\packages\x\vc.msi'
+    $admin = 'S-1-5-32-544'
+    $system = 'S-1-5-18'
+    $installer = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    $users = 'S-1-5-32-545'
+    function New-Rule {
+        param([string] $Sid, [int] $Rights, [bool] $Allow = $true, [bool] $InheritOnly = $false)
+        return [pscustomobject]@{ Sid = $Sid; Allow = $Allow; Rights = $Rights; InheritOnly = $InheritOnly; Text = ('rechten ' + $Rights) }
+    }
+    $full = 2032127
+    $readExecute = 1179817
+    $modify = 1245631
+    $standard = @((New-Rule $admin $full), (New-Rule $system $full), (New-Rule $users $readExecute), (New-Rule 'S-1-1-0' $readExecute))
+    function Get-Problems {
+        param([hashtable] $Table, [string] $Path = $file, [string] $Top = $root)
+        $captured = $Table
+        $reader = { param($Target) if (-not $captured.ContainsKey($Target)) { throw 'geen toegang' }; return $captured[$Target] }.GetNewClosure()
+        return , @(Get-RiseAdminOnlyProblem -Path $Path -Root $Top -Reader $reader)
+    }
+    function New-Table {
+        param([object[]] $Rules = $standard, [string] $Owner = $admin, [hashtable] $Override = @{})
+        $table = @{}
+        foreach ($path in @($file, ($folder + '\packages\x'), ($folder + '\packages'), $folder, $root)) {
+            $table[$path] = [pscustomobject]@{ Owner = $Owner; Rules = $Rules }
+        }
+        foreach ($key in $Override.Keys) { $table[$key] = $Override[$key] }
+        return $table
+    }
+
+    Assert-Equal 0 (Get-Problems (New-Table)).Count 'beheerders en SYSTEM schrijven, Users en Everyone lezen en uitvoeren: goed'
+    Assert-Equal 0 (Get-Problems (New-Table -Owner $installer)).Count 'TrustedInstaller als eigenaar is goed'
+    Assert-Equal 0 (Get-Problems (New-Table -Owner $system)).Count 'SYSTEM als eigenaar is goed'
+
+    $usersModify = [pscustomobject]@{ Owner = $admin; Rules = @($standard + (New-Rule $users $modify)) }
+    $problems = Get-Problems (New-Table -Override @{ ($folder + '\packages') = $usersModify })
+    Assert-Equal 1 $problems.Count 'een map met een schrijfrecht voor Users: een probleem'
+    Assert-True ($problems[0] -match '^C:\\ProgramData\\Package Cache\\\{00000000-0000-0000-0000-000000000101\}v14\.50\\packages: Users kan schrijven') "met de map en de groep: $($problems[0])"
+
+    $usersWrite = [pscustomobject]@{ Owner = $admin; Rules = @($standard + (New-Rule $users 2)) }
+    Assert-Equal 1 (Get-Problems (New-Table -Override @{ $file = $usersWrite })).Count 'alleen WriteData (een bestand aanmaken of schrijven) telt al'
+    $authenticated = [pscustomobject]@{ Owner = $admin; Rules = @($standard + (New-Rule 'S-1-5-11' 65536)) }
+    $named = Get-Problems (New-Table -Override @{ $root = $authenticated })
+    Assert-True ($named.Count -eq 1 -and $named[0] -match 'Authenticated Users kan schrijven') 'ook Delete telt, ook voor de cache zelf, en de groep heeft een naam'
+    $unknown = [pscustomobject]@{ Owner = $admin; Rules = @($standard + (New-Rule 'S-1-5-21-1-2-3-1001' $modify)) }
+    $other = Get-Problems (New-Table -Override @{ $file = $unknown })
+    Assert-True ($other.Count -eq 1 -and $other[0] -match 'S-1-5-21-1-2-3-1001 kan schrijven') 'een onbekende SID die kan schrijven is een probleem (de lijst met toegestane schrijvers is gesloten)'
+
+    $inheritOnly = [pscustomobject]@{ Owner = $admin; Rules = @($standard + (New-Rule $users $modify $true $true)) }
+    Assert-Equal 0 (Get-Problems (New-Table -Override @{ $folder = $inheritOnly })).Count 'een regel die alleen voor onderliggende objecten geldt (InheritOnly) telt niet: elk object heeft zijn eigen lijst'
+    $deny = [pscustomobject]@{ Owner = $admin; Rules = @($standard + (New-Rule $users $modify $false)) }
+    Assert-Equal 0 (Get-Problems (New-Table -Override @{ $folder = $deny })).Count 'een weigerregel telt niet'
+    $attributes = [pscustomobject]@{ Owner = $admin; Rules = @($standard + (New-Rule $users 256)) }
+    Assert-Equal 0 (Get-Problems (New-Table -Override @{ $folder = $attributes })).Count 'WriteAttributes alleen verandert geen inhoud en telt niet'
+
+    $userOwner = [pscustomobject]@{ Owner = 'S-1-5-21-1-2-3-1001'; Rules = $standard }
+    $owned = Get-Problems (New-Table -Override @{ $folder = $userOwner })
+    Assert-True ($owned.Count -eq 1 -and $owned[0] -match 'de eigenaar is S-1-5-21-1-2-3-1001') 'een eigenaar die geen beheerder is, kan de rechten zelf veranderen'
+    $noOwner = [pscustomobject]@{ Owner = ''; Rules = $standard }
+    Assert-True (@((Get-Problems (New-Table -Override @{ $file = $noOwner })) -match 'de eigenaar is onbekend').Count -ge 1) 'een eigenaar die niet te lezen is, is een probleem'
+
+    $table = New-Table
+    $table.Remove($folder)
+    $unreadable = Get-Problems $table
+    Assert-True ($unreadable.Count -ge 1 -and $unreadable[0] -match 'niet te lezen \(geen toegang\)') 'een lijst die niet te lezen is, is een probleem'
+    $outside = Get-Problems (New-Table) -Path 'C:\ProgramData\Elders\x\vc.msi' -Top $root
+    Assert-True ($outside.Count -ge 1 -and @(@($outside) -match 'ligt niet onder').Count -ge 1) 'een pad buiten de cache is een probleem'
+}
+
+Invoke-ImageTest -Name 'Package Cache: de echte leeser (Get-Acl) geeft eigenaar en regels als eenvoudige gegevens en ziet een schrijfrecht voor Users op een tijdelijke map' -Action {
+    $work = New-TestWorkspace
+    try {
+        $folder = Join-Path $work 'versie'
+        New-Item -ItemType Directory -Path $folder | Out-Null
+        $file = Join-Path $folder 'vc.msi'
+        [System.IO.File]::WriteAllBytes($file, [byte[]] (1, 2, 3))
+        $snapshot = Get-RiseAclSnapshot -Path $folder
+        Assert-True ($snapshot.Owner -match '^S-1-[0-9]+-') ('de eigenaar is een SID: ' + $snapshot.Owner)
+        Assert-True (@($snapshot.Rules).Count -gt 0) 'de map heeft regels'
+        foreach ($rule in @($snapshot.Rules)) {
+            Assert-True ($rule.Sid -match '^S-1-') 'elke regel heeft een SID'
+            Assert-True ($rule.Rights -is [int] -and $rule.Allow -is [bool] -and $rule.InheritOnly -is [bool]) 'en het recht als getal'
+        }
+        $acl = Get-Acl -LiteralPath $folder
+        $usersSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+        Set-Acl -LiteralPath $folder -AclObject $acl
+        $problems = @(Get-RiseAdminOnlyProblem -Path $file -Root $work)
+        Assert-True (@($problems | Where-Object { $_ -match 'Users kan schrijven' }).Count -ge 1) ('het schrijfrecht voor Users is gevonden: ' + ($problems -join ' | '))
+    }
+    finally { Remove-TestWorkspace -Path $work }
+}
+
+Invoke-ImageTest -Name 'Overzicht: alle ongenoemde wijzigingen van de eerste Office-bouw (run 52412232208: acht taken en zes bestanden in de Package Cache) in drie regels, zonder GUID' -Action {
+    $items = @(
+        (New-CacheItem '{00000000-0000-0000-0000-000000000101}\VC_redist.x86.exe' 629528),
+        (New-CacheItem '{00000000-0000-0000-0000-000000000102}\VC_redist.x64.exe' 630176),
+        (New-CacheItem '{00000000-0000-0000-0000-000000000201}v14.50.35719\packages\vcRuntimeMinimum_x86\vc_runtimeMinimum_x86.msi' 204800),
+        (New-CacheItem '{00000000-0000-0000-0000-000000000202}v14.50.35719\packages\vcRuntimeMinimum_amd64\vc_runtimeMinimum_x64.msi' 212992),
+        (New-CacheItem '{00000000-0000-0000-0000-000000000203}v14.50.35719\packages\vcRuntimeAdditional_x86\vc_runtimeAdditional_x86.msi' 204800),
+        (New-CacheItem '{00000000-0000-0000-0000-000000000204}v14.50.35719\packages\vcRuntimeAdditional_amd64\vc_runtimeAdditional_x64.msi' 212992))
+    $tasks = @('Office Actions Server', 'Office Background Push Maintenance', 'Office Feature Updates C2R Client', 'Office Feature Updates C2R Client Logon',
+        'Office Performance Monitor', 'Office Serviceability Manager', 'Office Startup Maintenance', 'Office Subscription Maintenance') | ForEach-Object { '\Microsoft\Office\' + $_ + '|C:\x.exe' }
+    $result = Compare-RiseInventory -Before (New-Snapshot) -After (New-Snapshot -Items @{ ScheduledTasks = $tasks; Executables = $items }) -Declares (New-Declares)
+    Assert-Equal 14 @($result.Undeclared).Count 'veertien ongenoemde wijzigingen'
+    $lines = @(Get-RiseUndeclaredSummary -Undeclared $result.Undeclared)
+    Assert-Equal 3 $lines.Count 'een kopregel en een regel per groep'
+    Assert-Equal 'OVERZICHT ongenoemd (alles in een keer): 14 stuks in 2 groepen' $lines[0] 'de kopregel met het totaal'
+    Assert-True ($lines[1] -cmatch '\A  geplande taken toegevoegd, \\Microsoft\\Office \(8\): Office [^;]+; Office [^;]+; Office [^;]+; en 5 meer\z') "de taken: een groep van acht met drie namen`n$($lines[1])"
+    Assert-True ($lines[2] -cmatch '\A  programma''s buiten Program Files toegevoegd, C:\\ProgramData\\Package Cache \(6\): [^;]+; [^;]+; [^;]+; en 3 meer\z') "de bestanden: een groep van zes, de map zonder GUID`n$($lines[2])"
+    foreach ($line in $lines) {
+        Assert-True ($line.Length -le 220 -and $line -cmatch '\A[\x20-\x7e]+\z') "alleen ASCII en kort genoeg voor de samenvatting van de pijplijn: $line"
+        Assert-True ($line -notmatch '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-' -and $line -notmatch '0000') "geen GUID: $line"
+    }
+    Assert-Equal 0 @(Get-RiseUndeclaredSummary -Undeclared @()).Count 'zonder wijzigingen geen overzicht'
+    Assert-Equal 0 @(Get-RiseUndeclaredSummary -Undeclared $null).Count 'ook niet met $null'
+}
+
+Invoke-ImageTest -Name 'Overzicht: hoogstens zes regels (de pijplijn toont zes regels van de uitvoerder), de rest als een regel met het aantal; met meer ruimte alle groepen; namen en mappen zijn kort, ASCII en zonder GUID' -Action {
+    $items = @{
+        Services = @(1..3 | ForEach-Object { "Svc$_|Auto|C:\x.exe|LocalSystem" })
+        ScheduledTasks = @('\Vendor\Taak1|x', '\Vendor\Taak2|x')
+        StartupKeys = @('HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\A|x')
+        LocalUsers = @('user:eve|True', 'admin:eve')
+        FirewallRules = @('Regel|Outbound|Allow|True|{00000000-0000-0000-0000-000000000001}')
+        Drivers = @('drv|C:\x.sys')
+        WmiSubscriptions = @('__EventFilter:Evil')
+        Executables = @(
+            'exe:C:\Tools\a.exe|1',
+            'exe:C:\ProgramData\Vendor\b.exe|2',
+            'dir:C:\Vendor',
+            ('exe:C:\ProgramData\Lang\' + ('n' * 100) + '.exe|3'),
+            'exe:C:\ProgramData\Vendor\{00000000-0000-0000-0000-000000000002}\c.exe|4',
+            ('exe:C:\ProgramData\Vendor\' + [char] 233 + '.exe|5'))
+    }
+    $result = Compare-RiseInventory -Before (New-Snapshot) -After (New-Snapshot -Items $items) -Declares (New-Declares)
+    Assert-Equal 17 @($result.Undeclared).Count 'zeventien ongenoemde wijzigingen in elf groepen'
+    $lines = @(Get-RiseUndeclaredSummary -Undeclared $result.Undeclared)
+    Assert-Equal 6 $lines.Count 'zes regels: kop, vier groepen en een regel voor de rest'
+    Assert-Equal 'OVERZICHT ongenoemd (alles in een keer): 17 stuks in 11 groepen' $lines[0] 'de kopregel'
+    Assert-Equal '  services toegevoegd (3): Svc1; Svc2; Svc3' $lines[1] 'de grootste groep, zonder map; bij gelijk aantal gaat de categorie die in de inventaris voorop staat voor'
+    Assert-True ($lines[2] -cmatch '\A  programma''s buiten Program Files toegevoegd, C:\\ProgramData\\Vendor \(3\): ') "de map zonder het GUID eronder: $($lines[2])"
+    Assert-True ($lines[2].Contains('?.exe')) 'een teken buiten ASCII is een vraagteken'
+    Assert-Equal '  en 7 stuks in 7 andere groepen: opstartsleutels, firewallregels, drivers, WMI-abonnementen, programma''s buiten Program Files' $lines[5] 'de rest staat als een regel met het aantal; 10 + 7 is het totaal'
+
+    $wide = @(Get-RiseUndeclaredSummary -Undeclared $result.Undeclared -MaxLines 30)
+    Assert-Equal 12 $wide.Count 'met meer ruimte staan alle elf groepen erin, zonder restregel'
+    $text = $wide -join "`n"
+    Assert-True ($text.Contains('  programma''s buiten Program Files toegevoegd, C:\ (1): Vendor (map)')) 'een map staat als naam met (map), onder de map van C:\'
+    Assert-True ($text -cmatch '  programma''s buiten Program Files toegevoegd, C:\\ProgramData\\Lang \(1\): n{37}\.\.\.\r?(\n|$)') 'een naam van honderd tekens is ingekort tot 40'
+    Assert-True ($text.Contains('  opstartsleutels toegevoegd, HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run (1): A')) 'een opstartsleutel toont zijn sleutel als map'
+    Assert-True ($text.Contains('  lokale gebruikers en beheerders toegevoegd (2): ') -and $text.Contains('  firewallregels toegevoegd (1): Regel')) 'gebruikers en firewallregels hebben geen map; het GUID in de regel staat er niet'
+    foreach ($line in @($lines) + @($wide)) {
+        Assert-True ($line.Length -le 200 -and $line -cmatch '\A[\x20-\x7e]+\z') "kort en ASCII: $line"
+        Assert-True ($line -notmatch '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-') "geen GUID: $line"
+    }
+
+    # Een regel mag nooit langer zijn dan de grens, ook niet met lange mappen en drie lange namen.
+    $long = @(1..3 | ForEach-Object { 'exe:C:\ProgramData\' + ('v' * 70) + '\' + ('x' * 60) + "$_.exe|1" })
+    $limited = @(Get-RiseUndeclaredSummary -Undeclared (Compare-RiseInventory -Before (New-Snapshot) -After (New-Snapshot -Items @{ Executables = $long }) -Declares (New-Declares)).Undeclared -MaxLength 120)
+    Assert-Equal 2 $limited.Count 'een kopregel en een groep'
+    foreach ($line in $limited) { Assert-True ($line.Length -le 120) "ingekort tot de grens: $($line.Length)" }
+    Assert-True ($limited[1].EndsWith('...')) 'ingekort met puntjes'
+}
+
 Invoke-ImageTest -Name 'Vergelijking: een beheerder toevoegen en iets verwijderen tellen mee' -Action {
     $before = New-Snapshot -Items @{ Services = @('keep|Auto|x'); LocalUsers = @('user:alice|True') }
     $afterAdmin = New-Snapshot -Items @{ Services = @('keep|Auto|x'); LocalUsers = @('user:alice|True', 'admin:alice') }

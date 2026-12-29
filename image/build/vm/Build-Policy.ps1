@@ -526,12 +526,25 @@ function Invoke-BuildPolicy {
     [void] $xmlFiles.Add($allowXml)
     [void] $xmlFiles.Add($denyXml)
     $packXml = @{}
+    $packStats = @{}
     foreach ($item in $packs) {
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
         if ($null -ne $scan) { $inventory = & $scan 'pack' @() $item.InstallDir }
         else { $inventory = Get-RiseCiFileInventory -Directory $item.InstallDir -Level FilePublisher }
+        $scanSeconds = [int] [math]::Round($clock.Elapsed.TotalSeconds)
+        $clock.Restart()
         $xml = Join-Path $work ('packs\' + $item.Name + '.xml')
-        $null = New-RisePackSupplemental -Pack $item.Pack -BasePolicyId $allow.PolicyId -OutputPath $xml -Inventory $inventory -ScanRoot $item.InstallDir -AllowedComObjects @()
+        $supplemental = New-RisePackSupplemental -Pack $item.Pack -BasePolicyId $allow.PolicyId -OutputPath $xml -Inventory $inventory -ScanRoot $item.InstallDir -AllowedComObjects @()
+        $generateSeconds = [int] [math]::Round($clock.Elapsed.TotalSeconds)
         $packXml[$item.Name] = $xml
+        $packStats[$item.Name] = [pscustomobject]@{
+            Supplemental = $supplemental
+            ScanSeconds = $scanSeconds
+            GenerateSeconds = $generateSeconds
+            CompileSeconds = 0
+            XmlBytes = (Get-Item -LiteralPath $xml).Length
+            CipBytes = 0
+        }
         [void] $xmlFiles.Add($xml)
     }
     # Een bouw met een beleid in gehandhaafde modus heeft optie 3 (auditmodus) daar nergens; een beleid in auditmodus heeft hem wel. Elk basisbeleid
@@ -550,12 +563,30 @@ function Invoke-BuildPolicy {
     New-Item -ItemType Directory -Path (Join-Path $cipDirectory 'packs') -Force | Out-Null
     $null = & $compile $allowXml (Join-Path $cipDirectory 'base-allow.cip')
     $null = & $compile $denyXml (Join-Path $cipDirectory 'base-deny.cip')
-    foreach ($item in $packs) { $null = & $compile $packXml[$item.Name] (Join-Path $cipDirectory ('packs\' + $item.Name + '.cip')) }
+    foreach ($item in $packs) {
+        $cipPath = Join-Path $cipDirectory ('packs\' + $item.Name + '.cip')
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $null = & $compile $packXml[$item.Name] $cipPath
+        $packStats[$item.Name].CompileSeconds = [int] [math]::Round($clock.Elapsed.TotalSeconds)
+        if (Test-Path -LiteralPath $cipPath -PathType Leaf) { $packStats[$item.Name].CipBytes = (Get-Item -LiteralPath $cipPath).Length }
+    }
     foreach ($relative in @($outputs | Where-Object { $_ -like '*.cip' })) {
         $cip = Join-Path $policyRoot $relative
         if (-not (Test-Path -LiteralPath $cip -PathType Leaf) -or (Get-Item -LiteralPath $cip).Length -eq 0) { throw ('cip-missing: ' + $cip + ' is niet gemaakt of leeg.') }
     }
     Write-Line ('- gecompileerd: ' + (@($outputs | Where-Object { $_ -like '*.cip' }).Count) + ' .cip-bestand(en)')
+    # Per pakket de omvang van de aanvulling: de eerste meting van een groot pakket (Office) en de basis voor een grens als die er ooit komt.
+    foreach ($item in $packs) {
+        $stats = $packStats[$item.Name]
+        $companions = @($stats.Supplemental.Companions | ForEach-Object {
+                if ($_.Present) { $_.Path + ' (' + $_.HashRules + ' hash, ' + $_.SignerRules + ' ondertekenaar)' } else { $_.Path + ' (niet aanwezig)' }
+            })
+        $companionText = 'geen'
+        if ($companions.Count -gt 0) { $companionText = $companions -join '; ' }
+        Write-Line ('- aanvulling ' + $item.Name + ': ' + $stats.Supplemental.HashRules + ' hashregels, ' + $stats.Supplemental.SignerRules + ' ondertekenaarsregels, ' + $stats.Supplemental.FileRules +
+            ' bestandsregels (naam en versie); mappen erbij: ' + $companionText + '; XML ' + $stats.XmlBytes + ' bytes, .cip ' + $stats.CipBytes + ' bytes; scan ' + $stats.ScanSeconds + ' s, regels maken ' +
+            $stats.GenerateSeconds + ' s (met de mappen erbij), compileren ' + $stats.CompileSeconds + ' s')
+    }
 
     # 6. AppLocker en firewall: de vaste gegevens kopieren, de regels van de pakketten maken
     New-Item -ItemType Directory -Path (Join-Path $policyRoot 'applocker') -Force | Out-Null
@@ -631,6 +662,14 @@ function Invoke-BuildPolicy {
     # de logboekservice; of ze sysprep (generalize) en het vastleggen overleeft, is NIET GEMETEN (de test-VM zet de grootte zelf nog eens in het veiligheidsnet).
     $logResult = Set-CodeIntegrityLogSize
     Write-Line ('- logboek ' + $script:CodeIntegrityLogName + ': maximale grootte ' + $logResult + ' bytes (wevtutil sl en teruggelezen)')
+    # Het overzicht van de aanvullingen komt aan het eind nog een keer als regel die met WAARSCHUWING begint: de pijplijn leest van een geslaagde stap alleen die regels
+    # (Get-VmWarningLine, hoogstens vijf) en alleen de laatste 4 KB van de uitvoer. Het is informatie, geen fout; het kanaal is er niet voor gemaakt maar het enige dat de samenvatting toont.
+    foreach ($item in $packs) {
+        $stats = $packStats[$item.Name]
+        Write-Line ('WAARSCHUWING: informatie, geen fout: aanvulling ' + $item.Name + ': ' + $stats.Supplemental.HashRules + ' hashregels, ' + $stats.Supplemental.SignerRules + ' ondertekenaarsregels, ' +
+            $stats.Supplemental.FileRules + ' bestandsregels, ' + @($stats.Supplemental.Companions).Count + ' map(pen) erbij, XML ' + $stats.XmlBytes + ' bytes, .cip ' + $stats.CipBytes + ' bytes, scan ' +
+            $stats.ScanSeconds + ' s, regels maken ' + $stats.GenerateSeconds + ' s, compileren ' + $stats.CompileSeconds + ' s')
+    }
     Write-Line 'Build-Policy.ps1 klaar.'
 }
 

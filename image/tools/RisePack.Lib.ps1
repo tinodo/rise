@@ -428,6 +428,12 @@ function Test-RisePack {
                 & $add 'declares-programma' "declares.executables noemt '$entry'. Alleen het exacte pad van een .exe in een map onder C:\ProgramData\ (C:\ProgramData\<map>\...\programma.exe) is toegestaan."
             }
         }
+        # Een bestand in de Package Cache (de installers van de Visual C++ Redistributable) is alleen te noemen met zijn bestandsnaam: de mapnamen met GUID en versie wisselen per release.
+        foreach ($entry in @(Get-RiseOptionalProperty -InputObject $declares -Name 'packageCache' -Default @())) {
+            if ([string] $entry -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9_.+-]{0,78}\.(exe|msi)$') {
+                & $add 'declares-pakketcache' "declares.packageCache noemt '$entry'. Alleen de bestandsnaam van een .exe of .msi, zonder pad en zonder jokerteken, is toegestaan."
+            }
+        }
     }
 
     foreach ($propertyName in @(Get-RisePropertyNameDeep -Node $object)) {

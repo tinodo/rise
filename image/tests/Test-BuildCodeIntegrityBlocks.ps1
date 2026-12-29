@@ -190,6 +190,29 @@ try {
         Assert-True ($summary.PathRuleEvents -ge 1) 'de gastagent valt onder de pad-regel'
     }
 
+    Invoke-ImageTest -Name 'Windows\Installer\MSI*.tmp: de aangepaste acties van de MSI''s van de AVD-agent (pad-regels van de lijst) hebben een eigen rij in de verwachting; zonder zulke gebeurtenissen klopt de rij' -Action {
+        $installer = Join-Path $work 'installer.xml'
+        $parts = New-Object System.Collections.Generic.List[string]
+        $n = 0
+        foreach ($path in 'Windows\Installer\MSI8CA8.tmp', 'Windows\Installer\MSI8CA8.tmp-0\RDMonitoringAgentInstallActions.dll', 'Windows\Installer\MSI8CA8.tmp-0\Microsoft.Deployment.WindowsInstaller.dll') {
+            $n++
+            $activity = '00000000-0000-0000-0000-' + ('{0:D12}' -f (300 + $n))
+            $parts.Add((New-BlockEvent -Activity $activity -Path ($volume + $path)))
+        }
+        # Een bestand onder Windows\Installer dat geen MSI*.tmp is, valt buiten de pad-regels en telt niet mee in deze rij.
+        $parts.Add((New-BlockEvent -Activity '00000000-0000-0000-0000-000000000310' -Path ($volume + 'Windows\Installer\{00000000-0000-0000-0000-000000000001}\icon.exe')))
+        [IO.File]::WriteAllText($installer, ($parts -join "`n"), [Text.UTF8Encoding]::new($false))
+        $summary = Get-CiBlockSummary -EventsFile $installer -PathPatterns $defaultPatterns
+        $row = @($summary.Expectations | Where-Object { $_.Text -like 'geen 3076 voor Windows\Installer\MSI*.tmp*' })
+        Assert-Equal 1 $row.Count 'een rij voor Windows\Installer\MSI*.tmp'
+        Assert-True ($row[0].Count -eq 3 -and $row[0].Files -eq 3) 'drie gebeurtenissen voor drie bestanden; het bestand dat geen MSI*.tmp is, telt niet mee'
+        $text = @(Get-CiBlockSectionLine -Summary $summary) -join "`n"
+        Assert-True ($text -match '\| geen 3076 voor Windows\\Installer\\MSI\*\.tmp \(de aangepaste acties van de MSI''s van de AVD-agent, pad-regels\) \| 3 gebeurtenissen, 3 bestanden \| AFWIJKING \|') "de rij staat in de sectie`n$text"
+        $clean = Get-CiBlockSummary -EventsFile $file -PathPatterns $defaultPatterns
+        $cleanRow = @($clean.Expectations | Where-Object { $_.Text -like 'geen 3076 voor Windows\Installer\MSI*.tmp*' })
+        Assert-True ($cleanRow.Count -eq 1 -and $cleanRow[0].Count -eq 0) 'zonder zulke gebeurtenissen klopt de rij'
+    }
+
     Invoke-ImageTest -Name 'Packages\Plugins: de pluginmap in de rijen, een eigen rij voor de originele Run Command-extensie van de test-VM (de drie ongetekende bestanden van run 51945388371) en elk bestand in een andere pluginmap als AFWIJKING (de eerste tien, de rest als een regel)' -Action {
         $plugins = Join-Path $work 'plugins.xml'
         $parts = New-Object System.Collections.Generic.List[string]
