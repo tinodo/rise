@@ -644,6 +644,12 @@ public sealed class AzureCapacityProvider : ICapacityProvider
                 ',',
                 StringSplitOptions.TrimEntries
                     | StringSplitOptions.RemoveEmptyEntries);
+        var acceleratedNetworking = item.Capabilities
+            .FirstOrDefault(capability =>
+                capability.Name.Equals(
+                    "AcceleratedNetworkingEnabled",
+                    StringComparison.OrdinalIgnoreCase))
+            ?.Value;
         var applicableRestrictions = item.Restrictions
             .Where(restriction => RestrictionApplies(
                 restriction,
@@ -688,7 +694,11 @@ public sealed class AzureCapacityProvider : ICapacityProvider
                     StringComparer.OrdinalIgnoreCase),
             diskControllers?.Contains(
                 "NVMe",
-                StringComparer.OrdinalIgnoreCase) == true);
+                StringComparer.OrdinalIgnoreCase) == true,
+            string.Equals(
+                acceleratedNetworking,
+                "True",
+                StringComparison.OrdinalIgnoreCase));
     }
 
     private static IEnumerable<UsageItem> ParseUsages(

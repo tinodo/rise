@@ -134,6 +134,10 @@ param(
     [string] $AvdRegion = '',
 
     [Parameter(ParameterSetName = 'Run')]
+    [ValidateRange(4, 7)]
+    [int] $MinimumSeriesVersion = 4,
+
+    [Parameter(ParameterSetName = 'Run')]
     [switch] $RiseProfile,
 
     [Parameter(ParameterSetName = 'Run')]
@@ -430,7 +434,8 @@ try {
             (New-ProofRequirementsJson `
                 -RequiredVms $Need `
                 -PlanningEnd ([datetime]::UtcNow.AddDays(7)) `
-                -MaxRegionShare $Share),
+                -MaxRegionShare $Share `
+                -MinimumSeriesVersion $MinimumSeriesVersion),
             [System.Text.UTF8Encoding]::new($false))
         $errorPath = Join-Path $workRoot "plan-r$Round.err"
         $output = & dotnet $planDll `

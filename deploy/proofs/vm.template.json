@@ -69,6 +69,13 @@
         "description": "The user data of the VM as base64 (at most 64 KB). On a RISE image it holds the profile that the first start applies; without one the image does not close its firewall. Empty means none. Not secret."
       }
     },
+    "acceleratedNetworking": {
+      "type": "bool",
+      "defaultValue": false,
+      "metadata": {
+        "description": "Accelerated networking on the NIC. It follows from the size: Dasv6, Dsv6 and newer require it, and a size that cannot do it is refused with it."
+      }
+    },
     "tags": {
       "type": "object"
     }
@@ -84,6 +91,7 @@
       "location": "[parameters('location')]",
       "tags": "[parameters('tags')]",
       "properties": {
+        "enableAcceleratedNetworking": "[parameters('acceleratedNetworking')]",
         "ipConfigurations": [
           {
             "name": "ipconfig1",

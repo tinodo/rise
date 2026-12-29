@@ -350,8 +350,10 @@ function Write-TestCatalog {
         $folder = Join-Path $Directory (Join-Path $script:TestSubscription $region)
         [void] [System.IO.Directory]::CreateDirectory($folder)
         $skus = @(
-            [ordered]@{ resourceType = 'virtualMachines'; name = 'Standard_D4s_v5'; locations = @($region); restrictions = @() },
-            [ordered]@{ resourceType = 'virtualMachines'; name = 'Standard_D4as_v5'; locations = @($region); restrictions = @() }
+            [ordered]@{ resourceType = 'virtualMachines'; name = 'Standard_D4s_v5'; locations = @($region); restrictions = @()
+                capabilities = @([ordered]@{ name = 'AcceleratedNetworkingEnabled'; value = 'True' }) },
+            [ordered]@{ resourceType = 'virtualMachines'; name = 'Standard_D4as_v5'; locations = @($region); restrictions = @()
+                capabilities = @([ordered]@{ name = 'AcceleratedNetworkingEnabled'; value = 'False' }) }
         )
         [System.IO.File]::WriteAllText(
             (Join-Path $folder 'skus.json'),
@@ -445,6 +447,10 @@ Invoke-RiseTest -Name 'Proof: de aanwijzing is een bestand voor rise-plan en de 
         -Message 'de eisen noemen geen maat, regio of zone'
     Assert-True -Condition ($requirements -notmatch '(?i)nvme|scsi|imageSupports') `
         -Message 'de eisen zeggen niets over schijfcontrollers: dat volgt uit de image'
+    $onlyNewer = New-ProofRequirementsJson -RequiredVms 2 -PlanningEnd ([datetime] '2027-01-31') -MinimumSeriesVersion 6 |
+        ConvertFrom-Json
+    Assert-Equal 4 ([int] $parsed.fairness.minimumSeriesVersion) 'standaard v4 en nieuwer'
+    Assert-Equal 6 ([int] $onlyNewer.fairness.minimumSeriesVersion) 'de proef kan alleen v6 en nieuwer vragen'
 }
 
 Invoke-RiseTest -Name 'Proof: een plan wordt een lijst VM''s met doorlopende namen' -Action {
@@ -673,7 +679,16 @@ Invoke-RiseTest -Name 'Proof: de image en de schijfcontroller van een VM komen u
     Assert-Equal 'win11-25h2-ent' $parsed.parameters.imageReference.value.sku 'de sku'
     Assert-Equal 'latest' $parsed.parameters.imageReference.value.version 'de versie'
     Assert-Equal 'NVMe' $parsed.parameters.diskControllerType.value 'de schijfcontroller van het plan'
-
+    Assert-True -Condition ($null -eq $parsed.parameters.PSObject.Properties['acceleratedNetworking']) `
+        -Message 'zonder gemeten eigenschap geen versneld netwerken'
+    $fast = New-TestProofVm -Name 'riseproof-01' -Size 'Standard_D4s_v6' -DiskController 'NVMe'
+    $fast | Add-Member -NotePropertyName AcceleratedNetworking -NotePropertyValue $true
+    $parsed = New-ProofVmParametersJson -Vm $fast -Password 'Pw-Voor-De-Test-9!aZ' -Tags $tags | ConvertFrom-Json
+    Assert-Equal $true $parsed.parameters.acceleratedNetworking.value 'een maat die het kan krijgt versneld netwerken'
+    $fast.AcceleratedNetworking = $false
+    $parsed = New-ProofVmParametersJson -Vm $fast -Password 'Pw-Voor-De-Test-9!aZ' -Tags $tags | ConvertFrom-Json
+    Assert-True -Condition ($null -eq $parsed.parameters.PSObject.Properties['acceleratedNetworking']) `
+        -Message 'een maat die het niet kan krijgt het niet'
     foreach ($change in @(
         @{ Name = 'Image'; Value = '' },
         @{ Name = 'Image'; Value = 'ubuntu' },
@@ -827,6 +842,10 @@ Invoke-RiseTest -Name 'Proof: het VM-sjabloon maakt een Windows 11-VM zonder ope
         'de image komt uit de parameter'
     Assert-Equal "[parameters('diskControllerType')]" $vm.properties.storageProfile.diskControllerType `
         'de schijfcontroller komt uit de parameter'
+    $nic = @($template.resources | Where-Object { $_.type -eq 'Microsoft.Network/networkInterfaces' })[0]
+    Assert-True -Condition ($nic.properties.enableAcceleratedNetworking -eq "[parameters('acceleratedNetworking')]" -and
+        $template.parameters.acceleratedNetworking.defaultValue -eq $false) `
+        -Message 'versneld netwerken komt uit de parameter en is zonder die uit'
     foreach ($name in @('imageReference', 'diskControllerType')) {
         Assert-True -Condition ($null -eq $template.parameters.$name.PSObject.Properties['defaultValue']) `
             -Message "de parameter $name heeft geen standaardwaarde"
@@ -1818,6 +1837,7 @@ Invoke-RiseTest -Name 'Proof: de rondes leggen een weigering vast, plannen opnie
     Reset-ProofFake
     $root = Get-TestRuntimePath -Name 'rounds'
     $script:PlanCalls = [System.Collections.Generic.List[object]]::new()
+    $script:Networking = @{}
     $collect = {
         param($Round)
         $directory = Join-Path $root "catalog-r$Round"
@@ -1840,6 +1860,7 @@ Invoke-RiseTest -Name 'Proof: de rondes leggen een weigering vast, plannen opnie
     $runVms = {
         param($Vms)
         foreach ($vm in $Vms) {
+            $script:Networking[$vm.Name] = $vm.AcceleratedNetworking
             $status = 'geslaagd'
             $class = ''
             $code = ''
@@ -1869,6 +1890,8 @@ Invoke-RiseTest -Name 'Proof: de rondes leggen een weigering vast, plannen opnie
     Assert-Equal 4 $rounds.ReadyVms 'vier VM''s staan klaar'
     Assert-Equal 6 $rounds.PlannedVms 'zes aanvragen in totaal'
     Assert-Equal 4 $script:PlanCalls[0].Need 'ronde 1 plant voor alle VM''s'
+    Assert-True -Condition ($script:Networking['riseproof-01'] -eq $true -and $script:Networking['riseproof-04'] -eq $false) `
+        -Message 'versneld netwerken volgt per VM uit de maat in de catalogus van de ronde'
     Assert-Equal 1 $script:PlanCalls[1].Need 'ronde 2 plant alleen wat ontbreekt'
     Assert-Equal 0.75 $script:PlanCalls[0].Share 'de gespeelde fout laat een groot regioaandeel toe'
     Assert-Equal 0.6 $script:PlanCalls[1].Share 'daarna geldt het gewone aandeel'

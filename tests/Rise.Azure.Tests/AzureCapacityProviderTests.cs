@@ -328,19 +328,22 @@ public sealed class AzureCapacityProviderTests
     }
 
     [TestMethod]
-    public async Task GetAsync_ReadsTheDiskControllersOfTheSizeLikeThePlanner()
+    public async Task GetAsync_ReadsTheDiskControllersAndNetworkingOfTheSize()
     {
-        foreach (var (capability, scsi, nvme) in new[]
+        foreach (var (capability, scsi, nvme, networking) in new[]
         {
-            (string.Empty, true, false),
-            ("SCSI", true, false),
-            ("SCSI, NVMe", true, true),
-            ("NVMe", false, true),
+            (string.Empty, true, false, string.Empty),
+            ("SCSI", true, false, "False"),
+            ("SCSI, NVMe", true, true, "True"),
+            ("NVMe", false, true, "True"),
         })
         {
             var controllers = capability.Length == 0
                 ? string.Empty
                 : $$""",{"name": "DiskControllerTypes", "value": "{{capability}}"}""";
+            var accelerated = networking.Length == 0
+                ? string.Empty
+                : $$""",{"name": "AcceleratedNetworkingEnabled", "value": "{{networking}}"}""";
             var handler = new QueueHandler(
                 _ => QueueHandler.Json(
                     HttpStatusCode.OK,
@@ -357,7 +360,7 @@ public sealed class AzureCapacityProviderTests
                           "locations": ["westeurope"],
                           "capabilities": [
                             {"name": "vCPUs", "value": "1"},
-                            {"name": "HyperVGenerations", "value": "V2"}{{controllers}}
+                            {"name": "HyperVGenerations", "value": "V2"}{{controllers}}{{accelerated}}
                           ],
                           "restrictions": [],
                           "locationInfo": [
@@ -381,6 +384,10 @@ public sealed class AzureCapacityProviderTests
             Assert.IsTrue(result.Succeeded, capability);
             Assert.AreEqual(scsi, profiles.Get(Pool()).SupportsScsi, capability);
             Assert.AreEqual(nvme, profiles.Get(Pool()).SupportsNvme, capability);
+            Assert.AreEqual(
+                networking == "True",
+                profiles.Get(Pool()).SupportsAcceleratedNetworking,
+                capability);
         }
     }
 
