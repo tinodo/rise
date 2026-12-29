@@ -117,6 +117,15 @@ $script:RiseOsServiceDrift = @(
         Account = 'LocalSystem'
         Reason = 'een platformupdate van Defender zet de dienst op een nieuwe versiemap'
         Source = 'Learn: Defender updates; gemeten op de runner (live toetsen 51165380614 en 51492323669)'
+    },
+    [pscustomobject]@{
+        Name = 'PcaSvc'
+        StartModes = @('Auto', 'Manual')
+        Path = 'C:\Windows\system32\svchost.exe -k LocalSystemNetworkRestricted -p'
+        Version = ''
+        Account = 'LocalSystem'
+        Reason = 'de dienst Program Compatibility Assistant wisselt in het venster van een pakketinstallatie van starttype; wie dat doet (Windows of een installatieprogramma) is niet vastgesteld'
+        Source = 'gemeten op de bouw-VM (bouwrun 52445160859: het pad, het account en de overgang van Manual naar Auto in de installatie van rise-office); geen tekst van Learn gevonden'
     }
 )
 $script:RiseOsPresenceDrift = @(
