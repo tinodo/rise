@@ -305,7 +305,7 @@ try {
         Assert-True (-not (Test-Path -LiteralPath $path)) 'een geweigerd beleid laat geen bestand achter'
         $audit = New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -Audit -PlatformSignersPath $unresolvedFile
         Assert-Equal 'audit' $audit.Mode 'een auditversie mag zonder'
-        Assert-Equal 8 $audit.PlatformSignersUnresolved.Count 'de onopgeloste onderdelen worden gemeld'
+        Assert-Equal 9 $audit.PlatformSignersUnresolved.Count 'de onopgeloste onderdelen worden gemeld'
         Assert-Equal 0 $audit.PathRules 'een onderdeel dat niet vastgesteld is, geeft geen pad-regel'
         # Met de echte gegevens is niets onopgelost: een gehandhaafde bouw slaagt.
         $real = New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -RiseFileInventory $riseInventory
@@ -315,7 +315,7 @@ try {
 
     Invoke-ImageTest -Name 'Platformonderdelen: de echte gegevens (vastgesteld, gedekt) en een vastgesteld onderdeel wordt een regel; een ondertekenaar zonder bestanden en een gedekt onderdeel met een regel worden geweigerd' -Action {
         $signers = @(Get-RiseAppControlPlatformSigners)
-        Assert-Equal 'azure-guest-agent,azure-extension-handlers,azure-extension-handlers-libraries,azure-run-command-v1,avd-agent,avd-boot-loader,avd-sxs-network-stack,avd-geneva-agent' (@($signers | ForEach-Object { $_.Id }) -join ',') 'de onderdelen van het gegevensbestand'
+        Assert-Equal 'azure-guest-agent,azure-extension-handlers,azure-extension-handlers-libraries,azure-run-command-v1,windows-installer-custom-actions,avd-agent,avd-boot-loader,avd-sxs-network-stack,avd-geneva-agent' (@($signers | ForEach-Object { $_.Id }) -join ',') 'de onderdelen van het gegevensbestand'
         foreach ($signer in $signers) {
             Assert-True $signer.IsResolved "$($signer.Id) is opgelost"
             if ($signer.Id -like 'avd-*') {
@@ -333,7 +333,11 @@ try {
         $libraries = $signers | Where-Object { $_.Id -eq 'azure-extension-handlers-libraries' }
         Assert-Equal 'Azure RSA Public Services Code Signing PCA' $libraries.Signer.Name 'de tweede CA'
         Assert-Equal 'Microsoft.Azure.Storage.Blob.dll,Microsoft.Azure.Storage.Common.dll,Newtonsoft.Json.dll' (@($libraries.Signer.Files | ForEach-Object { $_.FileName }) -join ',') 'de bibliotheken van de handler'
-        Assert-Equal 6 @($signers | Where-Object { @($_.Paths).Count -gt 0 } | ForEach-Object { @($_.Paths) }).Count 'zes pad-regels'
+        Assert-Equal 8 @($signers | Where-Object { @($_.Paths).Count -gt 0 } | ForEach-Object { @($_.Paths) }).Count 'acht pad-regels'
+        # De aangepaste acties van Windows Installer (de MSI's van de AVD-agent): twee smalle pad-regels onder Windows\Installer, geen ondertekenaar en nooit de hele map.
+        $installerActions = $signers | Where-Object { $_.Id -eq 'windows-installer-custom-actions' }
+        Assert-Equal '%OSDRIVE%\Windows\Installer\MSI*.tmp|%OSDRIVE%\Windows\Installer\MSI*.tmp-*\*' (@($installerActions.Paths) -join '|') 'MSI*.tmp en de mappen MSI*.tmp-N met alles eronder, niet Windows\Installer\*'
+        Assert-True ($null -eq $installerActions.Signer -and $installerActions.Status -like 'vastgesteld*' -and $installerActions.Status -match 'NIET gemeten') 'vastgesteld, zonder ondertekenaar, en de status zegt wat niet gemeten is'
         # De oorspronkelijke Run Command-extensie: drie ongetekende bestanden op pad, per bestandsnaam (nooit de hele map) en zonder ondertekenaar. Status vastgesteld (anders maakt de generator geen regel), de zekerheid staat in de tekst.
         $runCommandV1 = $signers | Where-Object { $_.Id -eq 'azure-run-command-v1' }
         Assert-Equal 'ExtensionEventLogger.dll,Newtonsoft.Json.dll,RunCommandExtension.exe' (@($runCommandV1.Paths | ForEach-Object { ($_ -split '\\')[-1] }) -join ',') 'de drie bestanden van de oorspronkelijke Run Command-extensie'
@@ -393,23 +397,23 @@ try {
         Assert-Throws -Action { Get-RiseAppControlPlatformSigners -Path $coveredWithRule } -Pattern 'gedekt.*geen regel' -Message 'een gedekt onderdeel met een pad-regel'
     }
 
-    Invoke-ImageTest -Name 'Pad-regels in de toegestane lijst: een Allow met FilePath per patroon voor gebruikersmodus, vaste volgorde en bytes, nooit optie 18, alleen onder WindowsAzure en Packages\Plugins' -Action {
+    Invoke-ImageTest -Name 'Pad-regels in de toegestane lijst: een Allow met FilePath per patroon voor gebruikersmodus, vaste volgorde en bytes, nooit optie 18, alleen onder WindowsAzure, Packages\Plugins en Windows\Installer' -Action {
         $path = Join-Path $workspace 'allow-paths.xml'
         $result = New-RiseAppControlAllowPolicy -OutputPath $path -TemplatePath $defaultTemplate -RiseFileInventory $riseInventory
-        Assert-Equal 6 $result.PathRules 'zes pad-regels: de agent (2), de Entra-extensie (1) en de oorspronkelijke Run Command-extensie (3)'
+        Assert-Equal 8 $result.PathRules 'acht pad-regels: de agent (2), de Entra-extensie (1), de oorspronkelijke Run Command-extensie (3) en de aangepaste acties van Windows Installer (2)'
         Assert-Equal 2 $result.SignerRules 'twee ondertekenaarsregels: de Run Command-handler en zijn bibliotheken'
         Assert-Equal 'avd-agent,avd-boot-loader,avd-sxs-network-stack,avd-geneva-agent' ($result.PlatformSignersCovered -join ',') 'de gedekte onderdelen krijgen geen regel'
         Assert-Equal '0,4,6,10,12,16,17,19,20' (Get-PolicyOptions -Path $path) 'de opties blijven die van bijlage C: optie 18 (Runtime FilePath Rule Protection uit) staat er nooit bij'
         $doc = Get-PolicyDocument -Path $path
         $rules = @(Select-PolicyNodes -Doc $doc -XPath '//ci:FileRules/ci:Allow[@FilePath]')
-        Assert-Equal '%OSDRIVE%\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\*\AADLoginForWindowsHandler.exe|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\ExtensionEventLogger.dll|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\Newtonsoft.Json.dll|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\RunCommandExtension.exe|%OSDRIVE%\WindowsAzure\GuestAgent_*\*|%OSDRIVE%\WindowsAzure\SecAgent\WaSecAgentProv.exe' (@($rules | ForEach-Object { $_.GetAttribute('FilePath') }) -join '|') 'de patronen, gesorteerd'
-        Assert-Equal 'ID_ALLOW_RISE_PATH_1,ID_ALLOW_RISE_PATH_2,ID_ALLOW_RISE_PATH_3,ID_ALLOW_RISE_PATH_4,ID_ALLOW_RISE_PATH_5,ID_ALLOW_RISE_PATH_6' (@($rules | ForEach-Object { $_.GetAttribute('ID') }) -join ',') 'vaste id''s'
+        Assert-Equal '%OSDRIVE%\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\*\AADLoginForWindowsHandler.exe|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\ExtensionEventLogger.dll|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\Newtonsoft.Json.dll|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\RunCommandExtension.exe|%OSDRIVE%\Windows\Installer\MSI*.tmp|%OSDRIVE%\Windows\Installer\MSI*.tmp-*\*|%OSDRIVE%\WindowsAzure\GuestAgent_*\*|%OSDRIVE%\WindowsAzure\SecAgent\WaSecAgentProv.exe' (@($rules | ForEach-Object { $_.GetAttribute('FilePath') }) -join '|') 'de patronen, gesorteerd'
+        Assert-Equal 'ID_ALLOW_RISE_PATH_1,ID_ALLOW_RISE_PATH_2,ID_ALLOW_RISE_PATH_3,ID_ALLOW_RISE_PATH_4,ID_ALLOW_RISE_PATH_5,ID_ALLOW_RISE_PATH_6,ID_ALLOW_RISE_PATH_7,ID_ALLOW_RISE_PATH_8' (@($rules | ForEach-Object { $_.GetAttribute('ID') }) -join ',') 'vaste id''s'
         foreach ($rule in $rules) {
             $id = $rule.GetAttribute('ID')
             Assert-Equal 1 @(Select-PolicyNodes -Doc $doc -XPath ("//ci:SigningScenario[@Value='12']/ci:ProductSigners/ci:FileRulesRef/ci:FileRuleRef[@RuleID='" + $id + "']")).Count "$id staat in het scenario voor gebruikersmodus (12)"
             Assert-Equal 0 @(Select-PolicyNodes -Doc $doc -XPath ("//ci:SigningScenario[@Value='131']//ci:FileRuleRef[@RuleID='" + $id + "']")).Count "$id staat niet in het scenario voor kernelmodus (131): FilePath geldt alleen voor gebruikersmodus"
         }
-        foreach ($rule in $rules) { Assert-True ($rule.GetAttribute('FilePath') -cmatch '^%OSDRIVE%\\(WindowsAzure|Packages\\Plugins)\\') 'alleen onder WindowsAzure en Packages\Plugins' }
+        foreach ($rule in $rules) { Assert-True ($rule.GetAttribute('FilePath') -cmatch '^%OSDRIVE%\\(WindowsAzure\\|Packages\\Plugins\\|Windows\\Installer\\MSI)') 'alleen onder WindowsAzure, Packages\Plugins en Windows\Installer\MSI*' }
         # De platformondertekenaars zijn FilePublisher-regels: elke heeft bestanden en geen enkele staat voor de hele uitgever.
         $platformSigners = @(Select-PolicyNodes -Doc $doc -XPath "//ci:Signer[@Name='Microsoft Code Signing PCA 2024' or @Name='Azure RSA Public Services Code Signing PCA']")
         Assert-Equal 2 $platformSigners.Count 'de twee CA''s van de Run Command-handler'
@@ -427,7 +431,7 @@ try {
 
         # Een patroon buiten de toegestane mappen of te algemeen kan de generator niet bereiken: het bestand wordt geweigerd.
         $bad = Join-Path $workspace 'signers-bad-path.json'
-        foreach ($pattern in '%OSDRIVE%\Windows\System32\*', '%OSDRIVE%\WindowsAzure\*', '%OSDRIVE%\Users\*\x.exe', '%OSDRIVE%\WindowsAzure\..\Users\x.exe') {
+        foreach ($pattern in '%OSDRIVE%\Windows\System32\*', '%OSDRIVE%\WindowsAzure\*', '%OSDRIVE%\Windows\Installer\*', '%OSDRIVE%\Windows\Installer\*.exe', '%OSDRIVE%\Users\*\x.exe', '%OSDRIVE%\WindowsAzure\..\Users\x.exe') {
             Set-Content -LiteralPath $bad -Encoding UTF8 -Value (@{ schemaVersion = 1; entries = @(@{ id = 'slecht'; status = 'vastgesteld: test'; paths = @($pattern) }) } | ConvertTo-Json -Depth 6)
             Assert-Throws -Action { New-RiseAppControlAllowPolicy -OutputPath (Join-Path $workspace 'allow-bad.xml') -TemplatePath $defaultTemplate -RiseFileInventory $riseInventory -PlatformSignersPath $bad } -Pattern 'ongeldig pad' -Message "geweigerd: $pattern"
         }
@@ -436,14 +440,14 @@ try {
         # Een pad-regel in een auditversie is dezelfde regel.
         $audit = Join-Path $workspace 'allow-paths-audit.xml'
         $auditResult = New-RiseAppControlAllowPolicy -OutputPath $audit -TemplatePath $defaultTemplate -Audit
-        Assert-Equal 6 $auditResult.PathRules 'ook in de auditversie'
+        Assert-Equal 8 $auditResult.PathRules 'ook in de auditversie'
         Assert-Equal '0,3,4,6,10,12,16,17,19,20' (Get-PolicyOptions -Path $audit) 'de auditversie heeft optie 3 en nog steeds geen optie 18'
     }
 
-    Invoke-ImageTest -Name 'Platformpaden: de pad-regels van platform-signers.json en de weigering van een patroon buiten WindowsAzure en Packages\Plugins, te algemeen, met een omweg of te veel jokertekens' -Action {
+    Invoke-ImageTest -Name 'Platformpaden: de pad-regels van platform-signers.json en de weigering van een patroon buiten WindowsAzure, Packages\Plugins en Windows\Installer, te algemeen, met een omweg of te veel jokertekens' -Action {
         $paths = @(Get-RiseAppControlPlatformPaths)
-        Assert-Equal '%OSDRIVE%\WindowsAzure\GuestAgent_*\*|%OSDRIVE%\WindowsAzure\SecAgent\WaSecAgentProv.exe|%OSDRIVE%\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\*\AADLoginForWindowsHandler.exe|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\ExtensionEventLogger.dll|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\Newtonsoft.Json.dll|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\RunCommandExtension.exe' (@($paths | ForEach-Object { $_.Pattern }) -join '|') 'de zes pad-regels van de auditronde'
-        Assert-Equal 'azure-guest-agent,azure-guest-agent,azure-extension-handlers,azure-run-command-v1,azure-run-command-v1,azure-run-command-v1' (@($paths | ForEach-Object { $_.Id }) -join ',') 'bij het onderdeel waar ze bij horen'
+        Assert-Equal '%OSDRIVE%\WindowsAzure\GuestAgent_*\*|%OSDRIVE%\WindowsAzure\SecAgent\WaSecAgentProv.exe|%OSDRIVE%\Packages\Plugins\Microsoft.Azure.ActiveDirectory.AADLoginForWindows\*\AADLoginForWindowsHandler.exe|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\ExtensionEventLogger.dll|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\Newtonsoft.Json.dll|%OSDRIVE%\Packages\Plugins\Microsoft.CPlat.Core.RunCommandWindows\*\RunCommandExtension.exe|%OSDRIVE%\Windows\Installer\MSI*.tmp|%OSDRIVE%\Windows\Installer\MSI*.tmp-*\*' (@($paths | ForEach-Object { $_.Pattern }) -join '|') 'de acht pad-regels van de auditrondes'
+        Assert-Equal 'azure-guest-agent,azure-guest-agent,azure-extension-handlers,azure-run-command-v1,azure-run-command-v1,azure-run-command-v1,windows-installer-custom-actions,windows-installer-custom-actions' (@($paths | ForEach-Object { $_.Id }) -join ',') 'bij het onderdeel waar ze bij horen'
         foreach ($path in $paths) {
             Assert-True $path.IsResolved "$($path.Id): de status is vastgesteld"
             Assert-True ((Test-RiseAppControlPlatformPath -Pattern $path.Pattern).Valid) "$($path.Pattern) is geldig"
@@ -452,7 +456,15 @@ try {
             @('%OSDRIVE%\WindowsAzure\*', 'first-segment-too-general'),
             @('%OSDRIVE%\WindowsAzure\Sec*', 'first-segment-too-general'),
             @('%OSDRIVE%\WindowsAzure\*\WaSecAgentProv.exe', 'first-segment-too-general'),
+            @('%OSDRIVE%\Windows\Installer\*', 'first-segment-too-general'),
+            @('%OSDRIVE%\Windows\Installer\*.exe', 'first-segment-too-general'),
+            @('%OSDRIVE%\Windows\Installer\*.tmp', 'first-segment-too-general'),
+            @('%OSDRIVE%\Windows\Installer', 'outside-allowed-folders'),
+            @('%OSDRIVE%\Windows\Installer\..\System32\x.dll', 'segments'),
+            @('%OSDRIVE%\Windows\Installer\{3D5F7B5A}\x.exe', 'characters'),
+            @('%OSDRIVE%\Windows\Installer\MSI*.tmp-*\*\*\*', 'too-many-wildcards'),
             @('%OSDRIVE%\Windows\System32\*', 'outside-allowed-folders'),
+            @('%OSDRIVE%\Windows\*', 'outside-allowed-folders'),
             @('%OSDRIVE%\Packages\*', 'outside-allowed-folders'),
             @('C:\WindowsAzure\GuestAgent_*\*', 'outside-allowed-folders'),
             @('%OSDRIVE%\WindowsAzure\..\Users\Public\*', 'segments'),
