@@ -372,7 +372,7 @@ public sealed class ExamSimulation
                 maxConcurrentCalls: 1,
                 tickBudgetSeconds: 25),
             initialGovernor,
-            guests is null ? null : new HostStepPorts(guests, guests, guests));
+            guests is null ? null : new HostStepPorts(guests, guests, guests, guests));
 
     private static GovernorSnapshot PrimeGovernor(
         IReadOnlyList<PoolCapacityAnswer> pools,
