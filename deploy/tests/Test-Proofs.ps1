@@ -2427,6 +2427,9 @@ Invoke-RiseTest -Name 'Proof: de motorproef weigert te draaien buiten de pipelin
     }
 }
 
+# Tests start processes that must end with an error code, and a GitHub step ends with the last exit code. A test that
+# fails throws, so this line is only reached when all passed.
+$global:LASTEXITCODE = 0
 Get-TestCounts | ConvertTo-Json -Compress
 }
 finally {
