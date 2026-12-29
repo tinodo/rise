@@ -467,9 +467,11 @@ Invoke-ImageTest -Name 'Windows zelf: BITS wisselt van Auto naar Manual en terug
     Assert-Equal $auto $forward.Allowed[0].Before 'de ruwe tekst van voor'
     Assert-Equal $manual $forward.Allowed[0].After 'de ruwe tekst van na'
     Assert-True ($forward.Allowed[0].Text -match [regex]::Escape('voor: ' + $auto + ' | na: ' + $manual)) 'de regel voor de uitvoer toont voor en na'
+    Assert-Equal 'services BITS: starttype Auto -> Manual' $forward.Allowed[0].Summary 'de korte regel voor de WAARSCHUWING heeft de naam en de overgang'
 
     $back = Compare-RiseInventory -Before $after -After $before -Declares (New-Declares)
     Assert-True ($back.Ok -and @($back.Allowed).Count -eq 1) 'Manual naar Auto is ook goed'
+    Assert-Equal 'services BITS: starttype Manual -> Auto' $back.Allowed[0].Summary 'en de overgang staat de andere kant op'
 
     $upper = New-ServiceItem 'BITS' 'Manual' 'C:\WINDOWS\System32\svchost.exe -k netsvcs -p' 'localsystem'
     $cased = Compare-RiseInventory -Before $before -After (New-Snapshot -Items @{ Services = @($upper, $keep) }) -Declares (New-Declares)
@@ -619,9 +621,12 @@ Invoke-ImageTest -Name 'Windows zelf: een platformupdate van Defender (de meting
     Assert-Equal 4 @($result.Allowed).Count 'drie diensten en een driver, allemaal gemeld'
     Assert-Equal 3 @($result.Allowed | Where-Object { $_.Category -eq 'Services' -and $null -ne $_.Before -and $null -ne $_.After }).Count 'de diensten met voor en na'
     Assert-True (@($result.Allowed | Where-Object { $_.Text -match [regex]::Escape($old) -and $_.Text -match [regex]::Escape($new) }).Count -eq 3) 'de uitvoer toont de oude en de nieuwe versie'
+    Assert-Equal 'services WinDefend: starttype Auto -> Auto, ander pad' (@($result.Allowed | Where-Object { $_.Name -eq 'WinDefend' })[0].Summary) 'een nieuwe versiemap staat als ander pad in de korte regel'
+    Assert-Equal 'drivers KslD: niet aanwezig -> aanwezig' (@($result.Allowed | Where-Object { $_.Category -eq 'Drivers' })[0].Summary) 'een driver die verschijnt staat als niet aanwezig naar aanwezig'
 
     $driverGone = Compare-RiseInventory -Before (New-Snapshot -Items @{ Drivers = @($kslDriver) }) -After (New-Snapshot) -Declares (New-Declares)
     Assert-True ($driverGone.Ok -and @($driverGone.Allowed).Count -eq 1) 'de driver KslD die verdwijnt, is ook goed (de runner zag dat apart)'
+    Assert-Equal 'drivers KslD: aanwezig -> verdwenen' $driverGone.Allowed[0].Summary 'en een driver die verdwijnt als aanwezig naar verdwenen'
 
     $one = Compare-RiseInventory -Before (New-Snapshot -Items @{ Services = @($beforeServices[2]) }) -After (New-Snapshot -Items @{ Services = @($afterServices[2]) }) -Declares (New-Declares)
     Assert-True ($one.Ok -and @($one.Allowed).Count -eq 1) 'elke dienst wordt apart beoordeeld'

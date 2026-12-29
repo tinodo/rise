@@ -227,6 +227,9 @@ if ($null -ne $Provider -and $Provider.ContainsKey('PackageCacheAcl')) {
     $packageCacheAcl = $Provider['PackageCacheAcl']
 }
 
+# Werk van Windows zelf dat de inventaris toestaat (Inventory.ps1, $script:RiseOsServiceDrift): geen fout, wel een WAARSCHUWING.
+$osDriftWarnings = New-Object System.Collections.Generic.List[string]
+
 foreach ($name in $Packs) {
     if ($name -notmatch '^[a-z][a-z0-9-]{1,38}[a-z0-9]$') {
         throw "Ongeldige pakketnaam: $name"
@@ -282,9 +285,12 @@ foreach ($name in $Packs) {
     }
     $comparison = Compare-RiseInventory -Before $before -After $after -Declares $declares -IgnorePath $IgnorePath -PackageCacheAcl $packageCacheAcl
     # Werk van Windows zelf dat exact bij een regel van Inventory.ps1 past, telt niet mee. Het staat wel in de uitvoer, met de ruwe
-    # tekst van voor en na, zodat te zien is wat er is genegeerd.
+    # tekst van voor en na, zodat te zien is wat er is genegeerd, en als WAARSCHUWING met de naam en de overgang (ook in de samenvatting).
     foreach ($driftLine in @($comparison.Allowed)) {
         Write-RiseLine "INFO: $($driftLine.Text)"
+        $driftWarning = "WAARSCHUWING: Windows zelf wijzigde $($driftLine.Summary) tijdens pakket $name; toegestaan door een exacte regel van Inventory.ps1, geen werk van het pakket"
+        $osDriftWarnings.Add($driftWarning)
+        Write-RiseLine $driftWarning
     }
     if (-not $comparison.Ok) {
         foreach ($message in $comparison.Messages) {
@@ -316,4 +322,7 @@ if (Test-Path -LiteralPath $packsStaging) {
     Remove-Item -LiteralPath $packsStaging -Recurse -Force
     Write-RiseLine 'OK: de pakketbestanden onder de bouwmap zijn verwijderd.'
 }
+# Nog een keer aan het eind: de pijplijn leest van een geslaagde stap alleen de regels WAARSCHUWING uit de laatste 4 KB, en de uitvoer van
+# een later pakket kan de eerdere wegduwen.
+foreach ($osDriftWarning in $osDriftWarnings) { Write-RiseLine $osDriftWarning }
 Write-RiseLine 'RISE pakketten klaar.'
