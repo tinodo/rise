@@ -4,9 +4,9 @@
 # "check" de invoer en test hij de code zonder Azure; pas daarna wacht de Azure-job op de goedkeuring van de eigenaar in
 # de environment azure-proof. Het openbare log toont van de motor alleen de regels die RISE zelf schrijft, en van elk
 # probleem alleen de codes: de tekst van Azure komt er niet in.
-# Wachtrij: het quotum geldt per regio. Zonder include_image_regions blijft de run uit de regio's van de image-sessie
-# (image/config) en heeft hij een eigen wachtrij; met include_image_regions wacht hij in de wachtrij van de image-runs.
-# Het image met de scripts van RISE staat alleen in de regio's waar de image-sessie het heeft gerepliceerd.
+# Wachtrij: een eigen wachtrij, ook naast image-runs. Het quotum geldt per regio; in West Europe is het 100 vCPU's per
+# familie en in totaal (gemeten 2026-12-29), en een image-run naast 20 VM's van 4 vCPU's past daarin. Het image met de
+# scripts van RISE staat alleen in de regio's waar de image-sessie het heeft gerepliceerd (include_image_regions).
 name: Proof engine host
 
 on:
@@ -33,7 +33,7 @@ on:
         default: westeurope
         type: string
       include_image_regions:
-        description: Neem ook de regio's van de image-sessie mee. De run wacht dan in dezelfde wachtrij als de image-runs en werkt nooit tegelijk met hen.
+        description: Neem ook de regio's van de image-sessie mee. Het quotum daar wordt dan met de image-runs gedeeld.
         required: true
         default: true
         type: boolean
@@ -56,7 +56,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ inputs.include_image_regions && 'rise-azure' || 'rise-azure-engine' }}
+  group: rise-azure-engine
   cancel-in-progress: false
 
 jobs:

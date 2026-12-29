@@ -2370,8 +2370,8 @@ Invoke-RiseTest -Name 'Proof: de motorworkflow draait alleen na handmatige start
         $text -match '(?m)^    if: \$\{\{ github\.ref == ''refs/heads/main'' \}\}\s*$' -and
         $text -notmatch '(?m)^    if: .*always\(\)') `
         -Message 'de Azure-job wacht op de controle en overleeft geen annulering'
-    Assert-True -Condition ($text -match '(?m)^  group: \$\{\{ inputs\.include_image_regions && ''rise-azure'' \|\| ''rise-azure-engine'' \}\}\s*$' -and
-        $text -match 'cancel-in-progress: false') -Message 'dezelfde wachtrijen als de andere proeven'
+    Assert-True -Condition ($text -match '(?m)^  group: rise-azure-engine\s*$' -and
+        $text -match 'cancel-in-progress: false') -Message 'een eigen wachtrij, naast de image-runs'
     foreach ($line in @($text -split "`n" | Where-Object { $_ -match '^\s+uses:' })) {
         Assert-True -Condition ($line -match '@[0-9a-f]{40}\s+#') -Message "actie is op een commit vastgezet: $($line.Trim())"
     }
