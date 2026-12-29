@@ -95,6 +95,9 @@ public sealed class AzureAvdGatewayTests
 
         var host = result.Value!.Single();
         Assert.AreEqual((expectedReady, expectedUsable), (host.SessionHostReady, host.SessionHostUsable));
+        Assert.AreEqual(
+            (status, failedCheck ? "UrlsAccessibleCheck" : null),
+            (host.Status, host.FailedHealthChecks));
     }
 
     [TestMethod]
@@ -184,6 +187,7 @@ public sealed class AzureAvdGatewayTests
                 new JsonObject { ["healthCheckResult"] = "HealthCheckSucceeded" },
                 new JsonObject
                 {
+                    ["healthCheckName"] = "UrlsAccessibleCheck",
                     ["healthCheckResult"] = failedCheck ? "HealthCheckFailed" : "HealthCheckSucceeded",
                 }),
         };

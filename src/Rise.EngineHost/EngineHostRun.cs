@@ -228,7 +228,7 @@ public static partial class EngineHostRun
                 ports.Store,
                 compute,
                 ports.Capacity,
-                ports.Avd,
+                new EngineHostAvdLog(ports.Avd, startedAt, log),
                 ports.Probe,
                 ports.Identity,
                 ports.Events,

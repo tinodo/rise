@@ -175,6 +175,7 @@ public static partial class EngineHostComposer
         return new ReconcileParameters(
             maxActionsPerTick: config.Loop.MaxActionsPerTick,
             rolloutAttemptFactor: config.RolloutAttemptFactor,
+            degradedWindowSeconds: config.DegradedMinutes * 60L,
             hostReplacementSeconds: config.HostReplacementMinutes * 60L)
         {
             HostSteps = new HostStepSettings(
@@ -196,6 +197,7 @@ public static partial class EngineHostComposer
                 config.WaveStop.MinimumHosts,
                 config.WaveStop.BatchFraction),
             RecoverDegradedHosts = config.RecoverDegradedHosts,
+            ReplaceUnknownFailures = config.ReplaceUnknownFailures,
         };
     }
 

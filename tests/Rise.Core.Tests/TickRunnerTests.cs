@@ -390,6 +390,34 @@ public sealed partial class TickRunnerTests
     }
 
     [TestMethod]
+    public async Task RunAsync_ListedFailureWithoutReasonTakesItsCauseFromTheCreateOperation()
+    {
+        var fixture = Fixture(1);
+        var runner = Runner(fixture);
+        for (var tick = 0; tick < 3 && fixture.Compute.CreateCalls == 0; tick++)
+        {
+            await runner.RunAsync(
+                new TickRequest(fixture.Plan.ExamId, Parameters()),
+                CancellationToken.None);
+            fixture.Clock.Advance(TimeSpan.FromSeconds(1));
+        }
+
+        var name = fixture.Store.GetSeat(fixture.Plan.ExamId, 1)!.Resources.VmName;
+        fixture.Compute.ListedAsFailed.Add(name);
+        fixture.Compute.OperationFailure = new FailureSignal("ZonalAllocationFailed");
+        await runner.RunAsync(
+            new TickRequest(fixture.Plan.ExamId, Parameters()),
+            CancellationToken.None);
+        var seat = fixture.Store.GetSeat(fixture.Plan.ExamId, 1)!;
+
+        Assert.IsTrue(fixture.Compute.OperationReads > 0);
+        Assert.IsTrue(
+            seat.CurrentFailure?.Kind == FailureKind.PermanentZone
+            || seat.AttemptHistory.Any(record => record.Kind == FailureKind.PermanentZone),
+            $"{seat.State} {seat.FailureReason} {seat.CurrentFailure?.Kind}");
+    }
+
+    [TestMethod]
     public async Task RunAsync_AvdEnabledRequiresRegistrationProbeAndDrain()
     {
         var fixture = Fixture(1);
@@ -792,6 +820,12 @@ public sealed partial class TickRunnerTests
 
         public List<ObserveVmsRequest> ObserveRequests { get; } = [];
 
+        public HashSet<string> ListedAsFailed { get; } = new(StringComparer.Ordinal);
+
+        public FailureSignal? OperationFailure { get; set; }
+
+        public int OperationReads { get; private set; }
+
         public void FailNextCreate(FailureSignal failure)
         {
             lock (sync)
@@ -946,11 +980,17 @@ public sealed partial class TickRunnerTests
                             && location.Region.Equals(
                                 request.Region,
                                 StringComparison.Ordinal)))
-                    .Select(name => new VmObservation(
-                        name,
-                        "Succeeded",
-                        "Running",
-                        observedAtUtc: clock.UtcNow))
+                    .Select(name => ListedAsFailed.Contains(name)
+                        ? new VmObservation(
+                            name,
+                            "Failed",
+                            error: new FailureSignal(FailureSignal.UncodedProvisioningFailure),
+                            observedAtUtc: clock.UtcNow)
+                        : new VmObservation(
+                            name,
+                            "Succeeded",
+                            "Running",
+                            observedAtUtc: clock.UtcNow))
                     .OrderBy(
                         observation => observation.VmName,
                         StringComparer.Ordinal)
@@ -976,13 +1016,17 @@ public sealed partial class TickRunnerTests
                 CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var observation = HasVm(request.Seat.Resources.VmName)
-                ? new VmObservation(
-                    request.Seat.Resources.VmName,
-                    "Succeeded",
-                    "Running",
-                    observedAtUtc: clock.UtcNow)
-                : null;
+            OperationReads++;
+            var name = request.Seat.Resources.VmName;
+            var observation = OperationFailure is not null && ListedAsFailed.Contains(name)
+                ? new VmObservation(name, "Failed", error: OperationFailure, observedAtUtc: clock.UtcNow)
+                : HasVm(name)
+                    ? new VmObservation(
+                        name,
+                        "Succeeded",
+                        "Running",
+                        observedAtUtc: clock.UtcNow)
+                    : null;
             return Task.FromResult(
                 new PortCallResult<VmObservation?>(
                     true,

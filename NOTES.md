@@ -178,7 +178,10 @@
 - **A failed attempt is retained as cleanup intent.** `Seat.PendingCleanup`
   preserves the old `SeatResourceNames` and pool, while the next attempt gets
   attempt + 1 and a different deterministic name. A late observation wins:
-  the old resources are adopted before any cleanup or duplicate create.
+  the old resources are adopted before any cleanup or duplicate create. Not so
+  for an attempt whose VM was thrown away as a host (join, registration, health
+  check, probe, first start, restart or enforcement failed): that VM is only
+  cleaned up. Adopting it again undid the replacement in a live run.
 - **A 429/5xx/timeout retries the same deterministic `PUT` after backoff.**
   The seat history records those idempotent retries so `maxRetries` still
   bounds the work. Exhaustion advances the ladder; a late VM observation is
@@ -186,11 +189,20 @@
   already started, the replacement's resources are moved into cleanup before
   the old attempt is adopted. A ready current attempt is never displaced by an
   old late success.
-- **Unknown errors fail closed.** They map to `FailureKind.Unknown`; the ladder
-  ends at the human-notification step and does not blindly retry. Allocation
-  failures are initially transient for step 1; explicit zonal/overconstrained
-  variants move directly to their narrower permanent scope. This maps the
-  ladder to Azure's documented "retry, resize, zone/region" guidance.
+- **Unknown errors are replaced elsewhere and reported.** They map to
+  `FailureKind.Unknown`. They are never retried under the same name. With
+  `ReplaceUnknownFailures` (default true) the seat gets a new attempt in another
+  pool (size, zone or region) and a person is told (`check-cause`); with false
+  the ladder ends at the human-notification step. A live refusal whose real code
+  was hidden left an exam place empty. Allocation failures are initially
+  transient for step 1; explicit zonal/overconstrained variants move directly to
+  their narrower permanent scope. This maps the ladder to Azure's documented
+  "retry, resize, zone/region" guidance.
+- **A failure without a reason is looked up.** The resource group VM list shows
+  a refused VM as failed without its cause (`ProvisioningFailed`). The tick then
+  reads the create operation, and ARM puts the real code, for example
+  `ZonalAllocationFailed`, in `error.details` under a wrapper such as
+  `ResourceOperationFailure`.
 - **Backoff defaults are implementation choices because §5.6 specifies a
   bounded deterministic retry but no base/cap.** `base=2s`, `cap=300s`,
   20% symmetric jitter are used. The jitter is SplitMix64-style from caller
@@ -323,7 +335,10 @@ matrix, cleanup, tranche and governor semantics).
   design table has no such edge; without it a healthy exam host is deleted and
   rebuilt, which costs a place for the whole rebuild time. Without current
   evidence it becomes `Failed` after the window, also when students are signed
-  in: the engine does not read the session count.
+  in: the engine does not read the session count. The core window is 120 s
+  (design); the host waits 10 minutes (`degradedMinutes`). In a live run hosts
+  lost their health checks 6 minutes after they were ready; the cause is not
+  proven, so the host gives them time before it replaces them.
   The B1c-i evidence-age default is 60 seconds because the design fixes no
   numeric K3 evidence TTL; it is an L1 parameter, not an Azure timing claim.
   With host steps a host with only non-fatal failed checks is ready too, see

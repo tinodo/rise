@@ -31,6 +31,9 @@ The region of the AVD objects (host pool, application group and workspace). A pe
 
 .PARAMETER DeadlineMinutes
 The longest the engine may work. The script lowers it when the job or the sign-in would end earlier.
+
+.PARAMETER RolloutAttemptFactor
+The most VM requests the engine makes per place over the whole rollout (rolloutAttemptFactor of rise-engine).
 #>
 [CmdletBinding()]
 param(
@@ -55,7 +58,10 @@ param(
     [string] $AvdRegion,
 
     [ValidateRange(10, 40)]
-    [int] $DeadlineMinutes = 35
+    [int] $DeadlineMinutes = 35,
+
+    [ValidateRange(1, 5)]
+    [decimal] $RolloutAttemptFactor = 1.25
 )
 
 Set-StrictMode -Version Latest
@@ -313,6 +319,7 @@ try {
             -DeleteAfter $deleteAfter `
             -MaxVms $MaxVms `
             -DeadlineMinutes $minutes `
+            -RolloutAttemptFactor $RolloutAttemptFactor `
             -AvdNames $avdNames `
             -AvdRegion $avdLocation),
         $utf8)

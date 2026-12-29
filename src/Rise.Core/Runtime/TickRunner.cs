@@ -583,7 +583,9 @@ public sealed class TickRunner
             .Where(seat =>
                 seat.OperationPhase == SeatOperationPhase.CreateSubmitted
                 && seat.OperationReference is not null
-                && !byName.ContainsKey(seat.Resources.VmName))
+                // The VM list gives no reason for a failure; the create operation does.
+                && (!byName.TryGetValue(seat.Resources.VmName, out var listed)
+                    || listed.IsUncodedFailure))
             .OrderBy(seat =>
                 dueSeatNumbers.Contains(seat.SeatNumber) ? 0 : 1)
             .ThenBy(seat => seat.SeatNumber))
@@ -629,7 +631,8 @@ public sealed class TickRunner
             {
                 byName[response.Value.VmName] = response.Value;
             }
-            else if (!response.Succeeded)
+            // A listed failure whose operation cannot be read waits for the next tick.
+            else if (!response.Succeeded && !byName.Remove(seat.Resources.VmName))
             {
                 byName[seat.Resources.VmName] = new VmObservation(
                     seat.Resources.VmName,

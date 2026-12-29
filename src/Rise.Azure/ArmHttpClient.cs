@@ -177,7 +177,7 @@ public sealed record ArmHttpResponse
             root,
             "error",
             out var error)
-            && TryGetString(error, "code", out var code))
+            && TryGetString(Cause(error), "code", out var code))
         {
             return code;
         }
@@ -195,13 +195,20 @@ public sealed record ArmHttpResponse
         if (TryGetProperty(
             root,
             "error",
-            out var error)
-            && TryGetString(error, "message", out var message))
+            out var error))
         {
-            return message;
+            if (TryGetString(Cause(error), "message", out var cause))
+            {
+                return cause;
+            }
+
+            if (TryGetString(error, "message", out var outer))
+            {
+                return outer;
+            }
         }
 
-        return TryGetString(root, "message", out message)
+        return TryGetString(root, "message", out var message)
             ? message
             : string.IsNullOrWhiteSpace(Body)
                 ? null
@@ -288,6 +295,35 @@ public sealed record ArmHttpResponse
         value = null;
         return false;
     }
+
+    // ARM can put the cause (ZonalAllocationFailed, SkuNotAvailable) in error.details[] under a generic code.
+    private static JsonElement Cause(JsonElement error)
+    {
+        for (var depth = 0; depth < 4; depth++)
+        {
+            if (!TryGetString(error, "code", out var code)
+                || !WrapperErrorCodes.Contains(code, StringComparer.OrdinalIgnoreCase)
+                || !TryGetProperty(error, "details", out var details)
+                || details.ValueKind != JsonValueKind.Array)
+            {
+                break;
+            }
+
+            var inner = details.EnumerateArray()
+                .FirstOrDefault(detail => TryGetString(detail, "code", out _));
+            if (inner.ValueKind != JsonValueKind.Object)
+            {
+                break;
+            }
+
+            error = inner;
+        }
+
+        return error;
+    }
+
+    private static readonly string[] WrapperErrorCodes =
+        ["ResourceOperationFailure", "ResourceDeploymentFailure", "DeploymentFailed"];
 }
 
 public sealed class ArmHttpClient : IDisposable

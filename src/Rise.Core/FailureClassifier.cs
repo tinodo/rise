@@ -34,6 +34,9 @@ public enum FailureScope
 
 public sealed record FailureSignal
 {
+    /// <summary>Code van een mislukte VM waarvan Azure in de VM-lijst geen reden geeft.</summary>
+    public const string UncodedProvisioningFailure = "ProvisioningFailed";
+
     public FailureSignal(
         string? code = null,
         int? httpStatus = null,

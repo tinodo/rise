@@ -350,6 +350,29 @@ public sealed class AzureComputeGatewayTests
     }
 
     [TestMethod]
+    public async Task ObserveOperationAsync_ReadsTheCauseUnderAGenericWrapperCode()
+    {
+        var handler = new QueueHandler(
+            _ => QueueHandler.Json(
+                HttpStatusCode.OK,
+                """
+                {"status":"Failed","error":{"code":"ResourceOperationFailure","message":"The resource operation completed with terminal provisioning state 'Failed'.",
+                "details":[{"code":"ZonalAllocationFailed","message":"Allocation failed. We do not have sufficient capacity for the requested VM size in this zone."}]}}
+                """));
+        var gateway = CreateGateway(handler);
+        var seat = Seat.Planned("exam-one", 1, SeatRole.Exam, Pool());
+
+        var result = await gateway.ObserveOperationAsync(
+            new ObserveOperationRequest(
+                seat,
+                new OperationReference("https://management.azure.com/operations/one")),
+            CancellationToken.None);
+
+        Assert.AreEqual("ZonalAllocationFailed", result.Value?.Error?.Code);
+        StringAssert.StartsWith(result.Value?.Error?.Message, "Allocation failed.");
+    }
+
+    [TestMethod]
     public async Task DeleteResourceGroupAsync_WaitsAndConfirmsMissing()
     {
         var handler = new QueueHandler(

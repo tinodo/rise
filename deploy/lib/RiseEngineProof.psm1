@@ -73,6 +73,9 @@ function New-ProofEngineConfigJson {
         [ValidateRange(1, 1440)]
         [int] $DeadlineMinutes,
 
+        [ValidateRange(1, 5)]
+        [decimal] $RolloutAttemptFactor = 1.25,
+
         [Parameter(Mandatory)]
         [object] $AvdNames,
 
@@ -92,6 +95,7 @@ function New-ProofEngineConfigJson {
         deleteAfter = "${DeleteAfter}T23:59:59Z"
         maxVms = $MaxVms
         deadlineMinutes = $DeadlineMinutes
+        rolloutAttemptFactor = $RolloutAttemptFactor
         avd = [ordered]@{
             resourceGroup = $AvdNames.ResourceGroup
             location = $AvdRegion
@@ -139,6 +143,10 @@ function ConvertTo-ProofHostLogLine {
     # Which line of rise-engine may reach the public log, and in what form; $null means: not shown.
     # The report that the host prints at the end is not shown: the summary is made from its file.
     if ($Line -cmatch '^(Plan: |t=\d+s ready |Capacity could not be read |A person is needed: |Configuration error: )') {
+        return $Line
+    }
+    # The AVD state of a VM: only names that RISE and the AVD enumerations use.
+    if ($Line -cmatch '^t=\d+s avd [A-Za-z0-9-]+ status=[A-Za-z]+ ready=(yes|no)( failed=[A-Za-z]+(,[A-Za-z]+)*)?$') {
         return $Line
     }
     if ($Line -cmatch '^Tick failed: ') {

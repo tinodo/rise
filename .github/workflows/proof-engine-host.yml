@@ -51,6 +51,11 @@ on:
         required: true
         default: '35'
         type: string
+      rollout_attempt_factor:
+        description: Hoeveel VM-aanvragen de motor per plek hooguit doet over de hele uitrol (1 tot 5; de motor zelf kiest 1.25).
+        required: true
+        default: '1.25'
+        type: string
 
 permissions:
   contents: read
@@ -85,6 +90,7 @@ jobs:
           RISE_PROOF_IMAGE: ${{ inputs.image }}
           RISE_PROOF_AVD_REGION: ${{ inputs.avd_region }}
           RISE_PROOF_DEADLINE: ${{ inputs.deadline_minutes }}
+          RISE_PROOF_ATTEMPT_FACTOR: ${{ inputs.rollout_attempt_factor }}
         run: |
           $bounds = @{
             places = @($env:RISE_PROOF_PLACES, 1, 14)
@@ -103,6 +109,11 @@ jobs:
           }
           if ($values.places + $values.reserve -gt $values.max_vms) {
             throw 'places en reserve samen mogen niet groter zijn dan max_vms.'
+          }
+          $factor = [decimal] 0
+          $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+          if (-not [decimal]::TryParse($env:RISE_PROOF_ATTEMPT_FACTOR, [System.Globalization.NumberStyles]::Number, $invariant, [ref] $factor) -or $factor -lt 1 -or $factor -gt 5) {
+            throw 'rollout_attempt_factor moet een getal van 1 tot 5 zijn, met een punt als decimaalteken.'
           }
           Import-Module ./deploy/lib/RiseProof.psm1 -Force
           $regions = Get-ProofRegionList -Regions $env:RISE_PROOF_REGIONS -Minimum 1
@@ -186,6 +197,7 @@ jobs:
           RISE_PROOF_IMAGE: ${{ inputs.image }}
           RISE_PROOF_AVD_REGION: ${{ inputs.avd_region }}
           RISE_PROOF_DEADLINE: ${{ inputs.deadline_minutes }}
+          RISE_PROOF_ATTEMPT_FACTOR: ${{ inputs.rollout_attempt_factor }}
         run: |
           ./deploy/proofs/Invoke-EngineHostProof.ps1 `
             -Places ([int] $env:RISE_PROOF_PLACES) `
@@ -194,7 +206,8 @@ jobs:
             -Regions $env:RISE_PROOF_REGIONS `
             -Image $env:RISE_PROOF_IMAGE `
             -AvdRegion $env:RISE_PROOF_AVD_REGION `
-            -DeadlineMinutes ([int] $env:RISE_PROOF_DEADLINE)
+            -DeadlineMinutes ([int] $env:RISE_PROOF_DEADLINE) `
+            -RolloutAttemptFactor ([decimal] $env:RISE_PROOF_ATTEMPT_FACTOR)
 
       # Een tweede aanmelding: de OIDC-sessie van de eerste duurt ongeveer een uur. Mislukt de aanmelding, dan volgt een
       # tweede poging; mislukken beide, dan probeert de opruimstap het nog met de eerste sessie.
