@@ -3635,5 +3635,7 @@ Export-ModuleMember -Function @(
     'ConvertFrom-ProofAvdHandlerLog',
     'ConvertTo-ProofAvdInlineScript',
     'Restart-ProofAvdVms',
-    'Wait-ProofAvdCondition'
+    'Submit-ProofAvdDeployment',
+    'Wait-ProofAvdCondition',
+    'Wait-ProofAvdDeployments'
 )

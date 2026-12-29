@@ -6,6 +6,8 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
 Import-Module (Join-Path $PSScriptRoot '..\lib\RiseProof.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot '..\lib\RiseAvdProof.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot '..\lib\RiseEngineProof.psm1') -Force
 Initialize-TestRuntime
 
 $script:Repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
@@ -358,6 +360,26 @@ function Write-TestCatalog {
 }
 
 try {
+function Get-TestToolDll {
+    param(
+        [Parameter(Mandatory)]
+        [string] $Project,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    $bin = Join-Path $script:Repository "src\$Project\bin"
+    $dll = @(Get-ChildItem -LiteralPath $bin -Recurse -Filter "$Name.dll" -File -ErrorAction SilentlyContinue) |
+        Select-Object -First 1
+    if ($null -eq $dll) {
+        & dotnet build (Join-Path $script:Repository "src\$Project\$Project.csproj") -c Release -v q --nologo | Out-Null
+        Assert-Equal 0 $LASTEXITCODE "$Name is gebouwd"
+        $dll = @(Get-ChildItem -LiteralPath $bin -Recurse -Filter "$Name.dll" -File) | Select-Object -First 1
+    }
+    return $dll.FullName
+}
+
 Invoke-RiseTest -Name 'Proof: de indeling geeft elke regio een eigen groep en adresruimte' -Action {
     $layout = @(Get-ProofLayout `
         -Regions @('Sweden Central'.Replace(' ', ''), 'westeurope', 'westeurope', ' northeurope ') `
@@ -953,7 +975,10 @@ Invoke-RiseTest -Name 'Proof: Nederlandse tekst bevat de verboden woorden niet' 
         'deploy\lib\RiseProof.psm1',
         'deploy\lib\RiseAvdProof.psm1',
         'deploy\proofs\Invoke-VmCreationProof.ps1',
-        '.github\workflows\proof-vm-creation.yml'
+        '.github\workflows\proof-vm-creation.yml',
+        'deploy\lib\RiseEngineProof.psm1',
+        'deploy\proofs\Invoke-EngineHostProof.ps1',
+        '.github\workflows\proof-engine-host.yml'
     )) {
         $text = [System.IO.File]::ReadAllText((Join-Path $script:Repository $file))
         Assert-True -Condition ($text -notmatch '(?i)\bdus\b|bovendien|verlopen') `
@@ -2059,15 +2084,7 @@ Invoke-RiseTest -Name 'Proof: de proef weigert te draaien buiten de pipeline' -A
 }
 
 Invoke-RiseTest -Name 'Proof: rise-plan leest de beperking die de proef in de catalogus zet' -Action {
-    $project = Join-Path $script:Repository 'src\Rise.Plan\Rise.Plan.csproj'
-    $dll = @(Get-ChildItem -LiteralPath (Join-Path $script:Repository 'src\Rise.Plan\bin') -Recurse -Filter 'rise-plan.dll' -File -ErrorAction SilentlyContinue) |
-        Select-Object -First 1
-    if ($null -eq $dll) {
-        & dotnet build $project -c Release -v q --nologo | Out-Null
-        Assert-Equal 0 $LASTEXITCODE 'rise-plan is gebouwd'
-        $dll = @(Get-ChildItem -LiteralPath (Join-Path $script:Repository 'src\Rise.Plan\bin') -Recurse -Filter 'rise-plan.dll' -File) |
-            Select-Object -First 1
-    }
+    $dll = Get-TestToolDll -Project 'Rise.Plan' -Name 'rise-plan'
     $demo = Join-Path $script:Repository 'samples\requirements-demo'
     $copy = Get-TestRuntimePath -Name 'demo-catalog'
     Copy-Item -LiteralPath (Join-Path $demo 'catalog') -Destination $copy -Recurse
@@ -2077,7 +2094,7 @@ Invoke-RiseTest -Name 'Proof: rise-plan leest de beperking die de proef in de ca
         '--catalog-dir', $copy,
         '--format', 'json'
     )
-    $before = (& dotnet $dll.FullName @arguments) -join "`n" | ConvertFrom-Json
+    $before = (& dotnet $dll @arguments) -join "`n" | ConvertFrom-Json
     Assert-True -Condition (@($before.allocations).Count -gt 0) -Message 'het plan op de voorbeeldcatalogus heeft toewijzingen'
     $pool = @($before.allocations)[0]
     $skusPath = Join-Path $copy (Join-Path $pool.subscription (Join-Path $pool.region 'skus.json'))
@@ -2087,7 +2104,7 @@ Invoke-RiseTest -Name 'Proof: rise-plan leest de beperking die de proef in de ca
         -VmSize $pool.vmSize `
         -Zone $pool.zone
     Assert-Equal 1 $changed 'de maat staat in de catalogus'
-    $after = (& dotnet $dll.FullName @arguments) -join "`n" | ConvertFrom-Json
+    $after = (& dotnet $dll @arguments) -join "`n" | ConvertFrom-Json
     Assert-Equal 0 @(
         @($after.allocations) | Where-Object {
             $_.region -eq $pool.region -and $_.vmSize -eq $pool.vmSize -and $_.zone -eq $pool.zone
@@ -2097,7 +2114,7 @@ Invoke-RiseTest -Name 'Proof: rise-plan leest de beperking die de proef in de ca
     $usages = Join-Path $copy (Join-Path $pool.subscription (Join-Path $pool.region 'usages.json'))
     Assert-True -Condition ((Set-ProofQuotaOverstatement -UsagesPath $usages -ExtraVCpus 20) -gt 0) `
         -Message 'de gespeelde quota zijn aangepast'
-    $played = (& dotnet $dll.FullName @arguments) -join "`n" | ConvertFrom-Json
+    $played = (& dotnet $dll @arguments) -join "`n" | ConvertFrom-Json
     Assert-True -Condition ($null -ne $played.outcome) -Message 'rise-plan leest de aangepaste quota'
 }
 
@@ -2179,6 +2196,234 @@ Invoke-RiseTest -Name 'Proof: de regiolijst bestaat alleen uit regionamen en de 
         Assert-True -Condition (
             $thrown -notlike "*$secret*" -and $thrown -notmatch '[0-9a-f]{8}-[0-9a-f]{4}'
         ) -Message 'de melding herhaalt de invoer niet'
+    }
+}
+
+Invoke-RiseTest -Name 'Proof: rise-engine leest de bestanden van de motorproef en stopt vóór Azure' -Action {
+    $demo = Join-Path $script:Repository 'samples\requirements-demo'
+    $work = Get-TestRuntimePath -Name 'engine-host'
+    [void] [System.IO.Directory]::CreateDirectory($work)
+    Copy-Item -LiteralPath (Join-Path $demo 'catalog') -Destination (Join-Path $work 'catalog') -Recurse
+    [System.IO.File]::WriteAllText(
+        (Join-Path $work 'catalog\images.json'),
+        '[{"reference":"/subscriptions/00000000-0000-0000-0000-000000000101/resourceGroups/rg-rise-gallery-test/providers/Microsoft.Compute/galleries/g/images/exam/versions/1.0.0","features":[{"name":"DiskControllerTypes","value":"SCSI, NVMe"}]}]',
+        $script:Utf8)
+    $subnets = @(Get-Content -LiteralPath (Join-Path $demo 'subnets.json') -Raw | ConvertFrom-Json |
+        Where-Object { $_.resourceId -like '*vnet-swedencentral*' })
+    [System.IO.File]::WriteAllText(
+        (Join-Path $work 'subnets.json'),
+        (ConvertTo-Json -InputObject $subnets -Depth 5),
+        $script:Utf8)
+    [System.IO.File]::WriteAllText(
+        (Join-Path $work 'requirements.json'),
+        (New-ProofRequirementsJson -RequiredVms 2 -PlanningEnd ([datetime]::UtcNow.AddDays(7)) -MaxRegionShare 1 -FixedExtraVms 1),
+        $script:Utf8)
+    [System.IO.File]::WriteAllBytes(
+        (Join-Path $work 'profile.json'),
+        [System.Convert]::FromBase64String((New-ProofRiseProfileUserData -ProfileId 'avd-proof')))
+    $config = New-ProofEngineConfigJson `
+        -ExamId 'r1a1' `
+        -TenantId '00000000-0000-0000-0000-000000000002' `
+        -DeleteAfter '2027-01-02' `
+        -MaxVms 6 `
+        -DeadlineMinutes 30 `
+        -AvdNames (New-ProofAvdNames -RunTag 'r1a1') `
+        -AvdRegion 'northeurope'
+    Assert-True -Condition ($config -like '*"deleteAfter": "2027-01-02T23:59:59Z"*') `
+        -Message 'delete-after is het einde van de dag in UTC'
+    [System.IO.File]::WriteAllText((Join-Path $work 'config.json'), $config, $script:Utf8)
+
+    $plan = (& dotnet (Get-TestToolDll -Project 'Rise.Plan' -Name 'rise-plan') `
+        --requirements (Join-Path $work 'requirements.json') `
+        --subnets (Join-Path $work 'subnets.json') `
+        --catalog-dir (Join-Path $work 'catalog') `
+        --format json) -join "`n" | ConvertFrom-Json
+    Assert-Equal 1 ([int] $plan.extraVms) 'het plan houdt precies de gevraagde reserve'
+    Assert-Equal 3 ([int] $plan.totalVms) 'twee plaatsen en een reserve-VM'
+
+    $engine = Get-TestToolDll -Project 'Rise.EngineHost' -Name 'rise-engine'
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        # The events file is a folder: the engine composes the whole run and then stops, before it signs in to Azure.
+        $output = (& dotnet $engine --config (Join-Path $work 'config.json') --events $work 2>&1 |
+            ForEach-Object { [string] $_ }) -join "`n"
+        $code = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    Assert-True -Condition ($code -eq 3 -and $output -like '*Configuration error:*' -and $output -like '*Access to the path*') `
+        -Message "de motor leest alle bestanden en stopt pas bij de events: $code $output"
+}
+
+Invoke-RiseTest -Name 'Proof: de reserve is alleen vast als de proef dat vraagt, en de motorproef mag één regio vragen' -Action {
+    $default = New-ProofRequirementsJson -RequiredVms 2 -PlanningEnd ([datetime]::new(2027, 1, 1)) |
+        ConvertFrom-Json
+    Assert-True -Condition ($null -eq $default.settings.PSObject.Properties['buffer']) `
+        -Message 'zonder -FixedExtraVms volgt de reserve de standaard van het plan'
+    Assert-Equal 'westeurope' ((Get-ProofRegionList -Regions ' WestEurope ' -Minimum 1) -join ',') `
+        'met -Minimum 1 is één regio genoeg'
+}
+
+Invoke-RiseTest -Name 'Proof: het einde van het ARM-token komt uit de claim exp, en een fout herhaalt het token niet' -Action {
+    $encode = {
+        param($Text)
+        [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Text)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    }
+    $token = "$(& $encode '{"typ":"JWT"}').$(& $encode '{"exp":1893456000}').c2ln"
+    $expiry = Get-ProofTokenExpiry -AccessToken $token
+    Assert-Equal '2030-01-01T00:00:00 Utc' "$($expiry.ToString('yyyy-MM-ddTHH:mm:ss')) $($expiry.Kind)" `
+        'de claim exp in seconden sinds 1970'
+    foreach ($bad in @('geheimdeel.tweede', "$(& $encode 'geheimdeel').$(& $encode '{"sub":"geheimdeel"}').c2ln")) {
+        $thrown = $null
+        try { [void] (Get-ProofTokenExpiry -AccessToken $bad) }
+        catch { $thrown = $_.Exception.Message }
+        Assert-True -Condition ($null -ne $thrown -and $thrown -notlike '*geheim*' -and $thrown -notlike "*$($bad.Split('.')[0])*") `
+            -Message 'een onleesbaar token stopt de proef zonder het te herhalen'
+    }
+}
+
+Invoke-RiseTest -Name 'Proof: van de motor komt alleen het eigen verslag in het openbare log, zonder tekst van Azure' -Action {
+    foreach ($line in @(
+        'Plan: 3 VMs for 2 places in Standard_D4as_v5/westeurope',
+        't=12s ready 0/2 Creating=3',
+        'Capacity could not be read (attempt 1).',
+        'A person is needed: quota: request-quota',
+        'Configuration error: maxVms is at least 1.',
+        'Failed: InvalidOperationException: the plan has no candidates'
+    )) {
+        Assert-Equal $line (ConvertTo-ProofHostLogLine -Line $line) 'een regel van RISE zelf'
+    }
+    Assert-Equal 'Tick failed (de melding van Azure staat niet in dit log).' `
+        (ConvertTo-ProofHostLogLine -Line 'Tick failed: The client secretname does not have authorization') `
+        'van een mislukte ronde alleen dat hij mislukte'
+    Assert-Equal 'Failed: RequestFailedException' `
+        (ConvertTo-ProofHostLogLine -Line 'Failed: RequestFailedException: secretname') `
+        'van een fout van Azure alleen het type'
+    Assert-Equal 'Unhandled exception: System.NullReferenceException' `
+        (ConvertTo-ProofHostLogLine -Line 'Unhandled exception. System.NullReferenceException: secretname') `
+        'van een onverwachte fout alleen het type'
+    foreach ($hidden in @('{', '  "outcome": "Ready",', '   at Rise.Azure.Secretname()', '')) {
+        Assert-True -Condition ($null -eq (ConvertTo-ProofHostLogLine -Line $hidden)) `
+            -Message "niet getoond: $hidden"
+    }
+
+    Assert-Equal 'VM Standard_D4as_v5 westeurope: ZonalAllocationFailed' `
+        (Get-ProofProblemLabel -Text 'VM Standard_D4as_v5 westeurope: ZonalAllocationFailed: Azure says secretname') `
+        'van een probleem van Azure alleen de plek en de codes'
+    Assert-Equal 'Create: Conditional Version claim failed.' `
+        (Get-ProofProblemLabel -Text 'Create: engine: Conditional Version claim failed.') `
+        'de eigen zin van de motor blijft heel'
+
+    $events = Get-TestRuntimePath -Name 'events.jsonl'
+    [System.IO.File]::WriteAllLines($events, [string[]] @(
+        '{"eventId":"e1","event":{"atUtc":"2026-12-29T10:00:05Z","examId":"r1a1","seatNumber":1,"seatVersion":1,"action":"CreateVm","state":"Creating","ruleOrParameter":"plan.initial"}}'
+        '{"eventId":"e2","event":{"atUtc":"2026-12-29T10:00:10Z","examId":"r1a1","seatNumber":1,"seatVersion":1,"action":"Observe","state":"Creating"}}'
+        '{"eventId":"e3","event":{"atUtc":"2026-12-29T10:01:30Z","examId":"r1a1","seatNumber":2,"seatVersion":2,"action":"ReplaceHost","state":"Failed","ruleOrParameter":"(secretname)","failure":{"reason":"AllocationFailed","kind":"Capacity","signal":{"code":"ZonalAllocationFailed","httpStatus":409,"message":"secretname in westeurope"}}}}'
+        'not json'
+    ), $script:Utf8)
+    $start = [datetime]::new(2026, 12, 29, 10, 0, 0, [System.DateTimeKind]::Utc)
+    Assert-Equal (@(
+        '    +5s  stoel 1 v1  CreateVm  Creating  plan.initial'
+        '   +90s  stoel 2 v2  ReplaceHost  Failed  fout: AllocationFailed, Capacity, ZonalAllocationFailed, HTTP 409'
+    ) -join "`n") (@(Get-ProofEventTimeline -Path $events -StartUtc $start) -join "`n") `
+        'elke beslissing een regel, zonder waarnemingen en zonder melding'
+    [System.IO.File]::WriteAllLines($events, [string[]] @(1..30 | ForEach-Object {
+        "{""event"":{""atUtc"":""2026-12-29T10:00:00Z"",""seatNumber"":$_,""seatVersion"":1,""action"":""CreateVm""}}"
+    }), $script:Utf8)
+    $short = @(Get-ProofEventTimeline -Path $events -StartUtc $start -MaxLines 10)
+    Assert-True -Condition ($short.Count -eq 11 -and $short[5] -eq '... 20 regels weggelaten ...') `
+        -Message 'een lang verloop houdt het begin en het einde'
+
+    $report = '{"outcome":"Ready","readyPlaces":2,"requiredPlaces":2,"readyVms":3,"requiredVms":2,"secondsToReady":512.4,"ticks":40,"externalCalls":120,"seats":{"Ready":3},"failedAttempts":{"AllocationFailed":1},"notifications":[],"planRisks":["een risico"],"problems":{"Capacity: TooManyRequests: Azure says secretname":2,"Capacity: TooManyRequests: Azure says other secretname":1,"Create: engine: Fresh K1 no longer permits this PUT.":1}}' |
+        ConvertFrom-Json
+    $summary = Format-ProofEngineSummary -Report $report -ExitCode 0 -Reserve 1
+    foreach ($expected in @(
+        '| Uitkomst | Ready (exitcode 0) |',
+        '| Plaatsen klaar | 2 van 2 |',
+        '| VM''s klaar | 3; nodig voor de plaatsen: 2; gevraagde reserve: 1 |',
+        '| Tijd tot alle plaatsen klaar waren | 512 s |',
+        '| Stoelen | Ready=3 |',
+        '| Mislukte pogingen per reden | AllocationFailed=1 |',
+        '- een risico',
+        '- 3x Capacity: TooManyRequests',
+        '- 1x Create: Fresh K1 no longer permits this PUT.'
+    )) {
+        Assert-True -Condition ($summary.Contains($expected)) -Message "de samenvatting zegt: $expected"
+    }
+    Assert-True -Condition ($summary -notlike '*secretname*' -and $summary -notlike '*Een mens is nodig*') `
+        -Message 'geen tekst van Azure en geen lege kopjes'
+    Assert-True -Condition ((Format-ProofEngineSummary -Report $null -ExitCode 2 -Reserve 1) -like '*geen rapport (exitcode 2)*') `
+        -Message 'zonder rapport zegt de samenvatting dat'
+}
+
+Invoke-RiseTest -Name 'Proof: de motorworkflow draait alleen na handmatige start, goedkeuring en met vastgezette acties' -Action {
+    $text = [System.IO.File]::ReadAllText((Join-Path $script:Repository '.github\workflows\proof-engine-host.yml'))
+    Assert-True -Condition ($text -match '(?m)^  workflow_dispatch:' -and $text -notmatch '(?m)^  (push|pull_request|schedule):') `
+        -Message 'alleen een handmatige start'
+    Assert-True -Condition ($text -match '(?m)^    environment: azure-proof$' -and
+        [regex]::Matches($text, '(?m)^\s+environment:').Count -eq 1 -and
+        [regex]::Matches($text, '(?m)^      id-token: write$').Count -eq 1) `
+        -Message 'alleen de Azure-job heeft de environment met goedkeuring en meldt zich aan'
+    Assert-True -Condition ($text -match '(?m)^    needs: check$' -and
+        $text -match '(?m)^    if: \$\{\{ github\.ref == ''refs/heads/main'' \}\}\s*$' -and
+        $text -notmatch '(?m)^    if: .*always\(\)') `
+        -Message 'de Azure-job wacht op de controle en overleeft geen annulering'
+    Assert-True -Condition ($text -match '(?m)^  group: \$\{\{ inputs\.include_image_regions && ''rise-azure'' \|\| ''rise-azure-engine'' \}\}\s*$' -and
+        $text -match 'cancel-in-progress: false') -Message 'dezelfde wachtrijen als de andere proeven'
+    foreach ($line in @($text -split "`n" | Where-Object { $_ -match '^\s+uses:' })) {
+        Assert-True -Condition ($line -match '@[0-9a-f]{40}\s+#') -Message "actie is op een commit vastgezet: $($line.Trim())"
+    }
+    foreach ($block in @([regex]::Matches($text, '(?m)^        run:.*(\r?\n(          .*)?)*'))) {
+        Assert-True -Condition ($block.Value -notmatch '\$\{\{') -Message 'invoer gaat via env en niet rechtstreeks in een opdracht'
+    }
+    $azureSteps = @($text.Substring($text.IndexOf("`n  engine-host:")) -split '(?m)^      - name: ' | Select-Object -Skip 1)
+    Assert-True -Condition ($azureSteps.Count -ge 8) -Message 'de Azure-job heeft zijn stappen'
+    foreach ($step in $azureSteps) {
+        $stepName = ($step -split "`r?`n")[0]
+        $stepCondition = [regex]::Match($step, '(?m)^        if: (?<value>[^\r\n]+)').Groups['value'].Value.Trim()
+        if ($stepName -match '^(Sign in to Azure again|Sign in to Azure a third|Clean up)') {
+            Assert-True -Condition ($stepCondition -match '^\$\{\{ always\(\) && steps\.login\.outcome == ''success''') `
+                -Message "de opruimstap '$stepName' draait na een annulering"
+        }
+        else {
+            Assert-Equal '' $stepCondition "de stap '$stepName' heeft geen eigen voorwaarde"
+        }
+    }
+    Assert-True -Condition ([regex]::Matches($text, '(?m)^        uses: azure/login@').Count -eq 3 -and
+        $text -match '(?s)- name: Sign in to Azure again for the cleanup\s+id: login-again\s+if: \$\{\{ always\(\) && steps\.login\.outcome == ''success'' \}\}\s+continue-on-error: true' -and
+        $text -match '(?m)^        run: \./deploy/proofs/Invoke-VmCreationProof\.ps1 -CleanupOnly\s*$') `
+        -Message 'een nieuwe aanmelding en het opruimen van de VM-proef'
+    foreach ($check in 'Get-ProofRegionList', 'Assert-ProofRegionPartition', 'Test-ProofImageInput') {
+        Assert-True -Condition ($text -match "(?s)\n  check:.*$check.*\n  engine-host:") `
+            -Message "$check draait in de job vóór de goedkeuring"
+    }
+}
+
+Invoke-RiseTest -Name 'Proof: de motorproef weigert te draaien buiten de pipeline' -Action {
+    $names = @('GITHUB_ACTIONS', 'GITHUB_EVENT_NAME', 'GITHUB_REF', 'RUNNER_TEMP', 'AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID')
+    $saved = @{}
+    foreach ($name in $names) {
+        $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+        [Environment]::SetEnvironmentVariable($name, $null)
+    }
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $powerShell = (Get-Process -Id $PID).Path
+        $output = @(& $powerShell -NoProfile -File (Join-Path $PSScriptRoot '..\proofs\Invoke-EngineHostProof.ps1') -Places 2 -MaxVms 6 -Regions 'westeurope' -Image 'gallery:rg-rise-gallery-test/g/exam/1.0.0' -AvdRegion 'northeurope' 2>&1)
+        $exit = $LASTEXITCODE
+        $ErrorActionPreference = $previousPreference
+        Assert-True -Condition ($exit -ne 0 -and
+            (($output | ForEach-Object { $_.ToString() }) -join ' ') -like '*alleen in de pipeline*') `
+            -Message 'een handmatige start mislukt met de uitleg'
+    }
+    finally {
+        $ErrorActionPreference = $previousPreference
+        foreach ($name in $names) {
+            [Environment]::SetEnvironmentVariable($name, $saved[$name])
+        }
     }
 }
 

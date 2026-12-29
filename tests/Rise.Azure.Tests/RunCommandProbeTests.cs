@@ -651,6 +651,8 @@ public sealed class JsonLinesEventSinkTests
             Assert.AreEqual(1, lines.Length);
             StringAssert.Contains(lines[0], "\"eventId\"");
             StringAssert.Contains(lines[0], "\"exam-one\"");
+            StringAssert.Contains(lines[0], "\"action\":\"Create\"");
+            StringAssert.Contains(lines[0], "\"state\":\"Creating\"");
         }
         finally
         {

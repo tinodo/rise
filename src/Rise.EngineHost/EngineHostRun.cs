@@ -314,7 +314,8 @@ public static partial class EngineHostRun
 
             foreach (var execution in tick.Executions.Where(execution => !execution.Succeeded))
             {
-                Problem($"{execution.Action.Kind}: {execution.Detail}");
+                // "engine" marks RISE's own sentence (no text of Azure): the proof may show it publicly.
+                Problem($"{execution.Action.Kind}: engine: {execution.Detail}");
             }
         }
 

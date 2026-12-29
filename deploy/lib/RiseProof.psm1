@@ -82,7 +82,10 @@ function Get-ProofRegionList {
     param(
         [Parameter(Mandatory)]
         [AllowEmptyString()]
-        [string] $Regions
+        [string] $Regions,
+
+        [ValidateRange(1, 16)]
+        [int] $Minimum = 2
     )
 
     # The names reach the public log and the summary, so only the shape of a
@@ -93,8 +96,8 @@ function Get-ProofRegionList {
             Where-Object { $_ } |
             Sort-Object -Unique
     )
-    if ($names.Count -lt 2 -or $names.Count -gt 16) {
-        throw 'Regions moet 2 tot 16 verschillende regionamen noemen, gescheiden door komma''s.'
+    if ($names.Count -lt $Minimum -or $names.Count -gt 16) {
+        throw "Regions moet $Minimum tot 16 verschillende regionamen noemen, gescheiden door komma's."
     }
     foreach ($name in $names) {
         if ($name -notmatch '^[a-z]{4,30}[0-9]{0,2}$') {
@@ -288,7 +291,14 @@ function New-ProofRequirementsJson {
         [datetime] $PlanningEnd,
 
         [ValidateRange(0.1, 1)]
-        [double] $MaxRegionShare = 0.6
+        [double] $MaxRegionShare = 0.6,
+
+        [ValidateRange(0.1, 1)]
+        [double] $MaxSizeShare = 0.4,
+
+        # -1: the reserve follows the default of the plan. 0 or more: exactly this many.
+        [ValidateRange(-1, 20)]
+        [int] $FixedExtraVms = -1
     )
 
     # Requirements only: cores, memory, no GPU. No size, region or zone, and no
@@ -314,10 +324,13 @@ function New-ProofRequirementsJson {
             [System.Globalization.CultureInfo]::InvariantCulture)
         settings = [ordered]@{
             maxRegionShare = $MaxRegionShare
-            maxSizeShare = 0.4
+            maxSizeShare = $MaxSizeShare
             costCeiling = 15
             provenScaleVms = 0
         }
+    }
+    if ($FixedExtraVms -ge 0) {
+        $document.settings.buffer = [ordered]@{ mode = 'fixed'; fixedExtraVms = $FixedExtraVms }
     }
     return ConvertTo-Json -InputObject $document -Depth 6
 }
