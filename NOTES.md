@@ -329,16 +329,21 @@ matrix, cleanup, tranche and governor semantics).
   prevented.
 - **Ready evidence is current evidence.** With AVD enabled, Ready requires a
   running VM, ready session host, successful probe and an explicit drain
-  read-back. Missing, failed or stale evidence becomes `Degraded`. A `Degraded`
+  read-back. Missing, failed or stale evidence becomes `Degraded`. While AVD
+  reports a host ready, a failed or running VM operation does not count against
+  it as long as the VM exists (`keepAvailableHosts`, default true). A `Degraded`
   host goes back to `Ready` when its evidence is current again, also when the
   recovery window has just passed (`recoverDegradedHosts`, default true). The
   design table has no such edge; without it a healthy exam host is deleted and
   rebuilt, which costs a place for the whole rebuild time. Without current
-  evidence it becomes `Failed` after the window, also when students are signed
-  in: the engine does not read the session count. The core window is 120 s
-  (design); the host waits 10 minutes (`degradedMinutes`). In a live run hosts
-  lost their health checks 6 minutes after they were ready; the cause is not
-  proven, so the host gives them time before it replaces them.
+  evidence it becomes `Failed` after the window, unless AVD reports user
+  sessions on it: then it stays and a person is asked to sign the users out
+  (`keepHostsWithSessions`, default true). That also covers a late success of an
+  earlier attempt, which does not displace such a host, nor one that could not
+  be read this tick. The core window is 120 s (design);
+  the host waits 10 minutes (`degradedMinutes`). In a live run hosts lost their
+  health checks 6 minutes after they were ready; the cause is not proven, so the
+  host gives them time before it replaces them.
   The B1c-i evidence-age default is 60 seconds because the design fixes no
   numeric K3 evidence TTL; it is an L1 parameter, not an Azure timing claim.
   With host steps a host with only non-fatal failed checks is ready too, see

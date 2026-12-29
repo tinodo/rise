@@ -579,7 +579,9 @@ public sealed record AvdObservation(
     /// <summary>Status zoals AVD die meldt, bijvoorbeeld Upgrading; alleen voor het log.</summary>
     string? Status = null,
     /// <summary>Namen van de mislukte healthchecks, gescheiden door komma's.</summary>
-    string? FailedHealthChecks = null);
+    string? FailedHealthChecks = null,
+    /// <summary>Aantal gebruikerssessies op de sessionhost volgens AVD; leeg als AVD het niet meldt.</summary>
+    int? Sessions = null);
 
 /// <summary>
 /// Leest de AVD-registratie en drainstatus zonder een AVD-schrijfactie uit te voeren.

@@ -129,6 +129,20 @@ public sealed class AzureAvdGatewayTests
     }
 
     [TestMethod]
+    [DataRow(3)]
+    [DataRow(null)]
+    public async Task ObserveAsync_ReadsTheUserSessionsOnAHost(int? sessions)
+    {
+        var seat = Seats(1)[0];
+        var handler = new QueueHandler(
+            _ => Page(null, Host(seat, VmId(seat), sessions: sessions)));
+
+        var observation = (await ObserveAsync(handler, [seat])).Value!.Single();
+
+        Assert.AreEqual(sessions, observation.Sessions);
+    }
+
+    [TestMethod]
     public async Task ObserveAsync_FailsWhenAnyPageFails()
     {
         var seats = Seats(1);
@@ -186,7 +200,8 @@ public sealed class AzureAvdGatewayTests
         string status = "Available",
         bool failedCheck = false,
         bool? allowNewSession = true,
-        DateTimeOffset? heartbeat = null)
+        DateTimeOffset? heartbeat = null,
+        int? sessions = null)
     {
         var properties = new JsonObject
         {
@@ -208,6 +223,11 @@ public sealed class AzureAvdGatewayTests
         if (allowNewSession is { } allowed)
         {
             properties["allowNewSession"] = allowed;
+        }
+
+        if (sessions is { } count)
+        {
+            properties["sessions"] = count;
         }
 
         var computerName = $"{seat.Resources.ComputerName}.contoso.test";

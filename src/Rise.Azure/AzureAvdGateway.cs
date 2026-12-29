@@ -161,7 +161,8 @@ public sealed class AzureAvdGateway : IAvdGateway
                 Text(properties, "status") ?? string.Empty,
                 FailedChecks(properties),
                 Boolean(properties, "allowNewSession"),
-                Time(properties, "lastHeartBeat"));
+                Time(properties, "lastHeartBeat"),
+                Number(properties, "sessions"));
         }
     }
 
@@ -200,7 +201,8 @@ public sealed class AzureAvdGateway : IAvdGateway
             host.LastHeartbeat,
             (Is(host.Status, "Available") || Is(host.Status, "NeedsAssistance")) && alive,
             host.Status,
-            host.FailedChecks);
+            host.FailedChecks,
+            host.Sessions);
     }
 
     // The names of the failed checks, or null when none failed.
@@ -235,6 +237,14 @@ public sealed class AzureAvdGateway : IAvdGateway
         && element.TryGetProperty(name, out var value)
         && value.ValueKind is JsonValueKind.True or JsonValueKind.False
             ? value.GetBoolean()
+            : null;
+
+    private static int? Number(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object
+        && element.TryGetProperty(name, out var value)
+        && value.ValueKind == JsonValueKind.Number
+        && value.TryGetInt32(out var number)
+            ? number
             : null;
 
     private static DateTimeOffset? Time(JsonElement element, string name) =>
@@ -277,5 +287,6 @@ public sealed class AzureAvdGateway : IAvdGateway
         string Status,
         string? FailedChecks,
         bool? AllowNewSession,
-        DateTimeOffset? LastHeartbeat);
+        DateTimeOffset? LastHeartbeat,
+        int? Sessions);
 }

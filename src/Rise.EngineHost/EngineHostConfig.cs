@@ -75,6 +75,18 @@ public sealed record EngineHostConfig
     public bool RecoverDegradedHosts { get; init; } = true;
 
     /// <summary>
+    /// A ready host that AVD reports ready stays ready, even when a VM operation
+    /// on it failed or still runs. Off: such a VM is treated as failed.
+    /// </summary>
+    public bool KeepAvailableHosts { get; init; } = true;
+
+    /// <summary>
+    /// A host with user sessions is not removed when its checks keep failing; a
+    /// person is asked to sign the users out. Off: it is replaced anyway.
+    /// </summary>
+    public bool KeepHostsWithSessions { get; init; } = true;
+
+    /// <summary>
     /// Minutes a ready host may fail its health checks before it is replaced.
     /// </summary>
     public int DegradedMinutes { get; init; } = 10;
