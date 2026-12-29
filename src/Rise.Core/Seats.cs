@@ -779,6 +779,12 @@ public static class SeatStateMachine
         var phase = nextState == SeatState.Creating
             ? SeatOperationPhase.BeforeCreate
             : SeatOperationPhase.None;
+        // Releasing drops the current failure; the wave stop still needs a guest failure.
+        var history = seat.State == SeatState.Abandoned
+            && nextState == SeatState.Releasing
+            && seat.CurrentFailure is { LifecycleClass: not null } guestFailure
+                ? AppendAttempt(seat, guestFailure, seat.StateEnteredAtUtc)
+                : null;
         return CopyWith(
             seat,
             state: nextState,
@@ -788,6 +794,7 @@ public static class SeatStateMachine
             failureReason: reason,
             operationPhase: phase,
             failureClassification: effectiveClassification,
+            attemptHistory: history,
             pendingCreateFailure: null,
             replacePendingCreateFailure: true);
     }
@@ -982,21 +989,7 @@ public static class SeatStateMachine
                 intent => intent.Resources.VmName,
                 StringComparer.Ordinal)
             .ToArray();
-        var history = seat.AttemptHistory
-            .Append(new SeatAttemptRecord(
-                seat.Attempt,
-                seat.Pool,
-                classification.Reason,
-                classification.Kind,
-                seat.AttemptHistory
-                    .Where(item =>
-                        item.Attempt == seat.Attempt
-                        && item.Pool == seat.Pool)
-                    .Select(item => item.PoolFailureSequence)
-                    .DefaultIfEmpty(-1)
-                    .Max() + 1,
-                classification))
-            .ToArray();
+        var history = AppendAttempt(seat, classification, seat.StateEnteredAtUtc);
 
         return new Seat(
             seat.ExamId,
@@ -1206,20 +1199,7 @@ public static class SeatStateMachine
             operationPhase: SeatOperationPhase.RetryScheduled,
             pendingCreateFailure: null,
             replacePendingCreateFailure: true,
-            attemptHistory: seat.AttemptHistory
-                .Append(new SeatAttemptRecord(
-                    seat.Attempt,
-                    seat.Pool,
-                    classification.Reason,
-                    classification.Kind,
-                    seat.AttemptHistory
-                        .Where(item =>
-                            item.Attempt == seat.Attempt
-                            && item.Pool == seat.Pool)
-                        .Select(item => item.PoolFailureSequence)
-                        .DefaultIfEmpty(-1)
-                        .Max() + 1,
-                    classification)));
+            attemptHistory: AppendAttempt(seat, classification, nowUtc));
     }
 
     public static Seat MarkRetryExecuted(
@@ -1597,6 +1577,28 @@ public static class SeatStateMachine
 
         return candidate.Trim();
     }
+
+    private static SeatAttemptRecord[] AppendAttempt(
+        Seat seat,
+        FailureClassification classification,
+        DateTimeOffset? failedAtUtc) =>
+    [
+        .. seat.AttemptHistory,
+        new SeatAttemptRecord(
+            seat.Attempt,
+            seat.Pool,
+            classification.Reason,
+            classification.Kind,
+            seat.AttemptHistory
+                .Where(item =>
+                    item.Attempt == seat.Attempt
+                    && item.Pool == seat.Pool)
+                .Select(item => item.PoolFailureSequence)
+                .DefaultIfEmpty(-1)
+                .Max() + 1,
+            classification,
+            failedAtUtc),
+    ];
 
     private static Seat CopyWith(
         Seat seat,
