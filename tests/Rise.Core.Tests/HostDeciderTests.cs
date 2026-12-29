@@ -67,6 +67,48 @@ public sealed class HostDeciderTests
     }
 
     [TestMethod]
+    public void Decide_AcceptsAHostWithOnlyNonFatalFailuresAfterTheFullHealthWait()
+    {
+        var seat = Walk(HostStep.SessionHost);
+
+        // The step started at minute 9: settled at 11.5, full health is waited for until 14.
+        var early = Decide(seat, 12, Avd(seat, 12, ready: false, drain: false, usable: true));
+        Expect(early, HostStep.SessionHost, null);
+
+        var accepted = Decide(early.Seat, 14.5, Avd(early.Seat, 14.5, ready: false, drain: false, usable: true));
+        Expect(accepted, HostStep.SessionHost, HostCallKind.SetDrainOn);
+        var probing = Decide(
+            accepted.Seat, 15, Avd(accepted.Seat, 15, ready: false, drain: true, usable: true));
+        Expect(probing, HostStep.Probe, HostCallKind.StartGuestStep);
+        var passed = Decide(probing.Seat, 16, Probed(probing.Seat, GuestStepStatus.Ok, 16));
+        Expect(passed, HostStep.Probe, HostCallKind.SetDrainOff);
+        var sent = SeatStateMachine.RecordHostCall(
+            passed.Seat, HostCallKind.SetDrainOff, 1, HostCallState.Accepted, At(16));
+
+        var ready = Decide(sent, 17, Avd(sent, 17, ready: false, drain: false, usable: true));
+        Assert.AreEqual(SeatState.Ready, ready.Seat.State);
+    }
+
+    [TestMethod]
+    public void Decide_WaitsForFullHealthWhenNonFatalFailuresAreNotAccepted()
+    {
+        var strict = new HostStepSettings("tenant-1", acceptNonFatalFailures: false);
+        var seat = Walk(HostStep.SessionHost);
+
+        var waiting = HostDecider.Decide(
+            seat, Avd(seat, 14.5, ready: false, drain: false, usable: true), At(14.5), strict);
+        Expect(waiting, HostStep.SessionHost, null);
+
+        var late = HostDecider.Decide(
+            waiting.Seat, Avd(waiting.Seat, 19, ready: false, drain: false, usable: true), At(19), strict);
+        Assert.AreEqual("session-host-unhealthy", late.Failure!.Signal!.Code);
+
+        // Accepting them needs a wait that ends before the step times out.
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(
+            () => new HostStepSettings("tenant-1", sessionHostTimeout: TimeSpan.FromMinutes(5)));
+    }
+
+    [TestMethod]
     public void Decide_FailsAFirstStartThatIsNotJoinedToOurTenant()
     {
         var seat = Walk(HostStep.FirstStart);
@@ -331,7 +373,8 @@ public sealed class HostDeciderTests
         double minute,
         bool ready,
         bool drain,
-        double? heartbeat = null) =>
+        double? heartbeat = null,
+        bool usable = false) =>
         new(Avd: new AvdObservation(
             seat.Resources.VmName,
             ready,
@@ -339,7 +382,8 @@ public sealed class HostDeciderTests
             At(minute),
             "sessionhosts/1",
             drain,
-            At(heartbeat ?? minute)));
+            At(heartbeat ?? minute),
+            usable));
 
     private static Seat Provisioned()
     {

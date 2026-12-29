@@ -40,7 +40,9 @@ public sealed record HostStepSettings
         TimeSpan? evidenceMaximumAge = null,
         TimeSpan? uncertainRestartWait = null,
         TimeSpan? pendingRetryDelay = null,
-        int maximumCalls = 3)
+        int maximumCalls = 3,
+        bool acceptNonFatalFailures = true,
+        TimeSpan? fullHealthWait = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(expectedTenantId);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumCalls);
@@ -60,6 +62,14 @@ public sealed record HostStepSettings
         UncertainRestartWait = Positive(uncertainRestartWait, TimeSpan.FromMinutes(2), nameof(uncertainRestartWait));
         PendingRetryDelay = Positive(pendingRetryDelay, TimeSpan.FromMinutes(2), nameof(pendingRetryDelay));
         MaximumCalls = maximumCalls;
+        AcceptNonFatalFailures = acceptNonFatalFailures;
+        FullHealthWait = fullHealthWait ?? TimeSpan.FromMinutes(5);
+        ArgumentOutOfRangeException.ThrowIfLessThan(FullHealthWait, TimeSpan.Zero, nameof(fullHealthWait));
+        if (acceptNonFatalFailures)
+        {
+            // A wait as long as the step would leave no time to accept the host.
+            ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(FullHealthWait, SessionHostTimeout, nameof(fullHealthWait));
+        }
     }
 
     public string ExpectedTenantId { get; }
@@ -94,6 +104,13 @@ public sealed record HostStepSettings
 
     // Failed calls of one kind within a step before the host is given up.
     public int MaximumCalls { get; }
+
+    // A host whose only failed health checks are non-fatal (users can still connect) is accepted,
+    // and a Ready host in that state is kept instead of replaced.
+    public bool AcceptNonFatalFailures { get; }
+
+    // How long a registered host gets to become fully healthy before that lesser state is accepted.
+    public TimeSpan FullHealthWait { get; }
 
     public TimeSpan TimeoutFor(HostStep step) => step switch
     {
@@ -377,9 +394,12 @@ public static class HostDecider
             }
 
             // The heartbeat must be of this boot.
-            var registered = seen is { SessionHostReady: true }
+            var healthy = seen is not null
+                && (seen.SessionHostReady
+                    || Accepts(seen) && now >= Host.StepStartedAtUtc + settings.FullHealthWait);
+            var registered = healthy
                 && current.AvdSessionHostObjectId is not null
-                && seen.ObservedAtUtc >= Host.StepStartedAtUtc + settings.RegistrationSettle
+                && seen!.ObservedAtUtc >= Host.StepStartedAtUtc + settings.RegistrationSettle
                 && seen.LastHeartbeatUtc > Host.BootTimeUtc;
             if (!registered)
             {
@@ -421,13 +441,18 @@ public static class HostDecider
         {
             var seen = ReadAvd(call.IntendedAtUtc);
             var drained = seen is { DrainConfirmed: true } ? seen.DrainModeEnabled : null;
-            if (drained == false && seen!.SessionHostReady && now - seen.ObservedAtUtc <= settings.EvidenceMaximumAge)
+            if (drained == false
+                && (seen!.SessionHostReady || Accepts(seen))
+                && now - seen.ObservedAtUtc <= settings.EvidenceMaximumAge)
             {
                 return new(SeatStateMachine.Transition(current, SeatState.Ready, now));
             }
 
             return AwaitDrain(call, unchanged: drained == true);
         }
+
+        private bool Accepts(AvdObservation seen) =>
+            settings.AcceptNonFatalFailures && seen.SessionHostUsable;
 
         // Send the drain mode again only when the call cannot have taken effect.
         private HostDecision AwaitDrain(HostCall call, bool unchanged)

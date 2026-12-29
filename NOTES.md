@@ -318,6 +318,8 @@ matrix, cleanup, tranche and governor semantics).
   only automatic exit from `Degraded` is `Failed` after the recovery window.
   The B1c-i evidence-age default is 60 seconds because the design fixes no
   numeric K3 evidence TTL; it is an L1 parameter, not an Azure timing claim.
+  With host steps a host with only non-fatal failed checks is ready too, see
+  `# Host steps (runner)`.
 - **Governor feedback is conservative.** Azure-reported remaining space can
   lower local balance to `min(local, reported, 80% cap)`, but cannot refill an
   empty restarted bucket. `Retry-After` blocks the matching bucket and keeps
@@ -821,13 +823,17 @@ outbox loop. No such API change was made in this checkpoint.
   silence as default. The heartbeat after boot that the lifecycle design asks
   for is not checked here; `AvdObservation.LastHeartbeatUtc` carries the time
   for that rule.
-- **Not wired into the runner.** The runner keeps `avdEnabled: false`. The
-  per-exam AVD objects are a later step.
+- **Usable is wider than ready.** `SessionHostUsable` is `Available` or
+  `NeedsAssistance` with a fresh heartbeat, whatever the option says; the host
+  steps decide whether that is enough.
+- **Read only with `AvdEnabled`.** No deployment sets it: the runner that runs
+  keeps `avdEnabled: false`.
 
 # AVD session host writes
 
 - **A separate port, `IAvdCommandGateway`.** Observing never starts a write.
-  Nothing calls the port yet, and no run has used the C# adapter against Azure.
+  The runner calls it in host mode; no run has used the C# adapter against
+  Azure.
 - **A write counts when the result is seen.** Drain is read back. A removal is
   done when a GET on the exact ID answers 404; a list without the host is no
   proof.
@@ -840,8 +846,7 @@ outbox loop. No such API change was made in this checkpoint.
   [Microsoft Q&A answer](https://learn.microsoft.com/en-us/answers/questions/855786/how-to-generate-new-registration-token-for-hostpoo).
 - **Revoke is not proven.** A proof run showed that the revoke PATCH succeeds,
   not that the old token is refused afterwards.
-- **One owner per pool.** Who issues, renews and revokes the token belongs to
-  the guest gateway step and is not built.
+- **One owner per pool:** the runner, see `# Host steps (runner)`.
 
 # AVD objects per exam
 
@@ -881,7 +886,8 @@ outbox loop. No such API change was made in this checkpoint.
   gives the order first start, restart, proof, register. A first start can also
   succeed with `appLockerProof` `pending-after-restart`, so restarting only on
   reboot-pending, as the engine design says, is not enough.
-- **Not wired in.** Nothing calls the port yet.
+- **Run Commands stay.** The runner does not call `RemoveAsync`; they are
+  deleted with the VM.
 
 # Login extension and restart
 
@@ -895,8 +901,8 @@ outbox loop. No such API change was made in this checkpoint.
 - **A restart is one POST.** A timeout means the outcome is unknown, so the
   caller must treat the VM as possibly restarted. A restart counts only when the
   guest reports a boot time later than the request.
-- **Not proven live, not wired in.** The body matches the one of the proof runs;
-  no run has used the C# adapter against Azure.
+- **Not proven live.** The body matches the one of the proof runs; no run has
+  used the C# adapter against Azure.
 
 # Guest failure classification
 
@@ -911,7 +917,7 @@ outbox loop. No such API change was made in this checkpoint.
 - **New reasons.** `FirstStartFailed`, `RestartFailed` and
   `EnforcementNotProven` are appended to `FailureReason`; existing values keep
   their numbers.
-- **Not wired in.** The reconciler does not call it yet.
+- **Used by the host steps.** `HostDecider` classifies every failure it finds.
 
 # Guest failures in the ladder
 
@@ -925,8 +931,6 @@ outbox loop. No such API change was made in this checkpoint.
   decides. The stop for one code that hits many hosts at once is not in yet.
 - **A discarded host stays discarded.** Late adoption skips an attempt that
   failed in the guest, also while its VM still runs.
-- **Still not wired in.** The reconciler handles such a failure when a caller
-  records it on a seat; no caller does yet.
 
 # Host steps (state)
 
@@ -941,7 +945,8 @@ outbox loop. No such API change was made in this checkpoint.
   `Intended`, and no second call of that kind is planned while one is `Intended` or
   `Uncertain`: the engine first reads what Azure has.
 - **Cleared with the attempt.** A failure, a new attempt or a new pool drops it.
-- **Storage is still in memory.** Nothing calls these methods yet.
+- **Storage is still in memory.** The durable store of the engine design is not
+  built.
 
 # Host steps (decider)
 
@@ -959,4 +964,29 @@ outbox loop. No such API change was made in this checkpoint.
 - **The exam deadline does not shorten a step.** The engine design had that. The
   ladder already stops new attempts near the deadline, and a host that becomes
   ready late can still be used.
-- **Not wired in.** The runner does not call it yet.
+
+# Host steps (runner)
+
+- **Host mode** is `AvdEnabled` with `ReconcileParameters.HostSteps`. The runner
+  then needs `HostStepPorts` (lifecycle, guest and AVD commands). No deployment
+  has them yet.
+- **Read, decide, store, send.** Each tick the runner reads the evidence for the
+  step of each due host, the reconciler lets `HostDecider` choose the next call,
+  and the call is sent after the seat is stored. Reads and calls count for the
+  governor and the tick budget; a host that was not read waits.
+- **Answers to a call.** Success is `Accepted`; no answer, 408 and 5xx are
+  `Uncertain`, so the engine reads before it sends again; anything else is
+  `Failed`.
+- **Registration token.** One per exam host pool, asked for when the first host
+  registers, shared until 5 minutes before it expires and revoked when no seat
+  still has to register. It is kept in memory only.
+- **A host with only non-fatal failed checks is used.** AVD reports it as
+  `NeedsAssistance` and
+  [users can still connect](https://learn.microsoft.com/en-us/azure/virtual-desktop/session-host-status-health-checks).
+  A proof run had such a host with a stale `UrlsAccessibleCheck` (see
+  `deploy/README.md`). The engine waits `FullHealthWait` (5 minutes) for full
+  health and then takes the host; a `Ready` host in that state is not replaced.
+  `AcceptNonFatalFailures = false` turns this off.
+- **Not yet around it.** Nothing creates the exam's AVD objects
+  (`IAvdExamObjectsGateway`), admits the student group or removes the session
+  host of a replaced VM.

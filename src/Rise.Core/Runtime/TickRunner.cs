@@ -42,6 +42,15 @@ public sealed record TickRunnerOptions
     public static TickRunnerOptions Default { get; } = new();
 }
 
+/// <summary>De poorten voor de hoststappen van VM tot Ready.</summary>
+/// <param name="Lifecycle">Herstarten en de login-extensie.</param>
+/// <param name="Guest">Stappen in de VM via Run Command.</param>
+/// <param name="AvdCommands">Registratietoken en drain-modus.</param>
+public sealed record HostStepPorts(
+    IVmLifecycleGateway Lifecycle,
+    IGuestGateway Guest,
+    IAvdCommandGateway AvdCommands);
+
 /// <summary>
 /// Aanvullende, externe invoer voor één examen-tick.
 /// </summary>
@@ -195,6 +204,14 @@ public sealed class TickRunner
     private readonly SemaphoreSlim followUpGate = new(1, 1);
     private readonly Dictionary<(string ExamId, string Pool), int>
         probeCursors = new();
+    private readonly HostStepPorts? hostStepPorts;
+    private readonly Dictionary<string, int> hostReadCursors = new(StringComparer.Ordinal);
+    // Alleen in het geheugen: na een herstart van de runner wordt een nieuw token uitgegeven.
+    private readonly ConcurrentDictionary<string, AvdRegistrationToken> registrationTokens =
+        new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim tokenGate = new(1, 1);
+    // Zo lang moet een token nog geldig zijn om er een registratie mee te starten.
+    private static readonly TimeSpan RegistrationTokenMargin = TimeSpan.FromMinutes(5);
     private readonly ConcurrentDictionary<string, SemaphoreSlim>
         subscriptionExecutionGates = new(StringComparer.Ordinal);
     private GovernorSnapshot governorState = GovernorSnapshot.Empty;
@@ -209,8 +226,10 @@ public sealed class TickRunner
         IIdentityGateway identity,
         IEventSink events,
         TickRunnerOptions? options = null,
-        GovernorSnapshot? initialGovernorState = null)
+        GovernorSnapshot? initialGovernorState = null,
+        HostStepPorts? hostStepPorts = null)
     {
+        this.hostStepPorts = hostStepPorts;
         this.clock = clock
             ?? throw new ArgumentNullException(nameof(clock));
         this.store = store
@@ -254,6 +273,12 @@ public sealed class TickRunner
                     EntraDevicesRemovedByPerson = true,
                 },
             };
+        }
+
+        if (HostMode(request.Parameters) && hostStepPorts is null)
+        {
+            throw new InvalidOperationException(
+                "Host steps need the lifecycle, guest and AVD command ports.");
         }
 
         await tickGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -302,7 +327,10 @@ public sealed class TickRunner
                 request.Risk,
                 request.RolloutStartedAtUtc,
                 request.PoolDecisions,
-                observation.UnobservedVmNames);
+                observation.UnobservedVmNames)
+            {
+                HostEvidenceBySeat = observation.HostEvidence,
+            };
             var decision = Reconciler.Decide(new ReconcileInput(
                 [decisionInput],
                 governorState,
@@ -326,6 +354,8 @@ public sealed class TickRunner
             var executions = await ExecuteAsync(
                 executionContext,
                 cancellationToken)
+                .ConfigureAwait(false);
+            await RevokeRegistrationTokenAsync(executionContext, cancellationToken)
                 .ConfigureAwait(false);
 
             var committedEvents = CollectCommittedEvents(
@@ -426,6 +456,10 @@ public sealed class TickRunner
         var vmObservations = new List<VmObservation>();
         var avdObjectIds = new Dictionary<string, string>(
             StringComparer.Ordinal);
+        var avdByName = new Dictionary<string, AvdObservation>(
+            StringComparer.Ordinal);
+        var hostEvidence = NoHostEvidence;
+        var hostMode = HostMode(parameters);
         var identityObjectIds = new Dictionary<string, string>(
             StringComparer.Ordinal);
         var unobservedVmNames = new HashSet<string>(
@@ -616,7 +650,8 @@ public sealed class TickRunner
                     complete,
                     avdObjectIds,
                     identityObjectIds,
-                    unobservedVmNames);
+                    unobservedVmNames,
+                    hostEvidence);
             }
 
             var avdResponse = await avd
@@ -633,11 +668,13 @@ public sealed class TickRunner
             {
                 foreach (var item in avdResponse.Value)
                 {
+                    avdByName[item.VmName] = item;
                     var current = byName.GetValueOrDefault(item.VmName)
                         ?? EmptyObservation(item.VmName);
                     var updated = Merge(
                         current,
                         sessionHostReady: item.SessionHostReady,
+                        sessionHostUsable: item.SessionHostUsable,
                         drainConfirmed: item.DrainConfirmed,
                         drainModeEnabled: item.DrainModeEnabled,
                         avdObservedAtUtc: item.ObservedAtUtc,
@@ -665,13 +702,15 @@ public sealed class TickRunner
                 cancellationToken).ConfigureAwait(false);
         }
 
+        // In hostmodus komt het bewijs van een host uit de hoststappen, niet uit een aparte probe.
         var probeSeats = state.Seats
-            .Where(seat => seat.State is SeatState.Probing
-                or SeatState.Ready
-                or SeatState.Degraded
-                || !parameters.AvdEnabled
-                    && seat.State is SeatState.Creating
-                        or SeatState.Provisioned)
+            .Where(seat => !hostMode
+                && (seat.State is SeatState.Probing
+                        or SeatState.Ready
+                        or SeatState.Degraded
+                    || !parameters.AvdEnabled
+                        && seat.State is SeatState.Creating
+                            or SeatState.Provisioned))
             .OrderBy(seat =>
                 dueSeatNumbers.Contains(seat.SeatNumber) ? 0 : 1)
             .ThenBy(seat => seat.SeatNumber)
@@ -768,6 +807,23 @@ public sealed class TickRunner
             }
         }
 
+        if (hostMode)
+        {
+            // Een mislukte hostlezing zet de waarneming niet op onvolledig: dat zou elke plaats stilzetten.
+            hostEvidence = await ReadHostEvidenceAsync(
+                    state,
+                    state.Seats.Where(seat =>
+                            dueSeatNumbers.Contains(seat.SeatNumber)
+                            && seat.State is SeatState.Provisioned
+                                or SeatState.Registering
+                                or SeatState.Probing)
+                        .ToArray(),
+                    avdByName,
+                    nowUtc,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         var cleanupResources = state.Seats
             .SelectMany(seat => seat.CleanupIntents)
             .Select(intent => intent.Resources)
@@ -809,7 +865,8 @@ public sealed class TickRunner
                     complete,
                     avdObjectIds,
                     identityObjectIds,
-                    unobservedVmNames);
+                    unobservedVmNames,
+                    hostEvidence);
             }
 
             var identityResponse = await identity
@@ -859,8 +916,165 @@ public sealed class TickRunner
             complete,
             avdObjectIds,
             identityObjectIds,
-            unobservedVmNames);
+            unobservedVmNames,
+            hostEvidence);
     }
+
+    private static readonly IReadOnlyDictionary<int, HostEvidence> NoHostEvidence =
+        new Dictionary<int, HostEvidence>();
+
+    private static bool HostMode(ReconcileParameters parameters) =>
+        parameters is { AvdEnabled: true, HostSteps: not null };
+
+    // Leest per plaats die aan de beurt is het bewijs voor de stap waarin de host staat. Een plaats zonder
+    // vermelding is niet gelezen (tikbudget of governor) en blijft staan tot een volgende tick.
+    private async Task<IReadOnlyDictionary<int, HostEvidence>> ReadHostEvidenceAsync(
+        ReconcileExamState state,
+        IReadOnlyList<Seat> seats,
+        IReadOnlyDictionary<string, AvdObservation> avdByName,
+        DateTimeOffset startedAt,
+        CancellationToken cancellationToken)
+    {
+        // Ook deze leesrondes draaien rond, anders komt een hoog plaatsnummer bij een krap budget nooit aan bod.
+        var cursor = hostReadCursors.GetValueOrDefault(state.ExamId);
+        var ordered = seats
+            .OrderBy(seat => seat.SeatNumber > cursor ? 0 : 1)
+            .ThenBy(seat => seat.SeatNumber)
+            .ToArray();
+        using var slots = new SemaphoreSlim(options.MaxConcurrentCalls);
+        var reads = new List<Task<(Seat Seat, HostEvidence? Evidence, bool Read)>>(ordered.Length);
+        foreach (var seat in ordered)
+        {
+            reads.Add(ReadOneAsync(seat));
+        }
+
+        var results = await Task.WhenAll(reads).ConfigureAwait(false);
+        var lastRead = results.LastOrDefault(result => result.Read).Seat;
+        if (lastRead is not null)
+        {
+            hostReadCursors[state.ExamId] = lastRead.SeatNumber;
+        }
+
+        return results
+            .Where(result => result.Evidence is not null)
+            .ToDictionary(result => result.Seat.SeatNumber, result => result.Evidence!);
+
+        async Task<(Seat Seat, HostEvidence? Evidence, bool Read)> ReadOneAsync(Seat seat)
+        {
+            await slots.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var (evidence, read) = await ReadSeatEvidenceAsync(
+                        state.ExamId,
+                        seat,
+                        avdByName,
+                        startedAt,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                return (seat, evidence, read);
+            }
+            finally
+            {
+                slots.Release();
+            }
+        }
+    }
+
+    private async Task<(HostEvidence? Evidence, bool Read)> ReadSeatEvidenceAsync(
+        string examId,
+        Seat seat,
+        IReadOnlyDictionary<string, AvdObservation> avdByName,
+        DateTimeOffset startedAt,
+        CancellationToken cancellationToken)
+    {
+        if (seat.Host is not { } host)
+        {
+            return (HostEvidence.None, false);
+        }
+
+        if (host.Step == HostStep.SessionHost
+            || host.Step == HostStep.Probe && host.LastCall(HostCallKind.SetDrainOff) is not null)
+        {
+            return (new HostEvidence(Avd: avdByName.GetValueOrDefault(seat.Resources.VmName)), false);
+        }
+
+        var kind = host.Step switch
+        {
+            HostStep.LoginExtension => HostCallKind.AddLoginExtension,
+            HostStep.Restart => HostCallKind.Restart,
+            _ => HostCallKind.StartGuestStep,
+        };
+        if (host.LastCall(kind) is not { } call
+            || kind == HostCallKind.Restart
+                && (call.State == HostCallState.Failed || call.OperationReference is null))
+        {
+            return (HostEvidence.None, false);
+        }
+
+        GovernorCallCost[] costs =
+        [
+            new(
+                kind == HostCallKind.Restart
+                    ? GovernorCallKind.ComputeOperationRead
+                    : GovernorCallKind.ArmRead,
+                1),
+        ];
+        var at = await clock.GetUtcNowAsync(cancellationToken).ConfigureAwait(false);
+        if (!HasTickBudget(startedAt, at)
+            || !await ReserveOnlyAsync(costs, seat.Pool, at, cancellationToken).ConfigureAwait(false))
+        {
+            return (null, false);
+        }
+
+        var ports = hostStepPorts!;
+        switch (kind)
+        {
+            case HostCallKind.AddLoginExtension:
+                var extension = await ports.Lifecycle
+                    .ReadLoginExtensionAsync(new LoginExtensionRequest(examId, seat), cancellationToken)
+                    .ConfigureAwait(false);
+                await ApplyAnswerAsync(extension, costs, seat.Pool, cancellationToken).ConfigureAwait(false);
+                return (new HostEvidence(LoginExtension: extension.Succeeded ? extension.Value : null), true);
+            case HostCallKind.Restart:
+                var restart = await ports.Lifecycle
+                    .ObserveRestartAsync(new OperationReference(call.OperationReference!), cancellationToken)
+                    .ConfigureAwait(false);
+                await ApplyAnswerAsync(restart, costs, seat.Pool, cancellationToken).ConfigureAwait(false);
+                return (new HostEvidence(Restart: restart.Succeeded ? restart.Value : null), true);
+            default:
+                var guest = await ports.Guest
+                    .ReadAsync(
+                        new GuestStepRequest(examId, seat, GuestStepFor(host.Step), host.BootGeneration, call.Number),
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                await ApplyAnswerAsync(guest, costs, seat.Pool, cancellationToken).ConfigureAwait(false);
+                return (
+                    new HostEvidence(Guest: guest.Succeeded && guest.Value is { } observed
+                        ? new GuestEvidence(call.Number, observed)
+                        : null),
+                    true);
+        }
+    }
+
+    private async Task ApplyAnswerAsync<T>(
+        PortCallResult<T> response,
+        IReadOnlyCollection<GovernorCallCost> reservedCosts,
+        PoolKey pool,
+        CancellationToken cancellationToken)
+    {
+        var respondedAt = await clock.GetUtcNowAsync(cancellationToken).ConfigureAwait(false);
+        await ApplyResponseAsync(response, reservedCosts, pool, respondedAt, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private static GuestStep GuestStepFor(HostStep step) => step switch
+    {
+        HostStep.FirstStart => GuestStep.FirstStart,
+        HostStep.Enforcement => GuestStep.Enforcement,
+        HostStep.Register => GuestStep.Register,
+        HostStep.Probe => GuestStep.Probe,
+        _ => throw new InvalidOperationException($"Host step {step} runs no script in the VM."),
+    };
 
     private async Task<ReconcileExamState> ApplyReferenceUpdatesAsync(
         ReconcileExamState state,
@@ -949,7 +1163,9 @@ public sealed class TickRunner
             var subscriptionLocked = false;
             try
             {
-                var external = group.FirstOrDefault(IsExternal);
+                // Een hostaanroep blokkeert geen pool, en een voor een per abonnement is te traag voor een zaal vol hosts.
+                var external = group.FirstOrDefault(
+                    action => IsExternal(action) && action.Kind != ReconcileActionKind.HostCall);
                 if (external?.Pool is { } pool)
                 {
                     subscriptionGate =
@@ -1097,6 +1313,27 @@ public sealed class TickRunner
             }
         }
 
+        // Voorbereid voor de claim: een opgeslagen aanroep die nooit is verstuurd telt later als mislukt.
+        AvdRegistrationToken? registrationToken = null;
+        if (action?.Kind == ReconcileActionKind.HostCall)
+        {
+            var prepared = await PrepareHostCallAsync(action, desired, context, now, cancellationToken)
+                .ConfigureAwait(false);
+            if (prepared.Detail is not null)
+            {
+                return actions.Select(item => new TickActionExecution(
+                    item,
+                    null,
+                    false,
+                    false,
+                    now,
+                    prepared.Detail))
+                    .ToArray();
+            }
+
+            registrationToken = prepared.Token;
+        }
+
         var claimDesired = desired;
         if (action?.Kind == ReconcileActionKind.Create)
         {
@@ -1137,42 +1374,46 @@ public sealed class TickRunner
                 "Local state transition committed.")).ToArray();
         }
 
-        var beforeCall = await clock
-            .GetUtcNowAsync(cancellationToken)
-            .ConfigureAwait(false);
-        if (beforeCall - context.StartedAtUtc >= options.TickBudget)
+        if (action.Kind != ReconcileActionKind.HostCall)
         {
-            return actions.Select(item => new TickActionExecution(
-                item,
-                claim.Status,
-                false,
-                false,
-                beforeCall,
-                "Tick budget ended after the conditional claim."))
-                .ToArray();
-        }
+            var beforeCall = await clock
+                .GetUtcNowAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (beforeCall - context.StartedAtUtc >= options.TickBudget)
+            {
+                return actions.Select(item => new TickActionExecution(
+                    item,
+                    claim.Status,
+                    false,
+                    false,
+                    beforeCall,
+                    "Tick budget ended after the conditional claim."))
+                    .ToArray();
+            }
 
-        var executable = await CanExecuteExternalAsync(
-            action,
-            claim.CurrentSeat!,
-            context,
-            beforeCall,
-            cancellationToken).ConfigureAwait(false);
-        if (!executable.Allowed)
-        {
-            return actions.Select(item => new TickActionExecution(
-                item,
-                claim.Status,
-                false,
-                false,
+            var executable = await CanExecuteExternalAsync(
+                action,
+                claim.CurrentSeat!,
+                context,
                 beforeCall,
-                executable.Detail))
-                .ToArray();
+                cancellationToken).ConfigureAwait(false);
+            if (!executable.Allowed)
+            {
+                return actions.Select(item => new TickActionExecution(
+                    item,
+                    claim.Status,
+                    false,
+                    false,
+                    beforeCall,
+                    executable.Detail))
+                    .ToArray();
+            }
         }
 
         var gateway = await ExecuteExternalAsync(
             action,
             claim.CurrentSeat!,
+            registrationToken,
             context,
             cancellationToken).ConfigureAwait(false);
         context.CommitEvents(seatNumber);
@@ -1197,6 +1438,7 @@ public sealed class TickRunner
     private async Task<bool> ExecuteExternalAsync(
         ReconcileAction action,
         Seat claimedSeat,
+        AvdRegistrationToken? registrationToken,
         ExecutionContext context,
         CancellationToken cancellationToken)
     {
@@ -1205,6 +1447,14 @@ public sealed class TickRunner
             .ConfigureAwait(false);
         switch (action.Kind)
         {
+            case ReconcileActionKind.HostCall:
+                return await SendHostCallAsync(
+                        action,
+                        claimedSeat,
+                        registrationToken,
+                        context,
+                        cancellationToken)
+                    .ConfigureAwait(false);
             case ReconcileActionKind.Create:
                 {
                     var response = await compute
@@ -1383,6 +1633,210 @@ public sealed class TickRunner
             default:
                 return false;
         }
+    }
+
+    private async Task<(AvdRegistrationToken? Token, string? Detail)> PrepareHostCallAsync(
+        ReconcileAction action,
+        Seat desired,
+        ExecutionContext context,
+        DateTimeOffset nowUtc,
+        CancellationToken cancellationToken)
+    {
+        var executable = await CanExecuteExternalAsync(action, desired, context, nowUtc, cancellationToken)
+            .ConfigureAwait(false);
+        if (!executable.Allowed)
+        {
+            return (null, executable.Detail);
+        }
+
+        if (action.HostRequest?.Kind != HostCallKind.StartGuestStep || desired.Host?.Step != HostStep.Register)
+        {
+            return (null, null);
+        }
+
+        var token = await RegistrationTokenAsync(context, desired.Pool, cancellationToken).ConfigureAwait(false);
+        return token is null
+            ? (null, "No registration token yet; the call is not stored.")
+            : (token, null);
+    }
+
+    // Een token van de host pool dient alle plaatsen tot kort voor het afloopt.
+    private async Task<AvdRegistrationToken?> RegistrationTokenAsync(
+        ExecutionContext context,
+        PoolKey pool,
+        CancellationToken cancellationToken)
+    {
+        var examId = context.Request.ExamId;
+        await tokenGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var now = await clock.GetUtcNowAsync(cancellationToken).ConfigureAwait(false);
+            if (registrationTokens.TryGetValue(examId, out var known)
+                && known.ExpiresAtUtc > now + RegistrationTokenMargin)
+            {
+                return known;
+            }
+
+            // Een token aanmaken of vernieuwen is twee schrijfacties.
+            GovernorCallCost[] costs = [new(GovernorCallKind.ArmWrite, 2)];
+            if (context.TokenRefused
+                || !await ReserveOnlyAsync(costs, pool, now, cancellationToken).ConfigureAwait(false))
+            {
+                return null;
+            }
+
+            var response = await hostStepPorts!.AvdCommands
+                .IssueRegistrationTokenAsync(
+                    new AvdRegistrationTokenRequest(examId, context.Request.Parameters.HostSteps!.HostBudget),
+                    cancellationToken)
+                .ConfigureAwait(false);
+            await ApplyAnswerAsync(response, costs, pool, cancellationToken).ConfigureAwait(false);
+            if (!response.Succeeded || response.Value is not { } issued)
+            {
+                context.TokenRefused = true;
+                return null;
+            }
+
+            registrationTokens[examId] = issued;
+            return issued;
+        }
+        finally
+        {
+            tokenGate.Release();
+        }
+    }
+
+    // Ingetrokken zodra geen plaats van het examen zich nog moet registreren; een latere vervanging krijgt een nieuw token.
+    private async Task RevokeRegistrationTokenAsync(
+        ExecutionContext context,
+        CancellationToken cancellationToken)
+    {
+        var examId = context.Request.ExamId;
+        if (!registrationTokens.ContainsKey(examId)
+            || context.Decision.Seats.Any(seat => seat.State is SeatState.Planned or SeatState.Creating
+                or SeatState.Provisioned or SeatState.Registering)
+            || context.InputState.Plan.Pools.FirstOrDefault()?.Pool.Key is not { } pool)
+        {
+            return;
+        }
+
+        GovernorCallCost[] costs = [new(GovernorCallKind.ArmWrite, 1)];
+        var now = await clock.GetUtcNowAsync(cancellationToken).ConfigureAwait(false);
+        if (!HasTickBudget(context.StartedAtUtc, now)
+            || !await ReserveOnlyAsync(costs, pool, now, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        var response = await hostStepPorts!.AvdCommands
+            .RevokeRegistrationTokenAsync(examId, cancellationToken)
+            .ConfigureAwait(false);
+        await ApplyAnswerAsync(response, costs, pool, cancellationToken).ConfigureAwait(false);
+        if (response.Succeeded)
+        {
+            registrationTokens.TryRemove(examId, out _);
+        }
+    }
+
+    private async Task<bool> SendHostCallAsync(
+        ReconcileAction action,
+        Seat seat,
+        AvdRegistrationToken? registrationToken,
+        ExecutionContext context,
+        CancellationToken cancellationToken)
+    {
+        var ports = hostStepPorts!;
+        var call = action.HostRequest
+            ?? throw new InvalidOperationException("HostCall requires the planned call.");
+        var host = seat.Host
+            ?? throw new InvalidOperationException("The seat has no host step.");
+        var examId = action.ExamId;
+        GuestStepRequest Step() => new(examId, seat, GuestStepFor(host.Step), host.BootGeneration, call.Number);
+        switch (call.Kind)
+        {
+            case HostCallKind.AddLoginExtension:
+                var extension = await ports.Lifecycle
+                    .AddLoginExtensionAsync(new LoginExtensionRequest(examId, seat), cancellationToken)
+                    .ConfigureAwait(false);
+                return await RecordHostCallAsync(action, seat, call, extension, null, context, cancellationToken)
+                    .ConfigureAwait(false);
+            case HostCallKind.Restart:
+                var restart = await ports.Lifecycle
+                    .RestartAsync(new RestartVmRequest(examId, seat, host.BootGeneration), cancellationToken)
+                    .ConfigureAwait(false);
+                return await RecordHostCallAsync(
+                        action,
+                        seat,
+                        call,
+                        restart,
+                        restart.Value?.Operation?.Value,
+                        context,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            case HostCallKind.StartGuestStep:
+                var start = await ports.Guest
+                    .StartAsync(
+                        new GuestStartRequest(Step(), RegistrationToken: registrationToken),
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                return await RecordHostCallAsync(action, seat, call, start, null, context, cancellationToken)
+                    .ConfigureAwait(false);
+            case HostCallKind.RemoveGuestStep:
+                var removal = await ports.Guest
+                    .RemoveAsync(Step(), cancellationToken)
+                    .ConfigureAwait(false);
+                return await RecordHostCallAsync(action, seat, call, removal, null, context, cancellationToken)
+                    .ConfigureAwait(false);
+            case HostCallKind.SetDrainOn or HostCallKind.SetDrainOff:
+                var drain = await ports.AvdCommands
+                    .SetDrainAsync(
+                        new AvdDrainRequest(
+                            examId,
+                            seat.AvdSessionHostObjectId
+                                ?? throw new InvalidOperationException("The seat has no session host."),
+                            call.Kind == HostCallKind.SetDrainOn),
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                return await RecordHostCallAsync(action, seat, call, drain, null, context, cancellationToken)
+                    .ConfigureAwait(false);
+            default:
+                throw new InvalidOperationException($"Unknown host call {call.Kind}.");
+        }
+    }
+
+    private async Task<bool> RecordHostCallAsync<T>(
+        ReconcileAction action,
+        Seat seat,
+        HostCallRequest call,
+        PortCallResult<T> response,
+        string? operationReference,
+        ExecutionContext context,
+        CancellationToken cancellationToken)
+    {
+        var completedAt = await clock.GetUtcNowAsync(cancellationToken).ConfigureAwait(false);
+        await ApplyResponseAsync(response, action.GovernorCalls, seat.Pool, completedAt, cancellationToken)
+            .ConfigureAwait(false);
+        // Zonder antwoord of na een serverfout kan de aanroep toch zijn uitgevoerd.
+        var outcome = response.Succeeded
+            ? HostCallState.Accepted
+            : response.HttpStatus is null or 408 or >= 500
+                ? HostCallState.Uncertain
+                : HostCallState.Failed;
+        var recorded = SeatStateMachine.RecordHostCall(
+            seat,
+            call.Kind,
+            call.Number,
+            outcome,
+            completedAt + context.Request.Parameters.HostSteps!.PollInterval,
+            operationReference);
+        var stored = await ReplaceAfterCallAsync(
+                action.ExamId,
+                seat.Version,
+                recorded,
+                context,
+                cancellationToken)
+            .ConfigureAwait(false);
+        return stored && response.Succeeded;
     }
 
     private async Task<(bool Allowed, string? Detail)>
@@ -2150,7 +2604,8 @@ public sealed class TickRunner
     private static bool IsExternal(ReconcileAction action) =>
         action.Kind is ReconcileActionKind.Create
             or ReconcileActionKind.DeleteCleanup
-            or ReconcileActionKind.DeleteIdentityCleanup;
+            or ReconcileActionKind.DeleteIdentityCleanup
+            or ReconcileActionKind.HostCall;
 
     private static bool ReservedExamCodeMatches(
         ReconcileExamState state,
@@ -2193,7 +2648,8 @@ public sealed class TickRunner
         DateTimeOffset? observedAtUtc = null,
         DateTimeOffset? avdObservedAtUtc = null,
         DateTimeOffset? probeObservedAtUtc = null,
-        DateTimeOffset? identityObservedAtUtc = null) =>
+        DateTimeOffset? identityObservedAtUtc = null,
+        bool? sessionHostUsable = null) =>
         new(
             current.VmName,
             current.ProvisioningState,
@@ -2210,7 +2666,8 @@ public sealed class TickRunner
             drainModeEnabled ?? current.DrainModeEnabled,
             avdObservedAtUtc ?? current.AvdObservedAtUtc,
             probeObservedAtUtc ?? current.ProbeObservedAtUtc,
-            identityObservedAtUtc ?? current.IdentityObservedAtUtc);
+            identityObservedAtUtc ?? current.IdentityObservedAtUtc,
+            sessionHostUsable ?? current.SessionHostUsable);
 
     private void SetGovernorState(GovernorSnapshot snapshot)
     {
@@ -2253,7 +2710,8 @@ public sealed class TickRunner
         bool Complete,
         IReadOnlyDictionary<string, string> AvdObjectIds,
         IReadOnlyDictionary<string, string> IdentityObjectIds,
-        IReadOnlyCollection<string> UnobservedVmNames);
+        IReadOnlyCollection<string> UnobservedVmNames,
+        IReadOnlyDictionary<int, HostEvidence> HostEvidence);
 
     private sealed class ExecutionContext
     {
@@ -2284,6 +2742,9 @@ public sealed class TickRunner
         public HashSet<int> CommittedSeats { get; } = [];
 
         public List<ReconcileEvent> ExtraEvents { get; } = [];
+
+        // Onder de tokenpoort gezet: na een weigering vraagt de rest van de tick niet opnieuw.
+        public bool TokenRefused { get; set; }
 
         public void CommitEvents(int seatNumber)
         {

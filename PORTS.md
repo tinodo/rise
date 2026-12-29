@@ -150,7 +150,9 @@ bewijs. `SessionHostObjectId` wordt opgeslagen voor later beheer.
 
 `AzureAvdGateway` leest de sessionhosts van de host pool van het examen. Ready
 vraagt status `Available`, geen mislukte controle en een verse hartslag; met
-`AcceptNeedsAssistance` telt ook `NeedsAssistance`. De adapter schrijft niets.
+`AcceptNeedsAssistance` telt ook `NeedsAssistance`. `SessionHostUsable` is
+`Available` of `NeedsAssistance` met een verse hartslag: daarop kunnen
+gebruikers verbinden. De adapter schrijft niets.
 
 B1c-ii-0 voegt geen AVD-schrijfactie toe voor drain-inschakeling; die action
 wordt pas afzonderlijk ontworpen als de reconciler haar produceert.
@@ -158,7 +160,8 @@ wordt pas afzonderlijk ontworpen als de reconciler haar produceert.
 ## `IAvdCommandGateway`
 
 De AVD-schrijfacties, los van de waarneming. `AzureAvdCommandGateway` doet ze
-zonder automatische herhaling. De runner roept de poort nog niet aan.
+zonder automatische herhaling. De runner gebruikt drain en token bij de
+host-stappen; een session host verwijderen doet hij nog niet.
 
 - `SetDrainAsync` zet `allowNewSession` en leest de stand terug. Wijkt die af,
   dan is de uitkomst `DrainNotConfirmed`.
@@ -203,8 +206,8 @@ Wat in de VM gebeurt, per stap: `FirstStart` (eerste start en Entra-join),
 `Enforcement` (de kanarie bij het opstarten heeft AppLocker voor deze opstart
 bewezen), `Register` (`register-host.ps1` registreert de VM in de host pool) en
 `Probe`. `AzureGuestGateway` zet per aanroep één Run Command met een dun
-startscript op de VM; het wachten gebeurt in de VM. De runner roept de poort nog
-niet aan.
+startscript op de VM; het wachten gebeurt in de VM. De runner start en leest de
+stappen; `RemoveAsync` gebruikt hij niet.
 
 - `StartAsync` leest eerst: bestaat de opdracht al, dan `AlreadyExists` zonder
   PUT. Elke stap, poging, opstart en aanroep heeft een eigen naam
@@ -227,7 +230,7 @@ niet aan.
 
 De twee Azure-acties tussen het maken van de VM en het eerste gebruik: de
 extensie `AADLoginForWindows` en een herstart. `AzureVmLifecycleGateway`
-implementeert de poort. De runner roept de poort nog niet aan.
+implementeert de poort. De runner gebruikt haar bij de host-stappen.
 
 - `AddLoginExtensionAsync` leest eerst: bestaat de extensie al, dan geeft het de
   toestand terug zonder PUT. Anders volgt één PUT met dezelfde body als in de
