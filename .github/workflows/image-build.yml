@@ -53,7 +53,9 @@ jobs:
   offline:
     name: Controles zonder Azure
     runs-on: windows-latest
-    timeout-minutes: 30
+    # De tests van het image duren ruim 28 minuten op een door GitHub gehoste runner (gemeten in run 52459684480: 28 min 18 s voor de tests, 13 s voor de controle van de configuratie).
+    # De vorige limiet van 30 minuten brak run 52464556907 af in de controle van de configuratie (gemeten: de job eindigde na 30 min 4 s, die stap geannuleerd), voordat Azure ooit startte.
+    timeout-minutes: 60
     env:
       INPUT_CONFIG: ${{ inputs.config }}
       INPUT_MODE: ${{ inputs.mode }}
