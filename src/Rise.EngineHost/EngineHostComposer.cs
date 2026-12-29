@@ -136,11 +136,37 @@ public static partial class EngineHostComposer
             minPools: Math.Min(2, setup.Pools.Count),
             batchSizeFraction: setup.Config.BatchSizeFraction,
             planningTimeUtc: nowUtc,
+            l99Seconds: (long)Math.Ceiling(setup.Config.LeadTimeMinutes * 60),
+            belowTargetAction: "block".Equals(setup.Config.BelowTargetAction, StringComparison.OrdinalIgnoreCase)
+                ? BelowTargetAction.Block
+                : BelowTargetAction.Warn,
             maxVmsPerExam: setup.Config.MaxVms,
             maxRegionShare: input.PlannerSettings.MaxRegionShare,
             maxSizeShare: input.PlannerSettings.MaxSizeShare);
-        return Planner.CreatePlan(specification, answers, null, parameters);
+        var plan = Planner.CreatePlan(specification, answers, null, parameters);
+        return "planned".Equals(setup.Config.RolloutStart, StringComparison.OrdinalIgnoreCase)
+            ? plan
+            : WithoutReleaseTimes(plan);
     }
+
+    // The engine waits for the release time of a batch; without one it creates the VMs at once.
+    private static ExaminationPlan WithoutReleaseTimes(ExaminationPlan plan) => new(
+        plan.ExamId,
+        plan.Specification,
+        plan.Parameters,
+        plan.RequiredVms,
+        plan.UnassignedPlaces,
+        plan.Pools,
+        plan.PoolDispositions,
+        plan.Batches.Select(batch => batch with { ReleaseAtUtc = null }),
+        plan.Buffer,
+        plan.Spread,
+        plan.Start,
+        plan.Cost,
+        plan.FailureDomains,
+        plan.Uncovered,
+        plan.LimitViolations,
+        plan.Decisions);
 
     public static ReconcileParameters ReconcileParameters(EngineHostConfig config)
     {

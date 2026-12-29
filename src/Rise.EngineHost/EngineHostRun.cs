@@ -141,9 +141,59 @@ public static partial class EngineHostRun
 
             log($"Plan: {plan.RequiredVms} VMs for {plan.Specification.RequiredPlaces} places in "
                 + string.Join(", ", plan.Pools.Select(pool => $"{pool.Pool.Key.VmSize}/{pool.Pool.Key.Region}").Distinct()));
+            if (!Released(plan))
+            {
+                return Report("NotFeasible", NotReady);
+            }
+
+            if (plan.Batches.Min(batch => batch.ReleaseAtUtc) is { } release && release > planningTime)
+            {
+                log(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Plan: the VMs are requested at the planned start, in {(release - planningTime).TotalMinutes:F0} minutes."));
+            }
+
             state = ReconcileExamState.FromPlan(plan);
             await ports.Store.SeedAsync(state, cancellationToken).ConfigureAwait(false);
             return await TickUntilDoneAsync(plan, cancellationToken).ConfigureAwait(false);
+        }
+
+        private bool Released(ExaminationPlan current)
+        {
+            var late = current.Start.IsLate || current.Start.RiskCode is not null;
+            var chance = current.Buffer.MeetsTarget
+                ? null
+                : string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"success probability {current.Buffer.SuccessProbability:0.######} is below the target {current.Buffer.TargetProbability:0.######}");
+            var time = string.Create(
+                CultureInfo.InvariantCulture,
+                $"a VM needs about {Config.LeadTimeMinutes} minutes and the deadline is {Config.DeadlineMinutes} minutes away");
+            var refusal = late && !Config.StartWhenLate
+                ? $"{time} (startWhenLate is off)."
+                : chance is not null && current.Parameters.BelowTargetAction == BelowTargetAction.Block
+                    ? $"{chance} (belowTargetAction is block)."
+                    : null;
+            if (refusal is not null)
+            {
+                planRisks.Add($"NotStarted: {refusal}");
+                log($"Plan: not executed: {refusal}");
+                return false;
+            }
+
+            if (late)
+            {
+                // The planner calls a late plan "not released"; this says why it runs anyway.
+                planRisks.Add($"StartedLate: {time} (startWhenLate is on).");
+                log($"Plan: started late: {time}.");
+            }
+
+            if (chance is not null)
+            {
+                log($"Plan: released with a warning: {chance}.");
+            }
+
+            return true;
         }
 
         public async Task<EngineHostReport> CancelledReportAsync()
@@ -234,16 +284,16 @@ public static partial class EngineHostRun
             }
         }
 
+        // Failed, abandoned and releasing hosts still have work: an abandoned host gets its
+        // cleanup in a later tick, and stopping before that leaves its VM behind.
         private bool Settled() =>
             state is not null
-            && state.Seats.All(seat => seat.CleanupIntents.Count == 0)
+            && state.Seats.All(seat => seat.CleanupIntents.Count == 0
+                && seat.State is not (SeatState.Failed or SeatState.Abandoned or SeatState.Releasing))
             && (!Config.WaitForReserves
-                || state.Seats
-                    .Where(seat => seat.Role != SeatRole.Exam)
-                    .All(seat => seat.State is SeatState.Ready
-                        or SeatState.Abandoned
-                        or SeatState.Released
-                        or SeatState.Cancelled));
+                || state.Seats.All(seat => seat.State is SeatState.Ready
+                    or SeatState.Released
+                    or SeatState.Cancelled));
 
         private async Task<IReadOnlyList<PoolCapacityAnswer>?> CapacityAsync(CancellationToken cancellationToken)
         {

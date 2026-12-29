@@ -44,10 +44,27 @@ public sealed record EngineHostConfig
 
     public int DeadlineMinutes { get; init; } = 45;
 
+    /// <summary>Minutes one VM needs from the request until it is ready; the plan judges the deadline with it.</summary>
+    public double LeadTimeMinutes { get; init; } = 25;
+
+    /// <summary>
+    /// "now" creates the VMs at once; "planned" waits for the planned start, the lead time before the deadline.
+    /// </summary>
+    public string RolloutStart { get; init; } = "now";
+
+    /// <summary>Start even when the places may not be ready before the deadline.</summary>
+    public bool StartWhenLate { get; init; } = true;
+
+    /// <summary>"warn" runs a plan below the target success probability, "block" refuses it.</summary>
+    public string BelowTargetAction { get; init; } = "warn";
+
     /// <summary>The part of the places per tranche; 1 starts all VMs at once.</summary>
     public double BatchSizeFraction { get; init; } = 1;
 
-    /// <summary>Keep running until every reserve host is settled too.</summary>
+    /// <summary>
+    /// Keep running until every host is ready or removed, reserves included.
+    /// Off: stop as soon as enough places are ready.
+    /// </summary>
     public bool WaitForReserves { get; init; } = true;
 
     public required EngineHostAvdConfig Avd { get; init; }
@@ -223,6 +240,15 @@ public static partial class EngineHostConfigReader
         Require(config.MaxVms > 0, "maxVms is at least 1.");
         Require(config.DiskGiB > 0, "diskGiB is at least 1.");
         Require(config.DeadlineMinutes is > 0 and <= 1_440, "deadlineMinutes is 1 to 1440.");
+        Require(config.LeadTimeMinutes is > 0 and <= 1_440, "leadTimeMinutes is more than 0 and at most 1440.");
+        Require(
+            "now".Equals(config.RolloutStart, StringComparison.OrdinalIgnoreCase)
+            || "planned".Equals(config.RolloutStart, StringComparison.OrdinalIgnoreCase),
+            "rolloutStart is 'now' or 'planned'.");
+        Require(
+            "warn".Equals(config.BelowTargetAction, StringComparison.OrdinalIgnoreCase)
+            || "block".Equals(config.BelowTargetAction, StringComparison.OrdinalIgnoreCase),
+            "belowTargetAction is 'warn' or 'block'.");
         Require(config.BatchSizeFraction is > 0 and <= 1, "batchSizeFraction is more than 0 and at most 1.");
         Require(config.RolloutAttemptFactor >= 1, "rolloutAttemptFactor is at least 1.");
         Require(config.HostReplacementMinutes > 0, "hostReplacementMinutes is at least 1.");

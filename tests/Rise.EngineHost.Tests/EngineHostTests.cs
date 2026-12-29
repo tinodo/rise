@@ -26,9 +26,101 @@ public sealed class EngineHostTests
         using var report = JsonDocument.Parse(File.ReadAllText(folder.PathOf("report.json")));
         Assert.AreEqual("Ready", report.RootElement.GetProperty("outcome").GetString());
         Assert.IsTrue(report.RootElement.GetProperty("readyPlaces").GetInt64() >= 4);
+        Assert.IsTrue(report.RootElement.GetProperty("secondsToReady").GetDouble() < 3_600, "The VMs are requested at once.");
         Assert.IsTrue(run.Compute!.ExistingVmCount is >= 4 and <= 12);
         Assert.IsTrue(new FileInfo(folder.PathOf("host-test-events.jsonl")).Length > 0);
         Assert.IsFalse(File.ReadAllText(folder.PathOf("report.json")).Contains(Subscription, StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task Run_BelowTheTargetProbability_IsReleasedWithAWarning()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        folder.SetReserves(0);
+
+        var run = await folder.RunAsync("--report", folder.PathOf("report.json"));
+
+        Assert.AreEqual(EngineHostRun.Ready, run.ExitCode, run.Error + run.Output);
+        var risks = folder.PlanRisks();
+        Assert.IsTrue(Array.Exists(risks, risk => risk.StartsWith("BelowTargetReleasedWithWarning", StringComparison.Ordinal)));
+        Assert.IsFalse(Array.Exists(risks, risk => risk.StartsWith("BelowTargetNotReleased", StringComparison.Ordinal)));
+        StringAssert.Contains(run.Output, "Plan: released with a warning");
+    }
+
+    [TestMethod]
+    public async Task Run_BelowTheTargetProbabilityWithBlock_CreatesNothing()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        folder.SetReserves(0);
+        folder.Set("config.json", "belowTargetAction", "block");
+
+        var run = await folder.RunAsync();
+
+        Assert.AreEqual(EngineHostRun.NotReady, run.ExitCode, run.Error);
+        Assert.AreEqual(0, run.Compute!.ExistingVmCount);
+        StringAssert.Contains(run.Output, "Plan: not executed");
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task Run_WithLessTimeThanOneVmNeeds_FollowsStartWhenLate(bool startWhenLate)
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        folder.Set("config.json", "deadlineMinutes", 10);
+        folder.Set("config.json", "startWhenLate", startWhenLate);
+
+        var run = await folder.RunAsync("--report", folder.PathOf("report.json"));
+
+        Assert.AreEqual(startWhenLate, run.Compute!.ExistingVmCount > 0, run.Output);
+        var expected = startWhenLate ? "StartedLate" : "NotStarted";
+        Assert.IsTrue(Array.Exists(folder.PlanRisks(), risk => risk.StartsWith(expected, StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task Run_WithAPlannedRolloutStart_RequestsTheVmsOnlyThen()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        folder.Set("config.json", "rolloutStart", "planned");
+
+        var run = await folder.RunAsync("--report", folder.PathOf("report.json"));
+
+        Assert.AreEqual(EngineHostRun.Ready, run.ExitCode, run.Error + run.Output);
+        using var report = JsonDocument.Parse(File.ReadAllText(folder.PathOf("report.json")));
+        Assert.IsTrue(report.RootElement.GetProperty("secondsToReady").GetDouble() > 3_600);
+        StringAssert.Contains(run.Output, "at the planned start");
+    }
+
+    [TestMethod]
+    public async Task Run_WithAHangingExamHost_DoesNotStopWhileThatHostStillHasWork()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        folder.SetReserves(1);
+        folder.GuestFaults = new GuestFaultProfile { HangingFirstStarts = 1 };
+
+        var run = await folder.RunAsync("--report", folder.PathOf("report.json"));
+
+        Assert.AreEqual(EngineHostRun.Ready, run.ExitCode, run.Error + run.Output);
+        using var report = JsonDocument.Parse(File.ReadAllText(folder.PathOf("report.json")));
+        foreach (var seat in report.RootElement.GetProperty("seats").EnumerateObject())
+        {
+            Assert.IsTrue(seat.Name.EndsWith("/Ready", StringComparison.Ordinal)
+                || seat.Name.EndsWith("/Released", StringComparison.Ordinal), $"{seat.Name}: {run.Output}");
+        }
+    }
+
+    [TestMethod]
+    [DataRow("belowTargetAction", "maybe")]
+    [DataRow("rolloutStart", "later")]
+    public async Task Run_WithAnUnknownChoice_IsAConfigurationError(string field, string value)
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 8);
+        folder.Set("config.json", field, value);
+
+        var run = await folder.RunAsync();
+
+        Assert.AreEqual(EngineHostRun.ConfigurationError, run.ExitCode);
+        StringAssert.Contains(run.Error, field);
     }
 
     [TestMethod]
@@ -170,6 +262,28 @@ public sealed class EngineHostTests
 
         public string PathOf(params string[] parts) => Path.Combine([path, .. parts]);
 
+        public GuestFaultProfile? GuestFaults { get; set; }
+
+        public void Set(string file, string field, JsonNode value)
+        {
+            var node = JsonNode.Parse(File.ReadAllText(PathOf(file)))!;
+            node[field] = value;
+            File.WriteAllText(PathOf(file), node.ToJsonString());
+        }
+
+        public void SetReserves(int extraVms)
+        {
+            var node = JsonNode.Parse(File.ReadAllText(PathOf("requirements.json")))!;
+            node["settings"]!["buffer"] = new JsonObject { ["mode"] = "fixed", ["fixedExtraVms"] = extraVms };
+            File.WriteAllText(PathOf("requirements.json"), node.ToJsonString());
+        }
+
+        public string[] PlanRisks()
+        {
+            using var report = JsonDocument.Parse(File.ReadAllText(PathOf("report.json")));
+            return [.. report.RootElement.GetProperty("planRisks").EnumerateArray().Select(risk => risk.GetString()!)];
+        }
+
         public EngineHostSetup Compose()
         {
             var config = EngineHostConfigReader.Read(PathOf("config.json"));
@@ -192,7 +306,7 @@ public sealed class EngineHostTests
                 (setup, eventsPath) =>
                 {
                     compute = new SimulatedAzure(clock, Answers(setup, Start));
-                    var guests = new SimulatedGuestWorld(clock, compute, setup.Config.TenantId.ToString("D"));
+                    var guests = new SimulatedGuestWorld(clock, compute, setup.Config.TenantId.ToString("D"), GuestFaults);
                     return new EngineHostPorts(new EnginePorts(
                         clock,
                         new InMemorySeatStore(),
