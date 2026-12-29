@@ -20,6 +20,7 @@ public sealed partial class TickRunnerTests
         CollectionAssert.AreEqual(
             new[]
             {
+                "EnsureExamObjects",
                 "AddLoginExtension",
                 "Start FirstStart",
                 "Restart",
@@ -77,6 +78,49 @@ public sealed partial class TickRunnerTests
     }
 
     [TestMethod]
+    public async Task RunAsync_CreatesNoVmUntilTheExamObjectsExist()
+    {
+        var fixture = Fixture(1);
+        var world = new HostWorld(fixture.Clock) { ExamObjectsRefusal = "AuthorizationFailed" };
+        var runner = HostRunner(fixture, world);
+        for (var tick = 0; tick < 3; tick++)
+        {
+            await HostTickAsync(runner, fixture);
+        }
+
+        Assert.AreEqual(0, fixture.Compute.CreateCalls);
+        var refused = world.Calls.Count;
+        Assert.IsTrue(refused >= 2 && world.Calls.All(call => call == "EnsureExamObjects"), string.Join(", ", world.Calls));
+        var warning = fixture.Events.Events.Single(e => e.Action == ReconcileActionKind.NotifyHuman);
+        StringAssert.Contains(warning.RuleOrParameter, "AuthorizationFailed");
+
+        world.ExamObjectsRefusal = null;
+        await TickUntilAsync(runner, fixture, seat => seat.State == SeatState.Ready);
+
+        Assert.AreEqual(1, fixture.Compute.CreateCalls);
+        Assert.AreEqual(refused + 1, world.Calls.Count(call => call == "EnsureExamObjects"));
+    }
+
+    [TestMethod]
+    public async Task RunAsync_ChecksTheExamObjectsAgainAfterARestartBeforeAToken()
+    {
+        var fixture = Fixture(1);
+        var world = new HostWorld(fixture.Clock);
+        await TickUntilAsync(HostRunner(fixture, world), fixture, seat => seat.Host is not null);
+
+        var restarted = HostRunner(fixture, world);
+        await TickUntilAsync(restarted, fixture, seat => seat.State == SeatState.Ready);
+
+        var ensures = world.Calls
+            .Select((call, index) => (call, index))
+            .Where(entry => entry.call == "EnsureExamObjects")
+            .Select(entry => entry.index)
+            .ToArray();
+        Assert.HasCount(2, ensures);
+        Assert.IsLessThan(world.Calls.IndexOf("IssueToken"), ensures[1]);
+    }
+
+    [TestMethod]
     public async Task RunAsync_RefusesHostModeWithoutTheHostPorts()
     {
         var fixture = Fixture(1);
@@ -104,7 +148,7 @@ public sealed partial class TickRunnerTests
             fixture.Identity,
             fixture.Events,
             initialGovernorState: PrimeGovernor(),
-            hostStepPorts: new HostStepPorts(world, world, world));
+            hostStepPorts: new HostStepPorts(world, world, world, world));
 
     private static ReconcileParameters HostParameters() =>
         new(
@@ -141,7 +185,7 @@ public sealed partial class TickRunnerTests
 
     // The VM, the script steps in it and the AVD service behind the host ports, for one healthy host.
     private sealed class HostWorld(VirtualClock clock)
-        : IVmLifecycleGateway, IGuestGateway, IAvdCommandGateway, IAvdGateway
+        : IVmLifecycleGateway, IGuestGateway, IAvdCommandGateway, IAvdGateway, IAvdExamObjectsGateway
     {
         private readonly DateTimeOffset firstBoot = clock.UtcNow;
         private DateTimeOffset? restartedAt;
@@ -154,6 +198,23 @@ public sealed partial class TickRunnerTests
         public Queue<int> ExtensionRefusals { get; } = new();
 
         public bool AvdUnavailable { get; set; }
+
+        public string? ExamObjectsRefusal { get; set; }
+
+        public Task<PortCallResult<bool>> EnsureAsync(
+            AvdExamObjectsRequest request,
+            CancellationToken cancellationToken)
+        {
+            Calls.Add("EnsureExamObjects");
+            return ExamObjectsRefusal is { } code
+                ? Task.FromResult(new PortCallResult<bool>(false, azureErrorCode: code, httpStatus: 403))
+                : Answer(true);
+        }
+
+        public Task<PortCallResult<bool>> DeleteAsync(
+            AvdExamObjectsRemovalRequest request,
+            CancellationToken cancellationToken) =>
+            Answer(true);
 
         public Task<PortCallResult<LoginExtensionObservation>> AddLoginExtensionAsync(
             LoginExtensionRequest request,

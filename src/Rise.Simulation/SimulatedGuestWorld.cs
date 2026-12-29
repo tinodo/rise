@@ -7,7 +7,7 @@ namespace Rise.Simulation;
 // The hosts of one exam as the engine sees them through the lifecycle, guest and AVD ports.
 // Timings follow engine design §2 (runs 18-20); one seed gives one outcome.
 public sealed class SimulatedGuestWorld
-    : IVmLifecycleGateway, IGuestGateway, IAvdGateway, IAvdCommandGateway
+    : IVmLifecycleGateway, IGuestGateway, IAvdGateway, IAvdCommandGateway, IAvdExamObjectsGateway
 {
     private const double ExtensionSeconds = 120;
     private const double FirstStartSeconds = 420;
@@ -294,6 +294,22 @@ public sealed class SimulatedGuestWorld
             token = null;
             return Respond(false, true);
         }
+    }
+
+    public Task<PortCallResult<bool>> EnsureAsync(
+        AvdExamObjectsRequest request,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Respond(false, true);
+    }
+
+    public Task<PortCallResult<bool>> DeleteAsync(
+        AvdExamObjectsRemovalRequest request,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Respond(false, true);
     }
 
     private GuestRun FirstStart(Host host, DateTimeOffset vmReady, DateTimeOffset boot)

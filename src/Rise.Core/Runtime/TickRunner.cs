@@ -46,10 +46,12 @@ public sealed record TickRunnerOptions
 /// <param name="Lifecycle">Herstarten en de login-extensie.</param>
 /// <param name="Guest">Stappen in de VM via Run Command.</param>
 /// <param name="AvdCommands">Registratietoken en drain-modus.</param>
+/// <param name="ExamObjects">Host pool, app-groep en workspace van het examen.</param>
 public sealed record HostStepPorts(
     IVmLifecycleGateway Lifecycle,
     IGuestGateway Guest,
-    IAvdCommandGateway AvdCommands);
+    IAvdCommandGateway AvdCommands,
+    IAvdExamObjectsGateway ExamObjects);
 
 /// <summary>
 /// Aanvullende, externe invoer voor één examen-tick.
@@ -62,7 +64,8 @@ public sealed record TickRequest
         IEnumerable<RegionOutageSignal>? regionOutages = null,
         ReconcileRiskSignal? risk = null,
         DateTimeOffset? rolloutStartedAtUtc = null,
-        IEnumerable<ReconcilePoolDecision>? poolDecisions = null)
+        IEnumerable<ReconcilePoolDecision>? poolDecisions = null,
+        AvdExamObjectsRequest? examObjects = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(examId);
         if (rolloutStartedAtUtc is { Offset: not { Ticks: 0 } })
@@ -73,6 +76,14 @@ public sealed record TickRequest
         }
 
         ExamId = examId.Trim();
+        if (examObjects is not null && examObjects.ExamId != ExamId)
+        {
+            throw new ArgumentException(
+                "The exam objects belong to another exam.",
+                nameof(examObjects));
+        }
+
+        ExamObjects = examObjects ?? new AvdExamObjectsRequest(ExamId, ExamId);
         Parameters = parameters ?? ReconcileParameters.Default;
         RegionOutages = RecordLists.Copy(regionOutages);
         Risk = risk;
@@ -97,6 +108,12 @@ public sealed record TickRequest
 
     /// <summary>Verse K6-besluiten om een pool te blokkeren of vrij te geven.</summary>
     public IReadOnlyList<ReconcilePoolDecision> PoolDecisions { get; }
+
+    /// <summary>
+    /// De AVD-objecten die in hostmodus vóór de eerste VM moeten bestaan; standaard
+    /// heet het examen naar zijn id en is elke omleiding uit.
+    /// </summary>
+    public AvdExamObjectsRequest ExamObjects { get; }
 }
 
 /// <summary>
@@ -210,6 +227,10 @@ public sealed class TickRunner
     private readonly ConcurrentDictionary<string, AvdRegistrationToken> registrationTokens =
         new(StringComparer.Ordinal);
     private readonly SemaphoreSlim tokenGate = new(1, 1);
+    // Alleen in het geheugen: na een herstart worden de AVD-objecten opnieuw nagelopen.
+    private readonly HashSet<string> ensuredExamObjects = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> reportedExamObjectFailures = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim examObjectsGate = new(1, 1);
     // Zo lang moet een token nog geldig zijn om er een registratie mee te starten.
     private static readonly TimeSpan RegistrationTokenMargin = TimeSpan.FromMinutes(5);
     private readonly ConcurrentDictionary<string, SemaphoreSlim>
@@ -1697,10 +1718,16 @@ public sealed class TickRunner
                 return known;
             }
 
+            if (context.TokenRefused
+                || await EnsureExamObjectsAsync(context, pool, cancellationToken).ConfigureAwait(false) is not null)
+            {
+                return null;
+            }
+
             // Een token aanmaken of vernieuwen is twee schrijfacties.
             GovernorCallCost[] costs = [new(GovernorCallKind.ArmWrite, 2)];
-            if (context.TokenRefused
-                || !await ReserveOnlyAsync(costs, pool, now, cancellationToken).ConfigureAwait(false))
+            now = await clock.GetUtcNowAsync(cancellationToken).ConfigureAwait(false);
+            if (!await ReserveOnlyAsync(costs, pool, now, cancellationToken).ConfigureAwait(false))
             {
                 return null;
             }
@@ -1723,6 +1750,72 @@ public sealed class TickRunner
         finally
         {
             tokenGate.Release();
+        }
+    }
+
+    // Vóór de eerste VM en vóór een token: een ontbrekend recht kost anders VM's en reserves. Null als alles er staat.
+    private async Task<string?> EnsureExamObjectsAsync(
+        ExecutionContext context,
+        PoolKey pool,
+        CancellationToken cancellationToken)
+    {
+        var examId = context.Request.ExamId;
+        await examObjectsGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (ensuredExamObjects.Contains(examId))
+            {
+                return null;
+            }
+
+            if (context.ExamObjectsFailure is { } earlier)
+            {
+                return earlier;
+            }
+
+            // Drie objecten lezen en ze de eerste keer aanmaken; wat er meer bij komt, telt de governor achteraf.
+            GovernorCallCost[] costs = [new(GovernorCallKind.ArmRead, 3), new(GovernorCallKind.ArmWrite, 3)];
+            var now = await clock.GetUtcNowAsync(cancellationToken).ConfigureAwait(false);
+            if (!await ReserveOnlyAsync(costs, pool, now, cancellationToken).ConfigureAwait(false))
+            {
+                return "No ARM budget yet to check the exam's AVD objects.";
+            }
+
+            var response = await hostStepPorts!.ExamObjects
+                .EnsureAsync(context.Request.ExamObjects, cancellationToken)
+                .ConfigureAwait(false);
+            await ApplyAnswerAsync(response, costs, pool, cancellationToken).ConfigureAwait(false);
+            if (response.Succeeded)
+            {
+                ensuredExamObjects.Add(examId);
+                reportedExamObjectFailures.Remove(examId);
+                return null;
+            }
+
+            // Zonder de Azure-fouttekst: die bevat id's en dit kan in een openbaar pijplijnlog komen.
+            var failure = "The exam's AVD objects are not in place: "
+                + $"{response.AzureErrorCode ?? "no error code"} (HTTP {response.HttpStatus?.ToString() ?? "-"}).";
+            context.ExamObjectsFailure = failure;
+            if (reportedExamObjectFailures.GetValueOrDefault(examId) != failure)
+            {
+                reportedExamObjectFailures[examId] = failure;
+                context.AddEvent(new ReconcileEvent(
+                    now,
+                    examId,
+                    null,
+                    null,
+                    ReconcileActionKind.NotifyHuman,
+                    null,
+                    null,
+                    null,
+                    failure));
+            }
+
+            return failure;
+        }
+        finally
+        {
+            examObjectsGate.Release();
         }
     }
 
@@ -1904,6 +1997,13 @@ public sealed class TickRunner
                 return (
                     false,
                     "Fresh K1 no longer permits this PUT.");
+            }
+
+            if (HostMode(context.Request.Parameters)
+                && await EnsureExamObjectsAsync(context, claimedSeat.Pool, cancellationToken)
+                    .ConfigureAwait(false) is { } missing)
+            {
+                return (false, missing);
             }
         }
 
@@ -2765,6 +2865,9 @@ public sealed class TickRunner
 
         // Onder de tokenpoort gezet: na een weigering vraagt de rest van de tick niet opnieuw.
         public bool TokenRefused { get; set; }
+
+        // Onder de examenobjectpoort gezet, met hetzelfde doel.
+        public string? ExamObjectsFailure { get; set; }
 
         public void CommitEvents(int seatNumber)
         {
