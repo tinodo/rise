@@ -649,6 +649,167 @@ function Resolve-ProofImage {
         "/versions/$($Matches['version'])")
 }
 
+function Get-ProofGalleryParts {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Image
+    )
+
+    # The names of a gallery image version, as az wants them. The text of a wrong
+    # value is not repeated, because the message can reach the public log.
+    if ($Image -notmatch $script:ProofGalleryInputPattern) {
+        throw 'Alleen een gallery-image van RISE kan naar meer regio''s: gallery:<groep>/<gallery>/<definitie>/<versie>.'
+    }
+    return [pscustomobject]@{
+        ResourceGroup = $Matches['group']
+        Gallery = $Matches['gallery']
+        Definition = $Matches['definition']
+        Version = $Matches['version']
+    }
+}
+
+function ConvertTo-ProofRegionName {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string] $Name
+    )
+
+    # Azure answers with 'West Europe' in one place and 'westeurope' in another.
+    return (([string] $Name) -replace '\s', '').ToLowerInvariant()
+}
+
+function Get-ProofImageVersion {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Parts,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId
+    )
+
+    $result = Invoke-RiseAzJson `
+        -Arguments @(
+            'sig', 'image-version', 'show',
+            '--resource-group', $Parts.ResourceGroup,
+            '--gallery-name', $Parts.Gallery,
+            '--gallery-image-definition', $Parts.Definition,
+            '--gallery-image-version', $Parts.Version,
+            '--expand', 'ReplicationStatus',
+            '--output', 'json'
+        ) `
+        -SubscriptionId $SubscriptionId `
+        -AllowFailure
+    if (-not $result.Success) {
+        return $null
+    }
+    return $result.Data
+}
+
+function Add-ProofImageRegions {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object] $Parts,
+
+        [Parameter(Mandatory)]
+        [string[]] $Regions,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId,
+
+        [ValidateRange(1, 3)]
+        [int] $Replicas = 1,
+
+        [Parameter(Mandatory)]
+        [datetime] $DeadlineUtc,
+
+        [ValidateRange(0, 600)]
+        [int] $PollSeconds = 60,
+
+        [scriptblock] $Log = { param($Line) Write-Host $Line }
+    )
+
+    # Adds the regions that the image version does not have yet; the regions it has keep their replica counts.
+    # Then it waits until Azure reports every asked region as Completed. A second run only waits.
+    $wanted = @($Regions | ForEach-Object { ConvertTo-ProofRegionName -Name $_ })
+    $version = Get-ProofImageVersion -Parts $Parts -SubscriptionId $SubscriptionId
+    if ($null -eq $version) {
+        throw 'De image-versie is niet te lezen.'
+    }
+    $publishing = Get-ProofValue -InputObject $version -Name 'publishingProfile'
+    $present = @(
+        @(Get-ProofValue -InputObject $publishing -Name 'targetRegions' -Default @()) |
+            ForEach-Object { ConvertTo-ProofRegionName -Name (Get-ProofValue -InputObject $_ -Name 'name') }
+    )
+    $missing = @($wanted | Where-Object { $_ -notin $present })
+    if ($missing.Count -gt 0) {
+        $add = @(foreach ($region in $missing) {
+            '--add', 'publishingProfile.targetRegions', "name=$region", "regionalReplicaCount=$Replicas"
+        })
+        $update = Invoke-RiseAz `
+            -Arguments (@(
+                'sig', 'image-version', 'update',
+                '--resource-group', $Parts.ResourceGroup,
+                '--gallery-name', $Parts.Gallery,
+                '--gallery-image-definition', $Parts.Definition,
+                '--gallery-image-version', $Parts.Version
+            ) + $add + @('--no-wait', '--output', 'none')) `
+            -SubscriptionId $SubscriptionId `
+            -AllowFailure
+        if (-not $update.Success) {
+            throw "Het toevoegen van de regio's mislukte: $(Get-ProofFailureReason -Text $update.FailureText)."
+        }
+        & $Log "Toevoegen gevraagd: $($missing -join ', ') (replica's per regio: $Replicas)."
+    }
+    else {
+        & $Log 'De gevraagde regio''s staan al bij de versie; alleen wachten op de replicatie.'
+    }
+
+    $started = [datetime]::UtcNow
+    while ($true) {
+        $version = Get-ProofImageVersion -Parts $Parts -SubscriptionId $SubscriptionId
+        if ($null -ne $version) {
+            $summary = @(
+                Get-ProofValue -InputObject (
+                    Get-ProofValue -InputObject $version -Name 'replicationStatus'
+                ) -Name 'summary' -Default @())
+            $states = @(foreach ($region in $wanted) {
+                $entry = $summary |
+                    Where-Object { (ConvertTo-ProofRegionName -Name (Get-ProofValue -InputObject $_ -Name 'region')) -eq $region } |
+                    Select-Object -First 1
+                [pscustomobject]@{
+                    Region = $region
+                    State = [string] (Get-ProofValue -InputObject $entry -Name 'state' -Default 'Unknown')
+                    Progress = [int] (Get-ProofValue -InputObject $entry -Name 'progress' -Default 0)
+                    Details = [string] (Get-ProofValue -InputObject $entry -Name 'details' -Default '')
+                }
+            })
+            $text = @($states | ForEach-Object { '{0}: {1} {2}%' -f $_.Region, $_.State, $_.Progress }) -join ', '
+            & $Log ('t={0}s {1}' -f [int] ([datetime]::UtcNow - $started).TotalSeconds, $text)
+            $failed = @($states | Where-Object { $_.State -eq 'Failed' })
+            if ($failed.Count -gt 0) {
+                throw "De replicatie in $($failed[0].Region) is mislukt: $(Get-ProofFailureReason -Text $failed[0].Details)."
+            }
+            $provisioning = [string] (Get-ProofValue -InputObject $version -Name 'provisioningState' -Default '')
+            if ($provisioning -eq 'Failed') {
+                throw 'Azure meldt dat het bijwerken van de image-versie is mislukt.'
+            }
+            if ($provisioning -eq 'Succeeded' -and @($states | Where-Object { $_.State -ne 'Completed' }).Count -eq 0) {
+                return
+            }
+        }
+        if ([datetime]::UtcNow -ge $DeadlineUtc) {
+            throw 'De replicatie loopt nog. Start de workflow later opnieuw; die wacht dan alleen.'
+        }
+        Start-Sleep -Seconds $PollSeconds
+    }
+}
+
 function ConvertTo-ProofImageReference {
     [CmdletBinding()]
     param(
@@ -2975,6 +3136,7 @@ function Get-ProofCostEstimate {
 
 Export-ModuleMember -Function @(
     'Add-ProofCatalogExclusion',
+    'Add-ProofImageRegions',
     'Assert-ProofAccess',
     'Assert-ProofImageTrustedLaunch',
     'Assert-ProofRegionPartition',
@@ -2993,6 +3155,7 @@ Export-ModuleMember -Function @(
     'Get-ProofExpiredGroups',
     'Get-ProofFailureClass',
     'Get-ProofFailureReason',
+    'Get-ProofGalleryParts',
     'Get-ProofImageRegions',
     'Get-ProofLayout',
     'Get-ProofMaskCommand',
