@@ -121,6 +121,44 @@ public sealed partial class TickRunnerTests
     }
 
     [TestMethod]
+    public async Task RunAsync_RemovesTheSessionHostBeforeItsVm()
+    {
+        var fixture = Fixture(1);
+        var world = new HostWorld(fixture.Clock);
+        fixture.Compute.OnDelete = () => world.Calls.Add("DeleteVm");
+        var runner = HostRunner(fixture, world);
+        await TickUntilAsync(runner, fixture, seat => seat.State == SeatState.Ready);
+        world.SessionHostRemovalRefusals = 2;
+        await ReleaseAsync(fixture);
+
+        await TickUntilAsync(runner, fixture, _ => world.Calls.Contains("DeleteVm"));
+
+        CollectionAssert.AreEqual(
+            new[] { "RemoveSessionHost", "RemoveSessionHost", "RemoveSessionHost", "DeleteVm" },
+            world.Calls.Where(call => call is "RemoveSessionHost" or "DeleteVm").ToArray());
+        Assert.IsFalse(fixture.Events.Events.Any(e => e.Action == ReconcileActionKind.NotifyHuman));
+    }
+
+    [TestMethod]
+    public async Task RunAsync_DeletesTheVmAfterRepeatedlyFailingToRemoveItsSessionHost()
+    {
+        var fixture = Fixture(1);
+        var world = new HostWorld(fixture.Clock);
+        fixture.Compute.OnDelete = () => world.Calls.Add("DeleteVm");
+        var runner = HostRunner(fixture, world);
+        await TickUntilAsync(runner, fixture, seat => seat.State == SeatState.Ready);
+        world.SessionHostRemovalRefusals = int.MaxValue;
+        await ReleaseAsync(fixture);
+
+        await TickUntilAsync(runner, fixture, _ => world.Calls.Contains("DeleteVm"));
+
+        var attempts = new HostStepSettings("tenant-1").SessionHostRemovalAttempts;
+        Assert.AreEqual(attempts, world.Calls.Count(call => call == "RemoveSessionHost"));
+        var warning = fixture.Events.Events.Single(e => e.Action == ReconcileActionKind.NotifyHuman);
+        StringAssert.Contains(warning.RuleOrParameter, "stays in the host pool");
+    }
+
+    [TestMethod]
     public async Task RunAsync_RefusesHostModeWithoutTheHostPorts()
     {
         var fixture = Fixture(1);
@@ -167,6 +205,20 @@ public sealed partial class TickRunnerTests
         fixture.Clock.Advance(TimeSpan.FromMinutes(1));
     }
 
+    private static async Task ReleaseAsync(TestFixture fixture)
+    {
+        var seat = fixture.Store.GetSeat(fixture.Plan.ExamId, 1)!;
+        var now = fixture.Clock.UtcNow;
+        var releasing = SeatStateMachine.QueueCurrentAttemptCleanup(
+            SeatStateMachine.Transition(seat, SeatState.Releasing, now),
+            now);
+        _ = await fixture.Store.TryReplaceSeatAsync(
+            fixture.Plan.ExamId,
+            seat.Version,
+            releasing,
+            CancellationToken.None);
+    }
+
     private static async Task<Seat> TickUntilAsync(TickRunner runner, TestFixture fixture, Func<Seat, bool> reached)
     {
         for (var tick = 0; tick < 25; tick++)
@@ -200,6 +252,8 @@ public sealed partial class TickRunnerTests
         public bool AvdUnavailable { get; set; }
 
         public string? ExamObjectsRefusal { get; set; }
+
+        public int SessionHostRemovalRefusals { get; set; }
 
         public Task<PortCallResult<bool>> EnsureAsync(
             AvdExamObjectsRequest request,
@@ -296,6 +350,12 @@ public sealed partial class TickRunnerTests
             CancellationToken cancellationToken)
         {
             Calls.Add("RemoveSessionHost");
+            if (SessionHostRemovalRefusals > 0)
+            {
+                SessionHostRemovalRefusals--;
+                return Task.FromResult(new PortCallResult<bool>(false, httpStatus: 503));
+            }
+
             return Answer(true);
         }
 

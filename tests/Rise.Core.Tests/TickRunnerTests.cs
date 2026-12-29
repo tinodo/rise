@@ -784,6 +784,8 @@ public sealed partial class TickRunnerTests
 
         public bool KeepCreatedVmInvisible { get; set; }
 
+        public Action? OnDelete { get; set; }
+
         public Func<Seat, ComputeOperationResult>? CreateResult { get; set; }
 
         public bool ThrowOnCreate { get; set; }
@@ -999,6 +1001,7 @@ public sealed partial class TickRunnerTests
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            OnDelete?.Invoke();
             lock (sync)
             {
                 existing.Remove(request.Resources.VmName);
