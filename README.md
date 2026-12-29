@@ -121,7 +121,7 @@ dotnet run --project src\Rise.Sim\Rise.Sim.csproj -c Release -- --fuzz --seeds 2
 
 ## De engine-host
 
-`rise-engine` (`src\Rise.EngineHost`) draait de engine voor één examen. Hij leest dezelfde invoer als `rise-plan --requirements` (eisen, aangewezen subnetten en catalogus) en een configuratiebestand. Hij vraagt de capaciteit op, maakt het plan, zet de AVD-objecten klaar, maakt de VM's met extra VM's en voert in elke VM de stappen uit (Entra-join, eerste start, herstart, afdwingen en registreren). Hij stopt als er genoeg sessiehosts klaar zijn, of op de deadline, en schrijft een rapport.
+`rise-engine` (`src\Rise.EngineHost`) draait de engine voor één examen. Hij leest dezelfde invoer als `rise-plan --requirements` (eisen, aangewezen subnetten en catalogus) en een configuratiebestand. Hij vraagt de capaciteit op, maakt het plan, zet de AVD-objecten klaar, maakt de VM's met extra VM's en voert in elke VM de stappen uit (Entra-join, eerste start, herstart, afdwingen en registreren). Is het plan niet uitvoerbaar of niet vrijgegeven, dan maakt hij niets. Hij stopt als er genoeg sessiehosts klaar zijn en geen plek meer in herstel is, of op de deadline, en schrijft een rapport.
 
 ```text
 dotnet run --project src\Rise.EngineHost\Rise.EngineHost.csproj -c Release -- --config <bestand> [--events <bestand>] [--report <bestand>]
@@ -139,7 +139,7 @@ Het configuratiebestand (JSON, onbekende velden worden geweigerd, paden gelden v
 | `tenantId`, `owner`, `deleteAfter` | De Entra-tenant van de VM's en de tags `owner` en `delete-after` (UTC). |
 | `maxVms` | De harde bovengrens aan VM-namen in de run, vervangingen meegeteld. |
 | `avd` | `resourceGroup` en `location` (metadata) van de AVD-objecten, en optioneel `subscriptionId`, `hostPool`, `applicationGroup`, `workspace` en `redirection`. Alle omleidingen (klembord, schijven, printers, enzovoort) staan uit. |
-| Overige | `vmResourceGroups`, `deadlineMinutes` (45), `diskGiB` (128), `batchSizeFraction` (1), `waitForReserves` (true), `rolloutAttemptFactor` (1,25), `hostReplacementMinutes` (30), `hostSteps` (tijdslimieten), `avdReadiness` (heartbeat hoogstens 10 minuten oud), `waveStop` (aan) en `loop` (een tik per 10 seconden). |
+| Overige | `vmResourceGroups`, `deadlineMinutes` (45), `leadTimeMinutes` (25: hoe lang één VM nodig heeft tot hij klaar is), `rolloutStart` (`now` = meteen; `planned` = pas op de geplande start), `startWhenLate` (true: ook starten als er minder tijd is dan `leadTimeMinutes`), `belowTargetAction` (`warn` = starten met een waarschuwing als de slaagkans onder het doel ligt; `block` = niets maken), `diskGiB` (128), `batchSizeFraction` (1), `waitForReserves` (true: wacht ook op de reserves), `rolloutAttemptFactor` (1,25), `hostReplacementMinutes` (30), `hostSteps` (tijdslimieten), `avdReadiness` (heartbeat hoogstens 10 minuten oud), `waveStop` (aan) en `loop` (een tik per 10 seconden). |
 
 Het programma maakt geen resourcegroepen, netwerken of uitgaand verkeer: die moeten er zijn, en elk subnet heeft een uitgaand pad nodig. Het verwijdert nooit een resourcegroep, weigert een VM-naam boven `maxVms` en weigert een andere subscription dan die van de subnetten en de AVD-objecten. De uitkomst is `Ready` (afsluitcode 0), `NotReady` of `NotFeasible` (2), `Aborted` (1), een fout in de configuratie (3) of `Cancelled` (130). Het rapport noemt geen subscription- of tenant-ID's; het bestand met gebeurtenissen kan wel resource-ID's bevatten, dus publiceer dat niet ongefilterd.
 
