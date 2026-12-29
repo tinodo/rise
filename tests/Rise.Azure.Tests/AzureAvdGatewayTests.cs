@@ -62,19 +62,20 @@ public sealed class AzureAvdGatewayTests
     }
 
     [TestMethod]
-    [DataRow("Available", false, 0, false, true)]
-    [DataRow("Available", false, 10, false, true)]
-    [DataRow("Available", false, 11, false, false)]
-    [DataRow("Available", true, 0, false, false)]
-    [DataRow("NeedsAssistance", true, 0, false, false)]
-    [DataRow("NeedsAssistance", true, 0, true, true)]
-    [DataRow("Unavailable", false, 0, true, false)]
+    [DataRow("Available", false, 0, false, true, true)]
+    [DataRow("Available", false, 10, false, true, true)]
+    [DataRow("Available", false, 11, false, false, false)]
+    [DataRow("Available", true, 0, false, false, true)]
+    [DataRow("NeedsAssistance", true, 0, false, false, true)]
+    [DataRow("NeedsAssistance", true, 0, true, true, true)]
+    [DataRow("Unavailable", false, 0, true, false, false)]
     public async Task ObserveAsync_CallsAHostReadyOnlyWhenHealthyAndAlive(
         string status,
         bool failedCheck,
         int heartbeatAgeMinutes,
         bool acceptNeedsAssistance,
-        bool expected)
+        bool expectedReady,
+        bool expectedUsable)
     {
         var seat = Seats(1)[0];
         var handler = new QueueHandler(
@@ -92,7 +93,8 @@ public sealed class AzureAvdGatewayTests
             [seat],
             new AzureAvdReadinessOptions { AcceptNeedsAssistance = acceptNeedsAssistance });
 
-        Assert.AreEqual(expected, result.Value!.Single().SessionHostReady);
+        var host = result.Value!.Single();
+        Assert.AreEqual((expectedReady, expectedUsable), (host.SessionHostReady, host.SessionHostUsable));
     }
 
     [TestMethod]

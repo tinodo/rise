@@ -140,6 +140,42 @@ public sealed class ReconcilerTests
     }
 
     [TestMethod]
+    [DataRow(true, SeatState.Ready)]
+    [DataRow(false, SeatState.Degraded)]
+    public void Decide_KeepsAReadyHostWithOnlyNonFatalFailuresWhenTheyAreAccepted(
+        bool accepted,
+        SeatState expected)
+    {
+        var fixture = OnePoolFixture();
+        var ready = Ready(
+            fixture.Plan,
+            fixture.Plan.Pools[0].Pool.Key,
+            1);
+
+        var result = Reconciler.Decide(
+            new ReconcileExamState(fixture.Plan, [ready]),
+            [
+                new VmObservation(
+                    ready.Resources.VmName,
+                    "Succeeded",
+                    "Running",
+                    sessionHostReady: false,
+                    drainConfirmed: true,
+                    drainModeEnabled: false,
+                    observedAtUtc: fixture.Now,
+                    sessionHostUsable: true),
+            ],
+            GovernorSnapshot.Empty,
+            fixture.Now,
+            new ReconcileParameters(degradedWindowSeconds: 30)
+            {
+                HostSteps = new HostStepSettings("tenant-1", acceptNonFatalFailures: accepted),
+            });
+
+        Assert.AreEqual(expected, result.Seats.Single().State);
+    }
+
+    [TestMethod]
     public void Decide_DegradedSeatDoesNotReturnToReady()
     {
         var fixture = OnePoolFixture();

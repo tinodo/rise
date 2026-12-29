@@ -19,6 +19,7 @@ public enum ReconcileActionKind
     NotifyHuman,
     RequestOperatorDecision,
     DeferRetry,
+    HostCall,
 }
 
 public sealed record GovernorCallCost(
@@ -133,6 +134,9 @@ public sealed record ReconcileAction
 
     public HumanNotification? HumanNotification { get; }
 
+    /// <summary>The guest, VM or AVD call of a <see cref="ReconcileActionKind.HostCall"/> action.</summary>
+    public HostCallRequest? HostRequest { get; init; }
+
     internal int? RelatedSeatNumber { get; init; }
 }
 
@@ -164,7 +168,8 @@ public sealed record VmObservation
         bool? drainModeEnabled = null,
         DateTimeOffset? avdObservedAtUtc = null,
         DateTimeOffset? probeObservedAtUtc = null,
-        DateTimeOffset? identityObservedAtUtc = null)
+        DateTimeOffset? identityObservedAtUtc = null,
+        bool? sessionHostUsable = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(vmName);
         if (observedAtUtc is { Offset: not { Ticks: 0 } })
@@ -178,6 +183,7 @@ public sealed record VmObservation
         ProvisioningState = provisioningState?.Trim();
         PowerState = powerState?.Trim();
         SessionHostReady = sessionHostReady;
+        SessionHostUsable = sessionHostUsable;
         ProbeSucceeded = probeSucceeded;
         Error = error;
         DrainConfirmed = drainConfirmed;
@@ -211,6 +217,9 @@ public sealed record VmObservation
     public string? PowerState { get; }
 
     public bool? SessionHostReady { get; }
+
+    /// <summary>Users can connect: only non-fatal health checks may have failed.</summary>
+    public bool? SessionHostUsable { get; }
 
     public bool? ProbeSucceeded { get; }
 
@@ -320,6 +329,19 @@ public sealed record VmObservation
         ProbeSucceeded == true
         && IsCurrent(
             ProbeObservedAtUtc,
+            nowUtc,
+            maximumAge);
+
+    // With host steps the probe runs in the guest, so a Ready host stays Ready on AVD evidence alone.
+    public bool HasAvdReadyEvidenceAt(
+        DateTimeOffset nowUtc,
+        TimeSpan maximumAge,
+        bool acceptNonFatalFailures = false) =>
+        (SessionHostReady == true || acceptNonFatalFailures && SessionHostUsable == true)
+        && DrainConfirmed == true
+        && DrainModeEnabled == false
+        && IsCurrent(
+            AvdObservedAtUtc,
             nowUtc,
             maximumAge);
 
@@ -814,6 +836,10 @@ public sealed record ReconcileExamInput
 
     public IReadOnlyList<string> UnobservedVmNames { get; }
 
+    /// <summary>What was read for the current host step of the seats that are due, by seat number.</summary>
+    public IReadOnlyDictionary<int, HostEvidence> HostEvidenceBySeat
+    { get; init; } = new Dictionary<int, HostEvidence>();
+
     internal IReadOnlyList<int> ProcessOnlySeatNumbers
     { get; init; } = Array.Empty<int>();
 }
@@ -866,7 +892,8 @@ public sealed record ActionTimingParameters
             kind switch
             {
                 ReconcileActionKind.Observe => ObserveSeconds,
-                ReconcileActionKind.Create => CreateSeconds,
+                ReconcileActionKind.Create
+                    or ReconcileActionKind.HostCall => CreateSeconds,
                 ReconcileActionKind.DeleteCleanup => DeleteSeconds,
                 ReconcileActionKind.DeleteIdentityCleanup =>
                     IdentityDeleteSeconds,
@@ -977,6 +1004,12 @@ public sealed record ReconcileParameters
     /// gone and its Entra device, if any, is left for a person.
     /// </summary>
     public bool EntraDevicesRemovedByPerson { get; init; }
+
+    /// <summary>
+    /// Set to have running VMs go through the host steps (guest scripts,
+    /// restart, AVD registration and probe) before they are Ready.
+    /// </summary>
+    public HostStepSettings? HostSteps { get; init; }
 
     public int MaxActionsPerTick { get; }
 
@@ -2273,7 +2306,8 @@ public static class Reconciler
             return;
         }
 
-        var lateSuccess = original.State is not SeatState.Ready
+        var lateSuccess = original.Host is null
+            && original.State is not SeatState.Ready
                 and not SeatState.Abandoned
                 and not SeatState.Releasing
                 and not SeatState.Released
@@ -2400,6 +2434,24 @@ public static class Reconciler
             return;
         }
 
+        if (context.Parameters is { AvdEnabled: true, HostSteps: { } hostSteps }
+            && original.State is SeatState.Provisioned
+                or SeatState.Registering
+                or SeatState.Probing)
+        {
+            ProcessHostSteps(
+                input,
+                original,
+                observation,
+                hostSteps,
+                seats,
+                pools,
+                blocked,
+                nowUtc,
+                context);
+            return;
+        }
+
         if (!input.ObservationComplete)
         {
             return;
@@ -2425,17 +2477,21 @@ public static class Reconciler
                 || observation.IsTerminalFailure
                 || !observation.IsOperational
                 || context.Parameters.AvdEnabled
-                    && !observation.HasReadyEvidenceAt(
-                        nowUtc,
-                        context.Parameters.ReadinessEvidenceMaxAge))
+                    && !(context.Parameters.HostSteps is null
+                        ? observation.HasReadyEvidenceAt(
+                            nowUtc,
+                            context.Parameters.ReadinessEvidenceMaxAge)
+                        : observation.HasAvdReadyEvidenceAt(
+                            nowUtc,
+                            context.Parameters.ReadinessEvidenceMaxAge,
+                            context.Parameters.HostSteps.AcceptNonFatalFailures)))
             {
                 var reason = observation is null
-                    ? FailureReason.HealthCheckFailed
-                    : !observation.IsOperational
+                    || !observation.IsOperational
+                    || observation.DrainConfirmed != true
+                    || context.Parameters.HostSteps is not null
                         ? FailureReason.HealthCheckFailed
-                        : observation.DrainConfirmed != true
-                            ? FailureReason.HealthCheckFailed
-                            : FailureReason.ProbeFailed;
+                        : FailureReason.ProbeFailed;
                 var classification = FailureClassifier.Classify(
                     reason.ToString());
                 ProcessReadyLoss(
@@ -2681,6 +2737,147 @@ public static class Reconciler
         seat.AttemptHistory.Any(record =>
             record.Attempt == attempt
             && record.Classification?.LifecycleClass is not null);
+
+    // A running VM goes through the host steps on what was read for its current step. The next step is stored
+    // before its call is sent, so a tick that stops halfway does not send it twice.
+    private static void ProcessHostSteps(
+        ReconcileExamInput input,
+        Seat original,
+        VmObservation? observation,
+        HostStepSettings settings,
+        List<Seat> seats,
+        IReadOnlyList<PoolCapacityAnswer> pools,
+        HashSet<PoolKey> blocked,
+        DateTimeOffset nowUtc,
+        WorkingReconcile context)
+    {
+        // A failed login extension also marks the VM as failed; the extension step reads that itself.
+        if (observation is { IsTerminalFailure: true }
+            && original.Host?.Step != HostStep.LoginExtension)
+        {
+            ProcessFailureObservation(
+                input,
+                original,
+                observation,
+                seats,
+                pools,
+                blocked,
+                nowUtc,
+                context);
+            return;
+        }
+
+        if (!input.HostEvidenceBySeat.TryGetValue(original.SeatNumber, out var evidence))
+        {
+            return;
+        }
+
+        if (original.Host is null
+            && (observation is not { IsOperational: true }
+                || observation.ObservedAtUtc > nowUtc))
+        {
+            return;
+        }
+
+        var decision = HostDecider.Decide(original, evidence, nowUtc, settings);
+        var seat = decision.Seat;
+        if (decision.Failure is { } failure)
+        {
+            ReplaceSeat(seats, seat);
+            ProcessClassifiedFailure(
+                input,
+                seat,
+                failure,
+                seats,
+                pools,
+                blocked,
+                nowUtc,
+                context);
+            return;
+        }
+
+        var rule = seat.Host is { } progress
+            ? $"engine design 3 / host step {progress.Step}"
+            : $"engine design 3 / host is {seat.State}";
+        if (decision.Call is not { } request)
+        {
+            if (seat.Version == original.Version)
+            {
+                return;
+            }
+
+            ReplaceSeat(seats, seat);
+            AddAction(
+                Action(
+                    ReconcileActionKind.Transition,
+                    input.State.ExamId,
+                    seat.SeatNumber,
+                    seat.Pool,
+                    seat.Resources,
+                    seat.Version,
+                    rule: rule,
+                    context: context),
+                nowUtc,
+                context,
+                seat.State,
+                null);
+            return;
+        }
+
+        var action = Action(
+            ReconcileActionKind.HostCall,
+            input.State.ExamId,
+            seat.SeatNumber,
+            seat.Pool,
+            seat.Resources,
+            seat.Version,
+            HostCallCosts(request.Kind),
+            $"{rule}: {request.Kind} {request.Number}",
+            context: context) with
+        {
+            HostRequest = request,
+        };
+        if (!TryExternal(action, seat.Pool, nowUtc, context))
+        {
+            return;
+        }
+
+        ReplaceSeat(seats, seat);
+        AddEvent(
+            context,
+            nowUtc,
+            input.State.ExamId,
+            seat.SeatNumber,
+            seat.Version,
+            action.Kind,
+            seat.State,
+            null,
+            seat.LadderStep,
+            action.RuleOrParameter);
+    }
+
+    // What one call costs, as the Azure adapters report it.
+    private static GovernorCallCost[] HostCallCosts(HostCallKind kind) => kind switch
+    {
+        HostCallKind.AddLoginExtension or HostCallKind.StartGuestStep =>
+        [
+            new(GovernorCallKind.ArmRead, 1),
+            new(GovernorCallKind.ArmWrite, 1),
+            new(GovernorCallKind.ComputeUpdateVm, 1),
+        ],
+        HostCallKind.Restart =>
+        [
+            new(GovernorCallKind.ArmWrite, 1),
+            new(GovernorCallKind.ComputeUpdateVm, 1),
+        ],
+        HostCallKind.RemoveGuestStep => [new(GovernorCallKind.ArmDelete, 1)],
+        HostCallKind.SetDrainOn or HostCallKind.SetDrainOff =>
+        [
+            new(GovernorCallKind.ArmRead, 1),
+            new(GovernorCallKind.ArmWrite, 1),
+        ],
+        _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+    };
 
     private static void ProcessOperationalObservation(
         ReconcileExamState exam,

@@ -18,9 +18,10 @@ public sealed record AzureAvdReadinessOptions
     public TimeSpan MaximumHeartbeatAge { get; init; } = TimeSpan.FromMinutes(10);
 
     /// <summary>
-    /// Waar als alleen fatale controles tellen: een host met status NeedsAssistance
-    /// (alleen niet-fatale controles mislukt) is dan ook bruikbaar. Standaard moet
-    /// de host Available zijn zonder een enkele mislukte controle.
+    /// Waar als een host met status NeedsAssistance (alleen niet-fatale controles
+    /// mislukt) meteen als gereed telt. Standaard moet de host Available zijn zonder
+    /// een enkele mislukte controle; de waarneming meldt apart of hij bruikbaar is,
+    /// en de hoststappen wachten daar eerst een instelbare tijd mee.
     /// </summary>
     public bool AcceptNeedsAssistance { get; init; }
 }
@@ -195,7 +196,8 @@ public sealed class AzureAvdGateway : IAvdGateway
             observedAt,
             host.Id,
             !host.AllowNewSession,
-            host.LastHeartbeat);
+            host.LastHeartbeat,
+            (Is(host.Status, "Available") || Is(host.Status, "NeedsAssistance")) && alive);
     }
 
     private static bool HasFailedCheck(JsonElement properties) =>

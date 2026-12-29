@@ -569,7 +569,12 @@ public sealed record AvdObservation(
     /// <summary>Werkelijke teruggelezen drainstand; true betekent dat nieuwe sessies zijn geblokkeerd.</summary>
     bool? DrainModeEnabled = null,
     /// <summary>Laatste hartslag die AVD noemt; leeg als er geen is gemeld.</summary>
-    DateTimeOffset? LastHeartbeatUtc = null);
+    DateTimeOffset? LastHeartbeatUtc = null,
+    /// <summary>
+    /// Waar als gebruikers kunnen verbinden: Available of NeedsAssistance (alleen
+    /// niet-fatale controles mislukt) met een verse hartslag.
+    /// </summary>
+    bool SessionHostUsable = false);
 
 /// <summary>
 /// Leest de AVD-registratie en drainstatus zonder een AVD-schrijfactie uit te voeren.
