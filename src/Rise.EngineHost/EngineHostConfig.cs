@@ -74,6 +74,17 @@ public sealed record EngineHostConfig
     /// </summary>
     public bool RecoverDegradedHosts { get; init; } = true;
 
+    /// <summary>
+    /// Minutes a ready host may fail its health checks before it is replaced.
+    /// </summary>
+    public int DegradedMinutes { get; init; } = 10;
+
+    /// <summary>
+    /// A VM that fails for a reason Azure does not name is replaced elsewhere and
+    /// reported. Off: its place waits for a person.
+    /// </summary>
+    public bool ReplaceUnknownFailures { get; init; } = true;
+
     public required EngineHostAvdConfig Avd { get; init; }
 
     /// <summary>Resource group for the VMs per region; default the group of the subnet.</summary>
@@ -259,6 +270,7 @@ public static partial class EngineHostConfigReader
         Require(config.BatchSizeFraction is > 0 and <= 1, "batchSizeFraction is more than 0 and at most 1.");
         Require(config.RolloutAttemptFactor >= 1, "rolloutAttemptFactor is at least 1.");
         Require(config.HostReplacementMinutes > 0, "hostReplacementMinutes is at least 1.");
+        Require(config.DegradedMinutes > 0, "degradedMinutes is at least 1.");
         Require(config.AvdReadiness.MaximumHeartbeatAgeMinutes > 0, "avdReadiness.maximumHeartbeatAgeMinutes is more than 0.");
         Require(config.Loop.IntervalSeconds > 0, "loop.intervalSeconds is more than 0.");
         Require(config.Loop.MaxActionsPerTick > 0, "loop.maxActionsPerTick is at least 1.");

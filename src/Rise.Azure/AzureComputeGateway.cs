@@ -959,7 +959,7 @@ public sealed class AzureComputeGateway :
                 "Failed",
                 StringComparison.OrdinalIgnoreCase) == true
                 ? new FailureSignal(
-                    failureCode ?? "ProvisioningFailed",
+                    failureCode ?? FailureSignal.UncodedProvisioningFailure,
                     null,
                     failureMessage,
                     callKind: GovernorCallKind.ComputeHighCostGet)

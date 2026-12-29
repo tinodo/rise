@@ -730,7 +730,8 @@ public sealed class ReconcileFixTests
                         "FutureControlPlaneCode")),
             ],
             GovernorSnapshot.Empty,
-            fixture.Now);
+            fixture.Now,
+            new ReconcileParameters { ReplaceUnknownFailures = false });
 
         var updated = result.Seats.Single();
         Assert.AreEqual(
@@ -742,9 +743,37 @@ public sealed class ReconcileFixTests
         Assert.AreNotEqual(
             FailureReason.OperatorAction,
             updated.FailureReason);
+        Assert.AreEqual(1, updated.Attempt);
         Assert.IsTrue(result.Actions.Any(
             action =>
                 action.Kind == ReconcileActionKind.NotifyHuman));
+    }
+
+    [TestMethod]
+    public void UnknownFailure_IsReplacedByDefaultAndAPersonIsStillTold()
+    {
+        var fixture = TwoPoolFixture();
+        var seat = Creating(
+            fixture.Plan,
+            fixture.Plan.Pools[0].Pool.Key);
+        var result = Reconciler.Decide(
+            new ReconcileExamState(fixture.Plan, [seat]),
+            [
+                new VmObservation(
+                    seat.Resources.VmName,
+                    "Failed",
+                    error: new FailureSignal(
+                        "FutureControlPlaneCode")),
+            ],
+            GovernorSnapshot.Empty,
+            fixture.Now);
+
+        var updated = result.Seats.Single();
+        Assert.AreEqual(2, updated.Attempt);
+        Assert.AreNotEqual(SeatState.Abandoned, updated.State);
+        Assert.IsTrue(result.Actions.Any(
+            action => action.Kind == ReconcileActionKind.NotifyHuman
+                && action.HumanNotification?.Options.Any(option => option.Code == "check-cause") == true));
     }
 
     [TestMethod]
@@ -1073,6 +1102,39 @@ public sealed class ReconcileFixTests
 
         Assert.AreEqual(2, replaced.Attempt);
         Assert.AreEqual(creating.Pool, replaced.Pool);
+        Assert.IsFalse(second.Actions.Any(
+            action => action.Kind == ReconcileActionKind.Adopt));
+        Assert.AreEqual(2, second.Seats.Single().Attempt);
+    }
+
+    [TestMethod]
+    public void Decide_DiscardedUnhealthyHostIsNeverAdoptedAgain()
+    {
+        var fixture = TwoPoolFixture();
+        var creating = Creating(
+            fixture.Plan,
+            fixture.Plan.Pools[0].Pool.Key);
+        var failed = SeatStateMachine.Transition(
+            creating,
+            SeatState.Failed,
+            fixture.Now,
+            FailureReason.HealthCheckFailed);
+        var first = Reconciler.Decide(
+            new ReconcileExamState(fixture.Plan, [failed]),
+            [],
+            GovernorSnapshot.Empty,
+            fixture.Now,
+            new ReconcileParameters(avdEnabled: false));
+
+        var later = fixture.Now.AddSeconds(1);
+        var second = Reconciler.Decide(
+            first.Exams.Single(),
+            [ReadyObservation(creating.Resources.VmName, later)],
+            PrimeCleanup(creating.Pool),
+            later,
+            new ReconcileParameters(avdEnabled: false));
+
+        Assert.AreEqual(2, first.Seats.Single().Attempt);
         Assert.IsFalse(second.Actions.Any(
             action => action.Kind == ReconcileActionKind.Adopt));
         Assert.AreEqual(2, second.Seats.Single().Attempt);

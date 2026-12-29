@@ -273,6 +273,12 @@ public sealed record VmObservation
             "Canceled",
             StringComparison.OrdinalIgnoreCase) == true;
 
+    /// <summary>Mislukt zonder bekende reden.</summary>
+    public bool IsUncodedFailure =>
+        IsTerminalFailure
+        && (Error?.Code is null
+            || Error.Code == FailureSignal.UncodedProvisioningFailure);
+
     public bool HasCurrentReadyEvidence =>
         SessionHostReady == true
         && ProbeSucceeded == true
@@ -1012,6 +1018,12 @@ public sealed record ReconcileParameters
     /// Degraded host is replaced once the degraded window has passed.
     /// </summary>
     public bool RecoverDegradedHosts { get; init; } = true;
+
+    /// <summary>
+    /// A failure Azure gives no known reason for is replaced through the ladder
+    /// and reported to a person. Without it such a seat waits for a person.
+    /// </summary>
+    public bool ReplaceUnknownFailures { get; init; } = true;
 
     /// <summary>
     /// Set to have running VMs go through the host steps (guest scripts,
@@ -2371,7 +2383,7 @@ public static class Reconciler
                 .Where(intent => intent.Phase
                     is CleanupPhase.UncertainOutcome
                     or CleanupPhase.VmDeletePending)
-                .Where(intent => !FailedInGuest(
+                .Where(intent => !DiscardedAsHost(
                     original,
                     intent.Resources.Attempt))
                 .OrderBy(intent => intent.Resources.Attempt)
@@ -2471,6 +2483,7 @@ public static class Reconciler
             var failure = original.CurrentFailure?.LifecycleClass is null
                 && observation is not null
                 && observation.IsTerminalFailure
+                && !(observation.IsUncodedFailure && original.CurrentFailure is not null)
                 && observationIsCurrent
                 ? observation.Error is { } error
                     ? FailureClassifier.Classify(error)
@@ -2811,12 +2824,19 @@ public static class Reconciler
         }
     }
 
-    // Engine design 3.6: a host discarded after a guest step stays discarded,
-    // also while its VM still runs.
-    private static bool FailedInGuest(Seat seat, int attempt) =>
+    // Engine design 3.6: a host discarded after a guest step or a lost health check
+    // stays discarded, also while its VM still runs.
+    private static bool DiscardedAsHost(Seat seat, int attempt) =>
         seat.AttemptHistory.Any(record =>
             record.Attempt == attempt
-            && record.Classification?.LifecycleClass is not null);
+            && (record.Classification?.LifecycleClass is not null
+                || record.Reason is FailureReason.JoinFailed
+                    or FailureReason.AgentNotRegistered
+                    or FailureReason.HealthCheckFailed
+                    or FailureReason.ProbeFailed
+                    or FailureReason.FirstStartFailed
+                    or FailureReason.RestartFailed
+                    or FailureReason.EnforcementNotProven));
 
     // A running VM goes through the host steps on what was read for its current step. The next step is stored
     // before its call is sent, so a tick that stops halfway does not send it twice.
@@ -3587,7 +3607,8 @@ public static class Reconciler
             WithoutStoppedPools(blocked, stops),
             context.Parameters.RequireFreshK1,
             input.State.Plan.Specification.AllowedRegions,
-            context.Parameters.HostReplacementTime));
+            context.Parameters.HostReplacementTime,
+            context.Parameters.ReplaceUnknownFailures));
         var kind = ladder.Action switch
         {
             LadderAction.NotifyHuman =>
@@ -3749,6 +3770,32 @@ public static class Reconciler
             context,
             output.State,
             classification);
+
+        if (ladder.CreatesNewAttempt
+            && classification.Kind == FailureKind.Unknown
+            && context.CanAddLocal)
+        {
+            const string reason = "FR-K6-05 / unknown failure: replaced automatically, check the cause";
+            AddAction(
+                Action(
+                    ReconcileActionKind.NotifyHuman,
+                    input.State.ExamId,
+                    failed.SeatNumber,
+                    failed.Pool,
+                    output.Resources,
+                    output.Version,
+                    rule: reason,
+                    context: context,
+                    humanNotification: Human(
+                        reason,
+                        input.State.Plan.Specification.DeadlineUtc - nowUtc,
+                        input.Risk?.SuccessProbabilityByDeadline,
+                        [new("check-cause", "Check why this create failed", null)])),
+                nowUtc,
+                context,
+                output.State,
+                classification);
+        }
     }
 
     private static bool TryProcessCleanup(

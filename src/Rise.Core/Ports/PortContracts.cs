@@ -574,7 +574,11 @@ public sealed record AvdObservation(
     /// Waar als gebruikers kunnen verbinden: Available of NeedsAssistance (alleen
     /// niet-fatale controles mislukt) met een verse hartslag.
     /// </summary>
-    bool SessionHostUsable = false);
+    bool SessionHostUsable = false,
+    /// <summary>Status zoals AVD die meldt, bijvoorbeeld Upgrading; alleen voor het log.</summary>
+    string? Status = null,
+    /// <summary>Namen van de mislukte healthchecks, gescheiden door komma's.</summary>
+    string? FailedHealthChecks = null);
 
 /// <summary>
 /// Leest de AVD-registratie en drainstatus zonder een AVD-schrijfactie uit te voeren.

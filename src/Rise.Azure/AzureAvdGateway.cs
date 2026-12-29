@@ -158,7 +158,7 @@ public sealed class AzureAvdGateway : IAvdGateway
                 computerName,
                 Text(properties, "resourceId"),
                 Text(properties, "status") ?? string.Empty,
-                HasFailedCheck(properties),
+                FailedChecks(properties),
                 Boolean(properties, "allowNewSession"),
                 Time(properties, "lastHeartBeat"));
         }
@@ -186,7 +186,7 @@ public sealed class AzureAvdGateway : IAvdGateway
     {
         var healthy = options.AcceptNeedsAssistance
             ? Is(host.Status, "Available") || Is(host.Status, "NeedsAssistance")
-            : Is(host.Status, "Available") && !host.HasFailedCheck;
+            : Is(host.Status, "Available") && host.FailedChecks is null;
         var alive = host.LastHeartbeat is { } beat
             && observedAt - beat <= options.MaximumHeartbeatAge;
         return new AvdObservation(
@@ -197,15 +197,29 @@ public sealed class AzureAvdGateway : IAvdGateway
             host.Id,
             !host.AllowNewSession,
             host.LastHeartbeat,
-            (Is(host.Status, "Available") || Is(host.Status, "NeedsAssistance")) && alive);
+            (Is(host.Status, "Available") || Is(host.Status, "NeedsAssistance")) && alive,
+            host.Status,
+            host.FailedChecks);
     }
 
-    private static bool HasFailedCheck(JsonElement properties) =>
-        properties.ValueKind == JsonValueKind.Object
-        && properties.TryGetProperty("sessionHostHealthCheckResults", out var checks)
-        && checks.ValueKind == JsonValueKind.Array
-        && checks.EnumerateArray().Any(check =>
-            Is(Text(check, "healthCheckResult"), "HealthCheckFailed"));
+    // The names of the failed checks, or null when none failed.
+    private static string? FailedChecks(JsonElement properties)
+    {
+        if (properties.ValueKind != JsonValueKind.Object
+            || !properties.TryGetProperty("sessionHostHealthCheckResults", out var checks)
+            || checks.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        var failed = checks.EnumerateArray()
+            .Where(check => Is(Text(check, "healthCheckResult"), "HealthCheckFailed"))
+            .Select(check => Text(check, "healthCheckName") ?? "UnnamedCheck")
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .ToArray();
+        return failed.Length == 0 ? null : string.Join(",", failed);
+    }
 
     private static string? Text(JsonElement element, string name) =>
         element.ValueKind == JsonValueKind.Object
@@ -260,7 +274,7 @@ public sealed class AzureAvdGateway : IAvdGateway
         string ComputerName,
         string? VirtualMachineId,
         string Status,
-        bool HasFailedCheck,
+        string? FailedChecks,
         bool? AllowNewSession,
         DateTimeOffset? LastHeartbeat);
 }

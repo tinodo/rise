@@ -127,7 +127,8 @@ public sealed record LadderInput
         IEnumerable<PoolKey>? blockedPools = null,
         bool requireFreshK1 = false,
         IEnumerable<string>? allowedRegions = null,
-        TimeSpan? hostReplacementTime = null)
+        TimeSpan? hostReplacementTime = null,
+        bool replaceUnknownFailures = false)
     {
         ArgumentNullException.ThrowIfNull(seat);
         ArgumentNullException.ThrowIfNull(failure);
@@ -231,6 +232,7 @@ public sealed record LadderInput
                 .Distinct(StringComparer.Ordinal)
                 .Order(StringComparer.Ordinal));
         HostReplacementTime = hostReplacementTime ?? TimeSpan.Zero;
+        ReplaceUnknownFailures = replaceUnknownFailures;
     }
 
     public Seat Seat { get; }
@@ -266,6 +268,8 @@ public sealed record LadderInput
     public IReadOnlyList<string> AllowedRegions { get; }
 
     public TimeSpan HostReplacementTime { get; }
+
+    public bool ReplaceUnknownFailures { get; }
 
     private static void ValidateUtc(
         DateTimeOffset value,
@@ -326,7 +330,9 @@ public static class Ladder
             return Human("FR-K6-05 / deadline reached");
         }
 
-        if (input.Failure.Kind == FailureKind.Unknown)
+        // An unknown cause is treated like a pool problem: any other permitted pool may help.
+        var unknown = input.Failure.Kind == FailureKind.Unknown;
+        if (unknown && !input.ReplaceUnknownFailures)
         {
             return Human(
                 "FR-K6-05 / unknown failure class is recorded and not retried");
@@ -399,7 +405,7 @@ public static class Ladder
             input.Seat.HighestAttemptIssued < 9;
 
         if (canIssueAttempt
-            && input.Failure.AllowsZoneFallback)
+            && (input.Failure.AllowsZoneFallback || unknown))
         {
             var otherZone = eligible.FirstOrDefault(pool =>
                 SameSubscriptionAndRegion(pool.Key, input.Seat.Pool)
@@ -418,7 +424,7 @@ public static class Ladder
         }
 
         if (canIssueAttempt
-            && input.Failure.AllowsVmSizeFallback)
+            && (input.Failure.AllowsVmSizeFallback || unknown))
         {
             var otherSize = eligible.FirstOrDefault(pool =>
                 SameSubscriptionAndRegion(pool.Key, input.Seat.Pool)
@@ -479,7 +485,7 @@ public static class Ladder
         {
             var seatLocalPool = eligible.FirstOrDefault(pool =>
                 pool.Key == input.Seat.Pool);
-            if (input.Failure.Scope == FailureScope.Seat
+            if ((input.Failure.Scope == FailureScope.Seat || unknown)
                 && seatLocalPool is not null
                 && canIssueAttempt)
             {

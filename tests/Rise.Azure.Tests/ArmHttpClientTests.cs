@@ -118,6 +118,23 @@ public sealed class ArmHttpClientTests
     }
 
     [TestMethod]
+    [DataRow("""{"error":{"code":"DeploymentFailed","message":"outer","details":[{"code":"ResourceDeploymentFailure","details":[{"code":"SkuNotAvailable","message":"inner"}]}]}}""", "SkuNotAvailable", "inner")]
+    [DataRow("""{"error":{"code":"InvalidParameter","message":"outer","details":[{"code":"Other","message":"inner"}]}}""", "InvalidParameter", "outer")]
+    [DataRow("""{"error":{"code":"ResourceOperationFailure","message":"outer","details":[]}}""", "ResourceOperationFailure", "outer")]
+    public async Task ReadError_LooksUnderWrapperCodesOnly(string body, string code, string message)
+    {
+        var handler = new QueueHandler(_ => QueueHandler.Json(HttpStatusCode.Conflict, body));
+        using var client = new ArmHttpClient(new FakeCredential(), handler);
+
+        var response = await client.SendAsync(
+            HttpMethod.Put,
+            new Uri("https://management.azure.com/item"));
+
+        Assert.AreEqual(code, response.ReadErrorCode());
+        Assert.AreEqual(message, response.ReadErrorMessage());
+    }
+
+    [TestMethod]
     public async Task SendAsync_ParsesHttpDateRetryAfter()
     {
         var now = new DateTimeOffset(

@@ -94,6 +94,19 @@ public sealed class LadderTests
     }
 
     [TestMethod]
+    public void Decide_UnknownGetsANewAttemptWhenReplacingIsOn()
+    {
+        var fixture = Fixture();
+        var decision = Ladder.Decide(Input(
+            fixture,
+            FailureClassifier.Classify("FutureFailure"),
+            replaceUnknownFailures: true));
+
+        Assert.IsTrue(decision.CreatesNewAttempt);
+        Assert.AreNotEqual(LadderAction.NotifyHuman, decision.Action);
+    }
+
+    [TestMethod]
     public void Decide_ReadyBufferCoversShortage()
     {
         var pool = PlannerTestData.Pool(
@@ -232,7 +245,8 @@ public sealed class LadderTests
         IReadOnlyList<PoolCapacityAnswer>? pools = null,
         long readyBufferSeats = 0,
         TimeSpan? hostReplacementTime = null,
-        DateTimeOffset? deadlineUtc = null)
+        DateTimeOffset? deadlineUtc = null,
+        bool replaceUnknownFailures = false)
     {
         pools ??= fixture.Plan.PoolDispositions
             .Where(disposition => disposition.Eligible)
@@ -253,7 +267,8 @@ public sealed class LadderTests
             jitterSeed: 77,
             shortagePlaces: 1,
             readyBufferSeats: readyBufferSeats,
-            hostReplacementTime: hostReplacementTime);
+            hostReplacementTime: hostReplacementTime,
+            replaceUnknownFailures: replaceUnknownFailures);
     }
 
     private static FixtureData Fixture()
