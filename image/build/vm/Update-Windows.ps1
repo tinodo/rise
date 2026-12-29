@@ -32,6 +32,14 @@
 # het resultaat van de installatie, ISystemInformation.RebootRequired of een van de registersleutels (Windows Update
 # RebootRequired, CBS RebootPending) een herstart vraagt. De uitvoer blijft onder de 3500 bytes: Run Command bewaart alleen het
 # laatste deel.
+#
+# Wat een pas installeerde, staat vlak voor het resultaat: een regel per geinstalleerde update (ook een die met fouten is
+# geinstalleerd) in de vorm
+#   GEINSTALLEERD <KB-nummer of -> | <titel, hoogstens 80 tekens>
+# en bij meer dan 15 updates na de vijftiende regel GEINSTALLEERD +N meer. Het KB-nummer komt van WUA (KBArticleIDs); een update
+# zonder KB-nummer krijgt een streepje, en staat het KB-nummer ook als (KB1234567) achter de titel, dan valt dat daar weg. De
+# pijplijn leest de regels voor de samenvatting van de bouw (Get-VmWindowsUpdateItem in VmBuild.Lib.ps1). Ze staan achteraan, dus de
+# inkorting van Write-Report laat ze staan: hoogstens 16 regels van hoogstens 110 tekens.
 [CmdletBinding()]
 param(
     [switch] $Apply,
@@ -52,6 +60,8 @@ $ConfirmPreference = 'None'
 $script:Lines = New-Object System.Collections.Generic.List[string]
 $script:ListLimit = 10
 $script:ResultLimit = 15
+$script:InstalledListLimit = 15
+$script:TitleLimit = 80
 $script:ServiceNames = @('wuauserv', 'bits', 'cryptsvc', 'usosvc')
 $script:OptionalServices = @('usosvc')
 $script:NoUpdate = '80240024'
@@ -266,6 +276,29 @@ function Get-UpdateResult {
     return [pscustomobject]@{ Code = $code; HResult = $hresult; Hex = ('{0:x8}' -f $hresult) }
 }
 
+# Het KB-nummer en de ingekorte titel van een update, voor de lijst van wat een pas installeerde. WUA geeft de KB-nummers als een lijst met
+# alleen cijfers (KBArticleIDs); het eerste telt. Een update zonder KB-nummer (of een object dat de eigenschap niet heeft) krijgt een streepje. Staat het
+# KB-nummer ook als (KB1234567) achter de titel, dan valt dat daar weg: het staat al apart.
+function Get-UpdateLabel {
+    param($Update)
+    $kb = '-'
+    try {
+        foreach ($id in @($Update.KBArticleIDs)) {
+            $text = ([string] $id).Trim()
+            if ($text -match '^[0-9]{4,9}$') { $kb = 'KB' + $text; break }
+        }
+    }
+    catch {
+        $kb = '-'
+    }
+    $title = ''
+    try { $title = [string] $Update.Title } catch { $title = '' }
+    if ($kb -ne '-') { $title = $title -replace ('\s*\(' + [regex]::Escape($kb) + '\)\s*$'), '' }
+    $short = ConvertTo-AsciiText -Text $title.Trim() -MaxLength $script:TitleLimit
+    if ($short.Length -eq 0) { $short = '(geen titel)' }
+    return [pscustomobject]@{ Kb = $kb; Title = $short }
+}
+
 function Invoke-UpdatePass {
     param([hashtable] $P, [string[]] $Patterns)
 
@@ -464,6 +497,19 @@ function Invoke-UpdatePass {
         if ($item.Installed) { $installed++ }
         elseif ($item.Failed) { $failed++ }
         elseif ($item.Skip) { $skipped++ }
+    }
+    # Wat deze pas installeerde, een regel per update (ook een die met fouten is geinstalleerd): GEINSTALLEERD <KB-nummer of -> | <titel>. Meer dan InstalledListLimit updates:
+    # de rest is een regel GEINSTALLEERD +N meer. De regels staan vlak voor het resultaat, zodat de inkorting van Write-Report ze laat staan.
+    $listedInstalled = 0
+    foreach ($item in $items) {
+        if (-not $item.Installed) { continue }
+        if ($listedInstalled -ge $script:InstalledListLimit) {
+            Add-Line ('GEINSTALLEERD +' + ($installed - $listedInstalled) + ' meer')
+            break
+        }
+        $listedInstalled++
+        $updateLabel = Get-UpdateLabel -Update $item.Update
+        Add-Line ('GEINSTALLEERD ' + $updateLabel.Kb + ' | ' + $updateLabel.Title)
     }
     Add-Line ('Resultaat: geinstalleerd ' + $installed + ', mislukt ' + $failed + ', niets te doen ' + $skipped)
     $rebootAfter = Get-RebootReason -P $P

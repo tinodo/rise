@@ -74,6 +74,11 @@ function Get-FakeRunResult {
         $report = @($o.WuPasses)[[math]::Min($pass - 1, @($o.WuPasses).Count - 1)]
         if ($o.WuNoSentinel) { $extra.Add('geen sentinel') }
         else {
+            # Update-Windows.ps1 schrijft voor het resultaat een regel per geinstalleerde update (GEINSTALLEERD <KB-nummer of -> | <titel>) en, bij meer dan 15, een regel met de rest.
+            if ($report.ContainsKey('items')) {
+                foreach ($item in @($report.items)) { $extra.Add('GEINSTALLEERD ' + $(if ($item.kb) { $item.kb } else { '-' }) + ' | ' + $item.title) }
+            }
+            if ($report.ContainsKey('more')) { $extra.Add('GEINSTALLEERD +' + $report.more + ' meer') }
             $extra.Add(('RISE-WU {"installed":' + $report.installed + ',"failed":' + $report.failed + ',"remaining":' + $report.remaining + ',"rebootRequired":' + ([string] $report.reboot).ToLowerInvariant() + '}'))
             # Update-Windows.ps1 schrijft zelf ook EXIT=<code> achter de resultaatregel; het omhulsel zet er zijn eigen regels achter.
             $extra.Add('EXIT=0')
@@ -1349,6 +1354,62 @@ function Remove-Item {
         Assert-Failure -Action { Invoke-VmWindowsUpdate -Session $session -Step $updateStep } 'geen regel RISE-WU' 'zonder resultaatregel van Update-Windows.ps1'
     }
 
+    Invoke-ImageTest -Name 'Windows Update: de samenvatting krijgt onder de regel van de passes per pass de lijst van geinstalleerde updates (KB-nummer en titel), zonder ID''s en zonder opmaaktekens' -Action {
+        $passes = @(
+            @{ installed = 3; failed = 0; remaining = 0; reboot = $true; items = @(
+                    @{ kb = 'KB5070001'; title = '2026-12 Cumulative Update for Windows 11 Version 25H2 for x64-based Systems' },
+                    @{ kb = 'KB890830'; title = 'Windows Malicious Software Removal Tool x64 - v5.140' },
+                    @{ kb = ''; title = 'Een update zonder KB-nummer' }) },
+            @{ installed = 2; failed = 0; remaining = 0; reboot = $false; items = @(
+                    @{ kb = 'KB5070002'; title = 'Update <b>vet</b> met `code` en een id 00000000-0000-0000-0000-000000000123' },
+                    @{ kb = 'KB5070003'; title = ('Tweede update ' + ('x' * 200)) }) },
+            @{ installed = 0; failed = 0; remaining = 0; reboot = $false })
+        New-VmFake -Options @{ WuPasses = $passes }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        $reports = @(Invoke-VmWindowsUpdate -Session $session -Step $updateStep)
+        Assert-Equal 3 $reports.Count 'drie passes'
+        Assert-Equal 3 @($reports[0].Items).Count 'pass 1 meldt drie updates'
+        Assert-Equal 0 @($reports[2].Items).Count 'pass 3 installeerde niets en meldt niets'
+        $notes = @($session.Notes | Where-Object { $_ -like 'Windows Update:*' })
+        Assert-Equal 1 $notes.Count 'een punt in de samenvatting, met de lijst eronder'
+        $lines = @($notes[0] -split "`n")
+        Assert-Equal 'Windows Update: 3 pass(es); pass 1: 3 geinstalleerd, 0 mislukt; pass 2: 2 geinstalleerd, 0 mislukt; pass 3: 0 geinstalleerd, 0 mislukt.' $lines[0] 'de eerste regel is die van de passes, ongewijzigd'
+        Assert-Equal '  - pass 1: 3 geinstalleerd' $lines[1] 'pass 1 als geneste kop'
+        Assert-Equal '    - KB5070001: 2026-12 Cumulative Update for Windows 11 Version 25H2 for x64-based Systems' $lines[2] 'KB-nummer en titel'
+        Assert-Equal '    - KB890830: Windows Malicious Software Removal Tool x64 - v5.140' $lines[3] 'ook een KB-nummer van zes cijfers'
+        Assert-Equal '    - zonder KB: Een update zonder KB-nummer' $lines[4] 'een update zonder KB-nummer'
+        Assert-Equal '  - pass 2: 2 geinstalleerd' $lines[5] 'pass 2'
+        Assert-True ($lines[6] -eq '    - KB5070002: Update ?b?vet?/b? met ?code? en een id <id>') ('opmaaktekens worden een vraagteken en een id wordt weggelaakt: ' + $lines[6])
+        Assert-True ($lines[7].StartsWith('    - KB5070003: Tweede update x') -and $lines[7].EndsWith('...') -and $lines[7].Length -le 120) ('een lange titel is ingekort: ' + $lines[7])
+        Assert-Equal 8 $lines.Count 'pass 3 staat er niet in: er is niets geinstalleerd'
+        Assert-True (-not (Test-TextContainsGuid -Text ($lines -join "`n"))) 'geen GUID in de samenvatting'
+        Assert-True ($session.Warnings.Count -eq 0) 'geen waarschuwing'
+
+        # Een lijst die niet klopt met het aantal: onvolledig (de uitvoer van een Run Command is begrensd) of afwezig (een script van voor deze regels). Meer dan vijftien: de rest.
+        $passes = @(
+            @{ installed = 3; failed = 0; remaining = 0; reboot = $true; items = @(@{ kb = 'KB5080001'; title = 'Eerste' }, @{ kb = 'KB5080002'; title = 'Tweede' }) },
+            @{ installed = 20; failed = 0; remaining = 0; reboot = $false; items = @(1..15 | ForEach-Object { @{ kb = 'KB60000' + $_; title = 'Update ' + $_ } }); more = 5 },
+            @{ installed = 1; failed = 0; remaining = 0; reboot = $false },
+            @{ installed = 0; failed = 0; remaining = 0; reboot = $false })
+        New-VmFake -Options @{ WuPasses = $passes }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        $step = [ordered]@{}
+        foreach ($key in $updateStep.Keys) { $step[$key] = $updateStep[$key] }
+        $step['maxPasses'] = 4
+        $reports = @(Invoke-VmWindowsUpdate -Session $session -Step $step)
+        Assert-Equal 4 $reports.Count 'vier passes'
+        $lines = @(@($session.Notes | Where-Object { $_ -like 'Windows Update:*' })[0] -split "`n")
+        Assert-Equal '  - pass 1: 3 geinstalleerd, in de lijst 2 (de uitvoer van een Run Command is begrensd, dus een regel kan ontbreken)' $lines[1] 'een onvolledige lijst zegt dat'
+        Assert-Equal '  - pass 2: 20 geinstalleerd' $lines[4] 'twintig geinstalleerd, vijftien in de lijst en vijf als rest: de lijst is volledig'
+        Assert-Equal '    - en 5 meer (niet in de lijst van het script)' $lines[20] 'de rest staat onderaan'
+        Assert-Equal '  - pass 3: 1 geinstalleerd, zonder lijst: de uitvoer van de pass had geen regels GEINSTALLEERD' $lines[21] 'een pass zonder regels GEINSTALLEERD zegt dat'
+        Assert-Equal 22 $lines.Count 'pass 4 staat er niet in'
+    }
+
     # --- Extensies van het beleid ---
 
     $fixtureCaptureScript = [pscustomobject]@{ scriptUri = "https://raw.githubusercontent.com/tinodo/rise/$sha/image/build/vm/Prepare-Capture.ps1"; sha256Checksum = ('f' * 64) }
@@ -1810,6 +1871,7 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
         $captureSource = Get-Content -LiteralPath (Join-Path $vmDirectory 'Prepare-Capture.ps1') -Raw
         Assert-True ($updateSource.Contains('RISE-WU {"installed":') -and $updateSource.Contains('"failed":') -and $updateSource.Contains('"remaining":') -and $updateSource.Contains('"rebootRequired":')) 'RISE-WU met installed, failed, remaining en rebootRequired'
         Assert-True ($updateSource -match "'EXIT=' \+ \`$ExitCode") 'Update-Windows.ps1 schrijft zelf ook EXIT=: het omhulsel van de pipeline zet er zijn eigen regels achter'
+        Assert-True ($updateSource.Contains("Add-Line ('GEINSTALLEERD ' + ") -and $updateSource.Contains("Add-Line ('GEINSTALLEERD +' + ")) 'Update-Windows.ps1 meldt per geinstalleerde update een regel GEINSTALLEERD (KB-nummer en titel) en bij een lange lijst GEINSTALLEERD +N meer: de pipeline leest ze voor de samenvatting'
         Assert-True ($captureSource.Contains('RISE-CAPTURE {"ok":true,"state":"')) 'RISE-CAPTURE met ok en state'
         Assert-True ($captureSource.Contains('RISE-MARK {"ok":true,"marked":true}') -and $captureSource.Contains('RISE-MARK {"ok":false,"reason":"')) 'RISE-MARK met ok en marked, en bij een mislukking met ok false en de reden'
         $markLine = 'RISE-MARK {"ok":true,"marked":true}'
