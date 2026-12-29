@@ -41,10 +41,12 @@ function Get-RequiredResourceProvider {
     return @($script:RequiredResourceProviders)
 }
 
-# Retailprijzen van 21 december 2026 voor West Europe, in euro per uur, met de Windows-meter (nota i5, ontwerp 7).
+# Retailprijzen van 21 december 2026 voor West Europe, in euro per uur, met de Windows-meter (nota i5, ontwerp 7). Standard_D4s_v6: Retail
+# Prices API, 29 december 2026, meter 'Virtual Machines Dsv6 Series Windows'.
 $script:VmHourlyPriceEur = @{
     'Standard_D4ds_v5' = 0.4157
     'Standard_D4s_v5' = 0.3774
+    'Standard_D4s_v6' = 0.3883
 }
 
 # Het testnetwerk van een test-VM (NAT gateway en het openbare IP-adres van die gateway), in euro per uur. Bron: Retail Prices
@@ -168,6 +170,28 @@ function Get-WindowsUpdateSettings {
         ExcludeTitles = @($script:WindowsUpdateExcludeTitles)
         Limit = [int] $script:WindowsUpdateLimit
     }
+}
+
+# De schijfcontrollers die de image-definitie noemt (diskControllers): standaard alleen SCSI. De configuratie is de enige bron; de definitie volgt haar bij elke bouw
+# (gallery.bicep schrijft haar opnieuw). SCSI hoort er altijd bij en de volgorde is vast (SCSI, dan NVMe), zodat de waarde van de eigenschap niet van de volgorde in de
+# configuratie afhangt.
+function Get-DiskControllerSetting {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [object] $Config
+    )
+
+    $types = @(@(Get-OptionalProperty -InputObject $Config -Name 'diskControllers' -Default @('SCSI')) | ForEach-Object { [string] $_ })
+    foreach ($type in $types) {
+        if ($type -cnotin 'SCSI', 'NVMe') {
+            throw "Onbekende schijfcontroller: $type. Toegestaan zijn SCSI en NVMe."
+        }
+    }
+    if ($types -cnotcontains 'SCSI') {
+        throw 'SCSI hoort altijd bij de schijfcontrollers.'
+    }
+    return @(@('SCSI', 'NVMe') | Where-Object { $types -ccontains $_ })
 }
 
 # Sysprep bij de bouwmethode vm (buildVm.sysprepStrategy, buildVm.sysprepTimeoutMinutes en buildVm.sysprepLab). TimeoutMinutes is $null als de configuratie geen
@@ -347,6 +371,11 @@ function Assert-ImageConfig {
     }
 
     $postBuild = Get-OptionalProperty -InputObject $config -Name 'postBuild'
+    # De schijfcontrollers van de image-definitie (diskControllers): het schema bewaakt de waarden, deze regel bewaakt dat SCSI er altijd bij hoort.
+    $diskControllers = @(Get-OptionalProperty -InputObject $config -Name 'diskControllers' -Default @('SCSI'))
+    if ($diskControllers -cnotcontains 'SCSI') {
+        $problems.Add('diskControllers noemt SCSI niet. SCSI hoort er altijd bij: een definitie met alleen NVMe kan geen VM van een SCSI-maat starten.')
+    }
     if ($null -ne $postBuild) {
         foreach ($galleryName in @(Get-OptionalProperty -InputObject $postBuild -Name 'galleries' -Default @())) {
             if ($names -notcontains ([string] $galleryName).ToLowerInvariant()) {
@@ -388,6 +417,11 @@ function Assert-ImageConfig {
         $safetyNetMinutes = Get-OptionalProperty -InputObject $postBuild -Name 'safetyNetMinutes'
         if ($null -ne $safetyNetMinutes -and [int] $safetyNetMinutes -ne 0 -and ([int] $safetyNetMinutes -lt 5 -or [int] $safetyNetMinutes -gt 30)) {
             $problems.Add("postBuild.safetyNetMinutes is $safetyNetMinutes. Toegestaan is 0 (uit) of 5 tot en met 30 minuten.")
+        }
+        # De schijfcontroller van de test-VM: NVMe vraagt een versie uit een definitie die NVMe noemt, anders weigert Azure de VM ("Disk controller type not supported").
+        $testController = [string] (Get-OptionalProperty -InputObject $postBuild -Name 'diskController' -Default 'SCSI')
+        if ($testController -ceq 'NVMe' -and $diskControllers -cnotcontains 'NVMe') {
+            $problems.Add('postBuild.diskController is NVMe, maar diskControllers noemt NVMe niet: de test-VM start dan uit een versie van een definitie zonder NVMe en Azure weigert de VM. Zet NVMe in diskControllers of zet postBuild.diskController op SCSI.')
         }
         # De gehandhaafde variant (AppControlVariant.Lib.ps1, alleen mode test): de verbodsbasis (denyBase), de toegestane lijst (allowList) of beide gehandhaafd, met een herstelknop.
         $variantSetting = Get-AppControlVariantSetting -Section $postBuild
@@ -1614,8 +1648,6 @@ function New-ImageBuildParameters {
         [Parameter(Mandatory)]
         [datetime] $Now,
 
-        [string[]] $DiskControllerTypes = @('SCSI'),
-
         [bool] $ExcludeFromLatest = $true,
 
         [int] $DeleteAfterHours = 8
@@ -1633,14 +1665,8 @@ function New-ImageBuildParameters {
     if ($PayloadScriptSha256 -notmatch '^[0-9a-f]{64}$') {
         throw 'De SHA-256 van het script voor de VM bestaat uit 64 kleine hexadecimale tekens.'
     }
-    foreach ($type in $DiskControllerTypes) {
-        if ($type -notin 'SCSI', 'NVMe') {
-            throw "Onbekende schijfcontroller: $type. Toegestaan zijn SCSI en NVMe."
-        }
-    }
-    if ($DiskControllerTypes -notcontains 'SCSI') {
-        throw 'SCSI hoort altijd bij de schijfcontrollers.'
-    }
+    # De schijfcontrollers van de definitie komen uit de configuratie (diskControllers), nergens anders vandaan.
+    $diskControllerTypes = @(Get-DiskControllerSetting -Config $Config)
     foreach ($pack in $Config.packs) {
         if ($pack -notmatch '^[a-z][a-z0-9-]{1,38}[a-z0-9]$') {
             throw "Ongeldige pakketnaam: $pack"
@@ -1683,7 +1709,8 @@ function New-ImageBuildParameters {
             galleryName = $gallery.name
             imageDefinitionName = $Config.imageDefinition
             imageSku = $Config.windows.sku
-            diskControllerTypes = @($DiskControllerTypes)
+            diskControllerTypes = @($diskControllerTypes)
+            allowUpdateImage = $true
             tags = $projectTags
         }
         $galleryParameters.Add([pscustomobject]@{
@@ -1971,6 +1998,9 @@ function Get-PostBuildSettings {
         Enabled = (Get-OptionalProperty -InputObject $section -Name 'enabled' -Default $false) -eq $true
         Galleries = @($galleries | ForEach-Object { [string] $_ })
         VmSize = [string] (Get-OptionalProperty -InputObject $section -Name 'vmSize' -Default 'Standard_D4s_v5')
+        # De schijfcontroller van de test-VM (SCSI of NVMe) en de versnelde netwerkverbinding van haar netwerkkaart (de Dsv6-maten vereisen die): zie test-vm.bicep.
+        DiskController = [string] (Get-OptionalProperty -InputObject $section -Name 'diskController' -Default 'SCSI')
+        AcceleratedNetworking = (Get-OptionalProperty -InputObject $section -Name 'acceleratedNetworking' -Default $false) -eq $true
         FirstBootTimeoutMinutes = [int] (Get-OptionalProperty -InputObject $section -Name 'firstBootTimeoutMinutes' -Default 30)
         EntraJoin = (Get-OptionalProperty -InputObject $section -Name 'entraJoin' -Default $true) -ne $false
         PayloadOverlay = (Get-OptionalProperty -InputObject $section -Name 'payloadOverlay' -Default $false) -eq $true
@@ -2324,6 +2354,8 @@ function New-TestVmParameters {
         vmName = $Plan.VmName
         computerName = $Plan.ComputerName
         vmSize = $Settings.VmSize
+        diskControllerType = [string] (Get-OptionalProperty -InputObject $Settings -Name 'DiskController' -Default 'SCSI')
+        enableAcceleratedNetworking = ((Get-OptionalProperty -InputObject $Settings -Name 'AcceleratedNetworking' -Default $false) -eq $true)
         networkName = $Plan.NetworkName
         galleryResourceGroup = $Plan.GalleryResourceGroup
         galleryName = $Plan.Gallery

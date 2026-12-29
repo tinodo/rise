@@ -203,9 +203,7 @@ function Get-RowDetail {
 $work = New-TestWorkspace
 $previousSubscription = $env:AZURE_SUBSCRIPTION_ID
 $previousSummary = $env:GITHUB_STEP_SUMMARY
-$previousDisk = $env:RISE_DISK_CONTROLLERS
 $env:AZURE_SUBSCRIPTION_ID = $subscription
-$env:RISE_DISK_CONTROLLERS = ''
 try {
     Invoke-ImageTest -Name 'Check: alles slaagt, er wordt alleen gelezen en gevalideerd, in de samenvatting staan geen ID''s' -Action {
         $run = Invoke-CheckRun -Name 'ok' -Handler (New-CheckHandler -Locks $galleryLocks -ProbeGuard)
@@ -487,7 +485,6 @@ try {
 finally {
     $env:AZURE_SUBSCRIPTION_ID = $previousSubscription
     $env:GITHUB_STEP_SUMMARY = $previousSummary
-    $env:RISE_DISK_CONTROLLERS = $previousDisk
     Set-AzSafeRunner -Runner $null
     Reset-AzSafeState
     Remove-TestWorkspace -Path $work

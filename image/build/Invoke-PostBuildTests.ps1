@@ -109,7 +109,7 @@ function Invoke-TestVmCycle {
     $guard = $null
     # Wat Azure zonder VM-agent over de VM zegt (BootEvidence.Lib.ps1) hoort bij deze test-VM: de lezingen van een vorige VM zijn weg.
     Reset-BootEvidence
-    Write-SafeLine "Test-VM $($Plan.Index): gallery $($Plan.Gallery), regio $($Plan.Region), maat $($Settings.VmSize), modus $Mode."
+    Write-SafeLine "Test-VM $($Plan.Index): gallery $($Plan.Gallery), regio $($Plan.Region), maat $($Settings.VmSize), schijfcontroller $(Get-OptionalProperty -InputObject $Settings -Name 'DiskController' -Default 'SCSI'), modus $Mode."
     try {
         $result.Stage = 'replicatie'
         $replication = Invoke-TimedStep -Steps $steps -Name 'replicatie' -Clock $clock -Action {
@@ -385,6 +385,12 @@ function Invoke-TestVmCycle {
         foreach ($point in @($result.Hygiene.Points)) {
             if ($point.State -eq 'afwijking') {
                 $problems.Add("Controle van het image, $($point.Name): $($point.Detail).")
+            }
+        }
+        # Een test op NVMe (postBuild.diskController) heeft de meting van de schijfcontroller nodig: zonder bewijs dat de gast een NVMe-schijf ziet, bewijst de test niets over NVMe.
+        if ([string] (Get-OptionalProperty -InputObject $Settings -Name 'DiskController' -Default 'SCSI') -ceq 'NVMe') {
+            foreach ($point in @($result.Hygiene.Points | Where-Object { $_.Name -like 'Schijfcontroller van de test-VM*' -and $_.State -eq 'niet gemeten' })) {
+                $problems.Add("Controle van het image, $($point.Name): niet gemeten ($($point.Detail)).")
             }
         }
         if (@($result.Hygiene.Points | Where-Object { $_.State -eq 'niet gemeten' }).Count -gt 0) {
@@ -744,7 +750,7 @@ function Invoke-PostBuildTests {
         $plans = @(Get-TestVmPlan -Config $Context.Config -Settings $settings -RunId ([string] $Context.RunId) -RunAttempt $effective.RunAttempt)
         [void] (Assert-VmBudget -TestVmCount $plans.Count)
         $postProfile = New-PostBuildProfile -Config $Context.Config -RepositoryRoot $effective.RepositoryRoot
-        $lines.Add("- Test-VM's: $($plans.Count) van maat $($settings.VmSize), elk in de resource group van de run met een eigen tijdelijk testnetwerk; zonder AVD-registratie")
+        $lines.Add("- Test-VM's: $($plans.Count) van maat $($settings.VmSize) op $(Get-OptionalProperty -InputObject $settings -Name 'DiskController' -Default 'SCSI')$(if ((Get-OptionalProperty -InputObject $settings -Name 'AcceleratedNetworking' -Default $false) -eq $true) { ' met versnelde netwerkverbinding' }), elk in de resource group van de run met een eigen tijdelijk testnetwerk; zonder AVD-registratie")
         foreach ($plan in $plans) {
             $remaining = Get-RunRemainingMinutes -Clock $effective.Clock
             if ($null -ne $remaining -and $remaining -lt $script:MinimumTestVmMinutes) {

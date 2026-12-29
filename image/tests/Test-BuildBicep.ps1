@@ -23,15 +23,19 @@ function Get-BicepParameter {
 }
 
 function New-TestParameterSet {
-    param([object] $Config, [int] $RunAttempt = 1, [string[]] $DiskControllerTypes = @('SCSI'), [object[]] $PostPackSteps = @())
+    param([object] $Config, [int] $RunAttempt = 1, [string[]] $DiskControllers = @(), [object[]] $PostPackSteps = @())
 
     if ($null -eq $Config) {
         $Config = Read-ImageConfig -Path 'image/config/rise-test-aib.json'
     }
+    # De schijfcontrollers van de definitie komen uit de configuratie (diskControllers).
+    if (@($DiskControllers).Count -gt 0) {
+        $Config | Add-Member -NotePropertyName diskControllers -NotePropertyValue @($DiskControllers) -Force
+    }
     $manifest = '{"schemaVersion":1,"commit":"' + $sha + '","generatedUtc":"2026-12-21T20:00:00Z","files":[]}'
     return New-ImageBuildParameters -Config $Config -RunId '1234567890' -RunAttempt $RunAttempt -Repository 'tinodo/rise' `
         -CommitSha $sha -ImageVersion '2026.12.2' -ManifestJson $manifest -PayloadScriptSha256 ('b' * 64) -Now $now `
-        -DiskControllerTypes $DiskControllerTypes -PostPackSteps $PostPackSteps
+        -PostPackSteps $PostPackSteps
 }
 
 Invoke-ImageTest -Name 'Bicep: elk bestand compileert met bicep build' -Action {
@@ -166,10 +170,55 @@ Invoke-ImageTest -Name 'Parameters: netwerk managed laat het netwerk weg en SCSI
     Assert-True ($null -eq $set.Network) 'geen netwerk bij mode managed'
     Assert-True (-not $set.Template.Contains('virtualNetworkName')) 'geen subnets in het sjabloon'
     Assert-Equal 'SCSI' ($set.Galleries[0].Parameters.diskControllerTypes -join ',') 'standaard alleen SCSI'
-    $nvme = New-TestParameterSet -DiskControllerTypes @('SCSI', 'NVMe')
-    Assert-Equal 'SCSI,NVMe' ($nvme.Galleries[0].Parameters.diskControllerTypes -join ',') 'NVMe alleen als de parameter het zegt'
-    Assert-Throws { New-TestParameterSet -DiskControllerTypes @('NVMe') } 'SCSI hoort altijd' 'SCSI blijft verplicht'
-    Assert-Throws { New-TestParameterSet -DiskControllerTypes @('SCSI', 'IDE') } 'Onbekende schijfcontroller' 'onbekende controller'
+}
+
+Invoke-ImageTest -Name 'Parameters: de schijfcontrollers van de definitie komen uit diskControllers in de configuratie, voor elke gallery, met een vaste volgorde, en de definitie mag nieuwe features krijgen' -Action {
+    $default = New-TestParameterSet
+    foreach ($gallery in $default.Galleries) {
+        Assert-Equal 'SCSI' ($gallery.Parameters.diskControllerTypes -join ',') "zonder diskControllers alleen SCSI ($($gallery.Name))"
+        Assert-True ($gallery.Parameters.allowUpdateImage -eq $true) "de definitie volgt de configuratie: een wijziging van de features is toegestaan ($($gallery.Name))"
+    }
+    $nvme = New-TestParameterSet -DiskControllers @('SCSI', 'NVMe')
+    Assert-Equal 2 $nvme.Galleries.Count 'twee galleries'
+    foreach ($gallery in $nvme.Galleries) {
+        Assert-Equal 'SCSI,NVMe' ($gallery.Parameters.diskControllerTypes -join ',') "NVMe alleen als de configuratie het zegt, in elke gallery ($($gallery.Name))"
+    }
+    Assert-Equal 'SCSI,NVMe' ((New-TestParameterSet -DiskControllers @('NVMe', 'SCSI')).Galleries[0].Parameters.diskControllerTypes -join ',') 'de volgorde in de configuratie maakt voor de waarde van de eigenschap niets uit'
+    Assert-Throws { New-TestParameterSet -DiskControllers @('NVMe') } 'SCSI hoort altijd' 'SCSI blijft verplicht'
+    Assert-Throws { New-TestParameterSet -DiskControllers @('SCSI', 'IDE') } 'Onbekende schijfcontroller' 'onbekende controller'
+    $text = (Get-Content -LiteralPath (Join-Path $bicepDirectory 'gallery.bicep') | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+    Assert-True ($text -match "name: 'DiskControllerTypes'") 'de eigenschap heet DiskControllerTypes (gemeten op de Windows 11-image van het Marketplace, en de NVMe-FAQ van Learn)'
+    Assert-True ($text -match "join\(diskControllerTypes, ','\)") 'de waarde is SCSI,NVMe zoals in het voorbeeld van Learn'
+    Assert-True ($text -notmatch 'diskControllerFeatureName') 'de naam van de eigenschap is vastgesteld en geen parameter meer'
+    Assert-True ($text -match 'features: concat\(securityFeature, diskControllerFeature\)' -and $text -match 'withNvme \? \[') 'bij alleen SCSI schrijft het bestand geen eigenschap voor schijfcontrollers'
+    $environmentText = (Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'build\Invoke-ImageBuild.ps1') -Raw) + (Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'build\ImageBuild.Lib.ps1') -Raw)
+    Assert-True ($environmentText -notmatch 'RISE_DISK_CONTROLLERS') 'de configuratie is de enige bron: geen omgevingsvariabele meer'
+}
+
+Invoke-ImageTest -Name 'Bicep: de test-VM kent de schijfcontroller (SCSI of NVMe, standaard SCSI) en versnelde netwerkverbinding (standaard uit), en de parameters komen uit postBuild' -Action {
+    $text = (Get-Content -LiteralPath (Join-Path $bicepDirectory 'test-vm.bicep') | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+    Assert-True ($text -match "param diskControllerType string = 'SCSI'") 'de standaard is SCSI'
+    Assert-True ($text -match "@allowed\(\[\s*'SCSI'\s*'NVMe'\s*\]\)\s*(@description\('[^\n]*'\)\s*)?param diskControllerType") 'alleen SCSI of NVMe'
+    Assert-True ($text -match 'storageProfile: \{\s*diskControllerType: diskControllerType') 'storageProfile.diskControllerType'
+    Assert-True ($text -match 'param enableAcceleratedNetworking bool = false' -and $text -match 'enableAcceleratedNetworking: enableAcceleratedNetworking') 'versnelde netwerkverbinding op de netwerkkaart, standaard uit'
+    $config = Read-ImageConfig -Path 'image/config/rise-smoke-enforced-nvme.json'
+    $settings = Get-PostBuildSettings -Config $config
+    $plan = @(Get-TestVmPlan -Config $config -Settings $settings -RunId '1234567890' -RunAttempt 1)[0]
+    $sample = 'Voorbeeld' + '-wachtwoord-1'
+    $vmArguments = @{
+        Plan = $plan; Settings = $settings; ImageDefinitionName = $config.imageDefinition; ImageVersion = '2026.12.2'
+        Tags = [ordered]@{ 'rise-owner' = 'rise' }; ProfileJson = '{}'; AdminPassword = $sample
+    }
+    $nvmeVm = New-TestVmParameters @vmArguments -Phase Vm
+    Assert-Equal 'NVMe' $nvmeVm.diskControllerType 'de test-VM van de NVMe-configuratie vraagt NVMe'
+    Assert-Equal 'Standard_D4s_v6' $nvmeVm.vmSize 'op een maat die NVMe kent'
+    Assert-True ($nvmeVm.enableAcceleratedNetworking -eq $true) 'met versnelde netwerkverbinding, die de Dsv6-maten vereisen'
+    Assert-True ((New-TestVmParameters @vmArguments -Phase Entra).diskControllerType -ceq 'NVMe') 'ook in fase Entra, met dezelfde parameters als fase Vm'
+    $scsiSettings = Get-PostBuildSettings -Config (Read-ImageConfig -Path 'image/config/rise-smoke-enforced.json')
+    $scsiArguments = @{ Plan = $plan; Settings = $scsiSettings; ImageDefinitionName = $config.imageDefinition; ImageVersion = '2026.12.2'; Tags = [ordered]@{ 'rise-owner' = 'rise' }; ProfileJson = '{}'; AdminPassword = $sample }
+    $scsiVm = New-TestVmParameters @scsiArguments -Phase Vm
+    Assert-Equal 'SCSI' $scsiVm.diskControllerType 'zonder de instelling vraagt de test-VM SCSI'
+    Assert-True ($scsiVm.enableAcceleratedNetworking -eq $false) 'en zonder versnelde netwerkverbinding'
 }
 
 Invoke-ImageTest -Name 'Parameters: stappen na de pakketten komen in volgorde in het sjabloon, elk als File-stap en PowerShell-stap' -Action {

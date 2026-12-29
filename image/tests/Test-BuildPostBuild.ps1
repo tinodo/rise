@@ -716,7 +716,8 @@ function Invoke-VmFakeCommand {
                 $computerName = if ($fake.ComputerNames.ContainsKey($deployedName)) { $fake.ComputerNames[$deployedName].ToUpperInvariant() } else { "RISETEST$vmNumber" }
                 $xamlPackage = { [ordered]@{ found = 1; status = 'Ok'; partial = $false; installed = 0; staged = 0; other = 0 } }
                 $values = [ordered]@{ computerName = $computerName; buildAdminListed = $false; buildAccounts = @(); buildMembers = @(); buildFolders = @(); adminRid = '500'; users = @(); admins = @(); folders = @(); cdrom = 1; riseFolders = @(); buildMarker = $false
-                    xaml = [ordered]@{ build = '26200'; revision = 10253; packages = [ordered]@{ 'MicrosoftWindows.Client.CBS' = (& $xamlPackage); 'Microsoft.UI.Xaml.CBS' = (& $xamlPackage); 'MicrosoftWindows.Client.Core' = (& $xamlPackage) } } }
+                    xaml = [ordered]@{ build = '26200'; revision = 10253; packages = [ordered]@{ 'MicrosoftWindows.Client.CBS' = (& $xamlPackage); 'Microsoft.UI.Xaml.CBS' = (& $xamlPackage); 'MicrosoftWindows.Client.Core' = (& $xamlPackage) } }
+                    disk = [ordered]@{ bus = 'SAS'; name = 'Msft Virtual Disk'; driver = 'STOPPED'; ioTimeout = $null } }
                 if ($null -ne $hygiene) { foreach ($key in $hygiene.Keys) { $values[$key] = $hygiene[$key] } }
                 return New-RunCommandAnswer -StdOut ('RISE-HYGIENE ' + ($values | ConvertTo-Json -Depth 6 -Compress))
             }
@@ -3069,7 +3070,7 @@ try {
         $unknown = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
         Assert-True $unknown.Passed 'niet gemeten is geen afwijking: de test slaagt'
         $unknownText = $unknown.Lines -join "`n"
-        Assert-Equal 7 ([regex]::Matches(($unknownText -replace 'blokkades NIET gemeten', ''), 'NIET gemeten')).Count 'zeven punten niet gemeten (de blokkades van de eindstand zijn een eigen regel: zonder veiligheidsnet zijn ze niet gemeten)'
+        Assert-Equal 8 ([regex]::Matches(($unknownText -replace 'blokkades NIET gemeten', ''), 'NIET gemeten')).Count 'acht punten niet gemeten, ook dat van de schijfcontroller (de blokkades van de eindstand zijn een eigen regel: zonder veiligheidsnet zijn ze niet gemeten)'
         Assert-True ($unknownText -match 'Een deel van de controle van het image is niet gemeten') 'met een waarschuwing'
 
         # Resten van het vastleggen op de test-VM: een map rise-* onder Users, of een probe die capture-leftover-profile meldt, laat de test mislukken.
@@ -3168,6 +3169,68 @@ try {
         Assert-Equal 'examenbeheer' (Get-PostBuildSettings -Config ([pscustomobject]@{ galleries = @([pscustomobject]@{ name = 'g' }); postBuild = [pscustomobject]@{ allowedLocalUsers = @('examenbeheer') } })).AllowedLocalUsers[0] 'allowedLocalUsers komt uit de configuratie'
     }
 
+    Invoke-ImageTest -Name 'Controle van het image: het punt van de schijfcontroller is bij NVMe een voorwaarde (BusType NVMe) en bij SCSI alleen vastgelegd, en tekst uit de gast wordt niet zomaar getoond' -Action {
+        $line = { param([string] $Disk) 'RISE-HYGIENE {"computerName":"RISETEST1","disk":' + $Disk + '}' }
+        $cases = @(
+            @{ Name = 'NVMe, zoals gevraagd'; Disk = '{"bus":"NVMe","name":"MSFT NVMe Accelerator v1.0","driver":"RUNNING","ioTimeout":240}'; Expected = 'NVMe'; State = 'ok'; Pattern = 'BusType van de systeemschijf in de gast: NVMe \(Get-Disk: ''MSFT NVMe Accelerator v1\.0''\); service stornvme: RUNNING; IoTimeoutValue van stornvme: 240\. De VM startte op NVMe' },
+            @{ Name = 'een ander BusType bij NVMe'; Disk = '{"bus":"SAS","name":"Msft Virtual Disk","driver":"STOPPED","ioTimeout":null}'; Expected = 'NVMe'; State = 'afwijking'; Pattern = 'BusType van de systeemschijf in de gast: SAS .*De test vroeg NVMe' },
+            @{ Name = 'NVMe met een stornvme die niet draait'; Disk = '{"bus":"NVMe","name":"x","driver":"STOPPED","ioTimeout":null}'; Expected = 'NVMe'; State = 'afwijking'; Pattern = 'de service stornvme draait niet' },
+            @{ Name = 'NVMe zonder dat de service is gelezen'; Disk = '{"bus":"NVMe","name":"x","driver":null,"ioTimeout":null}'; Expected = 'NVMe'; State = 'ok'; Pattern = 'service stornvme: niet gelezen; IoTimeoutValue van stornvme: niet ingesteld of niet gelezen' },
+            @{ Name = 'geen BusType bij NVMe'; Disk = '{"bus":null,"name":null,"driver":"RUNNING","ioTimeout":null}'; Expected = 'NVMe'; State = 'niet gemeten'; Pattern = 'een test op NVMe bewijst niets zonder deze meting' },
+            @{ Name = 'SCSI: alleen vastgelegd'; Disk = '{"bus":"SAS","name":"Msft Virtual Disk","driver":"STOPPED","ioTimeout":null}'; Expected = 'SCSI'; State = 'ok'; Pattern = '^vastgelegd, geen voorwaarde bij SCSI: BusType van de systeemschijf in de gast: SAS ' },
+            @{ Name = 'SCSI gevraagd en NVMe gemeld: ook alleen vastgelegd'; Disk = '{"bus":"NVMe","name":"x","driver":"RUNNING","ioTimeout":240}'; Expected = 'SCSI'; State = 'ok'; Pattern = '^vastgelegd, geen voorwaarde bij SCSI: .*NVMe' },
+            @{ Name = 'geen BusType bij SCSI'; Disk = '{"bus":null,"name":null,"driver":null,"ioTimeout":null}'; Expected = 'SCSI'; State = 'niet gemeten'; Pattern = 'niet gelezen' })
+        foreach ($case in $cases) {
+            $point = Get-DiskControllerPoint -Output (& $line $case.Disk) -Expected $case.Expected
+            Assert-Equal $case.State $point.State "$($case.Name): $($point.Detail)"
+            Assert-True ($point.Detail -match $case.Pattern) "$($case.Name): de melding ($($point.Detail))"
+            Assert-True ($point.Name -match '^Schijfcontroller van de test-VM \(') "$($case.Name): het punt heeft een eigen naam"
+        }
+        foreach ($output in '', 'geen sentinel', 'RISE-HYGIENE {kapot', 'RISE-HYGIENE {"computerName":"RISETEST1"}', 'RISE-HYGIENE {"computerName":"RISETEST1","disk":null}') {
+            foreach ($expected in 'SCSI', 'NVMe') {
+                Assert-Equal 'niet gemeten' (Get-DiskControllerPoint -Output $output -Expected $expected).State "zonder bruikbaar veld disk is het niet gemeten ($expected): '$output'"
+            }
+        }
+        $hostile = Get-DiskControllerPoint -Output (& $line ('{"bus":"NVMe","name":"' + $mail + ' D:\\werk\\geheim","driver":"RUNNING","ioTimeout":"x; rm"}')) -Expected 'NVMe'
+        Assert-True ($hostile.Detail -notmatch 'jan@|example|D:\\werk|geheim|x; rm' -and $hostile.Detail -match '\(niet getoond\)') 'tekst uit de gast met een adres of een pad wordt niet getoond'
+        Assert-Equal 'ok' $hostile.State 'en de voorwaarde blijft het BusType'
+
+        # De hele keten met de nep-VM: de uitrol vraagt de schijfcontroller van de configuratie, en de test slaagt bij NVMe alleen met een gast die NVMe meldt.
+        $nvmeSettings = @{ diskController = 'NVMe'; vmSize = 'Standard_D4s_v6'; acceleratedNetworking = $true }
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Hygiene = @{ disk = @{ bus = 'NVMe'; name = 'MSFT NVMe Accelerator v1.0'; driver = 'RUNNING'; ioTimeout = 240 } } }
+        $context = New-HookContext -Name 'n1' -AppControlMode 'enforced' -PostBuild $nvmeSettings
+        $good = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $good.Passed 'een gast met BusType NVMe: de test slaagt'
+        $deployment = @($script:VmFake.Deployments | Where-Object { -not $_.Entra })[0]
+        Assert-Equal 'NVMe' $deployment.Parameters.diskControllerType.value 'de uitrol van de test-VM vraagt NVMe'
+        Assert-Equal 'Standard_D4s_v6' $deployment.Parameters.vmSize.value 'op de maat uit de configuratie'
+        Assert-True ($deployment.Parameters.enableAcceleratedNetworking.value -eq $true) 'met versnelde netwerkverbinding'
+        $goodText = $good.Lines -join "`n"
+        Assert-True ($goodText -match 'Schijfcontroller van de test-VM[^:]*: gemeten, in orde \(BusType van de systeemschijf in de gast: NVMe') 'het punt staat in de samenvatting als in orde'
+        Assert-True ($goodText -match 'van maat Standard_D4s_v6 op NVMe met versnelde netwerkverbinding') 'en de samenvatting noemt de controller'
+
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }) }
+        $context = New-HookContext -Name 'n2' -AppControlMode 'enforced' -PostBuild $nvmeSettings
+        $wrong = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $wrong.Passed) 'een gast met een ander BusType dan NVMe: de test mislukt'
+        Assert-True (($wrong.Lines -join "`n") -match 'Probleem: Controle van het image, Schijfcontroller van de test-VM[^:]*: BusType van de systeemschijf in de gast: SAS') 'als probleem, met het BusType'
+        Assert-Equal 1 $script:VmFake.Deleted 'de VM wordt toch verwijderd'
+
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Hygiene = @{ disk = $null } }
+        $context = New-HookContext -Name 'n3' -AppControlMode 'enforced' -PostBuild $nvmeSettings
+        $unread = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True (-not $unread.Passed) 'een BusType dat niet is gelezen: een test op NVMe bewijst dan niets en mislukt'
+        Assert-True (($unread.Lines -join "`n") -match 'Probleem: Controle van het image, Schijfcontroller van de test-VM[^:]*: niet gemeten') 'als probleem: niet gemeten'
+
+        Set-FakeAz -Options @{ Probes = @(@{ Ready = $true; Reasons = @() }); Hygiene = @{ disk = $null } }
+        $context = New-HookContext -Name 'n4' -AppControlMode 'enforced'
+        $scsi = (Invoke-Capture -Action { Invoke-PostBuildTests -Context $context }).Value
+        Assert-True $scsi.Passed 'bij SCSI is een BusType dat niet is gelezen alleen een melding'
+        $scsiDeployment = @($script:VmFake.Deployments | Where-Object { -not $_.Entra })[0]
+        Assert-Equal 'SCSI' $scsiDeployment.Parameters.diskControllerType.value 'zonder de instelling vraagt de uitrol SCSI'
+        Assert-True ($scsiDeployment.Parameters.enableAcceleratedNetworking.value -eq $false) 'zonder versnelde netwerkverbinding'
+    }
+
     Invoke-ImageTest -Name 'Controle van het image: het script draait in Windows PowerShell 5.1, ook onder Constrained Language Mode, en geeft geldige JSON' -Action {
         $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
         if (-not (Test-Path -LiteralPath $powershell)) {
@@ -3193,6 +3256,17 @@ try {
         $found = @(Get-TestVmHygienePoint -Output $line[0] -ExpectedComputerName $env:COMPUTERNAME -BuildComputerName 'risebuild' -Probe (New-ProbeText -Ready $true | ConvertFrom-Json))
         Assert-Equal 'ok' $found[0].State 'de computernaam van deze machine is gelezen'
         Assert-Equal 7 $found.Count 'zeven punten'
+        # De schijfcontroller: het script geeft het veld disk met de BusType van de systeemschijf, de staat van stornvme en de IoTimeoutValue (elk een waarde of null), ook onder Constrained Language Mode.
+        # Wat de waarden op deze machine zijn, is hier niet te eisen (de runner is geen NVMe-VM); wel dat ze er zijn en geen afgekapte tekst zijn.
+        $localDisk = (($line[0] -replace '^RISE-HYGIENE ', '') | ConvertFrom-Json).disk
+        Assert-True ($null -ne $localDisk) 'het script meldt het veld disk'
+        foreach ($field in 'bus', 'name', 'driver', 'ioTimeout') {
+            Assert-True ($null -ne $localDisk.PSObject.Properties[$field]) "het veld disk.$field staat in het antwoord (een waarde of null)"
+        }
+        Assert-True ($null -eq $localDisk.bus -or ("$($localDisk.bus)" -match '^[A-Za-z0-9 ]{1,20}$')) "het BusType is tekst of null ($($localDisk.bus))"
+        Assert-True ($null -eq $localDisk.driver -or ("$($localDisk.driver)" -match '^[A-Za-z_]{1,20}$')) "de staat van stornvme is tekst of null ($($localDisk.driver))"
+        Assert-True ($null -eq $localDisk.ioTimeout -or $localDisk.ioTimeout -is [int] -or $localDisk.ioTimeout -is [long]) 'de IoTimeoutValue is een getal of null'
+        Assert-True ((Get-DiskControllerPoint -Output $line[0] -Expected 'SCSI').State -in 'ok', 'niet gemeten') 'het punt van de schijfcontroller geeft bij SCSI ok of niet gemeten'
         # De XAML-pakketten: het script geeft de build, de revisie en per pakket een antwoord (een waarde of null als Get-AppxPackage -AllUsers hier niet mag, zoals zonder beheerdersrechten).
         # Wat de pakketten op deze machine zijn, is hier niet te eisen; wel dat de gegevens er zijn, ook onder Constrained Language Mode, en in de 4 KB van Run Command passen.
         $localXaml = (($line[0] -replace '^RISE-HYGIENE ', '') | ConvertFrom-Json).xaml

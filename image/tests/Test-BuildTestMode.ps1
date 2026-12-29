@@ -167,9 +167,7 @@ function Invoke-ModeRun {
 $work = New-TestWorkspace
 $previousSubscription = $env:AZURE_SUBSCRIPTION_ID
 $previousSummary = $env:GITHUB_STEP_SUMMARY
-$previousDisk = $env:RISE_DISK_CONTROLLERS
 $env:AZURE_SUBSCRIPTION_ID = $subscription
-$env:RISE_DISK_CONTROLLERS = ''
 $env:GITHUB_STEP_SUMMARY = ''
 try {
     Invoke-ImageTest -Name 'Invoer: de versie is een exacte naam jaar.maand.nummer, nooit latest, en hoort alleen bij mode test' -Action {
@@ -716,7 +714,6 @@ finally {
     Reset-AzSafeState
     $env:AZURE_SUBSCRIPTION_ID = $previousSubscription
     $env:GITHUB_STEP_SUMMARY = $previousSummary
-    $env:RISE_DISK_CONTROLLERS = $previousDisk
     Remove-TestWorkspace -Path $work
 }
 

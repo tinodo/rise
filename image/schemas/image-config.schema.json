@@ -38,6 +38,14 @@
         "version": { "type": "string", "minLength": 1 }
       }
     },
+    "diskControllers": {
+      "description": "Optioneel. De schijfcontrollers die de image-definitie noemt (de eigenschap DiskControllerTypes van de definitie): SCSI of SCSI en NVMe. Zonder deze sleutel is het alleen SCSI en schrijft de pipeline geen eigenschap voor schijfcontrollers. SCSI hoort er altijd bij. De definitie volgt de configuratie: elke bouw schrijft haar opnieuw, dus een configuratie zonder NVMe haalt het label weg voor de versies die daarna komen. NVMe is nodig voor de VM-maten van de v6- en v7-serie, die alleen NVMe kennen (zie image/build/README.md, 'NVMe').",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2,
+      "uniqueItems": true,
+      "items": { "enum": ["SCSI", "NVMe"] }
+    },
     "windowsUpdate": {
       "description": "Windows Update tijdens de build. Alleen voor buildMethod vm: de stap draait in passes met een herstart ertussen tot er niets meer te installeren is. Bij aib voert het sjabloon Windows Update altijd uit.",
       "type": "object",
@@ -232,9 +240,17 @@
           "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.]{0,78}$" }
         },
         "vmSize": {
-          "description": "Standaard Standard_D4s_v5.",
+          "description": "Standaard Standard_D4s_v5. Voor een test op NVMe: een maat die NVMe kent, bijvoorbeeld Standard_D4s_v6 (zie diskController).",
           "type": "string",
           "pattern": "^Standard_[A-Za-z0-9_]+$"
+        },
+        "diskController": {
+          "description": "De schijfcontroller van de test-VM: SCSI (de standaard) of NVMe. Met NVMe moet diskControllers NVMe noemen (de versie komt dan uit een definitie met NVMe) en een maat in vmSize die NVMe kent; de v6- en v7-maten kennen alleen NVMe. De controle van het image leest in de gast het BusType van de systeemschijf: bij NVMe is dat NVMe een voorwaarde, bij SCSI wordt het alleen vastgelegd.",
+          "enum": ["SCSI", "NVMe"]
+        },
+        "acceleratedNetworking": {
+          "description": "Zet versnelde netwerkverbinding aan op de netwerkkaart van de test-VM. Standaard false. De Dsv6-maten vereisen het (Learn: Accelerated Networking: Required); zet het dus aan bij een v6-maat.",
+          "type": "boolean"
         },
         "firstBootTimeoutMinutes": {
           "description": "Hoe lang de pipeline wacht op de eerste start van de VM, en na de herstart op ready. Standaard 30.",

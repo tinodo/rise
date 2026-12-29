@@ -218,8 +218,15 @@ function Invoke-ImageBuildPreflight {
     $testPlans = @(Get-TestVmPlan -Config $config -Settings $postBuild -RunId ([string] $Context.RunId) -RunAttempt $Context.RunAttempt)
     [void] (New-TestVmParameters -Plan $testPlans[0] -Settings $postBuild -ImageDefinitionName $config.imageDefinition -ImageVersion '2000.1.1' `
             -Tags ([ordered]@{ 'rise-owner' = 'rise' }) -ProfileJson $testProfile.Json -AdminPassword (New-TestVmPassword) -Phase Vm)
+    $diskControllers = @(Get-DiskControllerSetting -Config $config)
+    # Mode test schrijft de definitie niet (er is geen build): dan zegt diskControllers niets over de versie die wordt getest.
+    $writesDefinition = ($Context.Mode -ne 'test')
+    if ($writesDefinition) {
+        Write-SafeLine "Schijfcontrollers van de image-definitie: $($diskControllers -join ' en ') (diskControllers in de configuratie; de bouw schrijft de definitie opnieuw, dus een configuratie zonder NVMe haalt het label weg voor de versies die daarna komen)."
+    }
     if ($postBuild.Enabled) {
-        Write-SafeLine "Tests na de build: aan. $plannedTestVms test-VM('s) van maat $($postBuild.VmSize), modus van de applicatiecontrole $($appControl.Mode)$(if ($appControl.HasOverride) { " (verbodsbasis $($appControl.DenyBase), toegestane lijst $($appControl.AllowList))" }), eerste start binnen $($postBuild.FirstBootTimeoutMinutes) minuten. Samen met de build-VM hoogstens $($plannedTestVms + 1) van de 20 VM's per proef."
+        $nvmeNote = if ($writesDefinition -and $diskControllers -ccontains 'NVMe' -and $postBuild.DiskController -cne 'NVMe') { ' NVMe staat wel in de definitie maar de test-VM start op SCSI: dat NVMe werkt, is dan niet gemeten.' } else { '' }
+        Write-SafeLine "Tests na de build: aan. $plannedTestVms test-VM('s) van maat $($postBuild.VmSize) op $($postBuild.DiskController)$(if ($postBuild.AcceleratedNetworking) { ' met versnelde netwerkverbinding' }), modus van de applicatiecontrole $($appControl.Mode)$(if ($appControl.HasOverride) { " (verbodsbasis $($appControl.DenyBase), toegestane lijst $($appControl.AllowList))" }), eerste start binnen $($postBuild.FirstBootTimeoutMinutes) minuten. Samen met de build-VM hoogstens $($plannedTestVms + 1) van de 20 VM's per proef.$nvmeNote"
     }
     else {
         Write-SafeLine 'Tests na de build: uit (postBuild.enabled staat niet op true in de configuratie).'
@@ -337,14 +344,6 @@ function Invoke-ImageBuildPreflight {
         Compiled = $compiled
         TestSites = $siteCheck
     }
-}
-
-function Get-DiskControllerType {
-    $types = @('SCSI')
-    if ($env:RISE_DISK_CONTROLLERS) {
-        $types = @($env:RISE_DISK_CONTROLLERS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    }
-    return @($types)
 }
 
 function Wait-ImageBuildRun {
@@ -766,10 +765,9 @@ function Invoke-ImageBuildAzure {
         if ($networkGroup) { $lockGroups.Add($networkGroup) }
         $facts.Locks = @(@($lockGroups | Select-Object -Unique) | ForEach-Object { Get-AzLockSummary -ResourceGroup $_ })
 
-        $disk = @(Get-DiskControllerType)
         $stub = New-ImageBuildParameters -Config $config -RunId $Context.RunId -RunAttempt $Context.RunAttempt -Repository $Context.Repository `
             -CommitSha $Context.CommitSha -ImageVersion '2000.1.1' -ManifestJson $Preflight.Manifest.Json -PayloadScriptSha256 $Preflight.PayloadSha `
-            -PostPackSteps $Preflight.PostPackSteps -VmScripts $vmScripts -Now $now -DiskControllerTypes $disk
+            -PostPackSteps $Preflight.PostPackSteps -VmScripts $vmScripts -Now $now
 
         $collectActivity = $true
         # Elke uitrol wordt eerst gevalideerd (deployment group validate): een sjabloonfout stopt de run voordat er iets is gemaakt.
@@ -797,7 +795,7 @@ function Invoke-ImageBuildAzure {
 
         $parameters = New-ImageBuildParameters -Config $config -RunId $Context.RunId -RunAttempt $Context.RunAttempt -Repository $Context.Repository `
             -CommitSha $Context.CommitSha -ImageVersion $version -ManifestJson $Preflight.Manifest.Json -PayloadScriptSha256 $Preflight.PayloadSha `
-            -PostPackSteps $Preflight.PostPackSteps -VmScripts $vmScripts -Now $now -DiskControllerTypes $disk
+            -PostPackSteps $Preflight.PostPackSteps -VmScripts $vmScripts -Now $now
 
         # De groep van de run is van deze run: New-AzRunResourceGroup maakt hem alleen als hij nog niet bestaat en controleert de tags.
         New-AzRunResourceGroup -Parameters $parameters -RunId $Context.RunId
@@ -1145,7 +1143,7 @@ function Invoke-ImageCheck {
             $r.Stub = New-ImageBuildParameters -Config $r.Config -RunId $r.Context.RunId -RunAttempt $r.Context.RunAttempt -Repository $r.Context.Repository `
                 -CommitSha $r.Context.CommitSha -ImageVersion '2000.1.1' -ManifestJson $r.Preflight.Manifest.Json -PayloadScriptSha256 $r.Preflight.PayloadSha `
                 -PostPackSteps $r.Preflight.PostPackSteps -VmScripts (Get-OptionalProperty -InputObject $r.Preflight -Name 'VmScripts') `
-                -Now (& $r.Context.Clock) -DiskControllerTypes @(Get-DiskControllerType)
+                -Now (& $r.Context.Clock)
             $networkText = if ((Get-BuildMethod -Config $r.Config) -eq 'aib') { "netwerk $($r.Config.network.mode)" } else { 'bouwmethode vm (eigen netwerk van de bouw-VM)' }
             $testSites = Get-OptionalProperty -InputObject $r.Preflight -Name 'TestSites'
             $siteText = ''
