@@ -224,19 +224,19 @@ De live-test `Live-Firewall-Rules.vm.ps1` past alleen de regelstappen toe (`Remo
 
 ### Nog niet gemeten
 
-- Of een proces van een **handler van een extensie** (Run Command, AADLoginForWindows) als SYSTEM draait en dus onder `rise-wireserver-system` valt. De agent zelf (`WindowsAzureGuestAgent.exe`, `WaAppAgent.exe`) is gemeten, de handlers niet.
-- De AVD-agent en de sessie (zie 'Besluiten'): service-SID-type van `RDAgentBootLoader`, de binding aan `TermService`.
+- Of een proces van een **handler van een extensie** (Run Command, AADLoginForWindows) als SYSTEM draait en dus onder `rise-wireserver-system` valt. De agent zelf (`WindowsAzureGuestAgent.exe`, `WaAppAgent.exe`) is op de runner gemeten. Dat Run Command en de Entra-join onder de dichte firewall werken, is op een echte VM gemeten (27 van 27 Run Commands slaagden na het dichtzetten van de firewall [GEMETEN run 52459684480 en 52470506762]); onder welk account de handlers draaien, is niet apart gemeten.
+- De AVD-agent en de sessie (zie 'Besluiten'): service-SID-type van `RDAgentBootLoader`, de binding aan `TermService`. De AVD-agent registreerde de host op het gehandhaafde image 2026.12.11 (Available na 47 seconden, na een herstart na 115 seconden) [GEMETEN, proef van de RISE-kern, run 52437452079]; een echte sessie is niet gemeten.
 - TCP 443 voor SYSTEM onder uitgaand dicht (`rise-azure-https-system`): de compensatieregel van de live-test laat al het overige IPv4-verkeer toe, dus die regel is niet los gemeten.
 - Een standaardgebruiker (een student) in plaats van een beheerder, LOCAL SERVICE en NETWORK SERVICE: zij hebben geen toestemming voor de WireServer en de metadata-service, maar een echt student-token is niet gemeten.
 - Inkomend DHCP (het antwoord op een verlenging, ook na een herstart).
 - De stap die vreemde regels weghaalt, op de runner: die draait in geen enkele live-test (de transactie draait er wel, zonder `RemoveForeignRules`).
-- Het gedrag op een Windows 11-VM met Trusted Launch, na de bouw van een nieuw image. Het beleid wordt in het image gebakken: het bewijs op een echte VM komt pas na een nieuwe bouw.
+- Het gedrag op een Windows 11-VM met Trusted Launch, na de bouw van een nieuw image. [GEMETEN run 52459684480 en 52470506762] Op een verse VM uit de gallery staat uitgaand na de eerste start op Block voor alle drie de profielen, staan de 14 regels van het image (en met Office 47) aan, en slaagden 27 van 27 Run Commands na het dichtzetten. Wat een gezond image hier nog blokkeert (90 en 107 geblokkeerde verbindingen in 38 en 45 groepen), is een waarneming en geen oordeel.
 
 ## Open punten
 
 Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens gezet.
 
-- **Werkt het met uitgaand dicht?** Of de AVD-agent, de extensies en het bijwerken van de agent werken met uitgaand standaard dicht, staat niet vast (ontwerp, besluit 7). De agent zelf en SYSTEM zijn op de runner gemeten (zie boven); de AVD-agent en de handlers niet. Proef 5 meet het op een echte VM.
+- **Werkt het met uitgaand dicht?** Gemeten op een echte VM: de VM-agent van Azure en Run Command werken (27 van 27 Run Commands na het dichtzetten [GEMETEN run 52459684480 en 52470506762]) en de AVD-agent registreerde de host (run 52437452079; ook de audit-proef met run 6 op image 2026.12.4, zie hieronder). Niet gemeten: het bijwerken van de AVD-agent met uitgaand standaard dicht (ontwerp, besluit 7) en een echte sessie. De agent zelf en SYSTEM zijn op de runner gemeten (zie boven).
 - **Kindprocessen.** De handlers van de extensies draaien onder de gastagent; welk token ze hebben, is niet vastgesteld. Draaien ze als SYSTEM, dan vallen ze onder de regels voor SYSTEM; draaien ze als een ander account, dan niet en vraagt een handler een eigen regel. Het gaat onder meer om de Entra-join.
 - **Welke service maakt het verkeer?** `TermService` (sessie), `sppsvc` (activering), `CryptSvc` (certificaten) en `RDAgentBootLoader` (metadata-service) zijn aannames; het TURN-verkeer is gemeten als verkeer van `rdagentbootloader.exe` en is daarom aan SYSTEM gebonden. Dat staat ook in de beschrijving van de regels.
 - **Run Command** geeft zijn resultaat via TCP 443 naar Azure. De adresset AzureCloud is geen vaste lijst en staat niet als hosts in de gegevens. `rise-azure-https-system` laat daarom elk adres toe voor SYSTEM. Beperken kan alleen met een lijst die steeds wordt bijgewerkt. Dat is niet gebouwd.
