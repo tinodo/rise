@@ -145,4 +145,28 @@ Invoke-ImageTest -Name 'Configuratie rise-smoke-enforced-office.json (de gehandh
     Assert-Equal 'rise-testapp,office-word,office-excel,office-powerpoint,edge' (@((New-PostBuildProfile -Config $config).Profile.apps) -join ',') 'het testprofiel: de apps van beide pakketten en daarna edge'
 }
 
+# De configuratie die de lus Windows Update in een echte bouw meet (de andere rooktests draaien met windowsUpdate.enabled false): een kopie van de gehandhaafde configuratie met Windows Update aan en een bouwtijd die erbij past.
+Invoke-ImageTest -Name 'Configuratie rise-smoke-enforced-wu.json (de gehandhaafde bouw met een echte Windows Update-lus): gelijk aan rise-smoke-enforced.json op windowsUpdate en de bouwtijd na, de applicatiecontrole gehandhaafd, geen experiment, variant of overlay, het testpakket alleen, en de bouwtijd past in de bouwstap' -Action {
+    $wuText = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-enforced-wu.json') -Raw
+    $wu = $wuText | ConvertFrom-Json
+    Assert-True ($wu.windowsUpdate.enabled -eq $true -and [int] $wu.windowsUpdate.maxPasses -eq 6) 'Windows Update aan, hoogstens 6 passes'
+    Assert-Equal 180 ([int] $wu.buildVm.buildTimeoutMinutes) 'de bouwtijd van 180 minuten: een echte lus met cumulatieve updates past niet in de 120 minuten van de andere rooktests'
+    Assert-Equal 'rise-testapp' (@($wu.packs) -join ',') 'alleen het testpakket (Office heeft zijn eigen configuratie)'
+    $wu.windowsUpdate = [pscustomobject]@{ enabled = $false }
+    $wu.buildVm.buildTimeoutMinutes = 120
+    $enforced = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-enforced.json') -Raw | ConvertFrom-Json
+    Assert-Equal ($enforced | ConvertTo-Json -Depth 20) ($wu | ConvertTo-Json -Depth 20) 'verder gelijk aan rise-smoke-enforced.json'
+    Assert-ImageConfig -ConfigText $wuText -CheckPacks
+    $config = Read-ImageConfig -Path 'image/config/rise-smoke-enforced-wu.json' -CheckPacks
+    $mode = Get-AppControlMode -Config $config
+    Assert-True ($mode.Mode -eq 'enforced' -and $mode.DenyBase -eq 'enforced' -and $mode.AllowList -eq 'enforced' -and -not $mode.Mixed) 'beide beleidsregels gehandhaafd'
+    Assert-True (-not (Test-AuditVersion -Config $config)) 'geen auditversie'
+    $update = Get-WindowsUpdateSettings -Config $config
+    Assert-True ($update.Enabled -and $update.MaxPasses -eq 6) 'de instellingen van de bouwstap: Windows Update aan, 6 passes'
+    Assert-True ([int] $config.buildVm.buildTimeoutMinutes -le $script:MaxBuildTimeoutMinutes) "de bouwtijd past in de bouwstap (hoogstens $($script:MaxBuildTimeoutMinutes) minuten)"
+    $settings = Get-PostBuildSettings -Config $config
+    Assert-Equal '' $settings.Experiment 'geen foutinjectie'
+    Assert-True (-not $settings.AppControlVariant.Active -and -not $settings.PayloadOverlay) 'geen variant en geen overlay: een gehandhaafd image test je er niet mee'
+}
+
 Write-TestSummary
