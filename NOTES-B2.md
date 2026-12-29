@@ -48,8 +48,9 @@
   `priceSource` that explicitly names it as an estimate. A run with no configured
   fallback cannot silently continue.
 - K1 is cached by component and subscription/region. Compute SKU pages are
-  parsed once and retained for at most 15 minutes; regional usage is retained for
-  at most 20 seconds. A VM failure with `SkuNotAvailable`, or quota evidence
+  parsed once and retained for at most 15 minutes; usage (regional and per VM
+  family) is retained for at most 20 seconds. A VM failure with
+  `SkuNotAvailable`, or quota evidence
   (`QuotaExceeded`/`OperationNotAllowed` with quota text), invalidates both K1
   caches for that region so the next tick performs fresh reads. Price cache TTL
   remains 30 minutes.
@@ -337,11 +338,13 @@ Bron: het bevindingenbestand van de toetsing (ronde 1, gpt-6.2-sol) in de werkma
 - B09 — VM power state is via RG-list/statusOnly mogelijk niet betrouwbaar;
   `AzureComputeGateway.cs:184–225,839–844`.
 - B10 — K1 houdt alleen regionaal core-quota bij, niet familiewijde vCPU-quota;
-  `AzureCapacityProvider.cs:234–253,317–341`.
+  `AzureCapacityProvider.cs:234–253,317–341`. Opgelost: het vrije quotum van een
+  pool is het laagste van het regionale en het familiequotum.
 - B11 — SKU-zones en regioscoping van restrictions kunnen K1 en Create
   uiteen laten lopen; `AzureCapacityProvider.cs:267–280,600–652`.
 - B12 — Retail Prices leest `priceType` terwijl de responsecontractvorm `type`
-  is; `AzureCapacityProvider.cs:513–545,695–718`.
+  is; `AzureCapacityProvider.cs:513–545,695–718`. Opgelost: de adapter leest
+  `type` en slaat de Spot- en Low Priority-meters over.
 - B13 — malformed ARM JSON kan als generieke exception ontsnappen;
   `RunCommandProbe.cs:291–355`, `AzureComputeGateway.cs:679–696`.
 - B14 — sequentiële cleanup kon één gedeeld budget uitputten; voor fix-4 zijn

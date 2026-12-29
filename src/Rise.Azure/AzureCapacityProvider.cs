@@ -20,8 +20,18 @@ public sealed record AzureCapacityProviderOptions
         TimeSpan? priceCacheLifetime = null,
         TimeSpan? answerValidity = null,
         TimeSpan? skuCacheLifetime = null,
-        TimeSpan? usageCacheLifetime = null)
+        TimeSpan? usageCacheLifetime = null,
+        string? equivalenceClass = null)
     {
+        if (equivalenceClass is not null
+            && string.IsNullOrWhiteSpace(equivalenceClass))
+        {
+            throw new ArgumentException(
+                "An equivalence class must not be empty.",
+                nameof(equivalenceClass));
+        }
+
+        EquivalenceClass = equivalenceClass?.Trim();
         FallbackPricesPerVmSize =
             CopyPrices(fallbackPricesPerVmSize);
         OverstateFreeVCpus = CopyOverrides(overstateFreeVCpus);
@@ -73,6 +83,10 @@ public sealed record AzureCapacityProviderOptions
     public TimeSpan SkuCacheLifetime { get; }
 
     public TimeSpan UsageCacheLifetime { get; }
+
+    // The class of every answer. All sizes that meet the requirements of one exam are one class, so
+    // that the engine may move to another size. Without it each size is a class of its own.
+    public string? EquivalenceClass { get; }
 
     public static AzureCapacityProviderOptions Default { get; } =
         new();
@@ -231,7 +245,7 @@ public sealed class AzureCapacityProvider : ICapacityProvider
                 armReadCalls);
         }
 
-        var quotaByRegion =
+        var quotaByPool =
             new Dictionary<string, long>(StringComparer.Ordinal);
         var skuByPool =
             new Dictionary<string, AzureSkuProfile>(
@@ -239,18 +253,6 @@ public sealed class AzureCapacityProvider : ICapacityProvider
         foreach (var load in regionLoads)
         {
             var region = load.Region;
-            var freeQuota = load.Usage.Value;
-            var regionKey = RegionKey(
-                region.SubscriptionId,
-                region.Region);
-            if (options.OverstateFreeVCpus.TryGetValue(
-                region.Region,
-                out var overstatement))
-            {
-                freeQuota = Math.Max(freeQuota, overstatement);
-            }
-
-            quotaByRegion[regionKey] = Math.Max(0, freeQuota);
             var skuItems = load.Skus.Value
                 .Where(item => item.Locations.Contains(
                     region.Region,
@@ -278,6 +280,10 @@ public sealed class AzureCapacityProvider : ICapacityProvider
                     : ToProfile(sku, pool);
                 profiles.Set(pool, profile);
                 skuByPool[pool.StableId] = profile;
+                quotaByPool[pool.StableId] = FreeVCpus(
+                    load.Usage.Value,
+                    profile.VmFamily,
+                    region.Region);
             }
         }
 
@@ -317,11 +323,10 @@ public sealed class AzureCapacityProvider : ICapacityProvider
             var scope = Resolve(pool);
             return new PoolCapacityAnswer(
                 pool,
-                $"Linux-{profile.VmFamily}-{pool.VmSize}",
+                options.EquivalenceClass
+                    ?? $"Linux-{profile.VmFamily}-{pool.VmSize}",
                 profile.VmFamily,
-                quotaByRegion[RegionKey(
-                    pool.SubscriptionId,
-                    pool.Region)],
+                quotaByPool[pool.StableId],
                 profile.VCpus,
                 profile.HasEntitlement,
                 profile.Restricted,
@@ -400,7 +405,7 @@ public sealed class AzureCapacityProvider : ICapacityProvider
                 options.UsageCacheLifetime))
         {
             return new UsageLoad(
-                cached.FreeQuotaVCpus,
+                cached.Free,
                 [],
                 null);
         }
@@ -417,26 +422,42 @@ public sealed class AzureCapacityProvider : ICapacityProvider
         if (failure is not null)
         {
             return new UsageLoad(
-                0,
+                new Dictionary<string, long>(),
                 pages,
                 failure);
         }
 
-        var freeQuota = pages
-            .SelectMany(ParseUsages)
-            .Where(usage => usage.Name.Equals(
-                "cores",
-                StringComparison.OrdinalIgnoreCase))
-            .Select(usage => usage.Limit - usage.Current)
-            .DefaultIfEmpty(0)
-            .First();
+        var free = new Dictionary<string, long>(
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var usage in pages.SelectMany(ParseUsages))
+        {
+            free.TryAdd(
+                usage.Name,
+                Math.Max(0, usage.Limit - usage.Current));
+        }
+
         usageCache[key] = new UsageCacheEntry(
-            Math.Max(0, freeQuota),
+            free,
             timeProvider.GetUtcNow());
         return new UsageLoad(
-            Math.Max(0, freeQuota),
+            free,
             pages,
             null);
+    }
+
+    // Azure refuses on the total of the region and on the family of the size, whichever is lower.
+    private long FreeVCpus(
+        IReadOnlyDictionary<string, long> free,
+        string family,
+        string region)
+    {
+        var regional = free.GetValueOrDefault("cores");
+        var value = free.TryGetValue(family, out var ofFamily)
+            ? Math.Min(regional, ofFamily)
+            : regional;
+        return options.OverstateFreeVCpus.TryGetValue(region, out var overstatement)
+            ? Math.Max(value, overstatement)
+            : value;
     }
 
     private async Task<SkuLoad> LoadSkusAsync(
@@ -523,7 +544,7 @@ public sealed class AzureCapacityProvider : ICapacityProvider
                     && item.PriceType.Equals(
                         "Consumption",
                         StringComparison.OrdinalIgnoreCase)
-                    && IsLinux(item))
+                    && IsRegularLinux(item))
                 .OrderBy(item => item.RetailPrice)
                 .ThenBy(item => item.MeterName, StringComparer.Ordinal)
                 .ToArray();
@@ -717,23 +738,32 @@ public sealed class AzureCapacityProvider : ICapacityProvider
             .GetProperty("Items")
             .EnumerateArray())
         {
+            // The query filters on priceType, but the items name that field type.
             yield return new RetailPriceItem(
                 ReadString(item, "armSkuName"),
                 ReadString(item, "armRegionName"),
-                ReadString(item, "priceType"),
+                ReadString(item, "type"),
                 ReadString(item, "productName"),
                 ReadString(item, "meterName"),
                 item.GetProperty("retailPrice").GetDecimal());
         }
     }
 
-    private static bool IsLinux(RetailPriceItem item) =>
-        item.ProductName.Contains(
+    // The pay-as-you-go rate without a Windows license: Spot and Low Priority meters are cheaper, but
+    // an exam VM must not be taken away.
+    private static bool IsRegularLinux(RetailPriceItem item) =>
+        !item.ProductName.Contains(
             "Windows",
-            StringComparison.OrdinalIgnoreCase) == false
-        && item.MeterName.Contains(
+            StringComparison.OrdinalIgnoreCase)
+        && !item.MeterName.Contains(
             "Windows",
-            StringComparison.OrdinalIgnoreCase) == false;
+            StringComparison.OrdinalIgnoreCase)
+        && !item.MeterName.Contains(
+            " Spot",
+            StringComparison.OrdinalIgnoreCase)
+        && !item.MeterName.Contains(
+            "Low Priority",
+            StringComparison.OrdinalIgnoreCase);
 
     private static IReadOnlyList<Capability> ReadCapabilities(
         JsonElement item)
@@ -896,7 +926,7 @@ public sealed class AzureCapacityProvider : ICapacityProvider
         && requiredAtUtc - observedAtUtc <= lifetime;
 
     private sealed record UsageCacheEntry(
-        long FreeQuotaVCpus,
+        IReadOnlyDictionary<string, long> Free,
         DateTimeOffset ObservedAtUtc);
 
     private sealed record SkuCacheEntry(
@@ -904,7 +934,7 @@ public sealed class AzureCapacityProvider : ICapacityProvider
         DateTimeOffset ObservedAtUtc);
 
     private sealed record UsageLoad(
-        long Value,
+        IReadOnlyDictionary<string, long> Value,
         IReadOnlyList<ArmHttpResponse> Responses,
         ArmHttpResponse? Failure);
 
