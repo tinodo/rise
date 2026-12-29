@@ -183,7 +183,8 @@ public sealed record EngineHostStepsConfig
 
 public sealed record EngineHostReadinessConfig
 {
-    public double MaximumHeartbeatAgeMinutes { get; init; } = 10;
+    /// <summary>Empty means no limit: AVD itself marks a host without a heartbeat Unavailable.</summary>
+    public double? MaximumHeartbeatAgeMinutes { get; init; }
 
     public bool AcceptNeedsAssistance { get; init; }
 }
@@ -271,7 +272,7 @@ public static partial class EngineHostConfigReader
         Require(config.RolloutAttemptFactor >= 1, "rolloutAttemptFactor is at least 1.");
         Require(config.HostReplacementMinutes > 0, "hostReplacementMinutes is at least 1.");
         Require(config.DegradedMinutes > 0, "degradedMinutes is at least 1.");
-        Require(config.AvdReadiness.MaximumHeartbeatAgeMinutes > 0, "avdReadiness.maximumHeartbeatAgeMinutes is more than 0.");
+        Require(config.AvdReadiness.MaximumHeartbeatAgeMinutes is null or > 0, "avdReadiness.maximumHeartbeatAgeMinutes is empty or more than 0.");
         Require(config.Loop.IntervalSeconds > 0, "loop.intervalSeconds is more than 0.");
         Require(config.Loop.MaxActionsPerTick > 0, "loop.maxActionsPerTick is at least 1.");
         Require(config.Loop.MaxConcurrentCalls > 0, "loop.maxConcurrentCalls is at least 1.");

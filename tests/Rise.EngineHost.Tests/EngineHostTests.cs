@@ -172,14 +172,70 @@ public sealed class EngineHostTests
 
         Assert.IsTrue(first.Succeeded);
         Assert.IsTrue(again.Succeeded);
-        Assert.AreEqual("RiseVmLimitPolicyDenied", second.AzureErrorCode);
+        Assert.AreEqual("RiseVmLimitReached", second.AzureErrorCode);
         Assert.AreEqual("RiseScopePolicyDenied", group.AzureErrorCode);
         Assert.AreEqual("RiseScopePolicyDenied", outside.AzureErrorCode);
-        Assert.AreEqual(1, gateway.IssuedVms);
+        Assert.AreEqual(1, gateway.CountedVms);
         Assert.AreEqual(2, inner.Creates);
         CollectionAssert.AreEqual(
-            new[] { "RiseVmLimitPolicyDenied", "RiseScopePolicyDenied", "RiseScopePolicyDenied" },
+            new[] { "RiseVmLimitReached", "RiseScopePolicyDenied", "RiseScopePolicyDenied" },
             failures);
+    }
+
+    [TestMethod]
+    public async Task ComputeGateway_CountsAVmUntilItsDeleteIsConfirmed()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        var setup = folder.Compose();
+        var plan = EngineHostComposer.CreatePlan(setup, Answers(setup, Start), Start);
+        var seats = ReconcileExamState.FromPlan(plan).Seats;
+        var inner = new RecordingCompute();
+        var gateway = new EngineHostComputeGateway(inner, 1, [Subscription], (_, _, _) => { });
+        // The delete names the attempt it removes, which is not always the current one of its seat.
+        var delete = new DeleteSeatRequest(plan.ExamId, seats[1], seats[0].Resources);
+
+        await gateway.CreateAsync(new(plan.ExamId, seats[0]), CancellationToken.None);
+        inner.Delete = new PortCallResult<bool>(false, azureErrorCode: "Conflict");
+        await gateway.DeleteSeatAsync(delete, CancellationToken.None);
+        var full = await gateway.CreateAsync(new(plan.ExamId, seats[1]), CancellationToken.None);
+        inner.Delete = new PortCallResult<bool>(true, true);
+        await gateway.DeleteSeatAsync(delete, CancellationToken.None);
+        var room = await gateway.CreateAsync(new(plan.ExamId, seats[1]), CancellationToken.None);
+
+        Assert.AreEqual("RiseVmLimitReached", full.AzureErrorCode);
+        Assert.IsTrue(room.Succeeded, room.AzureErrorCode);
+        Assert.AreEqual(1, gateway.CountedVms);
+    }
+
+    [TestMethod]
+    public async Task AvdLog_WritesTheHeartbeatAgeWhenTheStateOrTheAgeClassChanges()
+    {
+        var avd = new FixedAvd();
+        var lines = new List<string>();
+        var log = new EngineHostAvdLog(avd, Start, lines.Add);
+
+        foreach (var (seconds, age) in new (int, int?)[] { (0, 30), (20, 50), (200, 130), (700, 630), (720, null) })
+        {
+            var now = Start.AddSeconds(seconds);
+            avd.Observation = new AvdObservation(
+                "vm-1",
+                true,
+                false,
+                now,
+                LastHeartbeatUtc: age is { } old ? now.AddSeconds(-old) : null,
+                Status: "Available");
+            await log.ObserveAsync(new AvdObservationRequest("exam", []), CancellationToken.None);
+        }
+
+        CollectionAssert.AreEqual(
+            new[]
+            {
+                "t=0s avd vm-1 status=Available ready=yes heartbeat=30s",
+                "t=200s avd vm-1 status=Available ready=yes heartbeat=130s",
+                "t=700s avd vm-1 status=Available ready=yes heartbeat=630s",
+                "t=720s avd vm-1 status=Available ready=yes heartbeat=none",
+            },
+            lines);
     }
 
     [TestMethod]
@@ -351,12 +407,24 @@ public sealed class EngineHostTests
             ObserveOperationRequest request,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
+        public PortCallResult<bool> Delete { get; set; } = new(true, true);
+
         public Task<PortCallResult<bool>> DeleteSeatAsync(
             DeleteSeatRequest request,
-            CancellationToken cancellationToken) => throw new NotSupportedException();
+            CancellationToken cancellationToken) => Task.FromResult(Delete);
 
         public Task<PortCallResult<ComputeOperationResult>> DeleteResourceGroupAsync(
             DeleteResourceGroupRequest request,
             CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    private sealed class FixedAvd : IAvdGateway
+    {
+        public AvdObservation? Observation { get; set; }
+
+        public Task<PortCallResult<IReadOnlyList<AvdObservation>>> ObserveAsync(
+            AvdObservationRequest request,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(new PortCallResult<IReadOnlyList<AvdObservation>>(true, [Observation!]));
     }
 }

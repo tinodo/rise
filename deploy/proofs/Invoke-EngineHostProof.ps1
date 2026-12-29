@@ -18,7 +18,8 @@ The number of places (students) that must have a ready VM.
 The number of extra VMs that the plan keeps as a reserve: exactly this many, when the capacity allows it.
 
 .PARAMETER MaxVms
-The hard ceiling of VMs that the engine may make, with the reserve and the replacements.
+The hard ceiling of VMs that the engine may have at a time, with the reserve and the replacements. A VM counts until its
+delete is confirmed.
 
 .PARAMETER Regions
 The regions the plan may use, separated by commas. Each gets its own test network.
@@ -33,7 +34,8 @@ The region of the AVD objects (host pool, application group and workspace). A pe
 The longest the engine may work. The script lowers it when the job or the sign-in would end earlier.
 
 .PARAMETER RolloutAttemptFactor
-The most VM requests the engine makes per place over the whole rollout (rolloutAttemptFactor of rise-engine).
+The most VM requests the engine makes per place over the whole rollout (rolloutAttemptFactor of rise-engine). The proof
+refuses a combination that could ask for more than 20 VMs in total.
 #>
 [CmdletBinding()]
 param(
@@ -130,6 +132,10 @@ function Write-ProofSummaryFile {
 # Before anything is made or read in Azure: the names reach the public log.
 if ($Places + $Reserve -gt $MaxVms) {
     throw 'Places en Reserve samen mogen niet groter zijn dan MaxVms.'
+}
+# MaxVms counts VMs that exist at a time; over the whole rollout the engine asks at most this many.
+if ([math]::Ceiling(($Places + $Reserve) * $RolloutAttemptFactor) -gt 20) {
+    throw 'Deze proef zou meer dan 20 VM-aanvragen kunnen doen: kies minder plaatsen of een lagere factor.'
 }
 $requested = @(Get-ProofRegionList -Regions $Regions -Minimum 1)
 if ((Test-ProofImageInput -Image $Image) -ne 'gallery') {
@@ -324,7 +330,7 @@ try {
             -AvdRegion $avdLocation),
         $utf8)
 
-    Write-ProofLog "== De motor: $Places plaatsen, reserve $Reserve, hooguit $MaxVms VM's, hooguit $minutes minuten"
+    Write-ProofLog "== De motor: $Places plaatsen, reserve $Reserve, hooguit $MaxVms VM's tegelijk, hooguit $minutes minuten"
     $engineStartUtc = [datetime]::UtcNow
     $hidden = 0
     $previousPreference = $ErrorActionPreference

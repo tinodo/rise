@@ -45,7 +45,9 @@ public static class AzureEnginePorts
             setup.Scopes,
             new AzureAvdReadinessOptions
             {
-                MaximumHeartbeatAge = TimeSpan.FromMinutes(readiness.MaximumHeartbeatAgeMinutes),
+                MaximumHeartbeatAge = readiness.MaximumHeartbeatAgeMinutes is { } minutes
+                    ? TimeSpan.FromMinutes(minutes)
+                    : null,
                 AcceptNeedsAssistance = readiness.AcceptNeedsAssistance,
             });
         var hostSteps = new HostStepPorts(

@@ -9,4 +9,8 @@
     <ProjectReference Include="..\Rise.Core\Rise.Core.csproj" />
     <ProjectReference Include="..\Rise.Plan\Rise.Plan.csproj" />
   </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Rise.EngineHost.Tests" />
+  </ItemGroup>
 </Project>
