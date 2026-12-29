@@ -840,16 +840,27 @@ outbox loop. No such API change was made in this checkpoint.
   host pool (all pages) and matches them to the seats by the VM resource ID
   that the agent reports; the computer name counts only while a host names no
   VM. A host that names another VM is not ours.
-- **Ready means `Available`, no failed health check and a fresh heartbeat.**
-  The option `AcceptNeedsAssistance` is the design's fatal-only setting.
-  Microsoft does not document the heartbeat interval and no run has measured
-  it, so `MaximumHeartbeatAge` is a setting with the design's 10 minutes of
-  silence as default. The heartbeat after boot that the lifecycle design asks
-  for is not checked here; `AvdObservation.LastHeartbeatUtc` carries the time
-  for that rule.
+- **Ready means `Available` and no failed health check.** The option
+  `AcceptNeedsAssistance` is the design's fatal-only setting. AVD itself
+  reports a host that stops sending heartbeats as `Unavailable`
+  ([session host health](https://learn.microsoft.com/en-us/azure/virtual-desktop/session-host-status-health-checks)),
+  so an own age limit is optional: `MaximumHeartbeatAge` is off by default. A
+  10-minute default replaced hosts that were `Available`: in the Sweden Central
+  proof of 29 December 2026 (run 52548381898) three ready hosts turned "not
+  ready" about 10 minutes after they became `Available`, while AVD still said
+  `Available`. Microsoft does not document the heartbeat interval; the engine
+  log (`heartbeat=Ns`) measures the age. The heartbeat after boot that the
+  lifecycle design asks for is not checked here;
+  `AvdObservation.LastHeartbeatUtc` carries the time for that rule.
 - **Usable is wider than ready.** `SessionHostUsable` is `Available` or
-  `NeedsAssistance` with a fresh heartbeat, whatever the option says; the host
-  steps decide whether that is enough.
+  `NeedsAssistance`, whatever the option says (with a heartbeat limit, the
+  heartbeat must be fresh too); the host steps decide whether that is enough.
+- **The VM limit of the engine host counts VMs that exist.** A name counts from
+  the first request until Azure confirms its delete. A request that the limit
+  refuses has the code `RiseVmLimitReached`: it is retried later for the same
+  attempt and blocks no pool. A limit that counted every name ever requested
+  stopped the replacements in run 52548381898, and its refusal was read as a
+  policy denial that blocked the pool.
 - **Read only with `AvdEnabled`.** No deployment sets it: the runner that runs
   keeps `avdEnabled: false`.
 

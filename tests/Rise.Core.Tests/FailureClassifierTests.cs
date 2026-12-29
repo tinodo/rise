@@ -125,6 +125,24 @@ public sealed class FailureClassifierTests
                 503).Kind);
     }
 
+    // The host's own VM limit is no Azure policy: the pool stays usable and the same attempt is tried again.
+    [TestMethod]
+    public void Classify_OwnVmLimitRetriesTheSameAttemptLaterAndBlocksNothing()
+    {
+        var result = FailureClassifier.Classify("RiseVmLimitReached");
+
+        Assert.AreEqual(
+            (FailureKind.Transient, (FailureReason?)null, FailureScope.Seat),
+            (result.Kind, result.Reason, result.Scope));
+        Assert.IsTrue(result.IsSameAttemptRetryAllowed);
+        Assert.IsFalse(result.BlocksLaterBatches);
+        Assert.IsFalse(result.AllowsZoneFallback || result.AllowsVmSizeFallback);
+        Assert.AreEqual(TimeSpan.FromSeconds(60), result.RetryAfter);
+        Assert.AreEqual(
+            TimeSpan.FromSeconds(5),
+            FailureClassifier.Classify("RiseVmLimitReached", retryAfter: TimeSpan.FromSeconds(5)).RetryAfter);
+    }
+
     [TestMethod]
     [DataRow("OperationTimeout", 500, "")]
     [DataRow("RequestTimeout", 408, "")]

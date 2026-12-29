@@ -146,7 +146,7 @@ function ConvertTo-ProofHostLogLine {
         return $Line
     }
     # The AVD state of a VM: only names that RISE and the AVD enumerations use.
-    if ($Line -cmatch '^t=\d+s avd [A-Za-z0-9-]+ status=[A-Za-z]+ ready=(yes|no)( failed=[A-Za-z]+(,[A-Za-z]+)*)?$') {
+    if ($Line -cmatch '^t=\d+s avd [A-Za-z0-9-]+ status=[A-Za-z]+ ready=(yes|no) heartbeat=(-?\d+s|none)( failed=[A-Za-z]+(,[A-Za-z]+)*)?$') {
         return $Line
     }
     if ($Line -cmatch '^Tick failed: ') {

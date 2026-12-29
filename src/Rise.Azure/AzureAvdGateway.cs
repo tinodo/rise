@@ -11,11 +11,12 @@ namespace Rise.Azure;
 public sealed record AzureAvdReadinessOptions
 {
     /// <summary>
-    /// Hoe oud de laatste hartslag hoogstens mag zijn. Microsoft documenteert het
-    /// hartslaginterval niet en het is hier niet gemeten; de standaard van tien
-    /// minuten is de stiltegrens uit het ontwerp.
+    /// Hoe oud de laatste hartslag hoogstens mag zijn; leeg (standaard) is geen
+    /// eigen grens. AVD zet een host waarvan de hartslag stopt zelf op Unavailable,
+    /// en in een proef keurde een grens van tien minuten hosts af die AVD nog
+    /// Available noemde.
     /// </summary>
-    public TimeSpan MaximumHeartbeatAge { get; init; } = TimeSpan.FromMinutes(10);
+    public TimeSpan? MaximumHeartbeatAge { get; init; }
 
     /// <summary>
     /// Waar als een host met status NeedsAssistance (alleen niet-fatale controles
@@ -187,8 +188,8 @@ public sealed class AzureAvdGateway : IAvdGateway
         var healthy = options.AcceptNeedsAssistance
             ? Is(host.Status, "Available") || Is(host.Status, "NeedsAssistance")
             : Is(host.Status, "Available") && host.FailedChecks is null;
-        var alive = host.LastHeartbeat is { } beat
-            && observedAt - beat <= options.MaximumHeartbeatAge;
+        var alive = options.MaximumHeartbeatAge is not { } limit
+            || (host.LastHeartbeat is { } beat && observedAt - beat <= limit);
         return new AvdObservation(
             vmName,
             healthy && alive,

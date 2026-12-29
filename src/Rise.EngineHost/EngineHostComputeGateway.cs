@@ -4,7 +4,7 @@ using Rise.Core.Ports;
 namespace Rise.EngineHost;
 
 /// <summary>
-/// The compute port of one run: at most <paramref name="maxVms"/> VM names,
+/// The compute port of one run: at most <paramref name="maxVms"/> VMs at a time,
 /// writes only in the subscriptions of the configuration, and every failure
 /// reported.
 /// </summary>
@@ -17,8 +17,11 @@ public sealed class EngineHostComputeGateway(
     private readonly HashSet<string> names = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> subscriptions = new(subscriptionIds, StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>The VM names that a create was sent for, failed ones included.</summary>
-    public int IssuedVms
+    /// <summary>
+    /// The VM names that count against the limit: every name a create was sent for,
+    /// until its delete is confirmed. A failed create can leave a resource behind.
+    /// </summary>
+    public int CountedVms
     {
         get
         {
@@ -47,8 +50,8 @@ public sealed class EngineHostComputeGateway(
         {
             return Refuse<ComputeOperationResult>(
                 pool,
-                "RiseVmLimitPolicyDenied",
-                $"The run creates at most {maxVms} VMs.");
+                FailureClassifier.VmLimitCode,
+                $"The run has at most {maxVms} VMs at a time.");
         }
 
         var result = await inner.CreateAsync(request, cancellationToken).ConfigureAwait(false);
@@ -83,17 +86,29 @@ public sealed class EngineHostComputeGateway(
         return result;
     }
 
-    public Task<PortCallResult<bool>> DeleteSeatAsync(
+    public async Task<PortCallResult<bool>> DeleteSeatAsync(
         DeleteSeatRequest request,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
-        return subscriptions.Contains(request.Seat.Pool.SubscriptionId)
-            ? inner.DeleteSeatAsync(request, cancellationToken)
-            : Task.FromResult(Refuse<bool>(
+        if (!subscriptions.Contains(request.Seat.Pool.SubscriptionId))
+        {
+            return Refuse<bool>(
                 request.Seat.Pool,
                 "RiseScopePolicyDenied",
-                "The subscription is not part of this run."));
+                "The subscription is not part of this run.");
+        }
+
+        var result = await inner.DeleteSeatAsync(request, cancellationToken).ConfigureAwait(false);
+        if (result.Succeeded && result.Value)
+        {
+            lock (names)
+            {
+                names.Remove(request.Resources.VmName);
+            }
+        }
+
+        return result;
     }
 
     // The VM resource group can hold the network of the customer, so a run never deletes one.

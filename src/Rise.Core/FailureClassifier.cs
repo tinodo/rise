@@ -143,7 +143,8 @@ public sealed record FailureClassification
             || ContainsSignalCode("TooManyRequests")
             || ContainsSignalCode("InternalServerError")
             || ContainsSignalCode("ServiceUnavailable")
-            || ContainsSignalCode("GatewayTimeout"));
+            || ContainsSignalCode("GatewayTimeout")
+            || ContainsSignalCode(FailureClassifier.VmLimitCode));
 
     private bool ContainsSignalCode(string expected) =>
         Signal?.Code?.Contains(
@@ -153,6 +154,9 @@ public sealed record FailureClassification
 
 public static class FailureClassifier
 {
+    /// <summary>De weigercode van de host als een create boven het VM-plafond van de run komt.</summary>
+    public const string VmLimitCode = "RiseVmLimitReached";
+
     // Reason codes of the guest scripts whose cause is the image, the profile, the tenant or the pool token.
     public static IReadOnlySet<string> DefaultWaveReasons { get; } = new[]
     {
@@ -224,6 +228,22 @@ public static class FailureClassifier
         ArgumentNullException.ThrowIfNull(failure);
         var code = Normalize(failure.Code);
         var message = failure.Message ?? string.Empty;
+
+        // Rise's own VM limit per run: nothing is wrong with the pool, and a confirmed delete makes room.
+        if (Contains(code, VmLimitCode))
+        {
+            return new FailureClassification(
+                null,
+                FailureKind.Transient,
+                failure.RetryAfter ?? TimeSpan.FromSeconds(60),
+                "The run is at its VM limit; retry the same attempt after a delete has made room.",
+                retrySameAttempt: true,
+                FailureScope.Seat,
+                failure,
+                blocksLaterBatches: false,
+                allowsZoneFallback: false,
+                allowsVmSizeFallback: false);
+        }
 
         if (Contains(code, "requestdisallowedbypolicy")
             || Contains(code, "policydenied")

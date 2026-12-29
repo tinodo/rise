@@ -572,7 +572,8 @@ public sealed record AvdObservation(
     DateTimeOffset? LastHeartbeatUtc = null,
     /// <summary>
     /// Waar als gebruikers kunnen verbinden: Available of NeedsAssistance (alleen
-    /// niet-fatale controles mislukt) met een verse hartslag.
+    /// niet-fatale controles mislukt), met een ingestelde hartslaggrens ook met een
+    /// verse hartslag.
     /// </summary>
     bool SessionHostUsable = false,
     /// <summary>Status zoals AVD die meldt, bijvoorbeeld Upgrading; alleen voor het log.</summary>

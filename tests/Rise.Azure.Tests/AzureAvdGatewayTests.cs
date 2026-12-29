@@ -61,21 +61,24 @@ public sealed class AzureAvdGatewayTests
         Assert.AreEqual(Now, result.Value![0].LastHeartbeatUtc);
     }
 
+    // AVD itself marks a host without heartbeats Unavailable, so RISE only judges the age when asked to.
     [TestMethod]
-    [DataRow("Available", false, 0, false, true, true)]
-    [DataRow("Available", false, 10, false, true, true)]
-    [DataRow("Available", false, 11, false, false, false)]
-    [DataRow("Available", true, 0, false, false, true)]
-    [DataRow("NeedsAssistance", true, 0, false, false, true)]
-    [DataRow("NeedsAssistance", true, 0, true, true, true)]
-    [DataRow("Unavailable", false, 0, true, false, false)]
+    [DataRow("Available", false, 0, false, true, true, null)]
+    [DataRow("Available", false, 60, false, true, true, null)]
+    [DataRow("Available", false, 10, false, true, true, 10)]
+    [DataRow("Available", false, 11, false, false, false, 10)]
+    [DataRow("Available", true, 0, false, false, true, null)]
+    [DataRow("NeedsAssistance", true, 0, false, false, true, null)]
+    [DataRow("NeedsAssistance", true, 0, true, true, true, null)]
+    [DataRow("Unavailable", false, 0, true, false, false, null)]
     public async Task ObserveAsync_CallsAHostReadyOnlyWhenHealthyAndAlive(
         string status,
         bool failedCheck,
         int heartbeatAgeMinutes,
         bool acceptNeedsAssistance,
         bool expectedReady,
-        bool expectedUsable)
+        bool expectedUsable,
+        int? maximumHeartbeatAgeMinutes)
     {
         var seat = Seats(1)[0];
         var handler = new QueueHandler(
@@ -91,7 +94,13 @@ public sealed class AzureAvdGatewayTests
         var result = await ObserveAsync(
             handler,
             [seat],
-            new AzureAvdReadinessOptions { AcceptNeedsAssistance = acceptNeedsAssistance });
+            new AzureAvdReadinessOptions
+            {
+                AcceptNeedsAssistance = acceptNeedsAssistance,
+                MaximumHeartbeatAge = maximumHeartbeatAgeMinutes is { } limit
+                    ? TimeSpan.FromMinutes(limit)
+                    : null,
+            });
 
         var host = result.Value!.Single();
         Assert.AreEqual((expectedReady, expectedUsable), (host.SessionHostReady, host.SessionHostUsable));

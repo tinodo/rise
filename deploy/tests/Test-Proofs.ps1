@@ -2309,8 +2309,8 @@ Invoke-RiseTest -Name 'Proof: van de motor komt alleen het eigen verslag in het 
         'A person is needed: quota: request-quota',
         'Configuration error: maxVms is at least 1.',
         'Failed: InvalidOperationException: the plan has no candidates',
-        't=901s avd rp1-01 status=Available ready=yes',
-        't=915s avd rp1-02 status=NeedsAssistance ready=no failed=MonitoringAgentCheck,UrlsAccessibleCheck'
+        't=901s avd rp1-01 status=Available ready=yes heartbeat=45s',
+        't=915s avd rp1-02 status=NeedsAssistance ready=no heartbeat=none failed=MonitoringAgentCheck,UrlsAccessibleCheck'
     )) {
         Assert-Equal $line (ConvertTo-ProofHostLogLine -Line $line) 'een regel van RISE zelf'
     }
@@ -2324,8 +2324,9 @@ Invoke-RiseTest -Name 'Proof: van de motor komt alleen het eigen verslag in het 
         (ConvertTo-ProofHostLogLine -Line 'Unhandled exception. System.NullReferenceException: secretname') `
         'van een onverwachte fout alleen het type'
     foreach ($hidden in @('{', '  "outcome": "Ready",', '   at Rise.Azure.Secretname()', '',
-            't=915s avd rp1-02 status=Secret name ready=no',
-            't=915s avd rp1-02 status=Available ready=yes secretname')) {
+            't=915s avd rp1-02 status=Secret name ready=no heartbeat=9s',
+            't=915s avd rp1-02 status=Available ready=yes heartbeat=9s secretname',
+            't=915s avd rp1-02 status=Available ready=yes heartbeat=secretname')) {
         Assert-True -Condition ($null -eq (ConvertTo-ProofHostLogLine -Line $hidden)) `
             -Message "niet getoond: $hidden"
     }

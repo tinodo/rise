@@ -23,7 +23,7 @@ on:
         default: '1'
         type: string
       max_vms:
-        description: Bovengrens van VM's die de motor mag maken, met reserve en vervangingen (1 tot 20).
+        description: Bovengrens van VM's die tegelijk bestaan, met reserve en vervangingen (1 tot 20).
         required: true
         default: '6'
         type: string
@@ -52,7 +52,7 @@ on:
         default: '35'
         type: string
       rollout_attempt_factor:
-        description: Hoeveel VM-aanvragen de motor per plek hooguit doet over de hele uitrol (1 tot 5; de motor zelf kiest 1.25).
+        description: Hoeveel VM-aanvragen de motor per plek hooguit doet over de hele uitrol (1 tot 5; de motor zelf kiest 1.25). Plaatsen en reserve maal dit getal mag niet boven 20 komen.
         required: true
         default: '1.25'
         type: string
@@ -114,6 +114,9 @@ jobs:
           $invariant = [System.Globalization.CultureInfo]::InvariantCulture
           if (-not [decimal]::TryParse($env:RISE_PROOF_ATTEMPT_FACTOR, [System.Globalization.NumberStyles]::Number, $invariant, [ref] $factor) -or $factor -lt 1 -or $factor -gt 5) {
             throw 'rollout_attempt_factor moet een getal van 1 tot 5 zijn, met een punt als decimaalteken.'
+          }
+          if ([math]::Ceiling(($values.places + $values.reserve) * $factor) -gt 20) {
+            throw 'places en reserve maal rollout_attempt_factor mag niet boven 20 komen: zo veel VM-aanvragen doet de motor hooguit.'
           }
           Import-Module ./deploy/lib/RiseProof.psm1 -Force
           $regions = Get-ProofRegionList -Regions $env:RISE_PROOF_REGIONS -Minimum 1
