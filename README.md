@@ -10,7 +10,7 @@ Licentie: MIT.
 
 Er is nog geen werkend product. De engine is de basis van RISE. Hij moet de VM's voor een examen klaarzetten, controleren en daarna opruimen. Volgens het ontwerp gebruikt de engine geen capacity reservations. Hij plant vooraf, maakt extra VM's en wijkt uit naar andere VM-maten, zones, regio's en subscriptions.
 
-Deze repository bevat de documentatie en de eerste onderdelen van de engine als code (C# op .NET 10). Die code is experimenteel en niet af. Nog niet aanwezig zijn opslag van de toestand buiten het geheugen, de koppeling met Azure Virtual Desktop, de Function-app voor de engine en de voorzieningen voor standby en failover. Ook ontbreekt het sjabloon met de knop "Deploy to Azure". De applicatie rond de engine is begonnen met één scherm, de agenda, op verzonnen gegevens en zonder Azure (zie 'De app'). Er is één workflow voor een proef in Azure: VM's maken uit eisen (`proof-vm-creation.yml`). Wel staan er scripts in `deploy` voor de eenmalige installatie in Azure en om op te ruimen wat het script als van RISE herkent. Het verwijderscript is bedoeld om zoveel mogelijk weg te halen, maar het garandeert geen volledige reset: resource providers blijven geregistreerd, een gemengde groep blijft staan en Entra vraagt aparte toegang. De scripts hebben tests met nepversies van `az` en `gh`. Die tonen geen werking in Azure aan. De installatie is uitgevoerd in een testsubscription, en een run van de proefworkflow is daar geslaagd (zie `deploy\README.md`); het verwijderscript is nog niet met `-Execute` in Azure uitgevoerd. Een geslaagde dry run van het verwijderscript tegen een echt subscription is vastgelegd. De dry run gebruikte alleen leesaanroepen. Eerdere pogingen brachten fouten aan het licht die de tests met nepversies niet toonden. Het verwijderscript is niet vrijgegeven voor `-Execute`: de open punten staan in `deploy\README.md`.
+Deze repository bevat de documentatie en de eerste onderdelen van de engine als code (C# op .NET 10). Die code is experimenteel en niet af. `rise-engine` draait de engine voor één examen op Azure (zie 'De engine-host'). Hij is getest met een nagespeelde Azure; de koppelingen met Azure Virtual Desktop en met de stappen in de VM zijn nog niet tegen echte Azure gedraaid. Nog niet aanwezig zijn opslag van de toestand buiten het geheugen, de Function-app voor de engine en de voorzieningen voor standby en failover. Ook ontbreekt het sjabloon met de knop "Deploy to Azure". De applicatie rond de engine is begonnen met één scherm, de agenda, op verzonnen gegevens en zonder Azure (zie 'De app'). Er is één workflow voor een proef in Azure: VM's maken uit eisen (`proof-vm-creation.yml`). Wel staan er scripts in `deploy` voor de eenmalige installatie in Azure en om op te ruimen wat het script als van RISE herkent. Het verwijderscript is bedoeld om zoveel mogelijk weg te halen, maar het garandeert geen volledige reset: resource providers blijven geregistreerd, een gemengde groep blijft staan en Entra vraagt aparte toegang. De scripts hebben tests met nepversies van `az` en `gh`. Die tonen geen werking in Azure aan. De installatie is uitgevoerd in een testsubscription, en een run van de proefworkflow is daar geslaagd (zie `deploy\README.md`); het verwijderscript is nog niet met `-Execute` in Azure uitgevoerd. Een geslaagde dry run van het verwijderscript tegen een echt subscription is vastgelegd. De dry run gebruikte alleen leesaanroepen. Eerdere pogingen brachten fouten aan het licht die de tests met nepversies niet toonden. Het verwijderscript is niet vrijgegeven voor `-Execute`: de open punten staan in `deploy\README.md`.
 
 ## Wat er in de code staat
 
@@ -19,7 +19,8 @@ Deze repository bevat de documentatie en de eerste onderdelen van de engine als 
 | `src\Rise.Core` | Het rekenwerk en de beslislogica: het aantal extra VM's, de verdeling over pools (combinaties van subscription, regio, zone en VM-maat) en de logica voor één examen en de plekken daarvan. De fallback ladder beschrijft de alternatieven bij een mislukte poging. De governor begrenst het tempo van de aanvragen. De reconciler vergelijkt het plan met de actuele toestand. Elke koppeling met de buitenwereld zit achter een interface; zie `PORTS.md`. Nieuw en nog niet aan de rest gekoppeld: `Selection` zet eisen (vCPU, geheugen, GPU) om in VM-maten die voldoen, en maakt daar kandidaten van (subnet, zone en maat) met de restricties, quota en prijzen van Azure. `Distribution` verdeelt de VM's over die kandidaten en bepaalt het aantal extra VM's. |
 | `src\Rise.Plan` | `rise-plan` berekent een plan uit JSON-bestanden en maakt niets aan in Azure. Met `--requirements` krijgt het alleen eisen en aangewezen subnetten, en kiest het zelf maten, zones en regio's (zie 'Eisen in plaats van maten'). Voorbeelden staan in `samples`. |
 | `src\Rise.Simulation` en `src\Rise.Sim` | `rise-sim` simuleert Azure met een virtuele klok en scenario's. Het bevat ook een fuzz-test die storingen, trage antwoorden en crashes van de engine nabootst. |
-| `src\Rise.Azure` en `src\Rise.Runner` | Adapters voor Azure Resource Manager. `rise-run` is een proefprogramma dat met een vereenvoudigd plan echte VM's moet uitrollen in één test-subscription, zonder extra VM's en zonder Azure Virtual Desktop, en daarna moet opruimen. Het is bedoeld voor de pipeline die nog moet komen en heeft bekende fouten (zie hieronder). |
+| `src\Rise.Azure` en `src\Rise.Runner` | Adapters voor Azure Resource Manager, ook voor Azure Virtual Desktop en de stappen in de VM. `rise-run` is een proefprogramma dat met een vereenvoudigd plan echte VM's moet uitrollen in één test-subscription, zonder extra VM's en zonder Azure Virtual Desktop, en daarna moet opruimen. Het is bedoeld voor de pipeline die nog moet komen en heeft bekende fouten (zie hieronder). |
+| `src\Rise.EngineHost` | `rise-engine` draait de engine voor één examen op Azure (zie 'De engine-host'). |
 | `tests` | De tests van deze onderdelen. |
 | `src\Rise.App.*` en `tests\Rise.App.*` | De webapp rond de engine, in aanbouw en los van de engine gebouwd (eigen oplossing `Rise.App.sln`). Zie 'De app'. |
 | `deploy` | Scripts voor de eenmalige installatie in Azure (`bootstrap`) en om objecten van RISE op te ruimen (`teardown`). De tests gebruiken nepversies van `az` en `gh` en vergelijken de opties van de aanroepen met de lokale help. Zie `deploy\README.md`. |
@@ -117,6 +118,36 @@ Een scenario simuleren, of de fuzz-test draaien:
 dotnet run --project src\Rise.Sim\Rise.Sim.csproj -c Release -- --scenario healthy --seeds 5
 dotnet run --project src\Rise.Sim\Rise.Sim.csproj -c Release -- --fuzz --seeds 200
 ```
+
+## De engine-host
+
+`rise-engine` (`src\Rise.EngineHost`) draait de engine voor één examen. Hij leest dezelfde invoer als `rise-plan --requirements` (eisen, aangewezen subnetten en catalogus) en een configuratiebestand. Hij vraagt de capaciteit op, maakt het plan, zet de AVD-objecten klaar, maakt de VM's met extra VM's en voert in elke VM de stappen uit (Entra-join, eerste start, herstart, afdwingen en registreren). Hij stopt als er genoeg sessiehosts klaar zijn, of op de deadline, en schrijft een rapport.
+
+```text
+dotnet run --project src\Rise.EngineHost\Rise.EngineHost.csproj -c Release -- --config <bestand> [--events <bestand>] [--report <bestand>]
+```
+
+Hij meldt zich aan met het token in `RISE_ARM_ACCESS_TOKEN`, of anders met de aanmelding van de machine (zoals Azure CLI of een managed identity). Net als `rise-run` draai je hem niet vanaf een werkplek tegen Azure.
+
+Het configuratiebestand (JSON, onbekende velden worden geweigerd, paden gelden vanaf de map van het bestand):
+
+| Veld | Betekenis |
+|---|---|
+| `examId` | Naam van de run, 1 tot 40 letters, cijfers of `-`. Computernamen volgen hieruit, dus elke run in dezelfde Entra-tenant krijgt een nieuwe. |
+| `requirements`, `subnets`, `catalog`, `evidence` | De invoer van de planner. `images.json` in de catalogus noemt precies één versie van een RISE-examenimage uit een compute gallery; de stappen in de VM hebben dat image nodig. |
+| `profileFile` | Het examenprofiel dat het image bij de eerste start toepast. |
+| `tenantId`, `owner`, `deleteAfter` | De Entra-tenant van de VM's en de tags `owner` en `delete-after` (UTC). |
+| `maxVms` | De harde bovengrens aan VM-namen in de run, vervangingen meegeteld. |
+| `avd` | `resourceGroup` en `location` (metadata) van de AVD-objecten, en optioneel `subscriptionId`, `hostPool`, `applicationGroup`, `workspace` en `redirection`. Alle omleidingen (klembord, schijven, printers, enzovoort) staan uit. |
+| Overige | `vmResourceGroups`, `deadlineMinutes` (45), `diskGiB` (128), `batchSizeFraction` (1), `waitForReserves` (true), `rolloutAttemptFactor` (1,25), `hostReplacementMinutes` (30), `hostSteps` (tijdslimieten), `avdReadiness` (heartbeat hoogstens 10 minuten oud), `waveStop` (aan) en `loop` (een tik per 10 seconden). |
+
+Het programma maakt geen resourcegroepen, netwerken of uitgaand verkeer: die moeten er zijn, en elk subnet heeft een uitgaand pad nodig. Het verwijdert nooit een resourcegroep, weigert een VM-naam boven `maxVms` en weigert een andere subscription dan die van de subnetten en de AVD-objecten. De uitkomst is `Ready` (afsluitcode 0), `NotReady` of `NotFeasible` (2), `Aborted` (1), een fout in de configuratie (3) of `Cancelled` (130). Het rapport noemt geen subscription- of tenant-ID's; het bestand met gebeurtenissen kan wel resource-ID's bevatten, dus publiceer dat niet ongefilterd.
+
+Wat nog niet kan:
+
+- De toestand staat alleen in het geheugen. Stopt het proces, dan weet een nieuwe run niets van de oude VM's. Ruim ze op via de tags (`rise-exam`, `delete-after`).
+- Na de run blijven de klare VM's staan; het programma ruimt ze niet op. De Entra-apparaten van de VM's verwijdert een mens.
+- Studenten krijgen nog geen recht op de app-groep; daarvoor is een recht nodig om rollen toe te wijzen.
 
 ## Proeven in Azure
 

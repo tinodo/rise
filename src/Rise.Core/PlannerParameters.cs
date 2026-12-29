@@ -174,9 +174,21 @@ public sealed record PlannerParameters
         BelowTargetAction belowTargetAction = BelowTargetAction.Warn,
         IEnumerable<long>? batchSizeClassLimits = null,
         IEnumerable<string>? preferredPools = null,
-        int maxHostPoolsPerWorkspace = 400)
+        int maxHostPoolsPerWorkspace = 400,
+        double? maxRegionShare = null,
+        double? maxSizeShare = null)
     {
         ValidateFraction(maxPoolShare, nameof(maxPoolShare));
+        if (maxRegionShare is { } regionShare)
+        {
+            ValidateFraction(regionShare, nameof(maxRegionShare));
+        }
+
+        if (maxSizeShare is { } sizeShare)
+        {
+            ValidateFraction(sizeShare, nameof(maxSizeShare));
+        }
+
         ValidateFraction(batchSizeFraction, nameof(batchSizeFraction));
         if (minPools <= 0)
         {
@@ -280,6 +292,8 @@ public sealed record PlannerParameters
         BatchSizeClassLimits = effectiveBatchSizeClassLimits;
         PreferredPools = effectivePreferredPools;
         MaxHostPoolsPerWorkspace = maxHostPoolsPerWorkspace;
+        MaxRegionShare = maxRegionShare;
+        MaxSizeShare = maxSizeShare;
     }
 
     public double MaxPoolShare { get; }
@@ -322,6 +336,17 @@ public sealed record PlannerParameters
     public IReadOnlyList<string> PreferredPools { get; }
 
     public int MaxHostPoolsPerWorkspace { get; }
+
+    /// <summary>
+    /// Zacht plafond voor het aandeel plaatsen in één regio: het vervalt alleen
+    /// als anders niet alle plaatsen passen, en het plan meldt dat dan.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MaxRegionShare { get; }
+
+    /// <summary>Zacht plafond voor het aandeel plaatsen op één VM-maat, op dezelfde manier als het regioplafond.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MaxSizeShare { get; }
 
     public static PlannerParameters Default { get; } = new();
 

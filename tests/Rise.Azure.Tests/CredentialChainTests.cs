@@ -4,7 +4,6 @@ using Azure.Core;
 using Azure.Identity;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Rise.Azure;
-using Rise.Runner;
 
 namespace Rise.Azure.Tests;
 

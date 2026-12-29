@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Rise.Core;
 using Rise.Core.Ports;
+using Rise.Core.Selection;
 
 namespace Rise.Azure;
 
@@ -579,6 +580,10 @@ public sealed class AzureComputeGateway :
         };
     }
 
+    // Een regionale plaats heeft geen zone: ARM weigert "none" als zonenaam.
+    private static string[]? ZonesFor(PoolKey pool) =>
+        pool.Zone == Candidate.RegionalZone ? null : [pool.Zone];
+
     private object CreateVmBody(
         Seat seat,
         AzureDeploymentScope scope,
@@ -595,7 +600,7 @@ public sealed class AzureComputeGateway :
         return new
         {
             location = scope.Region,
-            zones = new[] { seat.Pool.Zone },
+            zones = ZonesFor(seat.Pool),
             tags = TagsFor(scope, seat),
             properties = new
             {
@@ -691,7 +696,7 @@ public sealed class AzureComputeGateway :
         return new
         {
             location = scope.Region,
-            zones = new[] { seat.Pool.Zone },
+            zones = ZonesFor(seat.Pool),
             tags = TagsFor(scope, seat),
             identity = exam.SystemAssignedIdentity
                 ? new { type = "SystemAssigned" }

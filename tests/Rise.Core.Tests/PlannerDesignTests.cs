@@ -720,6 +720,85 @@ public sealed class PlannerDesignTests
     }
 
     [TestMethod]
+    public void CreatePlan_OnePlaceOverTwoPools_IsPlanned()
+    {
+        var plan = Planner.CreatePlan(
+            PlannerTestData.Exam(1),
+            [
+                PlannerTestData.Pool("sub-a", "westeurope", "1", 10),
+                PlannerTestData.Pool("sub-b", "swedencentral", "2", 10),
+            ],
+            parameters: new PlannerParameters(
+                maxPoolShare: 0.5,
+                minPools: 2,
+                l99Seconds: 0));
+
+        Assert.AreEqual(0, plan.UnassignedPlaces);
+        Assert.AreEqual(1, plan.Pools.Sum(pool => pool.PlannedPlaces));
+        Assert.IsEmpty(plan.LimitViolations);
+    }
+
+    [TestMethod]
+    [DataRow(6L, 3L)]
+    [DataRow(7L, 4L)]
+    public void CreatePlan_RegionShare_SpreadsOverRegions(long places, long cap)
+    {
+        // Without the region ceiling the two cheapest pools would be two zones of one region.
+        var plan = Planner.CreatePlan(
+            PlannerTestData.Exam(places),
+            [
+                PlannerTestData.Pool("sub-a", "westeurope", "1", 10, price: 0.20m),
+                PlannerTestData.Pool("sub-a", "westeurope", "2", 10, price: 0.21m),
+                PlannerTestData.Pool("sub-a", "swedencentral", "1", 10, price: 0.40m),
+            ],
+            parameters: new PlannerParameters(maxPoolShare: 0.5, l99Seconds: 0, maxRegionShare: 0.5));
+
+        Assert.AreEqual(0, plan.UnassignedPlaces);
+        Assert.AreEqual(cap, plan.Pools
+            .Where(pool => pool.Pool.Key.Region == "westeurope")
+            .Sum(pool => pool.PlannedPlaces));
+        Assert.IsFalse(plan.Uncovered.Any(risk => risk.Code == "RegionShareCeilingExceeded"));
+    }
+
+    [TestMethod]
+    public void CreatePlan_RegionShare_LapsesWhenPlacesDoNotFitAndSaysSo()
+    {
+        var plan = Planner.CreatePlan(
+            PlannerTestData.Exam(6),
+            [
+                PlannerTestData.Pool("sub-a", "westeurope", "1", 10),
+                PlannerTestData.Pool("sub-a", "swedencentral", "1", 1),
+            ],
+            parameters: new PlannerParameters(maxPoolShare: 1, l99Seconds: 0, maxRegionShare: 0.5));
+
+        Assert.AreEqual(0, plan.UnassignedPlaces);
+        Assert.AreEqual(5, plan.Pools
+            .Where(pool => pool.Pool.Key.Region == "westeurope")
+            .Sum(pool => pool.PlannedPlaces));
+        Assert.IsTrue(plan.Uncovered.Any(risk =>
+            risk.Code == "RegionShareCeilingExceeded" && risk.CommonFailureDomain == "westeurope"));
+    }
+
+    [TestMethod]
+    public void CreatePlan_SizeShare_SpreadsOverSizes()
+    {
+        var plan = Planner.CreatePlan(
+            PlannerTestData.Exam(10),
+            [
+                PlannerTestData.Pool("sub-a", "westeurope", "1", 10, price: 0.20m),
+                PlannerTestData.Pool("sub-a", "swedencentral", "1", 10, price: 0.21m),
+                PlannerTestData.Pool("sub-a", "westeurope", "1", 10, price: 0.40m, vmSize: "Standard_E4s_v5"),
+            ],
+            parameters: new PlannerParameters(maxPoolShare: 0.6, l99Seconds: 0, maxSizeShare: 0.5));
+
+        Assert.AreEqual(0, plan.UnassignedPlaces);
+        Assert.AreEqual(5, plan.Pools
+            .Where(pool => pool.Pool.Key.VmSize.Equals("Standard_E4s_v5", StringComparison.OrdinalIgnoreCase))
+            .Sum(pool => pool.PlannedPlaces));
+        Assert.IsFalse(plan.Uncovered.Any(risk => risk.Code == "SizeShareCeilingExceeded"));
+    }
+
+    [TestMethod]
     public void CreatePlan_SubPercentShareUsesExactDecimalFloor()
     {
         var plan = Planner.CreatePlan(
