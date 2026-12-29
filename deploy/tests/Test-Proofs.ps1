@@ -1324,7 +1324,7 @@ Invoke-RiseTest -Name 'Collector: een image geeft zijn schijfcontrollers en een 
     $tokens = $null
     $parseErrors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($collector, [ref] $tokens, [ref] $parseErrors)
-    foreach ($name in 'Invoke-AzShow', 'Get-JsonValue', 'ConvertTo-RegionName', 'Get-ImageFacts') {
+    foreach ($name in 'Invoke-AzShow', 'Get-JsonValue', 'ConvertTo-RegionName', 'ConvertTo-ObjectList', 'Get-ImageFacts') {
         $definition = $ast.Find({
             param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -1333,7 +1333,7 @@ Invoke-RiseTest -Name 'Collector: een image geeft zijn schijfcontrollers en een 
         Assert-True -Condition ($null -ne $definition) -Message "$name staat in het script"
         . ([scriptblock]::Create($definition.Extent.Text))
     }
-    foreach ($name in 'MarketplaceUrnPattern', 'GalleryImagePattern') {
+    foreach ($name in 'MarketplaceUrnPattern', 'GalleryImagePattern', 'GalleryApiVersion') {
         $assignment = $ast.Find({
             param($node)
             $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
@@ -1351,10 +1351,12 @@ Invoke-RiseTest -Name 'Collector: een image geeft zijn schijfcontrollers en een 
         FailTimes = 0
         Definition = @{
             name = 'definitie'
-            features = @(
-                @{ name = 'SecurityType'; value = 'TrustedLaunchSupported' },
-                @{ name = 'DiskControllerType'; value = 'SCSI, NVMe' }
-            )
+            properties = @{
+                features = @(
+                    @{ name = 'SecurityType'; value = 'TrustedLaunchSupported' },
+                    @{ name = 'DiskControllerType'; value = 'SCSI, NVMe' }
+                )
+            }
         }
         Version = @{
             name = '2026.12.1'
@@ -1395,7 +1397,7 @@ Invoke-RiseTest -Name 'Collector: een image geeft zijn schijfcontrollers en een 
                 } | ConvertTo-Json -Depth 6
                 return
             }
-            'sig image-definition show' {
+            'resource show --ids' {
                 $fake.Definition | ConvertTo-Json -Depth 6
                 return
             }
@@ -1439,16 +1441,17 @@ Invoke-RiseTest -Name 'Collector: een image geeft zijn schijfcontrollers en een 
         Assert-Equal 'swedencentral,westeurope' ($gallery.regions -join ',') `
             'de regio''s met een afgeronde replica, als namen zonder spaties en gesorteerd'
         $call = $global:IMAGE_FAKE.Calls[1]
-        Assert-Equal 'sig image-definition show' ($call[0..2] -join ' ') 'de eigenschappen komen uit de gallery-definitie'
-        Assert-Equal 'rg-galerie' (Get-FakeOption -Words $call -Name '--resource-group') 'de resource group uit de ID'
-        Assert-Equal 'gal_x' (Get-FakeOption -Words $call -Name '--gallery-name') 'de gallery uit de ID'
-        Assert-Equal 'def-x' (Get-FakeOption -Words $call -Name '--gallery-image-definition') 'de definitie uit de ID'
+        Assert-Equal 'resource show --ids' ($call[0..2] -join ' ') 'de eigenschappen komen uit de gallery-definitie'
+        Assert-Equal ($galleryId -replace '/versions/.*$', '') (Get-FakeOption -Words $call -Name '--ids') `
+            'de definitie, zonder de versie'
+        Assert-Equal '2026-03-03' (Get-FakeOption -Words $call -Name '--api-version') 'een API die startsAtVersion geeft'
         Assert-Equal $subscription (Get-FakeOption -Words $call -Name '--subscription') `
             'het abonnement van de gallery komt uit de ID, niet uit de regio-aanvraag'
-        Assert-True -Condition (@($call | Where-Object { $_ -like '*versions*' }).Count -eq 0) `
-            -Message 'de versie hoort niet bij de definitie'
         $versionCall = $global:IMAGE_FAKE.Calls[2]
         Assert-Equal 'sig image-version show' ($versionCall[0..2] -join ' ') 'de replica''s komen uit de versie'
+        Assert-Equal 'rg-galerie' (Get-FakeOption -Words $versionCall -Name '--resource-group') 'de resource group uit de ID'
+        Assert-Equal 'gal_x' (Get-FakeOption -Words $versionCall -Name '--gallery-name') 'de gallery uit de ID'
+        Assert-Equal 'def-x' (Get-FakeOption -Words $versionCall -Name '--gallery-image-definition') 'de definitie uit de ID'
         Assert-Equal '2026.12.1' (Get-FakeOption -Words $versionCall -Name '--gallery-image-version') 'de versie uit de ID'
         Assert-Equal 'ReplicationStatus' (Get-FakeOption -Words $versionCall -Name '--expand') 'met de stand van de replicatie'
         Assert-Equal $subscription (Get-FakeOption -Words $versionCall -Name '--subscription') 'ook de versie met --subscription'
@@ -1496,6 +1499,39 @@ Invoke-RiseTest -Name 'Collector: een image geeft zijn schijfcontrollers en een 
         $plain = Get-ImageFacts $galleryId 'swedencentral' $subscription
         Assert-Equal 0 @($plain.features).Count 'een definitie zonder eigenschappen geeft een lege lijst'
         Assert-True -Condition ($plain.features -is [System.Array]) -Message 'de lijst blijft een lijst'
+
+        # A feature counts from its startsAtVersion on, and the versions compare as numbers.
+        $global:IMAGE_FAKE.Definition = @{
+            name = 'definitie'
+            properties = @{
+                features = @(
+                    @{ name = 'SecurityType'; value = 'TrustedLaunchSupported' },
+                    @{ name = 'DiskControllerTypes'; value = 'SCSI, NVMe'; startsAtVersion = '2026.12.15' }
+                )
+            }
+        }
+        foreach ($case in @(
+            @{ Version = '2026.12.2'; Names = 'SecurityType' },
+            @{ Version = '2026.12.15'; Names = 'SecurityType,DiskControllerTypes' },
+            @{ Version = '2027.1.0'; Names = 'SecurityType,DiskControllerTypes' }
+        )) {
+            $global:IMAGE_FAKE.Hosts.Clear()
+            $facts = Get-ImageFacts ($galleryId -replace '2026\.12\.1$', $case.Version) 'swedencentral' $subscription
+            Assert-Equal $case.Names (($facts.features | ForEach-Object { $_.name }) -join ',') "de eigenschappen van versie $($case.Version)"
+            $left = @($global:IMAGE_FAKE.Hosts | Where-Object { $_ -like '*DiskControllerTypes starts at version 2026.12.15*' })
+            Assert-Equal ([int] ($case.Names -eq 'SecurityType')) $left.Count "het log bij versie $($case.Version)"
+            Assert-True -Condition (($global:IMAGE_FAKE.Hosts -join ' ') -notmatch [regex]::Escape($subscription)) `
+                -Message 'ook die regel noemt het abonnement niet'
+        }
+
+        $global:IMAGE_FAKE.Definition.properties.features[1].startsAtVersion = 'soon'
+        $message = ''
+        try { [void] (Get-ImageFacts $galleryId 'swedencentral' $subscription) }
+        catch { $message = $_.Exception.Message }
+        Assert-True -Condition ($message -like "*startsAtVersion that is not a version: 'soon'*") `
+            -Message "een startversie die geen versie is, stopt het lezen: $message"
+        Assert-True -Condition ($message -notmatch [regex]::Escape($subscription) -and $message -notmatch 'galerie|gal_x|def-x') `
+            -Message 'en die melding noemt het abonnement, de groep en de gallery niet'
 
         $global:IMAGE_FAKE.Calls.Clear()
         $global:IMAGE_FAKE.Sleeps.Clear()

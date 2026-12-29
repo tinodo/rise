@@ -55,8 +55,10 @@ The images that the VMs will run, as a marketplace URN (publisher:offer:sku:vers
 for example MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest) or as the
 resource ID of a gallery image VERSION (.../images/<definition>/versions/<version>).
 The script reads the features of every image from Azure and saves the disk controllers
-(SCSI, NVMe) that the image supports. For a gallery image it also saves the regions
-where the version has a finished replica: a VM can only start there. A person never
+(SCSI, NVMe) that the image supports. A feature of a gallery image definition can start
+at a later version (startsAtVersion); an older version does not get it, so that it is
+never taken as NVMe. For a gallery image it also saves the regions where the version
+has a finished replica: a VM can only start there. A person never
 says whether an image supports NVMe: the image decides which VM sizes it can run
 (rise-plan refuses that field in the requirements). The order is kept and is the order
 of preference: when more than one image fits a size, the first one is used. Without
@@ -105,6 +107,8 @@ $SkuApiVersion = '2021-07-01'
 $UsageApiVersion = '2025-04-01'
 $NetworkApiVersion = '2024-05-01'
 $PriceApiVersion = '2023-01-01-preview'
+# Only a recent version of the gallery API gives startsAtVersion.
+$GalleryApiVersion = '2026-03-03'
 
 # A marketplace URN, or the resource ID of a gallery image version.
 $MarketplaceUrnPattern = '^(?<publisher>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<offer>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<sku>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<version>[A-Za-z0-9][A-Za-z0-9._-]{0,31})$'
@@ -272,16 +276,33 @@ function Get-ImageFacts([string]$Reference, [string]$Region, [string]$Subscripti
     # of a marketplace image use different names). A gallery image also has
     # regions: a VM can only start where its version has a finished replica.
     $regions = $null
+    $rawFeatures = $null
     if ($Reference -match $MarketplaceUrnPattern) {
         Write-Host "[image] $Reference"
         $image = Invoke-AzShow @('vm', 'image', 'show', '--urn', $Reference, '--location', $Region) $Subscription 'marketplace image'
+        $rawFeatures = Get-JsonValue $image 'features'
     }
     elseif ($Reference -match $GalleryImagePattern) {
         # The ID holds a subscription: it is never printed.
         $found = $Matches
         Write-Host '[image] gallery image'
         $group = @('--resource-group', $found['rg'], '--gallery-name', $found['gallery'], '--gallery-image-definition', $found['definition'])
-        $image = Invoke-AzShow (@('sig', 'image-definition', 'show') + $group) $found['sub'] 'gallery image definition'
+        # 'az sig image-definition show' leaves out startsAtVersion, so the resource is read as it is.
+        $definitionId = $Reference -replace '(?i)/versions/[^/]+$', ''
+        $definition = Invoke-AzShow @('resource', 'show', '--ids', $definitionId, '--api-version', $GalleryApiVersion) $found['sub'] 'gallery image definition'
+        $imageVersion = [version]$found['version']
+        $rawFeatures = @(ConvertTo-ObjectList (Get-JsonValue (Get-JsonValue $definition 'properties') 'features') | Where-Object {
+            $start = [string](Get-JsonValue $_ 'startsAtVersion')
+            $first = $null
+            if (-not $start) { return $true }
+            if (-not [version]::TryParse($start, [ref]$first)) {
+                throw "The gallery image definition gives a startsAtVersion that is not a version: '$start'."
+            }
+
+            if ($imageVersion -ge $first) { return $true }
+            Write-Host "[image] $([string](Get-JsonValue $_ 'name')) starts at version $start and this version is older: left out"
+            return $false
+        })
         $version = Invoke-AzShow (@('sig', 'image-version', 'show') + $group +
             @('--gallery-image-version', $found['version'], '--expand', 'ReplicationStatus')) $found['sub'] 'gallery image version'
 
@@ -315,12 +336,9 @@ function Get-ImageFacts([string]$Reference, [string]$Region, [string]$Subscripti
         throw 'An image reference is neither a marketplace URN nor the resource ID of a gallery image version.'
     }
 
-    $features = @()
-    if ($image.PSObject.Properties.Name -contains 'features' -and $null -ne $image.features) {
-        $features = @($image.features | ForEach-Object {
-            [ordered]@{ name = [string]$_.name; value = [string]$_.value }
-        })
-    }
+    $features = @(ConvertTo-ObjectList $rawFeatures | ForEach-Object {
+        [ordered]@{ name = [string]$_.name; value = [string]$_.value }
+    })
 
     $facts = [ordered]@{ reference = $Reference; features = $features }
     if ($null -ne $regions) {
