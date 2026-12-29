@@ -123,13 +123,16 @@ public sealed class FuzzSeatStore : ISeatStore
 {
     private readonly ISeatStore inner;
     private readonly FuzzCrashInjector crashes;
+    private readonly FuzzFaultController faults;
 
     public FuzzSeatStore(
         ISeatStore inner,
-        FuzzCrashInjector crashes)
+        FuzzCrashInjector crashes,
+        FuzzFaultController faults)
     {
         this.inner = inner;
         this.crashes = crashes;
+        this.faults = faults;
     }
 
     public Task<ReconcileExamState?> LoadExamAsync(
@@ -159,11 +162,21 @@ public sealed class FuzzSeatStore : ISeatStore
         CancellationToken cancellationToken) =>
         crashes.InvokeAsync(
             "ISeatStore.TryReplaceSeatAsync",
-            () => inner.TryReplaceSeatAsync(
-                examId,
-                expectedVersion,
-                replacement,
-                cancellationToken));
+            async () =>
+            {
+                var result = await inner.TryReplaceSeatAsync(
+                    examId,
+                    expectedVersion,
+                    replacement,
+                    cancellationToken)
+                    .ConfigureAwait(false);
+                if (result.Status == SeatClaimStatus.Succeeded)
+                {
+                    faults.RecordStoredSeat(replacement);
+                }
+
+                return result;
+            });
 
     public Task SaveDecisionStateAsync(
         string examId,

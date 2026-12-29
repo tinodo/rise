@@ -155,7 +155,7 @@ public sealed class ExamFuzzer
             trace);
         var ports = new PortSet(
             new FuzzClock(clock, crashes),
-            new FuzzSeatStore(store, crashes),
+            new FuzzSeatStore(store, crashes, faults),
             new FuzzComputeGateway(
                 azure,
                 crashes,
