@@ -108,6 +108,50 @@ try {
         Assert-True ($lines[2] -match '\(6\): ' -and $lines[2] -match 'C:\\ProgramData\\Package Cache \(6\)') 'zes bestanden in de Package Cache'
     }
 
+    Invoke-ImageTest -Name 'Office-pakket: de tweede bouw (run 52445160859) liet alleen PcaSvc over: dat het starttype van Manual naar Auto ging is werk dat de inventaris exact toestaat, en met een ander pad of account blijft het een fout' -Action {
+        . (Join-Path (Get-ImageRoot) 'build\vm\Inventory.ps1')
+        $pca = 'C:\Windows\system32\svchost.exe -k LocalSystemNetworkRestricted -p'
+        $integrator = 'C:\ProgramData\Microsoft\ClickToRun\{9AC08E99-230B-47e8-9721-4577B7F124EA}\integrator.exe'
+        $taskNames = @('Office Actions Server', 'Office Automatic Updates 2.0', 'Office Background Push Maintenance', 'Office ClickToRun Service Monitor', 'Office Feature Updates', 'Office Feature Updates C2R Client',
+            'Office Feature Updates C2R Client Logon', 'Office Feature Updates Logon', 'Office Performance Monitor', 'Office Serviceability Manager', 'Office Startup Maintenance', 'Office Subscription Maintenance')
+        $cacheItems = @(
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000101}\VC_redist.x86.exe|629528',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000102}\VC_redist.x64.exe|630176',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000201}v14.50.35719\packages\vcRuntimeMinimum_x86\vc_runtimeMinimum_x86.msi|204800',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000202}v14.50.35719\packages\vcRuntimeMinimum_amd64\vc_runtimeMinimum_x64.msi|212992',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000203}v14.50.35719\packages\vcRuntimeAdditional_x86\vc_runtimeAdditional_x86.msi|204800',
+            'exe:C:\ProgramData\Package Cache\{00000000-0000-0000-0000-000000000204}v14.50.35719\packages\vcRuntimeAdditional_amd64\vc_runtimeAdditional_x64.msi|212992')
+        $clickToRun = 'ClickToRunSvc|Auto|"C:\Program Files\Common Files\Microsoft Shared\ClickToRun\OfficeClickToRun.exe" /service|LocalSystem'
+        $before = [pscustomobject]@{ Services = @('PcaSvc|Manual|' + $pca + '|LocalSystem'); ScheduledTasks = @(); StartupKeys = @(); LocalUsers = @(); FirewallRules = @(); PolicyFiles = @(); Drivers = @(); WmiSubscriptions = @(); Executables = @(); RiseAcls = @() }
+        $afterWith = {
+            param([string] $PcaItem)
+            [pscustomobject]@{
+                Services = @($PcaItem, $clickToRun)
+                ScheduledTasks = @($taskNames | ForEach-Object { '\Microsoft\Office\' + $_ + '|C:\Program Files\Common Files\Microsoft Shared\ClickToRun\OfficeC2RClient.exe' })
+                StartupKeys = @(); LocalUsers = @(); FirewallRules = @(); PolicyFiles = @(); Drivers = @(); WmiSubscriptions = @()
+                Executables = @(@(('exe:' + $integrator + '|6844752')) + $cacheItems)
+                RiseAcls = @()
+            }
+        }
+        $adminOnly = { param($Path, $Root) return @() }
+
+        $good = Compare-RiseInventory -Before $before -After (& $afterWith ('PcaSvc|Auto|' + $pca + '|LocalSystem')) -Declares $realPack.declares -PackageCacheAcl $adminOnly
+        Assert-True $good.Ok ('met de twaalf taken, de Package Cache en PcaSvc als werk dat de inventaris toestaat is er niets ongenoemd: ' + ($good.Messages -join ' | '))
+        Assert-Equal 20 @($good.Changes).Count 'een dienst, twaalf taken, het programma en zes bestanden in de Package Cache: PcaSvc is geen wijziging van het pakket'
+        Assert-Equal 1 @($good.Allowed).Count 'PcaSvc staat als genegeerd in de uitvoer'
+        Assert-True ($good.Allowed[0].Text -match 'PcaSvc\|Manual\|' -and $good.Allowed[0].Text -match 'PcaSvc\|Auto\|') 'met de ruwe tekst van voor en na'
+        Assert-True (@($realPack.declares.services) -notcontains 'PcaSvc') 'het pakket noemt PcaSvc niet: het is geen dienst van het pakket (declares.services noemt alleen een naam en zou elke wijziging ervan toestaan)'
+
+        foreach ($case in @(
+                @{ Label = 'een ander programma als pad'; Item = 'PcaSvc|Auto|C:\Tools\evil.exe|LocalSystem' },
+                @{ Label = 'een ander account'; Item = ('PcaSvc|Auto|' + $pca + '|NT AUTHORITY\NetworkService') },
+                @{ Label = 'Disabled'; Item = ('PcaSvc|Disabled|' + $pca + '|LocalSystem') })) {
+            $bad = Compare-RiseInventory -Before $before -After (& $afterWith $case.Item) -Declares $realPack.declares -PackageCacheAcl $adminOnly
+            Assert-True (-not $bad.Ok) "$($case.Label): blijft een fout"
+            Assert-Equal 2 @($bad.Undeclared).Count "$($case.Label): beide kanten staan in de melding"
+        }
+    }
+
     Invoke-ImageTest -Name 'Office-pakket: een mislukte bouw noemt alle ongenoemde wijzigingen in een keer en de genoemde niet (Compare-RiseInventory met de declares van pack.json)' -Action {
         . (Join-Path (Get-ImageRoot) 'build\vm\Inventory.ps1')
         $before = [pscustomobject]@{ Services = @(); ScheduledTasks = @(); StartupKeys = @(); LocalUsers = @(); FirewallRules = @(); PolicyFiles = @(); Drivers = @(); WmiSubscriptions = @(); Executables = @(); RiseAcls = @() }

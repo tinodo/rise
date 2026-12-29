@@ -517,6 +517,69 @@ Invoke-ImageTest -Name 'Windows zelf: BITS met een ander pad, ander account of a
     Assert-True (-not $twoAtOnce.Ok) 'twee items met de naam BITS erachteraf: niet te beoordelen, dus een fout'
 }
 
+$pcaPath = 'C:\Windows\system32\svchost.exe -k LocalSystemNetworkRestricted -p'
+
+Invoke-ImageTest -Name 'Windows zelf: PcaSvc wisselt van Manual naar Auto (bouwrun 52445160859, de installatie van rise-office) en terug: genegeerd, gemeld in Allowed en geen wijziging van het pakket' -Action {
+    $clickToRun = 'ClickToRunSvc|Auto|"C:\Program Files\Common Files\Microsoft Shared\ClickToRun\OfficeClickToRun.exe" /service|LocalSystem'
+    $manual = New-ServiceItem 'PcaSvc' 'Manual' $pcaPath
+    $auto = New-ServiceItem 'PcaSvc' 'Auto' $pcaPath
+    $before = New-Snapshot -Items @{ Services = @($manual) }
+    $after = New-Snapshot -Items @{ Services = @($auto, $clickToRun) }
+
+    # Zonder de regel waren dit de twee meldingen van de bouwrun, naast de dienst die het pakket noemt.
+    $forward = Compare-RiseInventory -Before $before -After $after -Declares (New-Declares @{ services = @('ClickToRunSvc') })
+    Assert-True $forward.Ok 'Manual naar Auto is geen fout meer'
+    Assert-Equal 1 @($forward.Changes).Count 'alleen de dienst van het pakket is een wijziging van het pakket'
+    Assert-Equal 0 @($forward.Messages).Count 'en geen melding'
+    Assert-Equal 1 @($forward.Allowed).Count 'PcaSvc is gemeld als genegeerd'
+    Assert-Equal $manual $forward.Allowed[0].Before 'de ruwe tekst van voor'
+    Assert-Equal $auto $forward.Allowed[0].After 'de ruwe tekst van na'
+    Assert-True ($forward.Allowed[0].Text -match [regex]::Escape('voor: ' + $manual + ' | na: ' + $auto)) 'de regel voor de uitvoer toont voor en na'
+    Assert-True ($forward.Allowed[0].Text -match 'niet vastgesteld') 'en zegt dat niet vaststaat wie het deed'
+
+    $back = Compare-RiseInventory -Before (New-Snapshot -Items @{ Services = @($auto) }) -After (New-Snapshot -Items @{ Services = @($manual) }) -Declares (New-Declares)
+    Assert-True ($back.Ok -and @($back.Allowed).Count -eq 1) 'Auto naar Manual is ook goed'
+
+    $upper = New-ServiceItem 'PcaSvc' 'Auto' 'C:\WINDOWS\system32\svchost.exe -k LocalSystemNetworkRestricted -p' 'localsystem'
+    Assert-True (Compare-RiseInventory -Before (New-Snapshot -Items @{ Services = @($manual) }) -After (New-Snapshot -Items @{ Services = @($upper) }) -Declares (New-Declares)).Ok 'hoofdletters in het pad en het account maken niet uit'
+
+    $mixed = Compare-RiseInventory -Before $before -After (New-Snapshot -Items @{ Services = @($auto, 'EvilSvc|Auto|C:\Program Files\Evil\evil.exe|LocalSystem') }) -Declares (New-Declares)
+    Assert-True (-not $mixed.Ok) 'een echte wijziging ernaast blijft een fout'
+    Assert-Equal 1 @($mixed.Undeclared).Count 'alleen de nieuwe dienst'
+    Assert-Equal 1 @($mixed.Allowed).Count 'PcaSvc blijft genegeerd'
+}
+
+Invoke-ImageTest -Name 'Windows zelf: PcaSvc met een ander pad, ander account of ander starttype, een nieuwe of verdwenen dienst en een andere dienst met dezelfde waarden blijven een fout' -Action {
+    $manual = New-ServiceItem 'PcaSvc' 'Manual' $pcaPath
+    $cases = @(
+        @{ Label = 'een ander programma als pad'; After = (New-ServiceItem 'PcaSvc' 'Auto' 'C:\Tools\evil.exe') },
+        @{ Label = 'hetzelfde pad zonder -p'; After = (New-ServiceItem 'PcaSvc' 'Auto' 'C:\Windows\system32\svchost.exe -k LocalSystemNetworkRestricted') },
+        @{ Label = 'een andere groep van svchost'; After = (New-ServiceItem 'PcaSvc' 'Auto' 'C:\Windows\system32\svchost.exe -k netsvcs -p') },
+        @{ Label = 'een argument erachter'; After = (New-ServiceItem 'PcaSvc' 'Auto' ($pcaPath + ' C:\Tools\evil.dll')) },
+        @{ Label = 'een ander account (NetworkService)'; After = (New-ServiceItem 'PcaSvc' 'Auto' $pcaPath 'NT AUTHORITY\NetworkService') },
+        @{ Label = 'een gewoon account'; After = (New-ServiceItem 'PcaSvc' 'Auto' $pcaPath '.\student') },
+        @{ Label = 'Disabled'; After = (New-ServiceItem 'PcaSvc' 'Disabled' $pcaPath) },
+        @{ Label = 'Boot'; After = (New-ServiceItem 'PcaSvc' 'Boot' $pcaPath) },
+        @{ Label = 'een item zonder account (drie velden)'; After = ('PcaSvc|Auto|' + $pcaPath) },
+        @{ Label = 'een andere dienst met dezelfde waarden'; Before = (New-ServiceItem 'wuauserv' 'Manual' $pcaPath); After = (New-ServiceItem 'wuauserv' 'Auto' $pcaPath) },
+        @{ Label = 'een naam met een cijfer erachter'; Before = (New-ServiceItem 'PcaSvc2' 'Manual' $pcaPath); After = (New-ServiceItem 'PcaSvc2' 'Auto' $pcaPath) },
+        @{ Label = 'een naam met een letter erachter'; Before = (New-ServiceItem 'PcaSvcX' 'Manual' $pcaPath); After = (New-ServiceItem 'PcaSvcX' 'Auto' $pcaPath) }
+    )
+    foreach ($case in $cases) {
+        $beforeItem = $manual
+        if ($case.ContainsKey('Before')) { $beforeItem = $case.Before }
+        $result = Compare-RiseInventory -Before (New-Snapshot -Items @{ Services = @($beforeItem) }) -After (New-Snapshot -Items @{ Services = @($case.After) }) -Declares (New-Declares)
+        Assert-True (-not $result.Ok) "$($case.Label): blijft een fout"
+        Assert-Equal 2 @($result.Undeclared).Count "$($case.Label): beide kanten staan er"
+        Assert-Equal 0 @($result.Allowed).Count "$($case.Label): niets genegeerd"
+    }
+
+    $only = Compare-RiseInventory -Before (New-Snapshot) -After (New-Snapshot -Items @{ Services = @((New-ServiceItem 'PcaSvc' 'Auto' $pcaPath)) }) -Declares (New-Declares)
+    Assert-True ((-not $only.Ok) -and @($only.Undeclared).Count -eq 1 -and @($only.Allowed).Count -eq 0) 'een nieuwe dienst PcaSvc (er was er geen) is een fout'
+    $gone = Compare-RiseInventory -Before (New-Snapshot -Items @{ Services = @($manual) }) -After (New-Snapshot) -Declares (New-Declares)
+    Assert-True ((-not $gone.Ok) -and @($gone.Undeclared).Count -eq 1 -and @($gone.Allowed).Count -eq 0) 'een verdwenen dienst PcaSvc is een fout'
+}
+
 Invoke-ImageTest -Name 'Windows zelf: een beveiligingsdienst die naar Disabled of een ander starttype gaat, blijft een fout' -Action {
     $defender = New-DefenderPath '4.18.26110.10-0' 'MsMpEng.exe'
     $firewall = 'C:\Windows\System32\svchost.exe -k LocalServiceNoNetworkFirewall -p'
@@ -607,7 +670,7 @@ Invoke-ImageTest -Name 'Windows zelf: Defender met een ander programma, een ande
 
 Invoke-ImageTest -Name 'Windows zelf: de tabel met regels is klein, exact en heeft bewijs (geen Disabled, geen jokertekens, bron en reden bij elke regel)' -Action {
     $rules = @($script:RiseOsServiceDrift)
-    Assert-Equal 'BITS,WinDefend,WdNisSvc,MDCoreSvc' (($rules | ForEach-Object { $_.Name }) -join ',') 'alleen wat bewijs heeft (Learn of een meting)'
+    Assert-Equal 'BITS,WinDefend,WdNisSvc,MDCoreSvc,PcaSvc' (($rules | ForEach-Object { $_.Name }) -join ',') 'alleen wat bewijs heeft (Learn of een meting)'
     foreach ($rule in $rules) {
         $label = "regel $($rule.Name)"
         Assert-True ($rule.Name -match '^[A-Za-z0-9]+$') "$label heeft een letterlijke naam, zonder patroon"
