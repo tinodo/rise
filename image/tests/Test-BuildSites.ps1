@@ -118,7 +118,7 @@ try {
     }
 
     Invoke-ImageTest -Name 'Configuraties: de volle builds, de configuratie voor de gehandhaafde lijst (versie 2026.12.9) en de twee Office-configuraties testen hun eigen plafond met een host die bestaat; de testconfiguraties van de bestaande versie 2026.12.2 testen geen sites' -Action {
-        foreach ($name in 'rise-smoke.json', 'rise-smoke-deny.json', 'rise-smoke-deny-appid-prestart.json', 'rise-smoke-deny-appid-disabled.json', 'rise-smoke-deny-appid-meting.json', 'rise-smoke-deny-knop-proef.json', 'rise-smoke-enforced.json', 'rise-smoke-office-audit.json', 'rise-smoke-enforced-office.json', 'rise-test.json', 'rise-test-aib.json', 'rise-smoke-control.json', 'rise-smoke-test-variant-lijst.json') {
+        foreach ($name in 'rise-smoke.json', 'rise-smoke-deny.json', 'rise-smoke-deny-appid-prestart.json', 'rise-smoke-deny-appid-disabled.json', 'rise-smoke-deny-appid-meting.json', 'rise-smoke-deny-knop-proef.json', 'rise-smoke-enforced.json', 'rise-smoke-office-audit.json', 'rise-smoke-enforced-office.json', 'rise-smoke-enforced-wu.json', 'rise-test.json', 'rise-test-aib.json', 'rise-smoke-control.json', 'rise-smoke-test-variant-lijst.json') {
             $config = Read-ConfigObject -Name $name
             Assert-Equal 'example.com' (@($config.edge.allowedSites) -join ',') "$name : het plafond is example.com (IANA: lost op en luistert op 443)"
             Assert-True ($null -eq $config.postBuild.PSObject.Properties['sites']) "$name : geen postBuild.sites, dus het testprofiel krijgt het plafond"
