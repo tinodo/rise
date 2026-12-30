@@ -1,0 +1,31 @@
+@inject ITeksten T
+
+<ul class="rise-telling">
+    @foreach (var (toestand, aantal) in Delen(Telling))
+    {
+        <li class="rise-telling--@Stoelenplan.Klasse(toestand)">
+            <strong>@T.Opmaak.Aantal(aantal)</strong>
+            @(Surveillant && toestand == PlekToestand.Klaar ? T["Plek_WachtOpStudent"] : T.Woord(toestand))
+        </li>
+    }
+</ul>
+
+@code {
+    [Parameter, EditorRequired]
+    public PlekTellingDto Telling { get; set; } = default!;
+
+    [Parameter]
+    public bool Surveillant { get; set; }
+
+    /// <summary>De aantallen die iets zeggen; "bezig" blijft ook bij nul staan.</summary>
+    public static IEnumerable<(PlekToestand Toestand, int Aantal)> Delen(PlekTellingDto telling) =>
+        new (PlekToestand Toestand, int Aantal)[]
+        {
+            (PlekToestand.Bezig, telling.Bezig),
+            (PlekToestand.Klaar, telling.Klaar),
+            (PlekToestand.Aandacht, telling.Aandacht),
+            (PlekToestand.Probleem, telling.Probleem),
+            (PlekToestand.Reserve, telling.Reserve),
+            (PlekToestand.NietKlaar, telling.NietKlaar),
+        }.Where(d => d.Aantal > 0 || d.Toestand == PlekToestand.Bezig);
+}

@@ -1,0 +1,26 @@
+@inherits LayoutComponentBase
+@implements IDisposable
+@inject ITeksten T
+@inject GebruikerInfo Gebruiker
+
+<div class="rise-muur">
+    <main id="hoofdinhoud" class="rise-muur__inhoud" tabindex="-1">
+        @if (Gebruiker.Ik?.Voorbeeld == true)
+        {
+            <p class="rise-voorbeeld" role="note">@T["Shell_Voorbeeld"]</p>
+        }
+        @Body
+    </main>
+</div>
+
+<FluentProviders />
+
+@code {
+    protected override void OnInitialized() => Gebruiker.Gewijzigd += Herteken;
+
+    protected override Task OnInitializedAsync() => Gebruiker.LaadAsync();
+
+    public void Dispose() => Gebruiker.Gewijzigd -= Herteken;
+
+    private void Herteken() => _ = InvokeAsync(StateHasChanged);
+}

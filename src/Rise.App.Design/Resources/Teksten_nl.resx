@@ -729,4 +729,280 @@
   <data name="Ontwerp_Live_Toelichting" xml:space="preserve"><value>Elke vijf seconden opnieuw gelezen. Zijn de gegevens van de engine ouder dan twee minuten, dan staat er {0} en geen getal.</value></data>
   <data name="Ontwerp_Laden" xml:space="preserve"><value>De verwachtingen worden geladen…</value></data>
   <data name="Ontwerp_GeenVerwachtingen" xml:space="preserve"><value>Er zijn geen verwachtingen beschikbaar.</value></data>
+
+  <!-- Regiekamer: navigatie en gedeelde onderdelen -->
+  <data name="AppVraag_Regiekamer" xml:space="preserve"><value>Wat gebeurt er nu tijdens de examens?</value></data>
+  <data name="Nav_Nu" xml:space="preserve"><value>Nu</value></data>
+  <data name="Nav_Zaal" xml:space="preserve"><value>Examenzaal</value></data>
+  <data name="Nav_Besluit" xml:space="preserve"><value>Besluit</value></data>
+  <data name="Nav_Zoeken" xml:space="preserve"><value>Zoeken</value></data>
+  <data name="Nav_Groep" xml:space="preserve"><value>Toezicht</value></data>
+  <data name="Nav_Muur" xml:space="preserve"><value>Muurbeeld</value></data>
+  <data name="Nav_Zak" xml:space="preserve"><value>Zakcockpit</value></data>
+  <data name="Nav_Map" xml:space="preserve"><value>Examenmap</value></data>
+  <data name="Plek_Label" xml:space="preserve"><value>Plek {0}: {1}</value></data>
+  <data name="Plek_WachtOpStudent" xml:space="preserve"><value>wacht op student</value></data>
+  <data name="Regie_GereedVoorStart" xml:space="preserve"><value>Bewezen gereed {0}, vóór de start</value></data>
+  <data name="Voorbeeld_Momenten" xml:space="preserve"><value>Voorbeeldmomenten</value></data>
+  <data name="Regie_Reden" xml:space="preserve"><value>Reden</value></data>
+  <data name="Regie_KiesReden" xml:space="preserve"><value>Kies een reden</value></data>
+  <data name="Regie_Minuten" xml:space="preserve"><value>Minuten</value></data>
+  <data name="Regie_Vervangtijd" xml:space="preserve"><value>{0} tot {1} min · {2} pogingen in dit netwerk</value></data>
+  <data name="Regie_VervangtijdRaming" xml:space="preserve"><value>Raming {0} tot {1} min</value></data>
+  <data name="Regie_Nu" xml:space="preserve"><value>Nu · {0}</value></data>
+  <data name="Regie_Eerstvolgende" xml:space="preserve"><value>Het eerstvolgende examen is op {0}.</value></data>
+  <data name="Regie_Tijdvak" xml:space="preserve"><value>{0} tot {1} · {2} plekken</value></data>
+  <data name="Regie_Gpu" xml:space="preserve"><value>GPU</value></data>
+  <data name="Regie_Plek" xml:space="preserve"><value>Plek {0}</value></data>
+  <data name="Regie_Plaats" xml:space="preserve"><value>{0} · groep {1} · Netwerk {2}</value></data>
+  <data name="Regie_Sinds" xml:space="preserve"><value>{0} sinds {1}</value></data>
+  <data name="Regie_OokInGroep" xml:space="preserve"><value>Nog in deze groep met aandacht: {0}</value></data>
+  <data name="Regie_StudentZitOpPlek" xml:space="preserve"><value>De student zit wel op deze plek.</value></data>
+  <data name="Regie_BekijkGroep" xml:space="preserve"><value>Bekijk groep</value></data>
+  <data name="Regie_Bekijk" xml:space="preserve"><value>Bekijk</value></data>
+  <data name="Regie_VervangPlek" xml:space="preserve"><value>Plek {0} vervangen</value></data>
+  <data name="Regie_Vervangen" xml:space="preserve"><value>Plek vervangen</value></data>
+  <data name="Regie_NietsOpen" xml:space="preserve"><value>Er staat niets open.</value></data>
+  <data name="Regie_BesluitRegel" xml:space="preserve"><value>{0}: {1} bureaubladen niet klaar</value></data>
+  <data name="Regie_BeslisVoor" xml:space="preserve"><value>Besluit vóór {0} · {1}</value></data>
+  <data name="Regie_AutopilotUitleg_Waarnemen" xml:space="preserve"><value>Autopilot staat op Waarnemen: RISE meldt, jij handelt.</value></data>
+  <data name="Regie_AutopilotUitleg_Adviseren" xml:space="preserve"><value>Autopilot staat op Adviseren: RISE stelt voor, jij beslist.</value></data>
+  <data name="Regie_AutopilotUitleg_Handelen" xml:space="preserve"><value>Autopilot staat op Handelen binnen grenzen: alleen in aangewezen netwerken handelt RISE zelf.</value></data>
+  <data name="Regie_Gekozen" xml:space="preserve"><value>Gekozen</value></data>
+  <data name="Regie_VoorstelRegel" xml:space="preserve"><value>Plek {0}: {1} min langer bij {2}</value></data>
+  <data name="Regie_VoorstelDoor" xml:space="preserve"><value>{0} · {1} · {2}</value></data>
+  <data name="Regie_Toekennen" xml:space="preserve"><value>Verlenging toekennen</value></data>
+  <data name="Regie_HulpPlek" xml:space="preserve"><value>Hulp bij plek {0}</value></data>
+  <data name="Regie_HulpGroep" xml:space="preserve"><value>Hulp voor groep {0}</value></data>
+  <data name="Regie_HulpOm" xml:space="preserve"><value>{0} · om {1}</value></data>
+  <data name="Regie_GezienOm" xml:space="preserve"><value>Gezien om {0}</value></data>
+  <data name="Regie_Gezien" xml:space="preserve"><value>Markeren als gezien</value></data>
+  <data name="Regie_NogNiets" xml:space="preserve"><value>Nog niets.</value></data>
+
+  <!-- Regiekamer: nu -->
+  <data name="RegieNu_Titel" xml:space="preserve"><value>Nu</value></data>
+  <data name="RegieNu_Kop" xml:space="preserve"><value>Tijdens de examens</value></data>
+  <data name="RegieNu_Autopilot" xml:space="preserve"><value>Niveau van de automatische piloot</value></data>
+  <data name="RegieNu_GeenExamen" xml:space="preserve"><value>Er loopt nu geen examen.</value></data>
+  <data name="RegieNu_Uitzonderingen" xml:space="preserve"><value>Uitzonderingen · {0}</value></data>
+  <data name="RegieNu_Stil" xml:space="preserve"><value>{0} plekken bezig zonder bijzonderheden, {1} wachten op een student. Alles wat stil is, blijft stil.</value></data>
+  <data name="RegieNu_Besluiten" xml:space="preserve"><value>Besluiten</value></data>
+  <data name="RegieNu_Incidenten" xml:space="preserve"><value>Incidenten</value></data>
+  <data name="RegieNu_Voorstellen" xml:space="preserve"><value>Voorstellen van de servicedesk</value></data>
+  <data name="RegieNu_Hulpvragen" xml:space="preserve"><value>Hulpvragen uit de zaal</value></data>
+  <data name="RegieNu_Gedaan" xml:space="preserve"><value>Wat RISE deed</value></data>
+
+  <!-- Regiekamer: examenzaal -->
+  <data name="Zaal_Titel" xml:space="preserve"><value>Examenzaal</value></data>
+  <data name="Zaal_KopExamen" xml:space="preserve"><value>Examenzaal · {0}</value></data>
+  <data name="Zaal_Weergave" xml:space="preserve"><value>Weergave</value></data>
+  <data name="Zaal_Weergave_Groepen" xml:space="preserve"><value>Groepen</value></data>
+  <data name="Zaal_Weergave_Lijst" xml:space="preserve"><value>Lijst</value></data>
+  <data name="Zaal_Groep" xml:space="preserve"><value>Netwerk {0} · {1} plekken · einde {2}</value></data>
+  <data name="Zaal_GroepLater" xml:space="preserve"><value>Netwerk {0} · {1} plekken · einde {2} voor {3} plekken, {4} voor de rest</value></data>
+  <data name="Zaal_CodeGeenNaam" xml:space="preserve"><value>Plekken hebben een code, geen naam.</value></data>
+  <data name="Zaal_Vervangtijd" xml:space="preserve"><value>Vervangtijd</value></data>
+  <data name="Zaal_Punt" xml:space="preserve"><value>Aandachtspunt</value></data>
+  <data name="Zaal_Sinds" xml:space="preserve"><value>Sinds {0}</value></data>
+  <data name="Zaal_Gemeen" xml:space="preserve"><value>Wat de plekken met de fout delen</value></data>
+  <data name="Zaal_Kenmerk" xml:space="preserve"><value>Kenmerk</value></data>
+  <data name="Zaal_MetFout" xml:space="preserve"><value>Plekken met de fout</value></data>
+  <data name="Zaal_ZonderFout" xml:space="preserve"><value>Plekken zonder de fout</value></data>
+  <data name="Zaal_VanAantal" xml:space="preserve"><value>{0} van {1}</value></data>
+  <data name="Zaal_Tekort" xml:space="preserve"><value>Tekort</value></data>
+  <data name="Zaal_Kies" xml:space="preserve"><value>Dit kiezen ({0} plekken)</value></data>
+  <data name="Zaal_Gekozen" xml:space="preserve"><value>Gekozen: {0} · door {1} om {2}</value></data>
+  <data name="Zaal_Examenprofiel" xml:space="preserve"><value>Open het examenprofiel</value></data>
+  <data name="Zaal_Gemaakt" xml:space="preserve"><value>Gemaakt</value></data>
+  <data name="Zaal_VervangUitleg" xml:space="preserve"><value>Nieuw bureaublad en opnieuw aanmelden. Vervang pas als het toetssysteem het werk heeft opgeslagen.</value></data>
+  <data name="Zaal_Verleng" xml:space="preserve"><value>Einde verlengen met {0} min</value></data>
+
+  <!-- Regiekamer: besluit -->
+  <data name="Besluit_Titel" xml:space="preserve"><value>Besluit</value></data>
+  <data name="Besluit_Kop" xml:space="preserve"><value>Besluit vóór {0}</value></data>
+  <data name="Besluit_Geen" xml:space="preserve"><value>Er staat geen besluit open.</value></data>
+  <data name="Besluit_Waarover" xml:space="preserve"><value>{0} begint om {1}. {4} bureaubladen van groep {2} in Netwerk {3} zijn niet klaar.</value></data>
+  <data name="Besluit_Eigenaar" xml:space="preserve"><value>{0} beslist · nog {1} min</value></data>
+  <data name="Besluit_Voorbij" xml:space="preserve"><value>De uiterste keuzetijd is voorbij.</value></data>
+  <data name="Besluit_Oorzaak" xml:space="preserve"><value>Waarom</value></data>
+  <data name="Besluit_Verstuurd" xml:space="preserve"><value>Verstuurd om {0}</value></data>
+  <data name="Besluit_StuurZaal" xml:space="preserve"><value>Stuur naar de surveillanten</value></data>
+  <data name="Besluit_Opties" xml:space="preserve"><value>Wat je kunt kiezen</value></data>
+  <data name="Besluit_Beperkt" xml:space="preserve"><value>beperkt</value></data>
+  <data name="Besluit_Laat" xml:space="preserve"><value>klaar na de start</value></data>
+  <data name="Besluit_PlekkenRest" xml:space="preserve"><value>{0} opgelost, {1} nog open</value></data>
+  <data name="Besluit_OpTijdLater" xml:space="preserve"><value>{0} op tijd, {1} later</value></data>
+  <data name="Besluit_Klaar_Kolom" xml:space="preserve"><value>Klaar</value></data>
+  <data name="Besluit_KlaarTussen" xml:space="preserve"><value>tussen {0} en {1}</value></data>
+  <data name="Besluit_KlaarOm" xml:space="preserve"><value>om {0}</value></data>
+  <data name="Besluit_Concept" xml:space="preserve"><value>Conceptbericht bekijken</value></data>
+  <data name="Besluit_KiezenVoor" xml:space="preserve"><value>Kies vóór {0}.</value></data>
+  <data name="Besluit_Kies" xml:space="preserve"><value>Kies: {0}</value></data>
+  <data name="Besluit_NietMeer" xml:space="preserve"><value>Niet meer mogelijk</value></data>
+  <data name="Besluit_Gelogd" xml:space="preserve"><value>Je keuze wordt gelogd met je medewerkercode en de tijd.</value></data>
+  <data name="Besluit_BewijsKolom" xml:space="preserve"><value>Gecontroleerd</value></data>
+  <data name="Besluit_NogNiet" xml:space="preserve"><value>Nog niet</value></data>
+  <data name="Besluit_GroenPas" xml:space="preserve"><value>Bewezen gereed verschijnt pas als dat wel zo is.</value></data>
+  <data name="Besluit_Examenmap" xml:space="preserve"><value>Examenmap (offline)</value></data>
+
+  <!-- Regiekamer: zoeken voor de servicedesk -->
+  <data name="Zoeken_Titel" xml:space="preserve"><value>Zoeken</value></data>
+  <data name="Zoeken_AlleenLive" xml:space="preserve"><value>Identiteit alleen live opgezocht</value></data>
+  <data name="Zoeken_NietBeschikbaar" xml:space="preserve"><value>Zoeken staat uit: er is nog geen zoekkenmerk gekozen of de koppeling met de aanmelddienst is niet getest.</value></data>
+  <data name="Zoeken_Zoek" xml:space="preserve"><value>Zoek student</value></data>
+  <data name="Zoeken_Levensteken" xml:space="preserve"><value>Laatste teken van leven</value></data>
+  <data name="Zoeken_Voorstellen" xml:space="preserve"><value>Verlenging van {0} min voorstellen</value></data>
+  <data name="Zoeken_Verberg" xml:space="preserve"><value>Verberg identiteit</value></data>
+  <data name="Zoeken_ToonIdentiteit" xml:space="preserve"><value>Identiteit tonen (reden vereist)</value></data>
+  <data name="Zoeken_IdentiteitMislukt" xml:space="preserve"><value>De identiteit kon niet worden opgezocht.</value></data>
+  <data name="Zoeken_SurveillantZiet" xml:space="preserve"><value>De surveillant ziet: plek {0} · {1} · einde {2}. Geen naam en geen reden.</value></data>
+  <data name="Zoeken_Logboek" xml:space="preserve"><value>Logboek van vandaag</value></data>
+  <data name="Zoeken_LogLeeg" xml:space="preserve"><value>Nog niets vandaag.</value></data>
+  <data name="Zoeken_Handeling" xml:space="preserve"><value>Handeling</value></data>
+  <data name="Zoeken_Bewaard" xml:space="preserve"><value>Het logboek bevat je medewerkercode en de redencode, geen naam. Bewaartermijn: {0} dagen.</value></data>
+
+  <!-- Regiekamer: toezicht in de zaal -->
+  <data name="Toezicht_Titel" xml:space="preserve"><value>Toezicht</value></data>
+  <data name="Toezicht_Keuze" xml:space="preserve"><value>{0} · groep {1}</value></data>
+  <data name="Toezicht_Groep" xml:space="preserve"><value>Groep {0} · {1} · {2} plekken · einde {3}</value></data>
+  <data name="Toezicht_GroepLater" xml:space="preserve"><value>Groep {0} · {1} · {2} plekken · einde {3} voor {4} plekken, {5} voor de rest</value></data>
+  <data name="Toezicht_Zaalbericht" xml:space="preserve"><value>Bericht van de regie</value></data>
+  <data name="Toezicht_MeldPlek" xml:space="preserve"><value>Plek {0} melden</value></data>
+  <data name="Toezicht_Hulp" xml:space="preserve"><value>Hulp vragen aan de regie</value></data>
+  <data name="Toezicht_Vragen" xml:space="preserve"><value>Je hulpvragen</value></data>
+  <data name="Toezicht_NogNietGezien" xml:space="preserve"><value>nog niet gezien</value></data>
+
+  <!-- Regiekamer: muurbeeld en zakcockpit -->
+  <data name="Muur_Titel" xml:space="preserve"><value>Muurbeeld</value></data>
+  <data name="Muur_Kop" xml:space="preserve"><value>Examens · {0}</value></data>
+  <data name="Muur_NaarRegie" xml:space="preserve"><value>Terug naar de Regiekamer</value></data>
+  <data name="Muur_AllesBewezen" xml:space="preserve"><value>Alle examens bewezen gereed vóór de start</value></data>
+  <data name="Muur_NietBewezen" xml:space="preserve"><value>Nog niet bewezen gereed: {0}</value></data>
+  <data name="Muur_Bezig" xml:space="preserve"><value>{0} / {1} bezig</value></data>
+  <data name="Muur_Besluiten" xml:space="preserve"><value>open besluiten</value></data>
+  <data name="Muur_Eerste" xml:space="preserve"><value>Plek {0} · {1} · {2} sinds {3}</value></data>
+  <data name="Muur_Rust" xml:space="preserve"><value>Rust bij groen: alles wat klopt is stil. Alleen uitzonderingen krijgen kleur.</value></data>
+  <data name="Zak_Titel" xml:space="preserve"><value>Zakcockpit</value></data>
+
+  <!-- Regiekamer: examenmap, werkt ook zonder RISE -->
+  <data name="Map_Titel" xml:space="preserve"><value>Examenmap</value></data>
+  <data name="Map_Kop" xml:space="preserve"><value>Examenmap · {0}</value></data>
+  <data name="Map_ZonderStudenten" xml:space="preserve"><value>Zonder persoonsgegevens. Deel deze map vooraf uit, op papier of als PDF: hij werkt ook als RISE niet bereikbaar is.</value></data>
+  <data name="Map_Tijden" xml:space="preserve"><value>{0} tot {1} · {2} reserveplekken</value></data>
+  <data name="Map_AlsHetNietWerkt" xml:space="preserve"><value>Als het niet werkt</value></data>
+  <data name="Map_Stap1" xml:space="preserve"><value>Werkt een bureaublad niet: laat de student de sessie sluiten en opnieuw aanmelden.</value></data>
+  <data name="Map_Stap2" xml:space="preserve"><value>Lukt dat niet: meld de plekcode, niet de naam, bij de servicedesk.</value></data>
+  <data name="Map_Stap3" xml:space="preserve"><value>Is RISE niet bereikbaar: de servicedesk en het netwerkteam controleren Azure Virtual Desktop rechtstreeks in de Azure-portal.</value></data>
+  <data name="Map_Stap4" xml:space="preserve"><value>Is het vóór de start niet opgelost: de examenleider beslist over later starten of een andere zaal.</value></data>
+  <data name="Map_Uitstel" xml:space="preserve"><value>Uitstel en herkansing: besluit van de examencommissie.</value></data>
+  <data name="Map_Contact" xml:space="preserve"><value>Contact</value></data>
+  <data name="Map_Examenleider" xml:space="preserve"><value>Examenleider</value></data>
+  <data name="Map_Examenregisseur" xml:space="preserve"><value>Examenregisseur</value></data>
+  <data name="Map_Servicedesk" xml:space="preserve"><value>Servicedesk</value></data>
+  <data name="Map_Netwerkteam" xml:space="preserve"><value>Netwerkteam</value></data>
+  <data name="Map_Telefoon" xml:space="preserve"><value>Telefoon: ________</value></data>
+  <data name="Map_Afdruk" xml:space="preserve"><value>Afgedrukt op {0} om {1}</value></data>
+
+  <!-- Regiekamer: woorden van de opsommingen -->
+  <data name="PlekToestand_Bezig" xml:space="preserve"><value>bezig</value></data>
+  <data name="PlekToestand_Klaar" xml:space="preserve"><value>klaar</value></data>
+  <data name="PlekToestand_Aandacht" xml:space="preserve"><value>aandacht</value></data>
+  <data name="PlekToestand_Probleem" xml:space="preserve"><value>probleem</value></data>
+  <data name="PlekToestand_Reserve" xml:space="preserve"><value>reserve</value></data>
+  <data name="PlekToestand_NietKlaar" xml:space="preserve"><value>niet klaar</value></data>
+  <data name="PlekToestand_Afgelopen" xml:space="preserve"><value>afgelopen</value></data>
+  <data name="PlekPunt_VerbindingVerbroken" xml:space="preserve"><value>Verbinding verbroken</value></data>
+  <data name="PlekPunt_TrageReactie" xml:space="preserve"><value>Trage reactie</value></data>
+  <data name="PlekPunt_ToepassingStartNiet" xml:space="preserve"><value>Toepassing start niet</value></data>
+  <data name="PlekPunt_GeenCapaciteit" xml:space="preserve"><value>Geen capaciteit</value></data>
+  <data name="PlekPunt_WordtGemaakt" xml:space="preserve"><value>Wordt gemaakt</value></data>
+  <data name="PlekPunt_WordtVervangen" xml:space="preserve"><value>Wordt vervangen</value></data>
+  <data name="AutopilotNiveau_Waarnemen" xml:space="preserve"><value>Waarnemen</value></data>
+  <data name="AutopilotNiveau_Adviseren" xml:space="preserve"><value>Adviseren</value></data>
+  <data name="AutopilotNiveau_Handelen" xml:space="preserve"><value>Handelen binnen grenzen</value></data>
+  <data name="RedenCode_StudentMeldtProbleem" xml:space="preserve"><value>Student meldt een probleem</value></data>
+  <data name="RedenCode_VerzoekVanStudent" xml:space="preserve"><value>Verzoek van de student</value></data>
+  <data name="RedenCode_VerzoekVanSurveillant" xml:space="preserve"><value>Verzoek van de surveillant</value></data>
+  <data name="RedenCode_Incident" xml:space="preserve"><value>Incident</value></data>
+  <data name="RedenCode_Anders" xml:space="preserve"><value>Anders</value></data>
+  <data name="ZoekKenmerk_Studentnummer" xml:space="preserve"><value>Studentnummer</value></data>
+  <data name="ZoekKenmerk_Aanmeldnaam" xml:space="preserve"><value>Aanmeldnaam</value></data>
+  <data name="ZoekKenmerk_MedewerkerId" xml:space="preserve"><value>Medewerker-ID</value></data>
+  <data name="ZoekHandeling_Gezocht" xml:space="preserve"><value>Gezocht</value></data>
+  <data name="ZoekHandeling_IdentiteitGetoond" xml:space="preserve"><value>Identiteit getoond</value></data>
+  <data name="ZoekHandeling_Vervangen" xml:space="preserve"><value>Vervangen</value></data>
+  <data name="ZoekHandeling_VerlengingVoorgesteld" xml:space="preserve"><value>Verlenging voorgesteld</value></data>
+  <data name="BesluitOptie_ReserveInzetten" xml:space="preserve"><value>Reserve inzetten</value></data>
+  <data name="BesluitOptie_ElderVersnellen" xml:space="preserve"><value>Uitrol versnellen in ander netwerk</value></data>
+  <data name="BesluitOptie_StartUitstellen" xml:space="preserve"><value>Start 15 minuten uitstellen</value></data>
+  <data name="BesluitOptie_GroepSplitsen" xml:space="preserve"><value>Groep splitsen</value></data>
+  <data name="IncidentOptie_PlekkenVervangen" xml:space="preserve"><value>Plekken vervangen</value></data>
+  <data name="IncidentOptie_VorigeVersie" xml:space="preserve"><value>Terug naar de vorige imageversie</value></data>
+  <data name="IncidentOptie_NaarReserve" xml:space="preserve"><value>Naar reserveplekken</value></data>
+
+  <!-- Berichten van de Regiekamer: wat RISE deed -->
+  <data name="BerichtSoort_RegieNetwerkproefGeslaagd" xml:space="preserve"><value>Proef per netwerk geslaagd voor {0}.</value></data>
+  <data name="BerichtSoort_RegieBewezenGereed" xml:space="preserve"><value>{0} is bewezen gereed.</value></data>
+  <data name="BerichtSoort_RegieVerbindingVerbroken" xml:space="preserve"><value>Plek {0}: verbinding verbroken, vervanging geadviseerd.</value></data>
+  <data name="BerichtSoort_RegieTekortGezien" xml:space="preserve"><value>{0} bureaubladen van groep {1} zijn niet klaar.</value></data>
+  <data name="BerichtSoort_RegieIncidentGezien" xml:space="preserve"><value>{0} plekken: {1} start niet.</value></data>
+  <data name="BerichtSoort_RegieVervangen" xml:space="preserve"><value>Plek {0} is vervangen.</value></data>
+  <data name="BerichtSoort_RegieVerlengd" xml:space="preserve"><value>Plek {0} is met {1} min verlengd.</value></data>
+  <data name="BerichtSoort_RegieKeuzeReserve" xml:space="preserve"><value>{0}: de reserve is ingezet.</value></data>
+  <data name="BerichtSoort_RegieKeuzeElders" xml:space="preserve"><value>{0}: de uitrol is versneld in een ander netwerk.</value></data>
+  <data name="BerichtSoort_RegieKeuzeUitstel" xml:space="preserve"><value>{0}: de start is 15 minuten uitgesteld.</value></data>
+  <data name="BerichtSoort_RegieKeuzeSplitsen" xml:space="preserve"><value>{0}: de groep is gesplitst.</value></data>
+  <data name="BerichtSoort_RegieIncidentVervangen" xml:space="preserve"><value>{0}: {1} plekken worden vervangen.</value></data>
+  <data name="BerichtSoort_RegieIncidentVorigeVersie" xml:space="preserve"><value>{0}: terug naar de vorige imageversie.</value></data>
+  <data name="BerichtSoort_RegieIncidentReserve" xml:space="preserve"><value>{0}: studenten gaan naar reserveplekken.</value></data>
+
+  <!-- Berichten van de Regiekamer: waarom een besluit nodig is en wat een optie betekent -->
+  <data name="BerichtSoort_RegieOorzaakNietKlaar" xml:space="preserve"><value>{0} bureaubladen van groep {1} zijn niet klaar.</value></data>
+  <data name="BerichtSoort_RegieOorzaakGeenCapaciteit" xml:space="preserve"><value>Azure weigert ze in zone {0} van Netwerk {1}: daar is geen capaciteit.</value></data>
+  <data name="BerichtSoort_RegieOorzaakQuotum" xml:space="preserve"><value>Het quotum is niet het probleem: Netwerk {0} heeft {1} vCPU vrij, Netwerk {2} {3} vCPU.</value></data>
+  <data name="BerichtSoort_GevolgReserveEnNieuw" xml:space="preserve"><value>{0} plekken direct uit de eigen reserve, {1} nieuw in zone {2}.</value></data>
+  <data name="BerichtSoort_GevolgHercontrole" xml:space="preserve"><value>RISE controleert eerst reserve en quotum opnieuw en test daarna de bureaubladen opnieuw.</value></data>
+  <data name="BerichtSoort_GevolgGeenBericht" xml:space="preserve"><value>Geen bericht aan studenten nodig.</value></data>
+  <data name="BerichtSoort_GevolgElders" xml:space="preserve"><value>Het vrije quotum in Netwerk {1} ({2} vCPU) laat maar {0} bureaubladen toe.</value></data>
+  <data name="BerichtSoort_GevolgRestBlijft" xml:space="preserve"><value>De overige {0} bureaubladen blijven open.</value></data>
+  <data name="BerichtSoort_GevolgLaterStarten" xml:space="preserve"><value>Alle studenten starten om {0}.</value></data>
+  <data name="BerichtSoort_GevolgExamenbureau" xml:space="preserve"><value>Gepubliceerde wijziging: het examenbureau moet akkoord geven; het bericht aan studenten en surveillanten staat klaar.</value></data>
+  <data name="BerichtSoort_GevolgSplitsen" xml:space="preserve"><value>{0} studenten starten op tijd, {1} wachten.</value></data>
+  <data name="BerichtSoort_ConceptOpTijd" xml:space="preserve"><value>Het examen {0} begint om {1} zoals gepland. Een aantal bureaubladen wordt op dit moment klaargezet. Blijf rustig in je zaal wachten; je surveillant geeft aan wanneer je kunt inloggen.</value></data>
+  <data name="BerichtSoort_ConceptUitgesteld" xml:space="preserve"><value>Het examen {0} begint om {1}. Blijf rustig in je zaal wachten; je surveillant geeft aan wanneer je kunt inloggen.</value></data>
+  <data name="BerichtSoort_ConceptGesplitst" xml:space="preserve"><value>Voor een deel van groep {2} begint het examen {0} om {1}. Je surveillant vertelt je wanneer je kunt inloggen.</value></data>
+
+  <!-- Berichten van de Regiekamer: een incident -->
+  <data name="BerichtSoort_IncidentStartNiet" xml:space="preserve"><value>{0} plekken: {1} start niet</value></data>
+  <data name="BerichtSoort_KenmerkHardware" xml:space="preserve"><value>{0}-processor met {1}-opslag</value></data>
+  <data name="BerichtSoort_KenmerkGroep" xml:space="preserve"><value>Groep {0} in Netwerk {1}</value></data>
+  <data name="BerichtSoort_KenmerkImageversie" xml:space="preserve"><value>Imageversie {0}</value></data>
+  <data name="BerichtSoort_GevolgAndereHardware" xml:space="preserve"><value>Nieuwe bureaubladen op andere hardware; de studenten melden opnieuw aan.</value></data>
+  <data name="BerichtSoort_GevolgVorigeVersie" xml:space="preserve"><value>Terug naar imageversie {0}. Vraagt akkoord van {1}.</value></data>
+  <data name="BerichtSoort_GevolgNaarReserve" xml:space="preserve"><value>{0} reserveplekken in Netwerk {1}.</value></data>
+
+  <!-- Berichten van de Regiekamer: uitkomsten en regels -->
+  <data name="BerichtSoort_GedaanVervangen" xml:space="preserve"><value>Plek {0} wordt vervangen.</value></data>
+  <data name="BerichtSoort_GedaanVerlengd" xml:space="preserve"><value>Plek {0} is met {1} min verlengd.</value></data>
+  <data name="BerichtSoort_GedaanVoorstel" xml:space="preserve"><value>Je voorstel voor plek {0} staat bij de regie.</value></data>
+  <data name="BerichtSoort_GedaanHulp" xml:space="preserve"><value>De regie is gewaarschuwd.</value></data>
+  <data name="BerichtSoort_GedaanGezien" xml:space="preserve"><value>Gemarkeerd als gezien.</value></data>
+  <data name="BerichtSoort_GedaanBesluit" xml:space="preserve"><value>Je keuze is vastgelegd.</value></data>
+  <data name="BerichtSoort_GedaanZaalbericht" xml:space="preserve"><value>Het bericht is naar de surveillanten gestuurd.</value></data>
+  <data name="BerichtSoort_GedaanGevonden" xml:space="preserve"><value>Gevonden: plek {0}.</value></data>
+  <data name="BerichtSoort_RegelPlekOnbekend" xml:space="preserve"><value>Deze plek bestaat niet in dit examen.</value></data>
+  <data name="BerichtSoort_RegelNietVervangbaar" xml:space="preserve"><value>Deze plek kan nu niet worden vervangen.</value></data>
+  <data name="BerichtSoort_RegelAlVervangen" xml:space="preserve"><value>Deze plek wordt al vervangen.</value></data>
+  <data name="BerichtSoort_RegelReden" xml:space="preserve"><value>Kies een reden.</value></data>
+  <data name="BerichtSoort_RegelMinuten" xml:space="preserve"><value>Kies tussen {0} en {1} minuten.</value></data>
+  <data name="BerichtSoort_RegelAlGekozen" xml:space="preserve"><value>{0} heeft om {1} al gekozen.</value></data>
+  <data name="BerichtSoort_RegelTeLaat" xml:space="preserve"><value>De uiterste keuzetijd ({0}) is voorbij.</value></data>
+  <data name="BerichtSoort_RegelZoekwaarde" xml:space="preserve"><value>Vul een geldig zoekkenmerk in.</value></data>
+  <data name="BerichtSoort_RegelNietGevonden" xml:space="preserve"><value>Geen plek gevonden.</value></data>
+
+  <!-- Alleen in de voorbeeldomgeving -->
+  <data name="BerichtSoort_RegieVoorbeeldStudent" xml:space="preserve"><value>Voorbeeldomgeving: bij plek {0} hoort geen echte student.</value></data>
+  <data name="BerichtSoort_VoorbeeldRustig" xml:space="preserve"><value>Rustige ochtend</value></data>
+  <data name="BerichtSoort_VoorbeeldBesluit" xml:space="preserve"><value>Massale uitval</value></data>
+  <data name="BerichtSoort_VoorbeeldIncident" xml:space="preserve"><value>MATLAB start niet</value></data>
 </root>

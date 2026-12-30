@@ -75,7 +75,15 @@ public sealed partial class TekstenTests
             .Concat(Enum.GetValues<NetwerkStatus>().Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<MetingStand>().Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<QuotumStatus>().Select(Teksten.Sleutel))
-            .Concat(Enum.GetValues<Uitsluiting>().Select(Teksten.Sleutel));
+            .Concat(Enum.GetValues<Uitsluiting>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<PlekToestand>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<PlekPunt>().Where(p => p != PlekPunt.Geen).Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<AutopilotNiveau>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<RedenCode>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<ZoekKenmerk>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<ZoekHandeling>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<BesluitOptie>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<IncidentOptie>().Select(Teksten.Sleutel));
 
     private static IEnumerable<string> SleutelsUitDeCode()
     {

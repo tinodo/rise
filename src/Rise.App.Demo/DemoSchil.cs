@@ -25,12 +25,12 @@ public sealed partial class DemoSchil(DemoWereld wereld) : ISchilBron
             .Where(n => Bevat(n, vraag))
             .Distinct(StringComparer.Ordinal)
             .Order(StringComparer.Ordinal)
-            .Select(n => new ZoekTrefferDto(ZoekSoort.Groep, n, "/regie/zaal"));
+            .Select(n => new ZoekTrefferDto(ZoekSoort.Groep, n, $"/regie/zaal?groep={Uri.EscapeDataString(n)}"));
         var netwerken = Voorbeeldinstelling.Netwerken
             .Where(n => Bevat(n.Naam, vraag))
             .Select(n => new ZoekTrefferDto(ZoekSoort.Netwerk, n.Naam, "/capaciteit/netwerken"));
         IEnumerable<ZoekTrefferDto> plekken = Plekcode().IsMatch(vraag)
-            ? [new(ZoekSoort.Plek, vraag.ToUpperInvariant(), "/regie/zoeken")]
+            ? [new(ZoekSoort.Plek, vraag.ToUpperInvariant(), $"/regie/zoeken?plek={vraag.ToUpperInvariant()}")]
             : [];
 
         IReadOnlyList<ZoekTrefferDto> treffers = [.. plekken, .. examens, .. groepen, .. netwerken];

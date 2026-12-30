@@ -168,12 +168,12 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
         if (examen.Gepubliceerd)
         {
             var geldigheid = TimeSpan.FromMinutes(Math.Max(240, examen.DuurMinuten + 60));
-            foreach (var (laag, minuten) in new[] { (BewijsLaag.BureaubladenKlaar, 30), (BewijsLaag.KlaarVoorToegang, 16) })
+            var (klaar, toegang) = Draaiboek.Gereedtijden(examen, Beeld.Regie, Nu);
+            foreach (var (laag, tijdstip) in new[] { (BewijsLaag.BureaubladenKlaar, klaar), (BewijsLaag.KlaarVoorToegang, toegang) })
             {
-                var tijdstip = examen.Begin.AddMinutes(-minuten);
-                if (tijdstip <= moment)
+                if (tijdstip is { } gemeten && gemeten <= moment)
                 {
-                    metingen.Add(new(laag, examen.Id, tijdstip, geldigheid));
+                    metingen.Add(new(laag, examen.Id, gemeten, geldigheid));
                 }
             }
         }
@@ -247,7 +247,7 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
             Fase(examen),
             Verwachting(examen),
             bewezen ? BewijsStand.Bewezen : BewijsStand.NogNiet,
-            bewezen ? examen.Begin.AddMinutes(-16) : null);
+            bewezen ? Draaiboek.Gereedtijden(examen, Beeld.Regie, Nu).Toegang : null);
     }
 
     private IEnumerable<Netwerk> NetwerkenVan(Examen examen) => examen.Netwerken.Select(Netwerk);

@@ -1,0 +1,52 @@
+@inject ITeksten T
+
+<ul class="rise-plekken @(Groot ? "rise-plekken--groot" : null)">
+    @foreach (var plek in Plekken)
+    {
+        <li @key="plek.Code">
+            <button type="button" class="rise-plek rise-plek--@Klasse(plek.Toestand)" aria-pressed="@(plek.Code == Gekozen ? "true" : "false")"
+                    aria-label="@T["Plek_Label", plek.Code, Woord(plek.Toestand)]" @onclick="() => OnKies.InvokeAsync(plek.Code)">
+                @plek.Code
+            </button>
+        </li>
+    }
+</ul>
+<ul class="rise-legenda">
+    @foreach (var toestand in Plekken.Select(p => p.Toestand).Distinct().Order())
+    {
+        <li><span class="rise-teken rise-plek--@Klasse(toestand)" aria-hidden="true"></span>@Woord(toestand)</li>
+    }
+</ul>
+
+@code {
+    [Parameter, EditorRequired]
+    public IReadOnlyList<ZaalPlekDto> Plekken { get; set; } = [];
+
+    [Parameter]
+    public string? Gekozen { get; set; }
+
+    /// <summary>In de zaal heet klaar "wacht op student".</summary>
+    [Parameter]
+    public bool Surveillant { get; set; }
+
+    /// <summary>Grote raakvlakken voor een tablet.</summary>
+    [Parameter]
+    public bool Groot { get; set; }
+
+    [Parameter]
+    public EventCallback<string> OnKies { get; set; }
+
+    private string Woord(PlekToestand toestand) =>
+        Surveillant && toestand == PlekToestand.Klaar ? T["Plek_WachtOpStudent"] : T.Woord(toestand);
+
+    public static string Klasse(PlekToestand toestand) => toestand switch
+    {
+        PlekToestand.Bezig => "bezig",
+        PlekToestand.Klaar => "klaar",
+        PlekToestand.Aandacht => "aandacht",
+        PlekToestand.Probleem => "probleem",
+        PlekToestand.Reserve => "reserve",
+        PlekToestand.NietKlaar => "niet-klaar",
+        _ => "afgelopen",
+    };
+}

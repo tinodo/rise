@@ -148,7 +148,7 @@ public sealed class ArchitectuurTests
             .Select(b => Path.GetFileName(b))
             .ToArray();
 
-        CollectionAssert.AreEqual(new[] { "BewijsPoort.razor" }, bestanden);
+        CollectionAssert.AreEqual(new[] { "BewijsUitkomst.razor" }, bestanden);
     }
 
     [TestMethod]

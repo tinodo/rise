@@ -1,0 +1,177 @@
+@page "/regie/besluit"
+@inherits RegiePagina<RegieBesluitenDto>
+
+<PageTitle>@T["Besluit_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@Kop()</h1>
+    @if (Waarde is { } kop)
+    {
+        <span class="rise-badge">@T["Regie_Nu", O.TijdKort(Nu)]</span>
+        <LeeftijdBadge ObservedAt="kop.GemetenOp" Nu="Nu" />
+    }
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { Besluit: null })
+    {
+        <FluentCard Class="rise-paneel">
+            <p>@T["Besluit_Geen"]</p>
+        </FluentCard>
+    }
+    else if (Waarde?.Besluit is { } besluit)
+    {
+        <div class="rise-kolom">
+            <p>@T["Besluit_Waarover", besluit.Examen, O.Tijd(besluit.Start), besluit.Groep, besluit.Netwerk, O.Aantal(besluit.Tekort)]</p>
+            @if (besluit.Gekozen is null)
+            {
+                <p class="rise-actie__naam">@Resterend(besluit)</p>
+            }
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Besluit_Oorzaak"]</h2>
+                <ul>
+                    @foreach (var regel in besluit.Oorzaak)
+                    {
+                        <li>@T.Bericht(regel)</li>
+                    }
+                </ul>
+            </FluentCard>
+
+            @if (besluit is { Gekozen: { } gekozen, GekozenDoor: { } door, GekozenOp: { } op })
+            {
+                <FluentCard Class="rise-paneel">
+                    <p class="rise-actie__naam">@T["Zaal_Gekozen", T.Woord(gekozen), door, O.TijdKort(op)]</p>
+                    @if (besluit.ZaalberichtVerstuurdOp is { } verstuurd)
+                    {
+                        <p class="rise-zacht">@T["Besluit_Verstuurd", O.TijdKort(verstuurd)]</p>
+                    }
+                    else if (Mag(RolToegang.Beslissen))
+                    {
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="Opdracht" OnClick="@(() => ZaalberichtAsync(besluit.Id))">@T["Besluit_StuurZaal"]</FluentButton>
+                    }
+                </FluentCard>
+            }
+
+            <h2>@T["Besluit_Opties"]</h2>
+            <ul class="rise-opties">
+                @foreach (var optie in besluit.Opties)
+                {
+                    <li class="rise-optie @(optie.Advies ? "rise-optie--aanbevolen" : null)" @key="optie.Optie">
+                        <h3 class="rise-optie__titel">
+                            @T.Woord(optie.Optie)
+                            @if (optie.Advies)
+                            {
+                                <span class="rise-badge">@T["Optie_Aanbevolen"]</span>
+                            }
+                            @if (optie.Beperkt)
+                            {
+                                <span class="rise-badge rise-badge--aandacht">@T["Besluit_Beperkt"]</span>
+                            }
+                            @if (optie.Laat)
+                            {
+                                <span class="rise-badge rise-badge--aandacht">@T["Besluit_Laat"]</span>
+                            }
+                        </h3>
+                        <dl class="rise-feiten">
+                            <dt>@T["Kolom_Plekken"]</dt>
+                            <dd>@Verdeling(optie)</dd>
+                            <dt>@T["Besluit_Klaar_Kolom"]</dt>
+                            <dd>@Klaarmoment(optie)</dd>
+                            @if (optie.Raming is { } raming)
+                            {
+                                <dt>@T["Kolom_Raming"]</dt>
+                                <dd>@O.Euro(raming)</dd>
+                            }
+                        </dl>
+                        <ul class="rise-zacht">
+                            @foreach (var gevolg in optie.Gevolgen)
+                            {
+                                <li>@T.Bericht(gevolg)</li>
+                            }
+                        </ul>
+                        <details>
+                            <summary>@T["Besluit_Concept"]</summary>
+                            <p>@T.Bericht(optie.Conceptbericht)</p>
+                        </details>
+                        @if (besluit.Gekozen is null && Mag(RolToegang.Beslissen))
+                        {
+                            <p class="rise-zacht">@T["Besluit_KiezenVoor", O.TijdKort(optie.UiterlijkeKeuzetijd)]</p>
+                            <FluentButton Appearance="@(optie.Advies ? ButtonAppearance.Primary : ButtonAppearance.Outline)" Disabled="Opdracht || !optie.Mogelijk" OnClick="@(() => KiesAsync(besluit.Id, optie.Optie))">@Knoptekst(optie)</FluentButton>
+                        }
+                    </li>
+                }
+            </ul>
+            <p class="rise-zacht">@T["Besluit_Gelogd"]</p>
+
+            <FluentCard Class="rise-paneel">
+                <Schuifvlak Naam="@T["Kolom_Groep"]">
+                    <table class="rise-tabel">
+                        <caption class="rise-visueel-verborgen">@T["Kolom_Groep"]</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@T["Kolom_Groep"]</th>
+                                <th scope="col">@T["Kolom_Netwerk"]</th>
+                                <th scope="col" class="rise-tabel__getal">@T["Kolom_Plekken"]</th>
+                                <th scope="col" class="rise-tabel__getal">@T["Besluit_Klaar_Kolom"]</th>
+                                <th scope="col">@T["Besluit_BewijsKolom"]</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var groep in besluit.Groepen)
+                            {
+                                <tr @key="groep.Groep">
+                                    <th scope="row">@groep.Groep</th>
+                                    <td>@groep.Netwerk</td>
+                                    <td class="rise-tabel__getal">@O.Aantal(groep.Plekken)</td>
+                                    <td class="rise-tabel__getal">@O.Aantal(groep.Klaar)</td>
+                                    <td>@(groep.BewezenOm is { } bewezen ? O.TijdKort(bewezen) : T["Besluit_NogNiet"])</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </Schuifvlak>
+                <p class="rise-zacht">@T["Besluit_GroenPas"]</p>
+            </FluentCard>
+
+            <a href="regie/map">@T["Besluit_Examenmap"]</a>
+        </div>
+    }
+
+    @if (Waarde is { } alles)
+    {
+        <Voorbeeldmomenten Momenten="alles.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    protected override string Pad => "api/regie/besluit";
+
+    private string Kop() => Waarde?.Besluit is { Gekozen: null } open
+        ? T["Besluit_Kop", O.TijdKort(open.UiterlijkeKeuzetijd)]
+        : T["Besluit_Titel"];
+
+    private string Resterend(RegieBesluitDto besluit)
+    {
+        var minuten = (int)Math.Ceiling((besluit.UiterlijkeKeuzetijd - Nu).TotalMinutes);
+        return minuten > 0
+            ? T["Besluit_Eigenaar", besluit.Eigenaar, O.Aantal(minuten)]
+            : T["Besluit_Voorbij"];
+    }
+
+    private string Verdeling(BesluitOptieDto optie) => optie.Optie == BesluitOptie.GroepSplitsen
+        ? T["Besluit_OpTijdLater", O.Aantal(optie.Plekken), O.Aantal(optie.Rest)]
+        : T["Besluit_PlekkenRest", O.Aantal(optie.Plekken), O.Aantal(optie.Rest)];
+
+    private string Klaarmoment(BesluitOptieDto optie) => optie.KlaarVroegst == optie.KlaarLaatst
+        ? T["Besluit_KlaarOm", O.TijdKort(optie.KlaarVroegst)]
+        : T["Besluit_KlaarTussen", O.TijdKort(optie.KlaarVroegst), O.TijdKort(optie.KlaarLaatst)];
+
+    private string Knoptekst(BesluitOptieDto optie) => optie.Mogelijk
+        ? T["Besluit_Kies", T.Woord(optie.Optie)]
+        : T["Besluit_NietMeer"];
+
+    private Task KiesAsync(string id, BesluitOptie optie) => DoeAsync("api/regie/besluit", new BesluitKeuzeDto(id, optie));
+
+    private Task ZaalberichtAsync(string id) => DoeAsync("api/regie/besluit/zaalbericht", new ZaalberichtOpdrachtDto(id));
+}

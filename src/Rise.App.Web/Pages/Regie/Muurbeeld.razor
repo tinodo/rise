@@ -1,0 +1,70 @@
+@page "/regie/muur"
+@layout MuurLayout
+@inherits RegiePagina<RegieMuurDto>
+
+<PageTitle>@T["Muur_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Muur_Kop", O.TijdKort(Nu)]</h1>
+    @if (Waarde is { } kop)
+    {
+        <LeeftijdBadge ObservedAt="kop.GemetenOp" Nu="Nu" />
+    }
+    <a class="rise-paginakop__acties rise-zacht" href="regie">@T["Muur_NaarRegie"]</a>
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        if (gegevens.Examens.Count == 0)
+        {
+            <p class="rise-muur__groot">@T["RegieNu_GeenExamen"]</p>
+        }
+        else
+        {
+            var onbewezen = gegevens.Examens.Count(e => !e.Bewezen);
+            if (onbewezen == 0)
+            {
+                <p class="rise-muur__groot">@T["Muur_AllesBewezen"]</p>
+            }
+            else
+            {
+                <p class="rise-muur__groot">@T["Muur_NietBewezen", O.Aantal(onbewezen)]</p>
+            }
+            <ul class="rise-muur__examens">
+                @foreach (var examen in gegevens.Examens)
+                {
+                    <li @key="examen.Naam">
+                        <span class="rise-muur__getal">@T["Muur_Bezig", O.Aantal(examen.Bezig), O.Aantal(examen.Plekken)]</span>
+                        <span>@examen.Naam</span>
+                    </li>
+                }
+            </ul>
+            <dl class="rise-muur__tellers">
+                <div class="@(gegevens.Aandacht > 0 ? "rise-telling--aandacht" : null)">
+                    <dt>@T.Woord(PlekToestand.Aandacht)</dt>
+                    <dd>@O.Aantal(gegevens.Aandacht)</dd>
+                </div>
+                <div class="@(gegevens.Probleem > 0 ? "rise-telling--probleem" : null)">
+                    <dt>@T.Woord(PlekToestand.Probleem)</dt>
+                    <dd>@O.Aantal(gegevens.Probleem)</dd>
+                </div>
+                <div>
+                    <dt>@T["Muur_Besluiten"]</dt>
+                    <dd>@O.Aantal(gegevens.OpenBesluiten)</dd>
+                </div>
+            </dl>
+            @if (gegevens.Eerste is { } eerste)
+            {
+                <p class="rise-muur__groot">@T["Muur_Eerste", eerste.Plek, eerste.Examen, T.Woord(eerste.Punt), O.TijdKort(eerste.Sinds)]</p>
+            }
+            <p class="rise-zacht">@T["Muur_Rust"]</p>
+        }
+
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    protected override string Pad => "api/regie/muur";
+}

@@ -166,7 +166,7 @@ public sealed partial class ContrastTests
 
         var selectors = regels.SelectMany(r => r.Groups[1].Value.Split(',', StringSplitOptions.TrimEntries)).ToList();
 
-        // .rise-groen is de enige klasse met groen; BewijsPoort is de enige component die hem gebruikt.
+        // .rise-groen is de enige klasse met groen; BewijsUitkomst is de enige component die hem gebruikt.
         CollectionAssert.AreEquivalent(new[] { ".rise-groen", ".rise-bewijs__laag--geldig svg" }, selectors);
     }
 

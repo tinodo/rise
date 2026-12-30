@@ -1,0 +1,9 @@
+<BewijsUitkomst Sinds="@(Bewijs.BewezenGereed ? Bewijs.GereedSinds : null)" Start="Start" />
+
+@code {
+    [Parameter, EditorRequired]
+    public BewijsDto Bewijs { get; set; } = default!;
+
+    [Parameter, EditorRequired]
+    public TimeOnly Start { get; set; }
+}

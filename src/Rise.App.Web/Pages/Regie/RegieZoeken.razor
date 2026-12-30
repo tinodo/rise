@@ -1,0 +1,213 @@
+@page "/regie/zoeken"
+@inherits RegiePagina<RegieZoekenDto>
+
+<PageTitle>@T["Zoeken_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Zoeken_Titel"]</h1>
+    <span class="rise-badge">@T["Zoeken_AlleenLive"]</span>
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        <div class="rise-kolommen">
+            <div class="rise-kolom">
+                <FluentCard Class="rise-paneel">
+                    @if (!gegevens.Beschikbaar)
+                    {
+                        <p>@T["Zoeken_NietBeschikbaar"]</p>
+                    }
+                    else
+                    {
+                        <label class="rise-veld">
+                            <span>@T.Woord(gegevens.Kenmerk)</span>
+                            <input type="text" autocomplete="off" value="@_waarde" @oninput="@(e => _waarde = e.Value as string ?? string.Empty)" />
+                        </label>
+                        <RedenKeuze Gekozen="_reden" OnKies="@(r => _reden = r)" />
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Opdracht || _reden is null || string.IsNullOrWhiteSpace(_waarde))" OnClick="ZoekAsync">@T["Zoeken_Zoek"]</FluentButton>
+                    }
+                </FluentCard>
+
+                @if (gegevens.Plek is { } gevonden)
+                {
+                    var plek = gevonden.Plek;
+                    <FluentCard Class="rise-paneel">
+                        <h2>@T["Regie_Plek", plek.Code] · @T.Woord(plek.Toestand)</h2>
+                        <dl class="rise-feiten">
+                            <dt>@T["Kolom_Examen"]</dt>
+                            <dd>@gevonden.Examen</dd>
+                            <dt>@T["Kolom_Groep"]</dt>
+                            <dd>@(plek.Groep == RegieGroepen.Reserve ? T.Woord(PlekToestand.Reserve) : plek.Groep)</dd>
+                            <dt>@T["Kolom_Netwerk"]</dt>
+                            <dd>@plek.Netwerk</dd>
+                            <dt>@T["Kolom_Einde"]</dt>
+                            <dd>@O.Tijd(plek.Einde)</dd>
+                            <dt>@T["Zoeken_Levensteken"]</dt>
+                            <dd>@O.TijdKort(gevonden.LaatsteLevensteken)</dd>
+                        </dl>
+
+                        <RedenKeuze Gekozen="_reden" OnKies="@(r => _reden = r)" />
+                        <div class="rise-keuzes">
+                            @if (plek.Vervangbaar && Mag(RolToegang.PlekVervangen))
+                            {
+                                <FluentButton Appearance="ButtonAppearance.Primary" Disabled="Opdracht || _reden is null" OnClick="@(() => VervangAsync(gevonden))">@T["Regie_VervangPlek", plek.Code]</FluentButton>
+                                <span class="rise-zacht">@Vervangtijd(plek.Vervangen)</span>
+                            }
+                        </div>
+                        @if (Mag(RolToegang.VerlengingVoorstellen) && plek.Toestand != PlekToestand.Afgelopen)
+                        {
+                            <MinutenKeuze Gekozen="_minuten" OnKies="@(m => _minuten = m)" />
+                            <FluentButton Appearance="ButtonAppearance.Outline" Disabled="Opdracht || _reden is null" OnClick="@(() => VoorstelAsync(gevonden))">@T["Zoeken_Voorstellen", _minuten]</FluentButton>
+                        }
+
+                        @if (_identiteit is { } wie && _identiteitVan == plek.Code)
+                        {
+                            <p class="rise-actie__naam">@T.Bericht(wie.Naam)</p>
+                            <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="Verberg">@T["Zoeken_Verberg"]</FluentButton>
+                        }
+                        else
+                        {
+                            <FluentButton Appearance="ButtonAppearance.Subtle" Disabled="Opdracht || _reden is null" OnClick="@(() => IdentiteitAsync(gevonden))">@T["Zoeken_ToonIdentiteit"]</FluentButton>
+                        }
+                        @if (_identiteitFout is { } fout)
+                        {
+                            <p class="rise-zacht" role="status">@fout</p>
+                        }
+                        <p class="rise-toelichting">@T["Zoeken_SurveillantZiet", plek.Code, T.Woord(plek.Toestand), O.Tijd(plek.Einde)]</p>
+                    </FluentCard>
+                }
+            </div>
+
+            <div class="rise-kolom">
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Zoeken_Logboek"]</h2>
+                    @if (gegevens.Vandaag.Count == 0)
+                    {
+                        <p class="rise-zacht">@T["Zoeken_LogLeeg"]</p>
+                    }
+                    else
+                    {
+                        <Schuifvlak Naam="@T["Zoeken_Logboek"]">
+                            <table class="rise-tabel">
+                                <caption class="rise-visueel-verborgen">@T["Zoeken_Logboek"]</caption>
+                                <thead>
+                                    <tr>
+                                        <th scope="col">@T["Kolom_Tijdstip"]</th>
+                                        <th scope="col">@T["Kolom_Door"]</th>
+                                        <th scope="col">@T["ZoekSoort_Plek"]</th>
+                                        <th scope="col">@T["Zoeken_Handeling"]</th>
+                                        <th scope="col">@T["Regie_Reden"]</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    @foreach (var regel in gegevens.Vandaag)
+                                    {
+                                        <tr>
+                                            <td>@O.TijdKort(regel.Tijdstip)</td>
+                                            <td>@regel.Door</td>
+                                            <td>@regel.Plek</td>
+                                            <td>@T.Woord(regel.Handeling)</td>
+                                            <td>@(regel.Reden is { } reden ? T.Woord(reden) : "–")</td>
+                                        </tr>
+                                    }
+                                </tbody>
+                            </table>
+                        </Schuifvlak>
+                    }
+                    <p class="rise-zacht">@T["Zoeken_Bewaard", O.Aantal(gegevens.BewaarDagen)]</p>
+                </FluentCard>
+            </div>
+        </div>
+
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    private string _waarde = string.Empty;
+    private string? _plek;
+    private string? _plekVraag;
+    private RedenCode? _reden;
+    private int _minuten = MinutenKeuze.Standaard;
+    private IdentiteitDto? _identiteit;
+    private string? _identiteitVan;
+    private string? _identiteitFout;
+
+    [SupplyParameterFromQuery(Name = "plek")]
+    public string? PlekVraag { get; set; }
+
+    protected override string Pad => Adres("api/regie/zoeken", ("plek", _plek));
+
+    protected override Task OnParametersSetAsync()
+    {
+        if (PlekVraag != _plekVraag)
+        {
+            _plekVraag = PlekVraag;
+            Kies(PlekVraag);
+        }
+
+        return base.OnParametersSetAsync();
+    }
+
+    private void Kies(string? plek)
+    {
+        _plek = plek;
+        Verberg();
+    }
+
+    private void Verberg()
+    {
+        _identiteit = null;
+        _identiteitVan = null;
+        _identiteitFout = null;
+    }
+
+    private async Task ZoekAsync()
+    {
+        if (_reden is not { } reden)
+        {
+            return;
+        }
+
+        // De zoekwaarde gaat in de opdracht, nooit in het adres, en blijft niet op het scherm staan.
+        var uitkomst = await DoeAsync("api/regie/zoeken", new ZoekOpdrachtDto(_waarde.Trim(), reden));
+        if (uitkomst?.Id is { } plek)
+        {
+            _waarde = string.Empty;
+            Kies(plek);
+            await HerlaadAsync();
+        }
+    }
+
+    private Task VervangAsync(ZoekUitslagDto gevonden) =>
+        DoeAsync("api/regie/plek/vervangen", new VervangOpdrachtDto(gevonden.ExamenId, gevonden.Plek.Code, _reden));
+
+    private async Task VoorstelAsync(ZoekUitslagDto gevonden)
+    {
+        if (_reden is { } reden)
+        {
+            await DoeAsync("api/regie/plek/verlengvoorstel", new VerlengOpdrachtDto(gevonden.ExamenId, gevonden.Plek.Code, _minuten, reden));
+        }
+    }
+
+    private async Task IdentiteitAsync(ZoekUitslagDto gevonden)
+    {
+        if (_reden is not { } reden)
+        {
+            return;
+        }
+
+        var antwoord = await VraagAsync<IdentiteitDto>("api/regie/identiteit", new IdentiteitOpdrachtDto(gevonden.ExamenId, gevonden.Plek.Code, reden));
+        if (antwoord is null || gevonden.Plek.Code != (Waarde?.Plek?.Plek.Code ?? _plek))
+        {
+            return;
+        }
+
+        (_identiteit, _identiteitVan) = (antwoord.Waarde, gevonden.Plek.Code);
+        _identiteitFout = antwoord.Uitkomst == LeesUitkomst.Ok
+            ? null
+            : antwoord.Melding is { Bericht: { } regel } ? T.Bericht(regel) : T["Zoeken_IdentiteitMislukt"];
+        await HerlaadAsync();
+    }
+}

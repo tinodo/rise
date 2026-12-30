@@ -6,7 +6,8 @@ internal sealed record Momentopname(
     IReadOnlyList<Voorziening> Voorzieningen,
     IReadOnlyList<Logregel> Logboek,
     IReadOnlyDictionary<string, DateTimeOffset> Aanwijzingen,
-    IReadOnlyList<Netwerkverzoek> Netwerkverzoeken);
+    IReadOnlyList<Netwerkverzoek> Netwerkverzoeken,
+    RegieStaat Regie);
 
 /// <summary>De wereld zelf; alleen aanpassen binnen <see cref="DemoWereld.Wijzig{T}"/>.</summary>
 internal sealed class Wereldstaat
@@ -14,6 +15,7 @@ internal sealed class Wereldstaat
     private int _examen;
     private int _voorziening = Voorbeeldinstelling.Voorzieningen.Count;
     private int _verzoek = 13;
+    private int _regie;
 
     public List<Examen> Examens { get; } = [.. Voorbeeldinstelling.Examens];
 
@@ -28,18 +30,23 @@ internal sealed class Wereldstaat
 
     public List<Netwerkverzoek> Netwerkverzoeken { get; } = [];
 
+    public Regieboek Regie { get; } = new();
+
     public string NieuwExamenId() => $"c-{++_examen}";
 
     public string NieuweVoorzieningId() => $"v-{++_voorziening}";
 
     public string NieuwVerzoekId(DateOnly dag) => FormattableString.Invariant($"NV-{dag.Year}-{++_verzoek:000}");
 
+    public string NieuwRegieId() => $"r-{++_regie}";
+
     public Momentopname Kopie() => new(
         [.. Examens],
         [.. Voorzieningen],
         [.. Logboek],
         new Dictionary<string, DateTimeOffset>(Aanwijzingen, StringComparer.Ordinal),
-        [.. Netwerkverzoeken]);
+        [.. Netwerkverzoeken],
+        Regie.Kopie());
 }
 
 /// <summary>De geheugenstaat van de voorbeeldomgeving: het rooster plus wat je er zelf aan toevoegt.</summary>

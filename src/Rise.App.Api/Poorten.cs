@@ -73,3 +73,47 @@ public interface ICapaciteitBron
 
     ValueTask<OpdrachtResultaat> MaakVerzoekAsync(NetwerkOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
 }
+
+/// <summary>
+/// De Regiekamer: de stand van de examens van vandaag en de handelingen daarop. Een identiteit wordt alleen op
+/// verzoek en alleen live opgezocht; zij staat nooit in een antwoord van een overzicht.
+/// </summary>
+public interface IRegieBron
+{
+    ValueTask<RegieNuDto> NuAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<RegieZaalDto> ZaalAsync(string? examenId, string? groep, bool lijst, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<RegieBesluitenDto> BesluitAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<RegieGroepStandDto> GroepAsync(string? examenId, string? groep, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<RegieMuurDto> MuurAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<RegieZoekenDto> ZoekenAsync(string? plek, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<RegieExamenmapDto> ExamenmapAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> VervangAsync(VervangOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> VerlengAsync(VerlengOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> StelVerlengingVoorAsync(VerlengOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> KenVoorstelToeAsync(VoorstelToekennenDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> VraagHulpAsync(HulpOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> MarkeerGezienAsync(GezienOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> KiesBesluitAsync(BesluitKeuzeDto keuze, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> StuurZaalberichtAsync(ZaalberichtOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> KiesIncidentAsync(IncidentKeuzeDto keuze, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    /// <summary>Zoekt een student; het antwoord noemt alleen de plek. De gezochte waarde wordt niet bewaard.</summary>
+    ValueTask<OpdrachtResultaat> ZoekStudentAsync(ZoekOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<IdentiteitDto?> IdentiteitAsync(IdentiteitOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+}

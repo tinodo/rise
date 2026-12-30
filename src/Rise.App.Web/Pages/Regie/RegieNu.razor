@@ -1,0 +1,250 @@
+@page "/regie"
+@inherits RegiePagina<RegieNuDto>
+@inject NavigationManager Navigatie
+
+<PageTitle>@T["RegieNu_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["RegieNu_Kop"]</h1>
+    @if (Waarde is { } kop)
+    {
+        <span class="rise-badge">@T["Regie_Nu", O.TijdKort(Nu)]</span>
+        <ol class="rise-segment" aria-label="@T["RegieNu_Autopilot"]">
+            @foreach (var niveau in Enum.GetValues<AutopilotNiveau>())
+            {
+                <li aria-current="@(niveau == kop.Autopilot ? "true" : null)">@T.Woord(niveau)</li>
+            }
+        </ol>
+        <LeeftijdBadge ObservedAt="kop.GemetenOp" Nu="Nu" />
+    }
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        <div class="rise-kolommen">
+            <div class="rise-kolom">
+                @if (gegevens.Examens.Count == 0)
+                {
+                    <FluentCard Class="rise-paneel">
+                        <p>@T["RegieNu_GeenExamen"]</p>
+                        @if (gegevens.EerstvolgendeDag is { } dag)
+                        {
+                            <p class="rise-zacht">@T["Regie_Eerstvolgende", O.Datum(dag)]</p>
+                        }
+                    </FluentCard>
+                }
+                else
+                {
+                    <ul class="rise-kpi4 rise-examenkaarten">
+                        @foreach (var examen in gegevens.Examens)
+                        {
+                            <li @key="examen.Id">
+                                <FluentCard Class="rise-paneel">
+                                    <h2><a href="@Adres("regie/zaal", ("examen", examen.Id))">@examen.Naam</a></h2>
+                                    <p class="rise-zacht">@T["Regie_Tijdvak", O.Tijd(examen.Start), O.Tijd(examen.Einde), O.Aantal(examen.Plekken)]</p>
+                                    @if (examen.Gpu)
+                                    {
+                                        <span class="rise-badge">@T["Regie_Gpu"]</span>
+                                    }
+                                    <p><Gereedheid Bewijs="examen.Bewijs" Start="examen.Start" /></p>
+                                    <PlekTelling Telling="examen.Telling" />
+                                </FluentCard>
+                            </li>
+                        }
+                    </ul>
+
+                    <FluentCard Class="rise-paneel">
+                        <h2>@T["RegieNu_Uitzonderingen", O.Aantal(gegevens.Uitzonderingen.Count)]</h2>
+                        <ul class="rise-lijst">
+                            @foreach (var u in gegevens.Uitzonderingen)
+                            {
+                                var eerste = ReferenceEquals(u, gegevens.Uitzonderingen[0]);
+                                <li class="rise-actie" @key="@($"{u.ExamenId}/{u.Plek}")">
+                                    <div class="rise-actie__tekst">
+                                        <span class="rise-actie__naam">@T["Regie_Plek", u.Plek] · @T.Woord(u.Toestand)</span>
+                                        <span>@T["Regie_Plaats", u.Examen, u.Groep, u.Netwerk]</span>
+                                        <span>@T["Regie_Sinds", T.Woord(u.Punt), O.TijdKort(u.Sinds)]</span>
+                                        @if (u.OokInGroep > 0)
+                                        {
+                                            <span class="rise-zacht">@T["Regie_OokInGroep", O.Aantal(u.OokInGroep)]</span>
+                                        }
+                                        @if (u.Punt == PlekPunt.VerbindingVerbroken)
+                                        {
+                                            <span class="rise-zacht">@T["Regie_StudentZitOpPlek"]</span>
+                                        }
+                                        @if (u.OokInGroep > 0)
+                                        {
+                                            <a href="@Adres("regie/zaal", ("examen", u.ExamenId), ("groep", u.Groep))">@T["Regie_BekijkGroep"]</a>
+                                        }
+                                        else
+                                        {
+                                            <a href="@Adres("regie/zaal", ("examen", u.ExamenId), ("groep", u.Groep))">@T["Regie_Bekijk"]</a>
+                                        }
+                                    </div>
+                                    @if (u.Vervangen is { } duur && Mag(RolToegang.PlekVervangen))
+                                    {
+                                        <div class="rise-actie__knop">
+                                            <FluentButton Appearance="@(eerste ? ButtonAppearance.Primary : ButtonAppearance.Outline)" Disabled="Opdracht" aria-label="@T["Regie_VervangPlek", u.Plek]" OnClick="@(() => VervangAsync(u.ExamenId, u.Plek))">@T["Regie_Vervangen"]</FluentButton>
+                                            <span class="rise-zacht">@Vervangtijd(duur)</span>
+                                        </div>
+                                    }
+                                </li>
+                            }
+                        </ul>
+                        <p class="rise-zacht">@T["RegieNu_Stil", O.Aantal(gegevens.Examens.Sum(e => e.Telling.Bezig)), O.Aantal(gegevens.Examens.Sum(e => e.Telling.Klaar))]</p>
+                    </FluentCard>
+                }
+            </div>
+
+            <div class="rise-kolom">
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["RegieNu_Besluiten"]</h2>
+                    @if (gegevens.Besluiten.Count == 0)
+                    {
+                        <p class="rise-zacht">@T["Regie_NietsOpen"]</p>
+                    }
+                    else
+                    {
+                        <ul class="rise-lijst">
+                            @foreach (var besluit in gegevens.Besluiten)
+                            {
+                                <li @key="besluit.Id">
+                                    <a href="regie/besluit">@T["Regie_BesluitRegel", besluit.Examen, O.Aantal(besluit.Plekken)]</a>
+                                    <span class="rise-zacht">@T["Regie_BeslisVoor", O.TijdKort(besluit.UiterlijkeKeuzetijd), besluit.Eigenaar]</span>
+                                </li>
+                            }
+                        </ul>
+                    }
+                    <p class="rise-toelichting">@AutopilotUitleg(gegevens.Autopilot)</p>
+                </FluentCard>
+
+                @if (gegevens.Incidenten.Count > 0)
+                {
+                    <FluentCard Class="rise-paneel">
+                        <h2>@T["RegieNu_Incidenten"]</h2>
+                        <ul class="rise-lijst">
+                            @foreach (var incident in gegevens.Incidenten)
+                            {
+                                <li @key="incident.Id">
+                                    <a href="@Adres("regie/zaal", ("examen", incident.ExamenId), ("groep", incident.Groep))">@T.Bericht(incident.Omschrijving)</a>
+                                    @if (incident.Gekozen)
+                                    {
+                                        <span class="rise-badge">@T["Regie_Gekozen"]</span>
+                                    }
+                                </li>
+                            }
+                        </ul>
+                    </FluentCard>
+                }
+
+                @if (gegevens.Voorstellen.Count > 0)
+                {
+                    <FluentCard Class="rise-paneel">
+                        <h2>@T["RegieNu_Voorstellen"]</h2>
+                        <ul class="rise-lijst">
+                            @foreach (var voorstel in gegevens.Voorstellen)
+                            {
+                                <li class="rise-actie" @key="voorstel.Id">
+                                    <div class="rise-actie__tekst">
+                                        <span class="rise-actie__naam">@T["Regie_VoorstelRegel", voorstel.Plek, voorstel.Minuten, voorstel.Examen]</span>
+                                        <span class="rise-zacht">@T["Regie_VoorstelDoor", voorstel.Door, T.Woord(voorstel.Reden), O.TijdKort(voorstel.Tijdstip)]</span>
+                                    </div>
+                                    @if (Mag(RolToegang.Verlengen))
+                                    {
+                                        <div class="rise-actie__knop">
+                                            <FluentButton Appearance="ButtonAppearance.Outline" Disabled="Opdracht" OnClick="@(() => ToekennenAsync(voorstel.Id))">@T["Regie_Toekennen"]</FluentButton>
+                                        </div>
+                                    }
+                                </li>
+                            }
+                        </ul>
+                    </FluentCard>
+                }
+
+                @if (gegevens.Hulpvragen.Count > 0)
+                {
+                    <FluentCard Class="rise-paneel">
+                        <h2>@T["RegieNu_Hulpvragen"]</h2>
+                        <ul class="rise-lijst">
+                            @foreach (var vraag in gegevens.Hulpvragen)
+                            {
+                                <li class="rise-actie" @key="vraag.Id">
+                                    <div class="rise-actie__tekst">
+                                        <span class="rise-actie__naam">@(vraag.Plek is { } plek ? T["Regie_HulpPlek", plek] : T["Regie_HulpGroep", vraag.Groep])</span>
+                                        <span class="rise-zacht">@T["Regie_HulpOm", vraag.Examen, O.TijdKort(vraag.Tijdstip)]</span>
+                                    </div>
+                                    <div class="rise-actie__knop">
+                                        @if (vraag.GezienOp is { } gezien)
+                                        {
+                                            <span class="rise-zacht">@T["Regie_GezienOm", O.TijdKort(gezien)]</span>
+                                        }
+                                        else
+                                        {
+                                            <FluentButton Appearance="ButtonAppearance.Outline" Disabled="Opdracht" OnClick="@(() => GezienAsync(vraag.Id))">@T["Regie_Gezien"]</FluentButton>
+                                        }
+                                    </div>
+                                </li>
+                            }
+                        </ul>
+                    </FluentCard>
+                }
+
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["RegieNu_Gedaan"]</h2>
+                    @if (gegevens.Gedaan.Count == 0)
+                    {
+                        <p class="rise-zacht">@T["Regie_NogNiets"]</p>
+                    }
+                    else
+                    {
+                        <ul class="rise-lijst">
+                            @foreach (var regel in gegevens.Gedaan)
+                            {
+                                <li><span class="rise-zacht">@O.TijdKort(regel.Tijdstip)</span> @T.Bericht(regel.Bericht)</li>
+                            }
+                        </ul>
+                    }
+                </FluentCard>
+            </div>
+        </div>
+
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    protected override string Pad => "api/regie/nu";
+
+    protected override async Task OnInitializedAsync()
+    {
+        await Gebruiker.LaadAsync();
+        if (Gebruiker.Ik is null || Mag(RolToegang.RegieOverzicht))
+        {
+            return;
+        }
+
+        if (Mag(RolToegang.RegieZoeken))
+        {
+            Navigatie.NavigateTo("regie/zoeken", replace: true);
+        }
+        else if (Mag(RolToegang.Zaalstand))
+        {
+            Navigatie.NavigateTo("regie/groep", replace: true);
+        }
+    }
+
+    private string AutopilotUitleg(AutopilotNiveau niveau) => niveau switch
+    {
+        AutopilotNiveau.Waarnemen => T["Regie_AutopilotUitleg_Waarnemen"],
+        AutopilotNiveau.Adviseren => T["Regie_AutopilotUitleg_Adviseren"],
+        _ => T["Regie_AutopilotUitleg_Handelen"],
+    };
+
+    private Task VervangAsync(string examen, string plek) =>
+        DoeAsync("api/regie/plek/vervangen", new VervangOpdrachtDto(examen, plek, null));
+
+    private Task ToekennenAsync(string id) => DoeAsync("api/regie/plek/voorstel/toekennen", new VoorstelToekennenDto(id));
+
+    private Task GezienAsync(string id) => DoeAsync("api/regie/hulp/gezien", new GezienOpdrachtDto(id));
+}
