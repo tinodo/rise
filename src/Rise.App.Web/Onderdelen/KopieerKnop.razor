@@ -1,0 +1,48 @@
+@* Kopieert een tekst naar het klembord. Lukt dat niet, dan staat de tekst er om zelf te kopiëren. *@
+@inject IJSRuntime Script
+@inject ITeksten T
+
+<FluentButton Appearance="Weergave" OnClick="KopieerAsync">@(Opschrift ?? T["Knop_Kopieer"])</FluentButton>
+<span class="rise-zacht" role="status">@Melding</span>
+@if (_mislukt && !TekstZichtbaar)
+{
+    <label class="rise-veld">
+        <span>@T["Kopieer_Tekst"]</span>
+        <textarea readonly rows="12">@Tekst</textarea>
+    </label>
+}
+
+@code {
+    private bool _gekopieerd;
+    private bool _mislukt;
+
+    [Parameter, EditorRequired]
+    public string Tekst { get; set; } = string.Empty;
+
+    [Parameter]
+    public ButtonAppearance Weergave { get; set; } = ButtonAppearance.Primary;
+
+    [Parameter]
+    public string? Opschrift { get; set; }
+
+    /// <summary>De tekst staat al op de pagina; bij een mislukking is dan alleen een melding nodig.</summary>
+    [Parameter]
+    public bool TekstZichtbaar { get; set; }
+
+    private string? Melding => _gekopieerd ? T["Kopieer_Gedaan"] : _mislukt ? T["Kopieer_Mislukt"] : null;
+
+    private async Task KopieerAsync()
+    {
+        _gekopieerd = false;
+        _mislukt = false;
+        try
+        {
+            await Script.InvokeVoidAsync("navigator.clipboard.writeText", Tekst);
+            _gekopieerd = true;
+        }
+        catch (JSException)
+        {
+            _mislukt = true;
+        }
+    }
+}

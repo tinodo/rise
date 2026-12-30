@@ -1,4 +1,3 @@
-using AngleSharp.Dom;
 using Bunit;
 using Microsoft.AspNetCore.Components;
 using Microsoft.Extensions.DependencyInjection;
@@ -15,22 +14,6 @@ public sealed class RoosterSchermTests : UiTestBasis
     private static readonly DateTimeOffset Nu = new(2026, 12, 31, 10, 20, 0, Voorbeeld.Amsterdam);
 
     private void Als(params string[] rollen) => this.VoegDemoToe(new TestTijd(Nu), rollen);
-
-    private IRenderedComponent<TPagina> Toon<TPagina>(Action<ComponentParameterCollectionBuilder<TPagina>>? parameters = null)
-        where TPagina : IComponent
-    {
-        var cut = Render(parameters);
-        cut.WaitForState(() => cut.FindAll(".rise-laden").Count == 0);
-        return cut;
-    }
-
-    private static IElement Knop<TPagina>(IRenderedComponent<TPagina> cut, string tekst)
-        where TPagina : IComponent =>
-        cut.FindAll("fluent-button").First(b => b.TextContent.Trim() == tekst);
-
-    private static string Melding<TPagina>(IRenderedComponent<TPagina> cut)
-        where TPagina : IComponent =>
-        cut.Find(".rise-melding[role=status]").TextContent;
 
     [TestMethod]
     public void Het_overzicht_laat_zien_wat_een_besluit_vraagt()

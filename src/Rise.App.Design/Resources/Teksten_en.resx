@@ -144,6 +144,9 @@
   <data name="Voetnoot_4" xml:space="preserve"><value>The binding constraint says in one sentence what determines the supply now, in the hour in which supply is smallest.</value></data>
   <data name="Voetnoot_5" xml:space="preserve"><value>Supply and demand are per profile, not one total: GPU, licences and addresses can each be a constraint on their own. This schedule says nothing about licences: the feed gives no counts for them.</value></data>
 
+  <data name="Agenda_NaarNetwerken" xml:space="preserve"><value>View networks</value></data>
+  <data name="Agenda_NaarQuotum" xml:space="preserve"><value>View quota</value></data>
+
   <!-- Exam conditions -->
   <data name="VoorwaardeSoort_NetwerkAangewezen" xml:space="preserve"><value>Network {0} designated</value></data>
   <data name="VoorwaardeSoort_NetwerkBewezen" xml:space="preserve"><value>Network {0} proven</value></data>
@@ -179,6 +182,8 @@
   <data name="Nav_Nieuw" xml:space="preserve"><value>New exam</value></data>
   <data name="Nav_Importeren" xml:space="preserve"><value>Import</value></data>
   <data name="Nav_Voorzieningen" xml:space="preserve"><value>Accommodations</value></data>
+  <data name="Nav_Netwerken" xml:space="preserve"><value>Networks</value></data>
+  <data name="Nav_Quotum" xml:space="preserve"><value>Quota</value></data>
   <data name="Pagina_Laden" xml:space="preserve"><value>Loading the page…</value></data>
   <data name="Optie_Aanbevolen" xml:space="preserve"><value>Recommended</value></data>
 
@@ -196,6 +201,8 @@
   <data name="Knop_OpenExamen" xml:space="preserve"><value>Open exam</value></data>
   <data name="Knop_SleepEnZie" xml:space="preserve"><value>Move and see the effect</value></data>
   <data name="Knop_Sluiten" xml:space="preserve"><value>Close</value></data>
+  <data name="Knop_Kopieer" xml:space="preserve"><value>Copy</value></data>
+  <data name="Knop_Afdrukken" xml:space="preserve"><value>Print</value></data>
   <data name="Kolom_Aangeleverd" xml:space="preserve"><value>Supplied</value></data>
   <data name="Kolom_Bewijs" xml:space="preserve"><value>Proof</value></data>
   <data name="Kolom_Bureaubladen" xml:space="preserve"><value>Desktops</value></data>
@@ -220,6 +227,15 @@
   <data name="Kolom_Verwachting" xml:space="preserve"><value>Forecast (estimate)</value></data>
   <data name="Kolom_Voorziening" xml:space="preserve"><value>Accommodation</value></data>
   <data name="Kolom_Wat" xml:space="preserve"><value>What</value></data>
+  <data name="Kolom_Regio" xml:space="preserve"><value>Region</value></data>
+  <data name="Kolom_Subnet" xml:space="preserve"><value>Subnet</value></data>
+  <data name="Kolom_Vrij" xml:space="preserve"><value>Free</value></data>
+  <data name="Kolom_Aanbod" xml:space="preserve"><value>Supply for RISE</value></data>
+  <data name="Kolom_Acties" xml:space="preserve"><value>Actions</value></data>
+  <data name="Kolom_Familie" xml:space="preserve"><value>Family</value></data>
+  <data name="Kolom_QuotumVcpu" xml:space="preserve"><value>Quota (vCPU)</value></data>
+  <data name="Kolom_Gepland" xml:space="preserve"><value>Planned {0} {1}</value></data>
+  <data name="Kolom_Toegestaan" xml:space="preserve"><value>Allowed</value></data>
   <data name="Veld_Naam" xml:space="preserve"><value>Name</value></data>
   <data name="Veld_Datum" xml:space="preserve"><value>Date</value></data>
   <data name="Veld_Start" xml:space="preserve"><value>Start time</value></data>
@@ -293,6 +309,7 @@
   <data name="Nieuw_Gpu" xml:space="preserve"><value>GPU</value></data>
   <data name="Nieuw_Netwerk_Plekken" xml:space="preserve"><value>{0} seats</value></data>
   <data name="Nieuw_Netwerk_NietAangewezen" xml:space="preserve"><value>not designated</value></data>
+  <data name="Nieuw_Netwerk_Quotum" xml:space="preserve"><value>quota {0} vCPU short</value></data>
   <data name="Nieuw_Doel_Uitleg" xml:space="preserve"><value>Choose how certain you want to be that all desktops are ready, and see what it costs, if it can be bought. The institution's lowest target is {0}%.</value></data>
   <data name="Nieuw_NietTeKoop" xml:space="preserve"><value>not for sale</value></data>
   <data name="Nieuw_Gekozen" xml:space="preserve"><value>chosen</value></data>
@@ -436,6 +453,97 @@
   <data name="Voorzieningen_Privacy" xml:space="preserve"><value>RISE stores no names or diagnoses. The sign-in service links students to a group; RISE only knows seat codes.</value></data>
   <data name="Voorzieningen_Opslaan" xml:space="preserve"><value>Save accommodation</value></data>
 
+  <!-- Shared: copy -->
+  <data name="Kopieer_Gedaan" xml:space="preserve"><value>Copied</value></data>
+  <data name="Kopieer_Mislukt" xml:space="preserve"><value>Copying does not work; select the text yourself</value></data>
+  <data name="Kopieer_Tekst" xml:space="preserve"><value>Text to copy</value></data>
+
+  <!-- Capacity: networks -->
+  <data name="Netwerken_Titel" xml:space="preserve"><value>Networks</value></data>
+  <data name="Netwerken_MaaktGeen" xml:space="preserve"><value>RISE creates no networks</value></data>
+  <data name="Netwerken_Aanwijzen" xml:space="preserve"><value>Designate network</value></data>
+  <data name="Netwerken_Aanwijzen_Uitleg" xml:space="preserve"><value>Designating releases a subnet of the institution for exams. RISE changes nothing in the network. A test per network then measures the path and the separation; only then, and with enough quota, does the supply count.</value></data>
+  <data name="Netwerken_WijsAan" xml:space="preserve"><value>Designate {0} · supply stays conditional</value></data>
+  <data name="Netwerken_TeltMee" xml:space="preserve"><value>{0} counts once a test has succeeded and the quota is sufficient.</value></data>
+  <data name="Netwerken_Waarom" xml:space="preserve"><value>Why?</value></data>
+  <data name="Netwerken_WaaromVan" xml:space="preserve"><value>Why is {0} too small?</value></data>
+  <data name="Netwerken_Verzoek" xml:space="preserve"><value>Network request</value></data>
+  <data name="Netwerken_VerzoekVan" xml:space="preserve"><value>Network request for {0}</value></data>
+  <data name="Netwerken_MaakVerzoek" xml:space="preserve"><value>Create network request</value></data>
+  <data name="Netwerken_MaakVerzoekVoor" xml:space="preserve"><value>Create network request for {0}</value></data>
+  <data name="Netwerken_Paspoort" xml:space="preserve"><value>Passport</value></data>
+  <data name="Netwerken_PaspoortVan" xml:space="preserve"><value>Passport of {0}</value></data>
+  <data name="Netwerken_VrijeAdressen" xml:space="preserve"><value>Free addresses</value></data>
+  <data name="Netwerken_BeperktDoor" xml:space="preserve"><value>Limited by</value></data>
+  <data name="Netwerken_QuotumTekort" xml:space="preserve"><value>Quota shortfall</value></data>
+  <data name="Netwerken_Vcpu" xml:space="preserve"><value>{0} vCPU</value></data>
+  <data name="Netwerken_ProefZegt" xml:space="preserve"><value>A test proves path and separation, not capacity.</value></data>
+  <data name="Netwerken_TeKlein_Uitleg" xml:space="preserve"><value>{0} has {1} free addresses in {2}; at least {3} are needed. Ask the network team for a larger subnet.</value></data>
+  <data name="Netwerken_Betekenis_Kop" xml:space="preserve"><value>What this means</value></data>
+  <data name="Netwerken_Betekenis_Aangewezen" xml:space="preserve"><value>The institution has released this subnet for exams.</value></data>
+  <data name="Netwerken_Proef_Woord" xml:space="preserve"><value>Test</value></data>
+  <data name="Netwerken_Betekenis_Proef" xml:space="preserve"><value>Succeeded and still valid ({0} days). Admission to an exam needs a test from the last {1} hours. A test proves path and separation, not capacity.</value></data>
+  <data name="Netwerken_Betekenis_NogNiet" xml:space="preserve"><value>Counts only conditionally. Bookable only after designation, proof and quota.</value></data>
+  <data name="Netwerken_Werking_Kop" xml:space="preserve"><value>How it works</value></data>
+  <data name="Netwerken_Werking" xml:space="preserve"><value>The customer manages the network: routes, forced tunnelling, DNS and IP addresses stay with the network team. RISE advises and measures. For each exam the institution designates the subnets; RISE checks whether that works.</value></data>
+  <data name="Netwerken_Proef" xml:space="preserve"><value>Test {0} {1}</value></data>
+  <data name="Netwerken_NietBewezen" xml:space="preserve"><value>not yet proven</value></data>
+  <data name="Netwerken_Voorwaardelijk" xml:space="preserve"><value>+{0} conditional</value></data>
+
+  <!-- Capacity: network request -->
+  <data name="Verzoek_Titel" xml:space="preserve"><value>Network request {0}</value></data>
+  <data name="Verzoek_AlleenLezen" xml:space="preserve"><value>Network request {0} · read only</value></data>
+  <data name="Verzoek_Kop" xml:space="preserve"><value>Network {0} for RISE exams ({1})</value></data>
+  <data name="Verzoek_Open" xml:space="preserve"><value>Open · due {0}</value></data>
+  <data name="Verzoek_Afgerond" xml:space="preserve"><value>Completed · measured</value></data>
+  <data name="Verzoek_Intro" xml:space="preserve"><value>The exam platform RISE needs extra capacity for the exams of {0}. Could you arrange the points below in the institution's network? RISE changes nothing in your network. When you are done, RISE measures and shows the result.</value></data>
+  <data name="Verzoek_Punten" xml:space="preserve"><value>What needs to be arranged</value></data>
+  <data name="Verzoek_Kolom_Nodig" xml:space="preserve"><value>What we need</value></data>
+  <data name="Verzoek_Kolom_Beslist" xml:space="preserve"><value>What you decide or fill in</value></data>
+  <data name="Verzoek_Kolom_Meting" xml:space="preserve"><value>Measured by RISE</value></data>
+  <data name="Verzoek_Voet" xml:space="preserve"><value>Owner of the request: {0} · created {1} · proof follows after the work</value></data>
+  <data name="Verzoek_Subnet_Nodig" xml:space="preserve"><value>A subnet for exam desktops in {0}</value></data>
+  <data name="Verzoek_Licentie_Nodig" xml:space="preserve"><value>Route to the licence server, port {0}</value></data>
+  <data name="Verzoek_Dns_Nodig" xml:space="preserve"><value>DNS reachable for the desktops</value></data>
+  <data name="Verzoek_Delegatie_Nodig" xml:space="preserve"><value>No service delegation on the subnet</value></data>
+  <data name="Verzoek_Tunnel_Nodig" xml:space="preserve"><value>With forced tunnelling: an exception or route for the exam system</value></data>
+  <data name="Verzoek_Subnet_Beslist" xml:space="preserve"><value>At least a {0}; you choose the name and address range</value></data>
+  <data name="Verzoek_Licentie_Beslist" xml:space="preserve"><value>The institution has given RISE the address of the server</value></data>
+  <data name="Verzoek_Dns_Beslist" xml:space="preserve"><value>You tell RISE which resolver you use</value></data>
+  <data name="Verzoek_Delegatie_Beslist" xml:space="preserve"><value>The subnet is not delegated</value></data>
+  <data name="Verzoek_Tunnel_Beslist" xml:space="preserve"><value>As the institution wants it</value></data>
+  <data name="Verzoek_Quotum" xml:space="preserve"><value>Not for you: {2} requests the quota in {0} ({1} extra vCPU) separately. Without that quota the network does not count as bookable supply.</value></data>
+  <data name="Verzoek_Regel" xml:space="preserve"><value>{0}. {1}: {2}</value></data>
+  <data name="Verzoek_Kopieer" xml:space="preserve"><value>Copy as text</value></data>
+
+  <!-- Capacity: quota -->
+  <data name="Quotum_Titel" xml:space="preserve"><value>Quota</value></data>
+  <data name="Quotum_Tekort" xml:space="preserve"><value>{0}: {1} vCPU short</value></data>
+  <data name="Quotum_Dekt" xml:space="preserve"><value>The quota covers the schedule</value></data>
+  <data name="Quotum_Gpu" xml:space="preserve"><value>GPU</value></data>
+  <data name="Quotum_Voorwaardelijk" xml:space="preserve"><value>conditional</value></data>
+  <data name="Quotum_Aanvragen" xml:space="preserve"><value>Request quota for {0}</value></data>
+  <data name="Quotum_FamilieIn" xml:space="preserve"><value>Family {0} in {1}</value></data>
+  <data name="Quotum_Extra" xml:space="preserve"><value>+{0} vCPU</value></data>
+  <data name="Quotum_Effect" xml:space="preserve"><value>Effect on {0} (estimate)</value></data>
+  <data name="Quotum_Punten" xml:space="preserve"><value>+{0} points</value></data>
+  <data name="Quotum_Duur" xml:space="preserve"><value>Time needed</value></data>
+  <data name="Quotum_Duur_Dagen" xml:space="preserve"><value>Days; Microsoft reviews the request</value></data>
+  <data name="Quotum_Verzoektekst" xml:space="preserve"><value>Request text</value></data>
+  <data name="Quotum_Voorbereiden" xml:space="preserve"><value>Prepare request text</value></data>
+  <data name="Quotum_Indienen" xml:space="preserve"><value>RISE submits nothing itself. Request the quota in the Azure portal and use this text as the reason.</value></data>
+  <data name="Quotum_Werking_Kop" xml:space="preserve"><value>How RISE handles this</value></data>
+  <data name="Quotum_Werking_Familie" xml:space="preserve"><value>RISE picks hardware per region and family on availability and price, so quota counts per family.</value></data>
+  <data name="Quotum_Werking_Voorwaardelijk" xml:space="preserve"><value>Quota of a region that is not designated counts only conditionally.</value></data>
+  <data name="Quotum_Werking_Besluit" xml:space="preserve"><value>RISE never silently raises quota or numbers; every request is a person's decision.</value></data>
+  <data name="Quotum_Toegestaan_Kop" xml:space="preserve"><value>Allowed regions and families</value></data>
+  <data name="Quotum_Nee" xml:space="preserve"><value>No</value></data>
+  <data name="Quotum_Ja" xml:space="preserve"><value>Yes</value></data>
+  <data name="Quotum_Verzoek_Wat" xml:space="preserve"><value>Quota request {0} in {1}: +{2} vCPU.</value></data>
+  <data name="Quotum_Verzoek_Hoeveel" xml:space="preserve"><value>Current quota {0}, requested {1}.</value></data>
+  <data name="Quotum_Verzoek_Reden" xml:space="preserve"><value>Reason: on {0} at {1} more is planned than the quota allows.</value></data>
+  <data name="Quotum_KopieerTabel" xml:space="preserve"><value>Copy table</value></data>
+
   <!-- Words for the enumerations -->
   <data name="RiseApp_Rooster" xml:space="preserve"><value>Timetable</value></data>
   <data name="RiseApp_Regiekamer" xml:space="preserve"><value>Control room</value></data>
@@ -501,6 +609,19 @@
   <data name="EffectSoort_Onbekend" xml:space="preserve"><value>Cannot be calculated</value></data>
   <data name="VoorzieningSoort_ExtraTijd" xml:space="preserve"><value>Extra time</value></data>
   <data name="VoorzieningSoort_Hulpmiddel" xml:space="preserve"><value>Tool</value></data>
+  <data name="NetwerkStatus_Aangewezen" xml:space="preserve"><value>Designated</value></data>
+  <data name="NetwerkStatus_NogNietAangewezen" xml:space="preserve"><value>Not yet designated</value></data>
+  <data name="NetwerkStatus_TeKlein" xml:space="preserve"><value>Too small</value></data>
+  <data name="MetingStand_NietGemeten" xml:space="preserve"><value>not yet measured</value></data>
+  <data name="MetingStand_InOrde" xml:space="preserve"><value>in order</value></data>
+  <data name="MetingStand_NietInOrde" xml:space="preserve"><value>not in order</value></data>
+  <data name="MetingStand_Onbekend" xml:space="preserve"><value>unknown</value></data>
+  <data name="QuotumStatus_Bindend" xml:space="preserve"><value>Binding</value></data>
+  <data name="QuotumStatus_Genoeg" xml:space="preserve"><value>Enough</value></data>
+  <data name="QuotumStatus_TeWeinig" xml:space="preserve"><value>{0} short</value></data>
+  <data name="QuotumStatus_Buffer" xml:space="preserve"><value>{0} desktops buffer</value></data>
+  <data name="Uitsluiting_TeKlein" xml:space="preserve"><value>too small</value></data>
+  <data name="Uitsluiting_BuitenBeleid" xml:space="preserve"><value>outside policy</value></data>
 
   <!-- Messages: why an exam needs attention -->
   <data name="BerichtSoort_TekortZonderGpu" xml:space="preserve"><value>On {0} at {1}, {2} desktops without GPU are needed; the supply on proven networks is {3}.</value></data>
@@ -556,6 +677,8 @@
   <data name="BerichtSoort_GedaanConcept" xml:space="preserve"><value>Saved as a draft. Nothing has been published.</value></data>
   <data name="BerichtSoort_GedaanGeimporteerd" xml:space="preserve"><value>Imported as drafts: {0}.</value></data>
   <data name="BerichtSoort_GedaanVoorziening" xml:space="preserve"><value>Accommodation recorded. The group ends at {0}.</value></data>
+  <data name="BerichtSoort_GedaanNetwerkAangewezen" xml:space="preserve"><value>Network {0} is designated. Its supply stays conditional until a proof has succeeded.</value></data>
+  <data name="BerichtSoort_GedaanNetwerkverzoek" xml:space="preserve"><value>Network request {0} has been created. Copy it and send it to your network team.</value></data>
 
   <!-- Messages: rules that block a command -->
   <data name="BerichtSoort_RegelNaam" xml:space="preserve"><value>The name is missing or too long.</value></data>
@@ -571,6 +694,8 @@
   <data name="BerichtSoort_RegelVoorbij" xml:space="preserve"><value>Not possible: the exam is not published or has already started.</value></data>
   <data name="BerichtSoort_RegelVoorzieningPlekken" xml:space="preserve"><value>That is too many: {0} of the {1} seats in this group are still free.</value></data>
   <data name="BerichtSoort_RegelVoorzieningExtra" xml:space="preserve"><value>Choose 1 to 100% extra time.</value></data>
+  <data name="BerichtSoort_RegelAlAangewezen" xml:space="preserve"><value>This network has already been designated.</value></data>
+  <data name="BerichtSoort_RegelNetwerkTeKlein" xml:space="preserve"><value>This network is too small for exams. Choose a subnet with more free addresses.</value></data>
   <data name="BerichtSoort_RegelImportFouten" xml:space="preserve"><value>Some rows have an error. Fix them or import only the rows without errors.</value></data>
   <data name="BerichtSoort_RegelImportLeeg" xml:space="preserve"><value>There is no row to import.</value></data>
 

@@ -1,0 +1,108 @@
+@page "/capaciteit/netwerkverzoek/{Id}"
+@inherits RisePagina<NetwerkverzoekDto>
+@inject IJSRuntime Script
+
+<PageTitle>@T["Verzoek_Titel", Id]</PageTitle>
+
+<nav class="rise-kruimels" aria-label="@T["Kruimels_Label"]">
+    <ol>
+        <li><a href="@Paden.Capaciteit">@T.Woord(RiseApp.Capaciteit)</a></li>
+        <li><a href="@Paden.Netwerken">@T["Netwerken_Titel"]</a></li>
+        <li aria-current="page">@Id</li>
+    </ol>
+</nav>
+<p class="rise-zacht">@T["Verzoek_AlleenLezen", Id]</p>
+
+<div class="rise-paginakop">
+    <h1>@(Waarde is { } kop ? T["Verzoek_Kop", kop.NetwerkNaam, kop.SubnetGrootte] : T["Verzoek_Titel", Id])</h1>
+    @if (Waarde is { } stand)
+    {
+        <span class="@(stand.Open ? "rise-badge rise-badge--aandacht" : "rise-badge")">@(stand.Open ? T["Verzoek_Open", O.DatumKort(stand.Uiterlijk)] : T["Verzoek_Afgerond"])</span>
+    }
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } verzoek)
+    {
+        <p>@T["Verzoek_Intro", O.DagMaand(verzoek.ExamenDag)]</p>
+        <FluentCard Class="rise-paneel">
+            <Schuifvlak Naam="@T["Verzoek_Punten"]">
+                <table class="rise-tabel">
+                    <caption class="rise-visueel-verborgen">@T["Verzoek_Punten"]</caption>
+                    <thead>
+                        <tr>
+                            <th scope="col">@T["Kolom_Regel"]</th>
+                            <th scope="col">@T["Verzoek_Kolom_Nodig"]</th>
+                            <th scope="col">@T["Verzoek_Kolom_Beslist"]</th>
+                            <th scope="col">@T["Verzoek_Kolom_Meting"]</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @for (var i = 0; i < verzoek.Punten.Count; i++)
+                        {
+                            var punt = verzoek.Punten[i];
+                            <tr>
+                                <td>@(i + 1)</td>
+                                <th scope="row">@Nodig(verzoek, punt.Punt)</th>
+                                <td>@Beslist(verzoek, punt.Punt)</td>
+                                <td>@T.Woord(punt.Meting)</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </Schuifvlak>
+            @if (verzoek.ExtraQuotumVcpu > 0)
+            {
+                <p class="rise-toelichting">@Quotumzin(verzoek)</p>
+            }
+            <div class="rise-stapknoppen">
+                <KopieerKnop Tekst="@AlsTekst(verzoek)" Opschrift="@T["Verzoek_Kopieer"]" />
+                <FluentButton Appearance="ButtonAppearance.Outline" OnClick="AfdrukkenAsync">@T["Knop_Afdrukken"]</FluentButton>
+            </div>
+            <p class="rise-toelichting">@T["Verzoek_Voet", verzoek.Eigenaar, O.DagMaand(verzoek.Gemaakt)]</p>
+        </FluentCard>
+    }
+</Paginakader>
+
+@code {
+    [Parameter]
+    public string Id { get; set; } = string.Empty;
+
+    protected override string Pad => "api/capaciteit/netwerkverzoek/" + Uri.EscapeDataString(Id);
+
+    private string Nodig(NetwerkverzoekDto verzoek, VerzoekPunt punt) => punt switch
+    {
+        VerzoekPunt.Subnet => T["Verzoek_Subnet_Nodig", verzoek.Regio],
+        VerzoekPunt.Licentieserver => T["Verzoek_Licentie_Nodig", verzoek.Poort],
+        VerzoekPunt.Dns => T["Verzoek_Dns_Nodig"],
+        VerzoekPunt.Delegatie => T["Verzoek_Delegatie_Nodig"],
+        VerzoekPunt.ForcedTunneling => T["Verzoek_Tunnel_Nodig"],
+        _ => punt.ToString(),
+    };
+
+    private string Beslist(NetwerkverzoekDto verzoek, VerzoekPunt punt) => punt switch
+    {
+        VerzoekPunt.Subnet => T["Verzoek_Subnet_Beslist", verzoek.SubnetGrootte],
+        VerzoekPunt.Licentieserver => T["Verzoek_Licentie_Beslist"],
+        VerzoekPunt.Dns => T["Verzoek_Dns_Beslist"],
+        VerzoekPunt.Delegatie => T["Verzoek_Delegatie_Beslist"],
+        VerzoekPunt.ForcedTunneling => T["Verzoek_Tunnel_Beslist"],
+        _ => string.Empty,
+    };
+
+    private string Quotumzin(NetwerkverzoekDto verzoek) =>
+        T["Verzoek_Quotum", verzoek.NetwerkNaam, O.Aantal(verzoek.ExtraQuotumVcpu), verzoek.Eigenaar];
+
+    private string AlsTekst(NetwerkverzoekDto verzoek) => string.Join('\n',
+    [
+        T["Verzoek_Kop", verzoek.NetwerkNaam, verzoek.SubnetGrootte],
+        T["Verzoek_Intro", O.DagMaand(verzoek.ExamenDag)],
+        string.Empty,
+        .. verzoek.Punten.Select((p, i) => T["Verzoek_Regel", i + 1, Nodig(verzoek, p.Punt), Beslist(verzoek, p.Punt)]),
+        string.Empty,
+        .. verzoek.ExtraQuotumVcpu > 0 ? new[] { Quotumzin(verzoek) } : [],
+        T["Verzoek_Voet", verzoek.Eigenaar, O.DagMaand(verzoek.Gemaakt)],
+    ]);
+
+    private async Task AfdrukkenAsync() => await Script.InvokeVoidAsync("print");
+}

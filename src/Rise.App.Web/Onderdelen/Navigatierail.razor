@@ -21,10 +21,16 @@
                 <FluentIcon Value="@(new Icons.Regular.Size20.Accessibility())" /><span>@T["Nav_Voorzieningen"]</span>
             </NavLink>
         }
-        else
+        else if (app == RiseApp.Capaciteit)
         {
-            <NavLink href="@Paden.Capaciteit">
+            <NavLink href="@Paden.Capaciteit" Match="NavLinkMatch.All">
                 <FluentIcon Value="@(new Icons.Regular.Size20.CalendarAgenda())" /><span>@T["Nav_Agenda"]</span>
+            </NavLink>
+            <NavLink href="@Paden.Netwerken">
+                <FluentIcon Value="@(new Icons.Regular.Size20.VirtualNetwork())" /><span>@T["Nav_Netwerken"]</span>
+            </NavLink>
+            <NavLink href="@Paden.Quotum">
+                <FluentIcon Value="@(new Icons.Regular.Size20.Gauge())" /><span>@T["Nav_Quotum"]</span>
             </NavLink>
         }
     </nav>

@@ -1,0 +1,222 @@
+@page "/capaciteit/netwerken"
+@inherits RisePagina<NetwerkenDto>
+
+<PageTitle>@T["Netwerken_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Netwerken_Titel"]</h1>
+    <span class="rise-badge">@T["Netwerken_MaaktGeen"]</span>
+    @if (MagSchrijven && Waarde is { } kop && Aanwijsbaar(kop).Any())
+    {
+        <span class="rise-paginakop__acties">
+            <FluentButton Appearance="ButtonAppearance.Outline" OnClick="@(() => Open(Paneel.Aanwijzen, null))">@T["Netwerken_Aanwijzen"]</FluentButton>
+        </span>
+    }
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        var paneel = Zichtbaar(gegevens);
+        <div class="rise-kolom">
+            <div class="@(paneel == Paneel.Geen ? "rise-kolom" : "rise-kolommen")">
+                <FluentCard Class="rise-paneel">
+                    <Schuifvlak Naam="@T["Netwerken_Titel"]">
+                        <table class="rise-tabel">
+                            <caption class="rise-visueel-verborgen">@T["Netwerken_Titel"]</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">@T["Kolom_Netwerk"]</th>
+                                    <th scope="col">@T["Kolom_Regio"]</th>
+                                    <th scope="col">@T["Kolom_Subnet"]</th>
+                                    <th scope="col" class="rise-tabel__getal">@T["Kolom_Vrij"]</th>
+                                    <th scope="col">@T["Kolom_Bewijs"]</th>
+                                    <th scope="col" class="rise-tabel__getal">@T["Kolom_Aanbod"]</th>
+                                    <th scope="col">@T["Kolom_Status"]</th>
+                                    <th scope="col"><span class="rise-visueel-verborgen">@T["Kolom_Acties"]</span></th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var netwerk in gegevens.Netwerken)
+                                {
+                                    <tr @key="netwerk.Id">
+                                        <th scope="row">@netwerk.Naam</th>
+                                        <td>@netwerk.Regio</td>
+                                        <td>@netwerk.Subnet</td>
+                                        <td class="rise-tabel__getal">@O.Aantal(netwerk.VrijeAdressen)</td>
+                                        <td>@Bewijs(netwerk)</td>
+                                        <td class="rise-tabel__getal">@Aanbod(netwerk)</td>
+                                        <td><span class="@(netwerk.Status == NetwerkStatus.Aangewezen ? "rise-badge" : "rise-badge rise-badge--aandacht")">@T.Woord(netwerk.Status)</span></td>
+                                        <td>
+                                            @if (netwerk.Status == NetwerkStatus.TeKlein)
+                                            {
+                                                <FluentButton Appearance="ButtonAppearance.Subtle" aria-label="@T["Netwerken_WaaromVan", netwerk.Naam]" OnClick="@(() => Open(Paneel.Waarom, netwerk.Id))">@T["Netwerken_Waarom"]</FluentButton>
+                                            }
+                                            else if (netwerk.Status == NetwerkStatus.NogNietAangewezen && netwerk.VerzoekId is { } verzoek)
+                                            {
+                                                <a href="@Paden.Netwerkverzoek(verzoek)" aria-label="@T["Netwerken_VerzoekVan", netwerk.Naam]">@T["Netwerken_Verzoek"]</a>
+                                            }
+                                            else if (netwerk.Status == NetwerkStatus.NogNietAangewezen && MagSchrijven)
+                                            {
+                                                <FluentButton Appearance="ButtonAppearance.Subtle" Disabled="Opdracht" aria-label="@T["Netwerken_MaakVerzoekVoor", netwerk.Naam]" OnClick="@(() => MaakVerzoekAsync(netwerk.Id))">@T["Netwerken_MaakVerzoek"]</FluentButton>
+                                            }
+                                            else
+                                            {
+                                                <FluentButton Appearance="ButtonAppearance.Subtle" aria-label="@T["Netwerken_PaspoortVan", netwerk.Naam]" OnClick="@(() => Open(Paneel.Paspoort, netwerk.Id))">@T["Netwerken_Paspoort"]</FluentButton>
+                                            }
+                                        </td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </Schuifvlak>
+                </FluentCard>
+
+                @if (paneel != Paneel.Geen)
+                {
+                    var netwerk = Gekozen(gegevens);
+                    <aside class="rise-zijpaneel" aria-labelledby="paneel-kop" @key="(paneel, _netwerkId)">
+                        <div class="rise-zijpaneel__kop">
+                            <h2 id="paneel-kop">@Paneelkop(paneel, netwerk)</h2>
+                            <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="Sluit">@T["Knop_Sluiten"]</FluentButton>
+                        </div>
+                        @if (paneel == Paneel.Aanwijzen)
+                        {
+                            <p>@T["Netwerken_Aanwijzen_Uitleg"]</p>
+                            var eerste = true;
+                            @foreach (var keuze in Aanwijsbaar(gegevens))
+                            {
+                                <FluentButton Appearance="@(eerste ? ButtonAppearance.Primary : ButtonAppearance.Outline)" Disabled="Opdracht" OnClick="@(() => WijsAanAsync(keuze.Id))">@T["Netwerken_WijsAan", keuze.Naam]</FluentButton>
+                                <p class="rise-zacht">@T["Netwerken_TeltMee", keuze.Naam]</p>
+                                eerste = false;
+                            }
+                        }
+                        else if (netwerk is not null && paneel == Paneel.Paspoort)
+                        {
+                            <dl class="rise-feiten">
+                                <dt>@T["Kolom_Regio"]</dt>
+                                <dd>@netwerk.Regio</dd>
+                                <dt>@T["Kolom_Subnet"]</dt>
+                                <dd>@netwerk.Subnet</dd>
+                                <dt>@T["Netwerken_VrijeAdressen"]</dt>
+                                <dd>@O.Aantal(netwerk.VrijeAdressen)</dd>
+                                <dt>@T["Kolom_Bewijs"]</dt>
+                                <dd>@Bewijs(netwerk)</dd>
+                                @if (netwerk.BeperktDoor.Count > 0)
+                                {
+                                    <dt>@T["Netwerken_BeperktDoor"]</dt>
+                                    <dd>@T.Lijst(netwerk.BeperktDoor.Select(f => T.Woord(f)))</dd>
+                                }
+                                @if (netwerk.QuotumTekortVcpu > 0)
+                                {
+                                    <dt>@T["Netwerken_QuotumTekort"]</dt>
+                                    <dd>@T["Netwerken_Vcpu", O.Aantal(netwerk.QuotumTekortVcpu)]</dd>
+                                }
+                            </dl>
+                            <p class="rise-zacht">@T["Netwerken_ProefZegt"]</p>
+                        }
+                        else if (netwerk is not null)
+                        {
+                            <p>@T["Netwerken_TeKlein_Uitleg", netwerk.Naam, O.Aantal(netwerk.VrijeAdressen), netwerk.Subnet, gegevens.MinVrijeAdressen]</p>
+                        }
+                    </aside>
+                }
+            </div>
+
+            <div class="rise-kolommen rise-kolommen--gelijk">
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Netwerken_Betekenis_Kop"]</h2>
+                    <dl class="rise-feiten">
+                        <dt>@T.Woord(NetwerkStatus.Aangewezen)</dt>
+                        <dd>@T["Netwerken_Betekenis_Aangewezen"]</dd>
+                        <dt>@T["Netwerken_Proef_Woord"]</dt>
+                        <dd>@T["Netwerken_Betekenis_Proef", gegevens.ProefGeldigDagen, gegevens.ToelatingProefUren]</dd>
+                        <dt>@T.Woord(NetwerkStatus.NogNietAangewezen)</dt>
+                        <dd>@T["Netwerken_Betekenis_NogNiet"]</dd>
+                    </dl>
+                </FluentCard>
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Netwerken_Werking_Kop"]</h2>
+                    <p>@T["Netwerken_Werking"]</p>
+                </FluentCard>
+            </div>
+        </div>
+    }
+</Paginakader>
+
+@code {
+    private enum Paneel
+    {
+        Geen,
+        Aanwijzen,
+        Paspoort,
+        Waarom,
+    }
+
+    private Paneel _paneel;
+    private string? _netwerkId;
+
+    protected override string Pad => "api/capaciteit/netwerken";
+
+    private bool MagSchrijven => Gebruiker.Mag(RolToegang.Netwerken);
+
+    private static IEnumerable<NetwerkRegelDto> Aanwijsbaar(NetwerkenDto gegevens) =>
+        gegevens.Netwerken.Where(n => n.Status == NetwerkStatus.NogNietAangewezen);
+
+    private NetwerkRegelDto? Gekozen(NetwerkenDto gegevens) => gegevens.Netwerken.FirstOrDefault(n => n.Id == _netwerkId);
+
+    private Paneel Zichtbaar(NetwerkenDto gegevens) => _paneel switch
+    {
+        Paneel.Aanwijzen when MagSchrijven && Aanwijsbaar(gegevens).Any() => _paneel,
+        Paneel.Paspoort or Paneel.Waarom when Gekozen(gegevens) is not null => _paneel,
+        _ => Paneel.Geen,
+    };
+
+    private string Paneelkop(Paneel paneel, NetwerkRegelDto? netwerk) => paneel switch
+    {
+        Paneel.Paspoort => T["Netwerken_PaspoortVan", netwerk?.Naam],
+        Paneel.Waarom => T["Netwerken_WaaromVan", netwerk?.Naam],
+        _ => T["Netwerken_Aanwijzen"],
+    };
+
+    private string Bewijs(NetwerkRegelDto netwerk)
+    {
+        if (netwerk.Status == NetwerkStatus.TeKlein)
+        {
+            return "–";
+        }
+
+        return netwerk.Proef is { } proef
+            ? T["Netwerken_Proef", O.DatumKort(DateOnly.FromDateTime(proef.DateTime)), O.TijdKort(proef)]
+            : T["Netwerken_NietBewezen"];
+    }
+
+    private string Aanbod(NetwerkRegelDto netwerk)
+    {
+        if (netwerk.Status == NetwerkStatus.TeKlein)
+        {
+            return "–";
+        }
+
+        return netwerk.Voorwaardelijk ? T["Netwerken_Voorwaardelijk", O.Aantal(netwerk.Aanbod)] : O.Aantal(netwerk.Aanbod);
+    }
+
+    private void Open(Paneel paneel, string? netwerkId)
+    {
+        _paneel = paneel;
+        _netwerkId = netwerkId;
+    }
+
+    private void Sluit() => Open(Paneel.Geen, null);
+
+    private async Task WijsAanAsync(string netwerkId)
+    {
+        if (await DoeAsync("api/capaciteit/netwerk/aanwijzen", new NetwerkOpdrachtDto(netwerkId)) is not null)
+        {
+            Sluit();
+        }
+    }
+
+    private async Task MaakVerzoekAsync(string netwerkId) =>
+        await DoeAsync("api/capaciteit/netwerkverzoek", new NetwerkOpdrachtDto(netwerkId));
+}

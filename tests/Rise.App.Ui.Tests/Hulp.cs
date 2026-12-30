@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Text.Json;
+using AngleSharp.Dom;
 using Bunit;
+using Microsoft.AspNetCore.Components;
 using Microsoft.Extensions.DependencyInjection;
 using Rise.App.Api;
 using Rise.App.Contracts;
@@ -94,7 +96,7 @@ internal sealed class DemoGegevens : IRiseGegevens
         var wereld = new DemoWereld();
         var klok = new DemoKlok(tijd);
         var opties = new ApiOpties { TijdreizenToegestaan = true, Voorbeeldgegevens = true, VerzoekenPerMinuut = 100_000 };
-        _api = new RiseApi(new DemoFeedBron(wereld, klok, tijd), tijd, opties, klok, new DemoRooster(wereld), new DemoSchil(wereld));
+        _api = new RiseApi(new DemoFeedBron(wereld, klok, tijd), tijd, opties, klok, new DemoRooster(wereld), new DemoSchil(wereld), new DemoCapaciteit(wereld));
         _tijdkeuze = tijdkeuze;
         _rollen = new HashSet<string>(rollen.Length > 0 ? rollen : [Rollen.Platformbeheerder], StringComparer.Ordinal);
     }
@@ -212,4 +214,21 @@ public abstract class UiTestBasis : BunitContext
     protected TaalKeuze Keuze { get; }
 
     protected ITeksten Teksten => Services.GetRequiredService<ITeksten>();
+
+    /// <summary>Rendert een pagina en wacht tot de gegevens er zijn.</summary>
+    protected IRenderedComponent<TPagina> Toon<TPagina>(Action<ComponentParameterCollectionBuilder<TPagina>>? parameters = null)
+        where TPagina : IComponent
+    {
+        var cut = Render(parameters);
+        cut.WaitForState(() => cut.FindAll(".rise-laden").Count == 0);
+        return cut;
+    }
+
+    protected static IElement Knop<TPagina>(IRenderedComponent<TPagina> cut, string tekst)
+        where TPagina : IComponent =>
+        cut.FindAll("fluent-button").First(b => b.TextContent.Trim() == tekst);
+
+    protected static string Melding<TPagina>(IRenderedComponent<TPagina> cut)
+        where TPagina : IComponent =>
+        cut.Find(".rise-melding[role=status]").TextContent;
 }

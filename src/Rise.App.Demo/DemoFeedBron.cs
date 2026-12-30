@@ -18,7 +18,7 @@ public sealed class DemoFeedBron(DemoWereld wereld, IPlanningsklok klok, TimePro
             [.. Voorbeeldinstelling.Profielen.Select(p => new FeedProfile(p.Id, p.Naam, p.Gpu))],
             [.. stand.Gepubliceerd.Select(e => stand.AlsFeedExam(e))],
             [
-                .. Voorbeeldinstelling.Netwerken.Select(n => new FeedNetwork(
+                .. stand.Netwerken.Select(n => new FeedNetwork(
                     n.Id,
                     n.Naam,
                     n.Aangewezen,

@@ -27,7 +27,14 @@ builder.Services.AddSingleton(diensten =>
 
     var wereld = new DemoWereld();
     var klok = new DemoKlok(tijd);
-    return new RiseApi(new DemoFeedBron(wereld, klok, tijd), tijd, opties, klok, new DemoRooster(wereld), new DemoSchil(wereld));
+    return new RiseApi(
+        new DemoFeedBron(wereld, klok, tijd),
+        tijd,
+        opties,
+        klok,
+        new DemoRooster(wereld),
+        new DemoSchil(wereld),
+        new DemoCapaciteit(wereld));
 });
 
 var app = builder.Build();

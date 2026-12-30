@@ -13,13 +13,25 @@ internal sealed record Profiel(
     string? Licentie = null,
     string ImageVersie = "2026.12.4");
 
+/// <summary>Een netwerk van de instelling. <c>Aangewezen</c> is de beginstand; wat er daarna gebeurt staat in de wereld.</summary>
 internal sealed record Netwerk(
     string Id,
     string Naam,
+    string Regio,
+    string Subnet,
+    int VrijeAdressen,
     int Plekken,
     bool Aangewezen,
     IReadOnlyList<BeperkingsFactor> BeperktDoor,
-    int QuotumTekortVcpu);
+    int QuotumVcpu)
+{
+    public const int VcpuPerPlek = 4;
+
+    public int QuotumTekortVcpu => Math.Max(0, (Plekken * VcpuPerPlek) - QuotumVcpu);
+}
+
+/// <summary>Een verzoek aan het netwerkteam om een netwerk voor examens in te richten.</summary>
+internal sealed record Netwerkverzoek(string Id, string NetwerkId, DateOnly Gemaakt);
 
 /// <summary>Een zaal of cohort; de bureaubladen van een groep komen in één netwerk.</summary>
 internal sealed record Groep(string Naam, int Plekken, string NetwerkId);
@@ -96,9 +108,15 @@ internal static class Voorbeeldinstelling
 
     public static readonly IReadOnlyList<Netwerk> Netwerken =
     [
-        new("n-west", "West", 380, true, [BeperkingsFactor.Adressen, BeperkingsFactor.Quotum], 0),
-        new("n-noord", "Noord", 340, true, [BeperkingsFactor.Quotum], 0),
-        new("n-zweden", "Zweden", 260, false, [BeperkingsFactor.Quotum], 120),
+        new("n-west", "West", "westeurope", "/21", 612, 380, true, [BeperkingsFactor.Adressen, BeperkingsFactor.Quotum], 1520),
+        new("n-noord", "Noord", "northeurope", "/21", 540, 340, true, [BeperkingsFactor.Quotum], 1400),
+        new("n-zweden", "Zweden", "swedencentral", "/22", 1019, 260, false, [BeperkingsFactor.Quotum], 920),
+    ];
+
+    /// <summary>Gezien, maar te klein voor een groep: telt nergens mee.</summary>
+    public static readonly IReadOnlyList<Netwerk> TeKleineNetwerken =
+    [
+        new("n-duitsland", "Duitsland", "germanywestcentral", "/27", 21, 0, false, [BeperkingsFactor.Adressen], 0),
     ];
 
     /// <summary>De licenties waarvan het aantal is opgegeven; SPSS ontbreekt nog.</summary>

@@ -88,7 +88,7 @@ internal static class Importlezer
         IReadOnlyList<string> netwerken = [];
         if (fout is null)
         {
-            netwerken = profiel!.Gpu ? ["n-west"] : [.. Voorbeeldinstelling.Netwerken.Where(x => x.Aangewezen).Select(x => x.Id)];
+            netwerken = profiel!.Gpu ? ["n-west"] : [.. stand.Boekbaar.Select(x => x.Id)];
             aanvraag = new(
                 naam,
                 dag!.Value,

@@ -11,7 +11,7 @@ public sealed class RoosterEindpuntenTests
 {
     private const string WiskundeB = "e-wiskunde-b";
 
-    private static RiseApi Maak(bool tijdreizen = true)
+    internal static RiseApi Maak(bool tijdreizen = true)
     {
         var tijd = new TestTijd(new DateTimeOffset(2026, 12, 31, 9, 20, 0, TimeSpan.Zero));
         var wereld = new DemoWereld();
@@ -22,13 +22,14 @@ public sealed class RoosterEindpuntenTests
             new ApiOpties { TijdreizenToegestaan = tijdreizen },
             klok,
             new DemoRooster(wereld),
-            new DemoSchil(wereld));
+            new DemoSchil(wereld),
+            new DemoCapaciteit(wereld));
     }
 
-    private static ApiVerzoek Lees(string pad, string rol = Rollen.Platformbeheerder, string? etag = null, params (string Naam, string Waarde)[] query) =>
+    internal static ApiVerzoek Lees(string pad, string rol = Rollen.Platformbeheerder, string? etag = null, params (string Naam, string Waarde)[] query) =>
         new(pad, query.ToDictionary(q => q.Naam, q => q.Waarde, StringComparer.OrdinalIgnoreCase), etag, Voorbeeld.Gebruiker(rol), "test");
 
-    private static ApiVerzoek Stuur(string pad, object inhoud, string rol = Rollen.Platformbeheerder) =>
+    internal static ApiVerzoek Stuur(string pad, object inhoud, string rol = Rollen.Platformbeheerder) =>
         Lees(pad, rol) with
         {
             Methode = "POST",
@@ -37,7 +38,7 @@ public sealed class RoosterEindpuntenTests
             RiseKop = "1",
         };
 
-    private static async Task<T> Ok<T>(RiseApi api, ApiVerzoek verzoek)
+    internal static async Task<T> Ok<T>(RiseApi api, ApiVerzoek verzoek)
     {
         var antwoord = await api.VerwerkAsync(verzoek, CancellationToken.None);
         Assert.AreEqual(200, antwoord.Status, JsonSerializer.Serialize(antwoord.Body, RiseJson.Opties));

@@ -9,8 +9,8 @@ namespace Rise.App.Demo;
 /// </summary>
 internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
 {
-    private static readonly TimeSpan ProefGeldig = TimeSpan.FromHours(24);
-    private static readonly TimeSpan NetwerkGeldig = TimeSpan.FromDays(7);
+    internal static readonly TimeSpan ProefGeldig = TimeSpan.FromHours(24);
+    internal static readonly TimeSpan NetwerkGeldig = TimeSpan.FromDays(7);
 
     public Momentopname Beeld { get; } = beeld;
 
@@ -19,6 +19,15 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
     public DateOnly Vandaag => Demotijd.Dag(Nu);
 
     public IReadOnlyList<Examen> Gepubliceerd { get; } = [.. beeld.Examens.Where(e => e.Gepubliceerd)];
+
+    /// <summary>De netwerken zoals ze nu zijn: met wat de instelling intussen heeft aangewezen.</summary>
+    public IReadOnlyList<Netwerk> Netwerken { get; } =
+        [.. Voorbeeldinstelling.Netwerken.Select(n => n with { Aangewezen = beeld.Aanwijzingen.ContainsKey(n.Id) })];
+
+    /// <summary>Waarop een nieuw examen kan: aangewezen en zonder quotumtekort.</summary>
+    public IEnumerable<Netwerk> Boekbaar => Netwerken.Where(n => n.Aangewezen && n.QuotumTekortVcpu == 0);
+
+    public Netwerk Netwerk(string id) => Netwerken.First(n => n.Id == id);
 
     /// <summary>Het aanbod dat nu telt: aangewezen netwerken zonder quotumtekort.</summary>
     public static int GewoonAanbod { get; } =
@@ -62,7 +71,7 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
     {
         var profiel = Voorbeeldinstelling.Profiel(examen.ProfielId);
         var voorwaarden = new List<FeedVoorwaarde>();
-        foreach (var netwerk in Netwerken(examen))
+        foreach (var netwerk in NetwerkenVan(examen))
         {
             voorwaarden.Add(new(
                 VoorwaardeSoort.NetwerkAangewezen,
@@ -120,7 +129,16 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
     }
 
     /// <summary>Een netwerk telt als bewezen zolang de laatste netwerkproef niet ouder is dan een week.</summary>
-    public bool NetwerkBewezen(Netwerk netwerk) => netwerk.Aangewezen && Nu - LaatsteMaandagproef(Nu) <= NetwerkGeldig;
+    public bool NetwerkBewezen(Netwerk netwerk) => LaatsteNetwerkproef(netwerk) is { } proef && Nu - proef <= NetwerkGeldig;
+
+    /// <summary>De laatste wekelijkse proef van een netwerk; alleen proeven na het aanwijzen tellen.</summary>
+    public DateTimeOffset? LaatsteNetwerkproef(Netwerk netwerk)
+    {
+        var proef = LaatsteMaandagproef(Nu);
+        return Aangewezen(netwerk.Id, proef) ? proef : null;
+    }
+
+    private bool Aangewezen(string id, DateTimeOffset moment) => Beeld.Aanwijzingen.TryGetValue(id, out var sinds) && sinds <= moment;
 
     public FeedExam AlsFeedExam(Examen examen, IReadOnlyList<Examen>? wereld = null) => new(
         examen.Id,
@@ -141,9 +159,12 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
     public BewijsBeoordeling Bewijs(Examen examen)
     {
         var moment = Nu < examen.Eind ? Nu : examen.Eind;
-        var netwerken = Netwerken(examen).Select(n => n.Naam).ToList();
+        var netwerken = NetwerkenVan(examen).Select(n => n.Naam).ToList();
         var proef = LaatsteProef(examen, moment);
-        var metingen = netwerken.Select(n => new BewijsMeting(BewijsLaag.Netwerkproef, n, proef, ProefGeldig)).ToList();
+        var metingen = NetwerkenVan(examen)
+            .Where(n => Aangewezen(n.Id, proef))
+            .Select(n => new BewijsMeting(BewijsLaag.Netwerkproef, n.Naam, proef, ProefGeldig))
+            .ToList();
         if (examen.Gepubliceerd)
         {
             var geldigheid = TimeSpan.FromMinutes(Math.Max(240, examen.DuurMinuten + 60));
@@ -229,7 +250,7 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
             bewezen ? examen.Begin.AddMinutes(-16) : null);
     }
 
-    private static IEnumerable<Netwerk> Netwerken(Examen examen) => examen.Netwerken.Select(Voorbeeldinstelling.Netwerk);
+    private IEnumerable<Netwerk> NetwerkenVan(Examen examen) => examen.Netwerken.Select(Netwerk);
 
     private static DateTimeOffset LaatsteMaandagproef(DateTimeOffset moment)
     {

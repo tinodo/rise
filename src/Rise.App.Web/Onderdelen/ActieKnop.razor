@@ -35,7 +35,7 @@ else if (Toegestaan)
     private string? Link => Actie.Soort switch
     {
         ActieSoort.Openen or ActieSoort.WatKanIk or ActieSoort.KiesProfiel => Paden.Examen(Actie.Doel ?? ExamenId),
-        ActieSoort.NaarQuotum => Paden.Capaciteit,
+        ActieSoort.NaarQuotum => Paden.Quotum,
         ActieSoort.BekijkVerschuiving when Actie.Doel is { } ander && ander != ExamenId =>
             Paden.WatAls(ander) + "?van=" + Uri.EscapeDataString(ExamenId),
         ActieSoort.BekijkVerschuiving => Paden.WatAls(ExamenId),

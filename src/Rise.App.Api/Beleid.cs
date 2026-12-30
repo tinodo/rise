@@ -30,6 +30,8 @@ public sealed record Beleid(string Naam, IReadOnlySet<string> ToegestaneRollen, 
 
     public static readonly Beleid VoorzieningenSchrijven = Schrijven("voorzieningen.schrijven", RolToegang.Voorzieningen);
 
+    public static readonly Beleid NetwerkenSchrijven = Schrijven("netwerken.schrijven", RolToegang.Netwerken);
+
     public bool ElkeGebruiker { get; init; }
 
     public static Beleid Lezen(RiseApp app) =>

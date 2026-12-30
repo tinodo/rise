@@ -61,6 +61,12 @@ public static class RolToegang
     /// <summary>Wie voorzieningen mag vastleggen.</summary>
     public static readonly IReadOnlyList<string> Voorzieningen = [Rollen.Studentbegeleider, Rollen.Toetscoordinator, Rollen.Platformbeheerder];
 
+    /// <summary>
+    /// Wie in Capaciteit een netwerk mag aanwijzen of er een verzoek voor maakt. Wie plant kan daarnaast vanuit het
+    /// rooster om een netwerk vragen; dat maakt alleen het verzoek.
+    /// </summary>
+    public static readonly IReadOnlyList<string> Netwerken = [Rollen.Platformbeheerder];
+
     public static IReadOnlyList<string> VoorApp(RiseApp app) => PerApp[app];
 
     /// <summary>De apps die iemand met deze rollen ziet, in de volgorde van de balk.</summary>

@@ -60,12 +60,12 @@
         }
     }
 
-    // De zaal en het zoeken op een plek horen bij de Regiekamer, die er nog niet is; een netwerk staat in de agenda.
+    // De zaal en het zoeken op een plek horen bij de Regiekamer, die er nog niet is.
     private static IReadOnlyList<ZoekTrefferDto> Bestaand(IReadOnlyList<ZoekTrefferDto> treffers) =>
     [
         .. treffers
             .Where(t => t.Soort is ZoekSoort.Examen or ZoekSoort.Netwerk)
-            .Select(t => t with { Pad = t.Soort == ZoekSoort.Netwerk ? Paden.Capaciteit : t.Pad.TrimStart('/') }),
+            .Select(t => t with { Pad = t.Soort == ZoekSoort.Netwerk ? Paden.Netwerken : t.Pad.TrimStart('/') }),
     ];
 
     private void Toets(KeyboardEventArgs e)
