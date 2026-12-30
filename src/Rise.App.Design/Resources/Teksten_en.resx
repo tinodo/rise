@@ -729,4 +729,280 @@
   <data name="Ontwerp_Live_Toelichting" xml:space="preserve"><value>Read again every five seconds. If the engine's data is older than two minutes, it says {0} and shows no number.</value></data>
   <data name="Ontwerp_Laden" xml:space="preserve"><value>Loading the forecasts…</value></data>
   <data name="Ontwerp_GeenVerwachtingen" xml:space="preserve"><value>No forecasts are available.</value></data>
+
+  <!-- Control room: navigation and shared parts -->
+  <data name="AppVraag_Regiekamer" xml:space="preserve"><value>What is happening during the exams right now?</value></data>
+  <data name="Nav_Nu" xml:space="preserve"><value>Now</value></data>
+  <data name="Nav_Zaal" xml:space="preserve"><value>Exam hall</value></data>
+  <data name="Nav_Besluit" xml:space="preserve"><value>Decision</value></data>
+  <data name="Nav_Zoeken" xml:space="preserve"><value>Search</value></data>
+  <data name="Nav_Groep" xml:space="preserve"><value>Invigilation</value></data>
+  <data name="Nav_Muur" xml:space="preserve"><value>Wall display</value></data>
+  <data name="Nav_Zak" xml:space="preserve"><value>Pocket cockpit</value></data>
+  <data name="Nav_Map" xml:space="preserve"><value>Exam folder</value></data>
+  <data name="Plek_Label" xml:space="preserve"><value>Seat {0}: {1}</value></data>
+  <data name="Plek_WachtOpStudent" xml:space="preserve"><value>waiting for student</value></data>
+  <data name="Regie_GereedVoorStart" xml:space="preserve"><value>Proven ready {0}, before the start</value></data>
+  <data name="Voorbeeld_Momenten" xml:space="preserve"><value>Example moments</value></data>
+  <data name="Regie_Reden" xml:space="preserve"><value>Reason</value></data>
+  <data name="Regie_KiesReden" xml:space="preserve"><value>Choose a reason</value></data>
+  <data name="Regie_Minuten" xml:space="preserve"><value>Minutes</value></data>
+  <data name="Regie_Vervangtijd" xml:space="preserve"><value>{0} to {1} min · {2} attempts in this network</value></data>
+  <data name="Regie_VervangtijdRaming" xml:space="preserve"><value>Estimate {0} to {1} min</value></data>
+  <data name="Regie_Nu" xml:space="preserve"><value>Now · {0}</value></data>
+  <data name="Regie_Eerstvolgende" xml:space="preserve"><value>The next exam is on {0}.</value></data>
+  <data name="Regie_Tijdvak" xml:space="preserve"><value>{0} to {1} · {2} seats</value></data>
+  <data name="Regie_Gpu" xml:space="preserve"><value>GPU</value></data>
+  <data name="Regie_Plek" xml:space="preserve"><value>Seat {0}</value></data>
+  <data name="Regie_Plaats" xml:space="preserve"><value>{0} · group {1} · Network {2}</value></data>
+  <data name="Regie_Sinds" xml:space="preserve"><value>{0} since {1}</value></data>
+  <data name="Regie_OokInGroep" xml:space="preserve"><value>Also in this group with attention: {0}</value></data>
+  <data name="Regie_StudentZitOpPlek" xml:space="preserve"><value>The student is using this seat.</value></data>
+  <data name="Regie_BekijkGroep" xml:space="preserve"><value>View group</value></data>
+  <data name="Regie_Bekijk" xml:space="preserve"><value>View</value></data>
+  <data name="Regie_VervangPlek" xml:space="preserve"><value>Replace seat {0}</value></data>
+  <data name="Regie_Vervangen" xml:space="preserve"><value>Replace seat</value></data>
+  <data name="Regie_NietsOpen" xml:space="preserve"><value>Nothing is open.</value></data>
+  <data name="Regie_BesluitRegel" xml:space="preserve"><value>{0}: {1} desktops not ready</value></data>
+  <data name="Regie_BeslisVoor" xml:space="preserve"><value>Decide before {0} · {1}</value></data>
+  <data name="Regie_AutopilotUitleg_Waarnemen" xml:space="preserve"><value>Autopilot is set to Observe: RISE reports, you act.</value></data>
+  <data name="Regie_AutopilotUitleg_Adviseren" xml:space="preserve"><value>Autopilot is set to Advise: RISE proposes, you decide.</value></data>
+  <data name="Regie_AutopilotUitleg_Handelen" xml:space="preserve"><value>Autopilot is set to Act within limits: RISE acts by itself only in designated networks.</value></data>
+  <data name="Regie_Gekozen" xml:space="preserve"><value>Chosen</value></data>
+  <data name="Regie_VoorstelRegel" xml:space="preserve"><value>Seat {0}: {1} more minutes for {2}</value></data>
+  <data name="Regie_VoorstelDoor" xml:space="preserve"><value>{0} · {1} · {2}</value></data>
+  <data name="Regie_Toekennen" xml:space="preserve"><value>Grant extension</value></data>
+  <data name="Regie_HulpPlek" xml:space="preserve"><value>Help at seat {0}</value></data>
+  <data name="Regie_HulpGroep" xml:space="preserve"><value>Help for group {0}</value></data>
+  <data name="Regie_HulpOm" xml:space="preserve"><value>{0} · at {1}</value></data>
+  <data name="Regie_GezienOm" xml:space="preserve"><value>Seen at {0}</value></data>
+  <data name="Regie_Gezien" xml:space="preserve"><value>Mark as seen</value></data>
+  <data name="Regie_NogNiets" xml:space="preserve"><value>Nothing yet.</value></data>
+
+  <!-- Control room: now -->
+  <data name="RegieNu_Titel" xml:space="preserve"><value>Now</value></data>
+  <data name="RegieNu_Kop" xml:space="preserve"><value>During the exams</value></data>
+  <data name="RegieNu_Autopilot" xml:space="preserve"><value>Autopilot level</value></data>
+  <data name="RegieNu_GeenExamen" xml:space="preserve"><value>No exam is running now.</value></data>
+  <data name="RegieNu_Uitzonderingen" xml:space="preserve"><value>Exceptions · {0}</value></data>
+  <data name="RegieNu_Stil" xml:space="preserve"><value>{0} seats busy without any issues, {1} waiting for a student. Everything that is quiet stays quiet.</value></data>
+  <data name="RegieNu_Besluiten" xml:space="preserve"><value>Decisions</value></data>
+  <data name="RegieNu_Incidenten" xml:space="preserve"><value>Incidents</value></data>
+  <data name="RegieNu_Voorstellen" xml:space="preserve"><value>Proposals from the service desk</value></data>
+  <data name="RegieNu_Hulpvragen" xml:space="preserve"><value>Help requests from the hall</value></data>
+  <data name="RegieNu_Gedaan" xml:space="preserve"><value>What RISE did</value></data>
+
+  <!-- Control room: exam hall -->
+  <data name="Zaal_Titel" xml:space="preserve"><value>Exam hall</value></data>
+  <data name="Zaal_KopExamen" xml:space="preserve"><value>Exam hall · {0}</value></data>
+  <data name="Zaal_Weergave" xml:space="preserve"><value>View</value></data>
+  <data name="Zaal_Weergave_Groepen" xml:space="preserve"><value>Groups</value></data>
+  <data name="Zaal_Weergave_Lijst" xml:space="preserve"><value>List</value></data>
+  <data name="Zaal_Groep" xml:space="preserve"><value>Network {0} · {1} seats · ends {2}</value></data>
+  <data name="Zaal_GroepLater" xml:space="preserve"><value>Network {0} · {1} seats · ends {2} for {3} seats, {4} for the rest</value></data>
+  <data name="Zaal_CodeGeenNaam" xml:space="preserve"><value>Seats have a code, not a name.</value></data>
+  <data name="Zaal_Vervangtijd" xml:space="preserve"><value>Replacement time</value></data>
+  <data name="Zaal_Punt" xml:space="preserve"><value>Point of attention</value></data>
+  <data name="Zaal_Sinds" xml:space="preserve"><value>Since {0}</value></data>
+  <data name="Zaal_Gemeen" xml:space="preserve"><value>What the seats with the fault share</value></data>
+  <data name="Zaal_Kenmerk" xml:space="preserve"><value>Property</value></data>
+  <data name="Zaal_MetFout" xml:space="preserve"><value>Seats with the fault</value></data>
+  <data name="Zaal_ZonderFout" xml:space="preserve"><value>Seats without the fault</value></data>
+  <data name="Zaal_VanAantal" xml:space="preserve"><value>{0} of {1}</value></data>
+  <data name="Zaal_Tekort" xml:space="preserve"><value>Shortfall</value></data>
+  <data name="Zaal_Kies" xml:space="preserve"><value>Choose this ({0} seats)</value></data>
+  <data name="Zaal_Gekozen" xml:space="preserve"><value>Chosen: {0} · by {1} at {2}</value></data>
+  <data name="Zaal_Examenprofiel" xml:space="preserve"><value>Open the exam profile</value></data>
+  <data name="Zaal_Gemaakt" xml:space="preserve"><value>Created</value></data>
+  <data name="Zaal_VervangUitleg" xml:space="preserve"><value>A new desktop and a new sign-in. Replace only when the testing system has saved the work.</value></data>
+  <data name="Zaal_Verleng" xml:space="preserve"><value>Extend the end time by {0} min</value></data>
+
+  <!-- Control room: decision -->
+  <data name="Besluit_Titel" xml:space="preserve"><value>Decision</value></data>
+  <data name="Besluit_Kop" xml:space="preserve"><value>Decide before {0}</value></data>
+  <data name="Besluit_Geen" xml:space="preserve"><value>No decision is open.</value></data>
+  <data name="Besluit_Waarover" xml:space="preserve"><value>{0} starts at {1}. {4} desktops of group {2} in Network {3} are not ready.</value></data>
+  <data name="Besluit_Eigenaar" xml:space="preserve"><value>{0} decides · {1} min left</value></data>
+  <data name="Besluit_Voorbij" xml:space="preserve"><value>The latest time to choose has passed.</value></data>
+  <data name="Besluit_Oorzaak" xml:space="preserve"><value>Why</value></data>
+  <data name="Besluit_Verstuurd" xml:space="preserve"><value>Sent at {0}</value></data>
+  <data name="Besluit_StuurZaal" xml:space="preserve"><value>Send to the invigilators</value></data>
+  <data name="Besluit_Opties" xml:space="preserve"><value>What you can choose</value></data>
+  <data name="Besluit_Beperkt" xml:space="preserve"><value>limited</value></data>
+  <data name="Besluit_Laat" xml:space="preserve"><value>ready after the start</value></data>
+  <data name="Besluit_PlekkenRest" xml:space="preserve"><value>{0} solved, {1} still open</value></data>
+  <data name="Besluit_OpTijdLater" xml:space="preserve"><value>{0} on time, {1} later</value></data>
+  <data name="Besluit_Klaar_Kolom" xml:space="preserve"><value>Ready</value></data>
+  <data name="Besluit_KlaarTussen" xml:space="preserve"><value>between {0} and {1}</value></data>
+  <data name="Besluit_KlaarOm" xml:space="preserve"><value>at {0}</value></data>
+  <data name="Besluit_Concept" xml:space="preserve"><value>View draft message</value></data>
+  <data name="Besluit_KiezenVoor" xml:space="preserve"><value>Choose before {0}.</value></data>
+  <data name="Besluit_Kies" xml:space="preserve"><value>Choose: {0}</value></data>
+  <data name="Besluit_NietMeer" xml:space="preserve"><value>No longer possible</value></data>
+  <data name="Besluit_Gelogd" xml:space="preserve"><value>Your choice is logged with your staff code and the time.</value></data>
+  <data name="Besluit_BewijsKolom" xml:space="preserve"><value>Checked</value></data>
+  <data name="Besluit_NogNiet" xml:space="preserve"><value>Not yet</value></data>
+  <data name="Besluit_GroenPas" xml:space="preserve"><value>Proven ready appears only when that is true.</value></data>
+  <data name="Besluit_Examenmap" xml:space="preserve"><value>Exam folder (offline)</value></data>
+
+  <!-- Control room: search for the service desk -->
+  <data name="Zoeken_Titel" xml:space="preserve"><value>Search</value></data>
+  <data name="Zoeken_AlleenLive" xml:space="preserve"><value>Identity looked up live only</value></data>
+  <data name="Zoeken_NietBeschikbaar" xml:space="preserve"><value>Search is off: no search attribute has been chosen yet, or the link with the sign-in service has not been tested.</value></data>
+  <data name="Zoeken_Zoek" xml:space="preserve"><value>Find student</value></data>
+  <data name="Zoeken_Levensteken" xml:space="preserve"><value>Last sign of life</value></data>
+  <data name="Zoeken_Voorstellen" xml:space="preserve"><value>Propose a {0} min extension</value></data>
+  <data name="Zoeken_Verberg" xml:space="preserve"><value>Hide identity</value></data>
+  <data name="Zoeken_ToonIdentiteit" xml:space="preserve"><value>Show identity (reason required)</value></data>
+  <data name="Zoeken_IdentiteitMislukt" xml:space="preserve"><value>The identity could not be looked up.</value></data>
+  <data name="Zoeken_SurveillantZiet" xml:space="preserve"><value>The invigilator sees: seat {0} · {1} · ends {2}. No name and no reason.</value></data>
+  <data name="Zoeken_Logboek" xml:space="preserve"><value>Today's log</value></data>
+  <data name="Zoeken_LogLeeg" xml:space="preserve"><value>Nothing yet today.</value></data>
+  <data name="Zoeken_Handeling" xml:space="preserve"><value>Action</value></data>
+  <data name="Zoeken_Bewaard" xml:space="preserve"><value>The log contains your staff code and the reason code, no names. Kept for {0} days.</value></data>
+
+  <!-- Control room: invigilation in the hall -->
+  <data name="Toezicht_Titel" xml:space="preserve"><value>Invigilation</value></data>
+  <data name="Toezicht_Keuze" xml:space="preserve"><value>{0} · group {1}</value></data>
+  <data name="Toezicht_Groep" xml:space="preserve"><value>Group {0} · {1} · {2} seats · ends {3}</value></data>
+  <data name="Toezicht_GroepLater" xml:space="preserve"><value>Group {0} · {1} · {2} seats · ends {3} for {4} seats, {5} for the rest</value></data>
+  <data name="Toezicht_Zaalbericht" xml:space="preserve"><value>Message from the control room</value></data>
+  <data name="Toezicht_MeldPlek" xml:space="preserve"><value>Report seat {0}</value></data>
+  <data name="Toezicht_Hulp" xml:space="preserve"><value>Ask the control room for help</value></data>
+  <data name="Toezicht_Vragen" xml:space="preserve"><value>Your help requests</value></data>
+  <data name="Toezicht_NogNietGezien" xml:space="preserve"><value>not seen yet</value></data>
+
+  <!-- Control room: wall display and pocket cockpit -->
+  <data name="Muur_Titel" xml:space="preserve"><value>Wall display</value></data>
+  <data name="Muur_Kop" xml:space="preserve"><value>Exams · {0}</value></data>
+  <data name="Muur_NaarRegie" xml:space="preserve"><value>Back to the control room</value></data>
+  <data name="Muur_AllesBewezen" xml:space="preserve"><value>All exams proven ready before the start</value></data>
+  <data name="Muur_NietBewezen" xml:space="preserve"><value>Not proven ready yet: {0}</value></data>
+  <data name="Muur_Bezig" xml:space="preserve"><value>{0} / {1} busy</value></data>
+  <data name="Muur_Besluiten" xml:space="preserve"><value>open decisions</value></data>
+  <data name="Muur_Eerste" xml:space="preserve"><value>Seat {0} · {1} · {2} since {3}</value></data>
+  <data name="Muur_Rust" xml:space="preserve"><value>Calm when green: everything that is right stays quiet. Only exceptions get colour.</value></data>
+  <data name="Zak_Titel" xml:space="preserve"><value>Pocket cockpit</value></data>
+
+  <!-- Control room: exam folder, also works without RISE -->
+  <data name="Map_Titel" xml:space="preserve"><value>Exam folder</value></data>
+  <data name="Map_Kop" xml:space="preserve"><value>Exam folder · {0}</value></data>
+  <data name="Map_ZonderStudenten" xml:space="preserve"><value>No personal data. Hand out this folder in advance, on paper or as a PDF: it also works when RISE cannot be reached.</value></data>
+  <data name="Map_Tijden" xml:space="preserve"><value>{0} to {1} · {2} reserve seats</value></data>
+  <data name="Map_AlsHetNietWerkt" xml:space="preserve"><value>If it does not work</value></data>
+  <data name="Map_Stap1" xml:space="preserve"><value>If a desktop does not work: have the student close the session and sign in again.</value></data>
+  <data name="Map_Stap2" xml:space="preserve"><value>If that does not help: report the seat code, not the name, to the service desk.</value></data>
+  <data name="Map_Stap3" xml:space="preserve"><value>If RISE cannot be reached: the service desk and the network team check Azure Virtual Desktop directly in the Azure portal.</value></data>
+  <data name="Map_Stap4" xml:space="preserve"><value>If it is not solved before the start: the exam lead decides about a later start or another room.</value></data>
+  <data name="Map_Uitstel" xml:space="preserve"><value>Postponement and resit: decided by the examination board.</value></data>
+  <data name="Map_Contact" xml:space="preserve"><value>Contact</value></data>
+  <data name="Map_Examenleider" xml:space="preserve"><value>Exam lead</value></data>
+  <data name="Map_Examenregisseur" xml:space="preserve"><value>Exam director</value></data>
+  <data name="Map_Servicedesk" xml:space="preserve"><value>Service desk</value></data>
+  <data name="Map_Netwerkteam" xml:space="preserve"><value>Network team</value></data>
+  <data name="Map_Telefoon" xml:space="preserve"><value>Phone: ________</value></data>
+  <data name="Map_Afdruk" xml:space="preserve"><value>Printed on {0} at {1}</value></data>
+
+  <!-- Control room: words for the enumerations -->
+  <data name="PlekToestand_Bezig" xml:space="preserve"><value>busy</value></data>
+  <data name="PlekToestand_Klaar" xml:space="preserve"><value>ready</value></data>
+  <data name="PlekToestand_Aandacht" xml:space="preserve"><value>attention</value></data>
+  <data name="PlekToestand_Probleem" xml:space="preserve"><value>problem</value></data>
+  <data name="PlekToestand_Reserve" xml:space="preserve"><value>reserve</value></data>
+  <data name="PlekToestand_NietKlaar" xml:space="preserve"><value>not ready</value></data>
+  <data name="PlekToestand_Afgelopen" xml:space="preserve"><value>finished</value></data>
+  <data name="PlekPunt_VerbindingVerbroken" xml:space="preserve"><value>Connection lost</value></data>
+  <data name="PlekPunt_TrageReactie" xml:space="preserve"><value>Slow response</value></data>
+  <data name="PlekPunt_ToepassingStartNiet" xml:space="preserve"><value>Application does not start</value></data>
+  <data name="PlekPunt_GeenCapaciteit" xml:space="preserve"><value>No capacity</value></data>
+  <data name="PlekPunt_WordtGemaakt" xml:space="preserve"><value>Being created</value></data>
+  <data name="PlekPunt_WordtVervangen" xml:space="preserve"><value>Being replaced</value></data>
+  <data name="AutopilotNiveau_Waarnemen" xml:space="preserve"><value>Observe</value></data>
+  <data name="AutopilotNiveau_Adviseren" xml:space="preserve"><value>Advise</value></data>
+  <data name="AutopilotNiveau_Handelen" xml:space="preserve"><value>Act within limits</value></data>
+  <data name="RedenCode_StudentMeldtProbleem" xml:space="preserve"><value>Student reports a problem</value></data>
+  <data name="RedenCode_VerzoekVanStudent" xml:space="preserve"><value>Request from the student</value></data>
+  <data name="RedenCode_VerzoekVanSurveillant" xml:space="preserve"><value>Request from the invigilator</value></data>
+  <data name="RedenCode_Incident" xml:space="preserve"><value>Incident</value></data>
+  <data name="RedenCode_Anders" xml:space="preserve"><value>Other</value></data>
+  <data name="ZoekKenmerk_Studentnummer" xml:space="preserve"><value>Student number</value></data>
+  <data name="ZoekKenmerk_Aanmeldnaam" xml:space="preserve"><value>Sign-in name</value></data>
+  <data name="ZoekKenmerk_MedewerkerId" xml:space="preserve"><value>Employee ID</value></data>
+  <data name="ZoekHandeling_Gezocht" xml:space="preserve"><value>Searched</value></data>
+  <data name="ZoekHandeling_IdentiteitGetoond" xml:space="preserve"><value>Identity shown</value></data>
+  <data name="ZoekHandeling_Vervangen" xml:space="preserve"><value>Replaced</value></data>
+  <data name="ZoekHandeling_VerlengingVoorgesteld" xml:space="preserve"><value>Extension proposed</value></data>
+  <data name="BesluitOptie_ReserveInzetten" xml:space="preserve"><value>Use the reserve</value></data>
+  <data name="BesluitOptie_ElderVersnellen" xml:space="preserve"><value>Speed up rollout in another network</value></data>
+  <data name="BesluitOptie_StartUitstellen" xml:space="preserve"><value>Delay the start by 15 minutes</value></data>
+  <data name="BesluitOptie_GroepSplitsen" xml:space="preserve"><value>Split the group</value></data>
+  <data name="IncidentOptie_PlekkenVervangen" xml:space="preserve"><value>Replace the seats</value></data>
+  <data name="IncidentOptie_VorigeVersie" xml:space="preserve"><value>Back to the previous image version</value></data>
+  <data name="IncidentOptie_NaarReserve" xml:space="preserve"><value>Move to reserve seats</value></data>
+
+  <!-- Control room messages: what RISE did -->
+  <data name="BerichtSoort_RegieNetwerkproefGeslaagd" xml:space="preserve"><value>Trial per network succeeded for {0}.</value></data>
+  <data name="BerichtSoort_RegieBewezenGereed" xml:space="preserve"><value>{0} is proven ready.</value></data>
+  <data name="BerichtSoort_RegieVerbindingVerbroken" xml:space="preserve"><value>Seat {0}: connection lost, replacement advised.</value></data>
+  <data name="BerichtSoort_RegieTekortGezien" xml:space="preserve"><value>{0} desktops of group {1} are not ready.</value></data>
+  <data name="BerichtSoort_RegieIncidentGezien" xml:space="preserve"><value>{0} seats: {1} does not start.</value></data>
+  <data name="BerichtSoort_RegieVervangen" xml:space="preserve"><value>Seat {0} has been replaced.</value></data>
+  <data name="BerichtSoort_RegieVerlengd" xml:space="preserve"><value>Seat {0} was extended by {1} min.</value></data>
+  <data name="BerichtSoort_RegieKeuzeReserve" xml:space="preserve"><value>{0}: the reserve is in use.</value></data>
+  <data name="BerichtSoort_RegieKeuzeElders" xml:space="preserve"><value>{0}: the rollout was sped up in another network.</value></data>
+  <data name="BerichtSoort_RegieKeuzeUitstel" xml:space="preserve"><value>{0}: the start is delayed by 15 minutes.</value></data>
+  <data name="BerichtSoort_RegieKeuzeSplitsen" xml:space="preserve"><value>{0}: the group was split.</value></data>
+  <data name="BerichtSoort_RegieIncidentVervangen" xml:space="preserve"><value>{0}: {1} seats are being replaced.</value></data>
+  <data name="BerichtSoort_RegieIncidentVorigeVersie" xml:space="preserve"><value>{0}: back to the previous image version.</value></data>
+  <data name="BerichtSoort_RegieIncidentReserve" xml:space="preserve"><value>{0}: students move to reserve seats.</value></data>
+
+  <!-- Control room messages: why a decision is needed and what an option means -->
+  <data name="BerichtSoort_RegieOorzaakNietKlaar" xml:space="preserve"><value>{0} desktops of group {1} are not ready.</value></data>
+  <data name="BerichtSoort_RegieOorzaakGeenCapaciteit" xml:space="preserve"><value>Azure refuses them in zone {0} of Network {1}: there is no capacity there.</value></data>
+  <data name="BerichtSoort_RegieOorzaakQuotum" xml:space="preserve"><value>The quota is not the problem: Network {0} has {1} vCPU free, Network {2} {3} vCPU.</value></data>
+  <data name="BerichtSoort_GevolgReserveEnNieuw" xml:space="preserve"><value>{0} seats straight from its own reserve, {1} new in zone {2}.</value></data>
+  <data name="BerichtSoort_GevolgHercontrole" xml:space="preserve"><value>RISE first checks the spare desktops and the quota again, then tests the desktops again.</value></data>
+  <data name="BerichtSoort_GevolgGeenBericht" xml:space="preserve"><value>No message to students needed.</value></data>
+  <data name="BerichtSoort_GevolgElders" xml:space="preserve"><value>The free quota in Network {1} ({2} vCPU) allows only {0} desktops.</value></data>
+  <data name="BerichtSoort_GevolgRestBlijft" xml:space="preserve"><value>The other {0} desktops remain open.</value></data>
+  <data name="BerichtSoort_GevolgLaterStarten" xml:space="preserve"><value>All students start at {0}.</value></data>
+  <data name="BerichtSoort_GevolgExamenbureau" xml:space="preserve"><value>Published change: the exam office must approve; the message to students and invigilators is ready.</value></data>
+  <data name="BerichtSoort_GevolgSplitsen" xml:space="preserve"><value>{0} students start on time, {1} wait.</value></data>
+  <data name="BerichtSoort_ConceptOpTijd" xml:space="preserve"><value>The exam {0} starts at {1} as planned. A number of desktops are being prepared right now. Please wait calmly in your room; your invigilator will tell you when you can sign in.</value></data>
+  <data name="BerichtSoort_ConceptUitgesteld" xml:space="preserve"><value>The exam {0} starts at {1}. Please wait calmly in your room; your invigilator will tell you when you can sign in.</value></data>
+  <data name="BerichtSoort_ConceptGesplitst" xml:space="preserve"><value>For part of group {2}, the exam {0} starts at {1}. Your invigilator will tell you when you can sign in.</value></data>
+
+  <!-- Control room messages: an incident -->
+  <data name="BerichtSoort_IncidentStartNiet" xml:space="preserve"><value>{0} seats: {1} does not start</value></data>
+  <data name="BerichtSoort_KenmerkHardware" xml:space="preserve"><value>{0} processor with {1} storage</value></data>
+  <data name="BerichtSoort_KenmerkGroep" xml:space="preserve"><value>Group {0} in Network {1}</value></data>
+  <data name="BerichtSoort_KenmerkImageversie" xml:space="preserve"><value>Image version {0}</value></data>
+  <data name="BerichtSoort_GevolgAndereHardware" xml:space="preserve"><value>New desktops on other hardware; the students sign in again.</value></data>
+  <data name="BerichtSoort_GevolgVorigeVersie" xml:space="preserve"><value>Back to image version {0}. Needs approval from {1}.</value></data>
+  <data name="BerichtSoort_GevolgNaarReserve" xml:space="preserve"><value>{0} reserve seats in Network {1}.</value></data>
+
+  <!-- Control room messages: results and rules -->
+  <data name="BerichtSoort_GedaanVervangen" xml:space="preserve"><value>Seat {0} is being replaced.</value></data>
+  <data name="BerichtSoort_GedaanVerlengd" xml:space="preserve"><value>Seat {0} was extended by {1} min.</value></data>
+  <data name="BerichtSoort_GedaanVoorstel" xml:space="preserve"><value>Your proposal for seat {0} is with the control room.</value></data>
+  <data name="BerichtSoort_GedaanHulp" xml:space="preserve"><value>The control room has been alerted.</value></data>
+  <data name="BerichtSoort_GedaanGezien" xml:space="preserve"><value>Marked as seen.</value></data>
+  <data name="BerichtSoort_GedaanBesluit" xml:space="preserve"><value>Your choice has been recorded.</value></data>
+  <data name="BerichtSoort_GedaanZaalbericht" xml:space="preserve"><value>The message was sent to the invigilators.</value></data>
+  <data name="BerichtSoort_GedaanGevonden" xml:space="preserve"><value>Found: seat {0}.</value></data>
+  <data name="BerichtSoort_RegelPlekOnbekend" xml:space="preserve"><value>This seat does not exist in this exam.</value></data>
+  <data name="BerichtSoort_RegelNietVervangbaar" xml:space="preserve"><value>This seat cannot be replaced right now.</value></data>
+  <data name="BerichtSoort_RegelAlVervangen" xml:space="preserve"><value>This seat is already being replaced.</value></data>
+  <data name="BerichtSoort_RegelReden" xml:space="preserve"><value>Choose a reason.</value></data>
+  <data name="BerichtSoort_RegelMinuten" xml:space="preserve"><value>Choose between {0} and {1} minutes.</value></data>
+  <data name="BerichtSoort_RegelAlGekozen" xml:space="preserve"><value>{0} already chose at {1}.</value></data>
+  <data name="BerichtSoort_RegelTeLaat" xml:space="preserve"><value>The latest time to choose ({0}) has passed.</value></data>
+  <data name="BerichtSoort_RegelZoekwaarde" xml:space="preserve"><value>Enter a valid search value.</value></data>
+  <data name="BerichtSoort_RegelNietGevonden" xml:space="preserve"><value>No seat found.</value></data>
+
+  <!-- Only in the example environment -->
+  <data name="BerichtSoort_RegieVoorbeeldStudent" xml:space="preserve"><value>Example environment: no real student belongs to seat {0}.</value></data>
+  <data name="BerichtSoort_VoorbeeldRustig" xml:space="preserve"><value>Quiet morning</value></data>
+  <data name="BerichtSoort_VoorbeeldBesluit" xml:space="preserve"><value>Mass failure</value></data>
+  <data name="BerichtSoort_VoorbeeldIncident" xml:space="preserve"><value>MATLAB does not start</value></data>
 </root>

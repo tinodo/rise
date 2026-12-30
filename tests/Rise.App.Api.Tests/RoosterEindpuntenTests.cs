@@ -23,7 +23,8 @@ public sealed class RoosterEindpuntenTests
             klok,
             new DemoRooster(wereld),
             new DemoSchil(wereld),
-            new DemoCapaciteit(wereld));
+            new DemoCapaciteit(wereld),
+            new DemoRegie(wereld));
     }
 
     internal static ApiVerzoek Lees(string pad, string rol = Rollen.Platformbeheerder, string? etag = null, params (string Naam, string Waarde)[] query) =>

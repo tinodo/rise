@@ -54,7 +54,7 @@ Controles in GitHub, geen ervan raakt Azure. `codeql.yml` bouwt en scant de engi
 
 ## De app
 
-Rond de engine komt een webapp om examens te plannen, te volgen en te beheren. De eerste ronde bouwt één scherm, de agenda (vraag tegen aanbod per uur), van de browser tot de rekenkern. De app draait lokaal op een nagespeelde gegevensstroom met verzonnen waarden (`src\Rise.App.Host.Dev\Fixtures`). Ze doet niets in Azure, gebruikt geen Azure SDK (de architectuurtest bewaakt dat), kent nog geen aanmelding met Entra (de ontwikkelhost geeft een vaste ontwikkelaar met een rol) en schrijft niets naar de engine.
+Rond de engine komt een webapp om examens te plannen, te volgen en te beheren. Er zijn drie onderdelen: het Rooster (examens invoeren of importeren, zien wat actie vraagt, wat-als), Capaciteit (vraag tegen aanbod per uur, netwerken, netwerkverzoek, quotum) en de Regiekamer (wat er nu gebeurt, de examenzaal met plekken, besluiten, toezicht per groep, een muurbeeld, een zakcockpit voor de telefoon en de examenmap). De app draait lokaal op een nagespeelde gegevensstroom en verzonnen voorbeeldgegevens (`src\Rise.App.Host.Dev\Fixtures`, `src\Rise.App.Demo`). Ze doet niets in Azure, gebruikt geen Azure SDK (de architectuurtest bewaakt dat), kent nog geen aanmelding met Entra (de ontwikkelhost geeft een vaste ontwikkelaar met een rol) en schrijft niets naar de engine: wat je in de app doet, verandert alleen de voorbeeldgegevens in het geheugen.
 
 | Map | Inhoud |
 |---|---|
@@ -62,7 +62,8 @@ Rond de engine komt een webapp om examens te plannen, te volgen en te beheren. D
 | `src\Rise.App.Domain` | De rekenkern zonder Azure: de agenda, de negens van de verwachtingsring, de statustaal, het bewijs in drie lagen en het tijdsbudget van een besluit. |
 | `src\Rise.App.Api` | De eindpunten als gewone C#: beleid per eindpunt, snelheidsbegrenzing, beveiligingskoppen en ETag. Nog geen host. |
 | `src\Rise.App.Design` | Fluent UI Blazor-componenten van RISE: statuslabel, verwachtingsring, bewijspoort, capaciteitsweer, de leeftijd van een live waarde en de taalknop. Ook de taalbestanden (`Resources`) en de opmaak van datums en getallen per taal. |
-| `src\Rise.App.Web` | De Blazor WebAssembly-app met de pagina's Agenda en Ontwerp. |
+| `src\Rise.App.Web` | De Blazor WebAssembly-app met de pagina's van het Rooster, Capaciteit en de Regiekamer, en de pagina Ontwerp. |
+| `src\Rise.App.Demo` | De voorbeeldwereld achter de ontwikkelhost: verzonnen examens, plekken, netwerken en incidenten, met vaste voorbeeldmomenten om elk scherm te bekijken. |
 | `src\Rise.App.Host.Dev` | Alleen voor ontwikkeling: speelt de feed na, bedient de API en serveert de app op `http://127.0.0.1:5088`. Hij heeft een vaste ontwikkelaar en een kop om rollen te kiezen, dus nooit buiten je eigen machine bereikbaar maken. |
 
 Bouwen, testen en starten. De workflow `app-ci.yml` doet de eerste drie stappen en meldt de grootte van de webapp in de samenvatting van de run; hij gebruikt geen Azure.
@@ -80,7 +81,7 @@ Wat nog niet af is:
 
 - Een taal per instelling of per gebruiker (uit Entra) en woorden die een instelling zelf aanpast ("groep", "plek"). De taal volgt nu alleen de keuze in de browser.
 - De engine publiceert de feed nog niet. Het schema is een voorstel aan de engine; zolang de engine het niet levert, speelt de ontwikkelhost een bestand na. Tijden in de feed dragen de offset van de organisatie; de app toont ze zoals ze zijn.
-- De aanmelding met Entra, de opslag, de Functions-host en de schrijfacties bestaan niet. De app heeft daarom geen enkel recht in Azure nodig.
+- De aanmelding met Entra, de opslag, de Functions-host en schrijfacties naar de engine bestaan niet. De app heeft daarom geen enkel recht in Azure nodig.
 - De grootte en de starttijd van de webapp zijn alleen op de ontwikkelmachine gemeten, via localhost. Het zijn geen beloftes voor productie.
 
 ## Eisen in plaats van maten

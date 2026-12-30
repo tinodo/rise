@@ -33,5 +33,47 @@
                 <FluentIcon Value="@(new Icons.Regular.Size20.Gauge())" /><span>@T["Nav_Quotum"]</span>
             </NavLink>
         }
+        else if (app == RiseApp.Regiekamer)
+        {
+            if (Gebruiker.Mag(RolToegang.RegieOverzicht))
+            {
+                <NavLink href="@Paden.Regie" Match="NavLinkMatch.All">
+                    <FluentIcon Value="@(new Icons.Regular.Size20.Pulse())" /><span>@T["Nav_Nu"]</span>
+                </NavLink>
+                <NavLink href="@Paden.Zaal">
+                    <FluentIcon Value="@(new Icons.Regular.Size20.Grid())" /><span>@T["Nav_Zaal"]</span>
+                </NavLink>
+                <NavLink href="@Paden.Besluit">
+                    <FluentIcon Value="@(new Icons.Regular.Size20.BranchFork())" /><span>@T["Nav_Besluit"]</span>
+                </NavLink>
+            }
+
+            if (Gebruiker.Mag(RolToegang.RegieZoeken))
+            {
+                <NavLink href="@Paden.Zoeken">
+                    <FluentIcon Value="@(new Icons.Regular.Size20.Search())" /><span>@T["Nav_Zoeken"]</span>
+                </NavLink>
+            }
+
+            if (Gebruiker.Mag(RolToegang.Zaalstand))
+            {
+                <NavLink href="@Paden.Groep">
+                    <FluentIcon Value="@(new Icons.Regular.Size20.PeopleTeam())" /><span>@T["Nav_Groep"]</span>
+                </NavLink>
+            }
+
+            if (Gebruiker.Mag(RolToegang.RegieOverzicht))
+            {
+                <NavLink href="@Paden.Muur">
+                    <FluentIcon Value="@(new Icons.Regular.Size20.Tv())" /><span>@T["Nav_Muur"]</span>
+                </NavLink>
+                <NavLink href="@Paden.Zak">
+                    <FluentIcon Value="@(new Icons.Regular.Size20.Phone())" /><span>@T["Nav_Zak"]</span>
+                </NavLink>
+                <NavLink href="@Paden.Examenmap">
+                    <FluentIcon Value="@(new Icons.Regular.Size20.DocumentBulletList())" /><span>@T["Nav_Map"]</span>
+                </NavLink>
+            }
+        }
     </nav>
 }

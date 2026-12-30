@@ -10,6 +10,7 @@ using Rise.App.Design;
 using Rise.App.Web.Layout;
 using Rise.App.Web.Pages;
 using Rise.App.Web.Pages.Capaciteit;
+using Rise.App.Web.Pages.Regie;
 using Rise.App.Web.Pages.Rooster;
 using Rise.App.Web.Services;
 
@@ -127,8 +128,8 @@ public sealed partial class GeenVasteTekstTests
     [GeneratedRegex("\u27E6[^\u27E6\u27E7]*\u27E7")]
     private static partial Regex Haakjes();
 
-    // Dagen en maanden komen uit de cultuur (Opmaak), zalen uit de gegevens.
-    [GeneratedRegex(@"\b(maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|ma|di|wo|do|vr|za|zo|januari|februari|maart|april|mei|juni|juli|augustus|september|oktober|november|december|jan|feb|mrt|apr|jun|jul|aug|sep|sept|okt|nov|dec)\b\.?|\b[A-H]\d\.\d\d\b|\bZaal \d+\b")]
+    // Dagen en maanden komen uit de cultuur (Opmaak), zalen en nummers van plekken en besluiten uit de gegevens.
+    [GeneratedRegex(@"\b(maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|ma|di|wo|do|vr|za|zo|januari|februari|maart|april|mei|juni|juli|augustus|september|oktober|november|december|jan|feb|mrt|apr|jun|jul|aug|sep|sept|okt|nov|dec)\b\.?|\b[A-H]\d\.\d\d\b|\bZaal \d+\b|\b[A-Z]-\d{3,4}\b|\bs\d{7}\b")]
     private static partial Regex DatumsEnZalen();
 
     private static IEnumerable<INode> Alle(INode knoop)
@@ -404,6 +405,124 @@ public sealed partial class GeenVasteTekstTests
         Toets<Quotum>("quotum met verzoektekst", daarna: c => Klik(c, "Quotum_Voorbereiden"));
 
         Assert.AreEqual(0, fouten.Distinct().Count(), "Vaste tekst in de capaciteitsschermen:" + Environment.NewLine + string.Join(Environment.NewLine, fouten.Distinct()));
+    }
+
+    [TestMethod]
+    public async Task De_regieschermen_tonen_alleen_teksten_uit_de_taalbestanden_en_namen_uit_de_gegevens()
+    {
+        var rustig = new DateTimeOffset(2027, 1, 14, 9, 12, 0, Voorbeeld.Amsterdam);
+        var incident = new DateTimeOffset(2027, 1, 14, 9, 21, 0, Voorbeeld.Amsterdam);
+        var tekort = new DateTimeOffset(2027, 1, 12, 8, 41, 0, Voorbeeld.Amsterdam);
+        var fouten = new List<string>();
+
+        async Task Toets<TPagina>(
+            string naam,
+            DateTimeOffset? moment = null,
+            string? pad = null,
+            Func<IRiseGegevens, Task>? vooraf = null,
+            Action<IRenderedComponent<TPagina>>? daarna = null)
+            where TPagina : IComponent
+        {
+            using var ctx = Context();
+            if (moment is { } kies)
+            {
+                ctx.Services.GetRequiredService<Tijdkeuze>().Kies(kies);
+            }
+
+            if (vooraf is not null)
+            {
+                await vooraf(ctx.Services.GetRequiredService<IRiseGegevens>());
+            }
+
+            if (pad is not null)
+            {
+                ctx.Services.GetRequiredService<NavigationManager>().NavigateTo(pad);
+            }
+
+            var cut = ctx.Render<TPagina>();
+            cut.WaitForState(() => !cut.Markup.Contains("rise-laden", StringComparison.Ordinal));
+            daarna?.Invoke(cut);
+            Assert.IsTrue(cut.Markup.Contains('\u27E6', StringComparison.Ordinal), $"{naam}: de pagina gebruikt de proeftaal niet.");
+            fouten.AddRange(Vondsten(cut.Markup).Select(v => $"{naam}: \"{v}\""));
+        }
+
+        static void Klik<TPagina>(IRenderedComponent<TPagina> cut, string sleutel, string wacht)
+            where TPagina : IComponent
+        {
+            cut.FindAll("fluent-button").First(b => b.TextContent.Contains($"\u27E6{sleutel}", StringComparison.Ordinal)).Click();
+            cut.WaitForState(() => cut.Markup.Contains($"\u27E6{wacht}", StringComparison.Ordinal));
+        }
+
+        static async Task Doe(IRiseGegevens gegevens, string pad, object opdracht)
+        {
+            var gedaan = await gegevens.DoeAsync<UitkomstDto>(pad, opdracht, CancellationToken.None);
+            Assert.AreEqual(LeesUitkomst.Ok, gedaan.Uitkomst, $"{pad} lukte niet: {gedaan.Melding?.Code}");
+        }
+
+        static async Task Vragen(IRiseGegevens gegevens)
+        {
+            await Doe(gegevens, "api/regie/hulp", new HulpOpdrachtDto("e-wiskunde-b", "A1.12", "A-031"));
+            await Doe(gegevens, "api/regie/hulp", new HulpOpdrachtDto("e-wiskunde-b", "B2.03", null));
+            await Doe(gegevens, "api/regie/plek/verlengvoorstel", new VerlengOpdrachtDto("e-wiskunde-b", "A-031", 10, RedenCode.VerzoekVanStudent));
+        }
+
+        await Toets<RegieNu>("nu zonder examen");
+        await Toets<RegieNu>("nu rustig", rustig);
+        await Toets<RegieNu>("nu met vragen", incident, vooraf: Vragen);
+        await Toets<RegieNu>("nu na vervangen", incident, daarna: c =>
+        {
+            c.Find(".rise-actie__knop fluent-button[aria-label]").Click();
+            c.WaitForState(() => c.FindAll(".rise-melding[role=status]").Count > 0);
+        });
+
+        await Toets<Examenzaal>("zaal zonder examen");
+        await Toets<Examenzaal>("zaal groepen", incident, "regie/zaal?examen=e-wiskunde-b", daarna: c =>
+        {
+            c.Find("button.rise-plek").Click();
+            Klik(c, "Zaal_Kies", "Zaal_Gekozen");
+        });
+        for (var tab = 1; tab < 3; tab++)
+        {
+            var keuze = tab;
+            await Toets<Examenzaal>($"zaal tabblad {keuze}", incident, "regie/zaal?examen=e-wiskunde-b", daarna: c =>
+            {
+                c.FindAll("button.rise-tab")[keuze].Click();
+                c.WaitForState(() => c.FindAll("table.rise-tabel").Count > 0);
+                foreach (var knop in c.FindAll("tbody button.rise-plek").Where(b => b.TextContent.Trim() == "A-031"))
+                {
+                    knop.Click();
+                }
+            });
+        }
+
+        await Toets<Besluitkaart>("geen besluit");
+        await Toets<Besluitkaart>("besluit", tekort);
+        await Toets<Besluitkaart>("besluit genomen", tekort, daarna: c =>
+        {
+            Klik(c, "Besluit_Kies", "Besluit_StuurZaal");
+            Klik(c, "Besluit_StuurZaal", "Besluit_Verstuurd");
+        });
+
+        await Toets<RegieZoeken>("zoeken", incident);
+        await Toets<RegieZoeken>("zoeken gevonden", incident, daarna: c =>
+        {
+            c.Find("input[type=text]").Input("s1234567");
+            c.Find("select").Change(nameof(RedenCode.StudentMeldtProbleem));
+            Klik(c, "Zoeken_Zoek", "Zoeken_ToonIdentiteit");
+            Klik(c, "Zoeken_ToonIdentiteit", "Zoeken_Verberg");
+        });
+
+        await Toets<Toezicht>("toezicht zonder examen");
+        await Toets<Toezicht>("toezicht", incident, vooraf: Vragen, daarna: c => c.Find("button.rise-plek").Click());
+        await Toets<Muurbeeld>("muur zonder examen");
+        await Toets<Muurbeeld>("muur", incident);
+        await Toets<Zakcockpit>("zak zonder examen");
+        await Toets<Zakcockpit>("zak", incident);
+        await Toets<Zakcockpit>("zak met besluit", tekort);
+        await Toets<Examenmap>("map zonder examen");
+        await Toets<Examenmap>("map", incident);
+
+        Assert.AreEqual(0, fouten.Distinct().Count(), "Vaste tekst in de regiekamer:" + Environment.NewLine + string.Join(Environment.NewLine, fouten.Distinct()));
     }
 
     [TestMethod]

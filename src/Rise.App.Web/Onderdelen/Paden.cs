@@ -1,6 +1,7 @@
 namespace Rise.App.Web.Onderdelen;
 
 using Rise.App.Contracts;
+using Rise.App.Web.Services;
 
 /// <summary>De paden binnen de app, relatief ten opzichte van de basis van de site.</summary>
 public static class Paden
@@ -13,6 +14,26 @@ public static class Paden
     public const string Capaciteit = "capaciteit";
     public const string Netwerken = "capaciteit/netwerken";
     public const string Quotum = "capaciteit/quotum";
+    public const string Regie = "regie";
+    public const string Zaal = "regie/zaal";
+    public const string Besluit = "regie/besluit";
+    public const string Zoeken = "regie/zoeken";
+    public const string Groep = "regie/groep";
+    public const string Muur = "regie/muur";
+    public const string Zak = "regie/zak";
+    public const string Examenmap = "regie/map";
+
+    /// <summary>Waar de Regiekamer begint: de regie ziet het overzicht, de servicedesk zoekt, de surveillant zijn groep.</summary>
+    public static string RegieStart(GebruikerInfo gebruiker)
+    {
+        ArgumentNullException.ThrowIfNull(gebruiker);
+        if (gebruiker.Mag(RolToegang.RegieOverzicht))
+        {
+            return Regie;
+        }
+
+        return gebruiker.Mag(RolToegang.RegieZoeken) ? Zoeken : Groep;
+    }
 
     public static string Netwerkverzoek(string id) => "capaciteit/netwerkverzoek/" + Uri.EscapeDataString(id);
 
@@ -29,6 +50,7 @@ public static class Paden
         {
             "rooster" => RiseApp.Rooster,
             "capaciteit" or "agenda" => RiseApp.Capaciteit,
+            "regie" => RiseApp.Regiekamer,
             _ => null,
         };
     }

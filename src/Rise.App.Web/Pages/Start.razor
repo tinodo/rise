@@ -13,9 +13,14 @@
     {
         // De eerste app die iemand kan openen; zonder antwoord toont Rooster zelf wat er mis is.
         var ik = await Gebruiker.LaadAsync();
-        var doel = ik is not null && !ik.Apps.Contains(RiseApp.Rooster) && ik.Apps.Contains(RiseApp.Capaciteit)
-            ? Paden.Capaciteit
-            : Paden.Rooster;
+        var doel = ik switch
+        {
+            null => Paden.Rooster,
+            _ when ik.Apps.Contains(RiseApp.Rooster) => Paden.Rooster,
+            _ when ik.Apps.Contains(RiseApp.Regiekamer) => Paden.RegieStart(Gebruiker),
+            _ when ik.Apps.Contains(RiseApp.Capaciteit) => Paden.Capaciteit,
+            _ => Paden.Rooster,
+        };
         Navigatie.NavigateTo(doel, replace: true);
     }
 }

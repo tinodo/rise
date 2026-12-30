@@ -153,7 +153,14 @@ public abstract class RisePagina<TGegevens> : ComponentBase, IDisposable
     protected Task ActieAsync(RoosterActieDto actie) => DoeAsync("api/rooster/actie", actie);
 
     /// <summary>Haalt opnieuw op na een keuze op de pagina zelf; de vorige waarde blijft zichtbaar.</summary>
-    protected Task HerlaadAsync() => VernieuwAsync();
+    protected Task HerlaadAsync()
+    {
+        OnthoudPad();
+        return VernieuwAsync();
+    }
+
+    /// <summary>Het pad veranderde zonder dat wat er staat verouderd is, zoals na een keuze die de server zelf maakte.</summary>
+    protected void OnthoudPad() => _geladenPad = Pad;
 
     /// <summary>Het token voor eigen vragen van een pagina; het vervalt als de pagina sluit.</summary>
     protected CancellationToken Stop => _stop.Token;

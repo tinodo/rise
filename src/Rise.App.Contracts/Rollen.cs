@@ -67,6 +67,28 @@ public static class RolToegang
     /// </summary>
     public static readonly IReadOnlyList<string> Netwerken = [Rollen.Platformbeheerder];
 
+    /// <summary>Wie in de Regiekamer alles ziet: het overzicht, de examenzaal en de besluiten.</summary>
+    public static readonly IReadOnlyList<string> RegieOverzicht = [Rollen.Examenregisseur, Rollen.Examenleider, Rollen.Platformbeheerder];
+
+    /// <summary>Wie op een student mag zoeken en de identiteit mag tonen.</summary>
+    public static readonly IReadOnlyList<string> RegieZoeken = [Rollen.Servicedesk, Rollen.Examenregisseur, Rollen.Platformbeheerder];
+
+    /// <summary>Wie de stand van een groep ziet en hulp kan vragen.</summary>
+    public static readonly IReadOnlyList<string> Zaalstand =
+        [Rollen.Surveillant, Rollen.Examenregisseur, Rollen.Examenleider, Rollen.Platformbeheerder];
+
+    public static readonly IReadOnlyList<string> PlekVervangen =
+        [Rollen.Examenregisseur, Rollen.Examenleider, Rollen.Servicedesk, Rollen.Platformbeheerder];
+
+    /// <summary>Wie een eindtijd mag verlengen. De servicedesk kan dat alleen voorstellen.</summary>
+    public static readonly IReadOnlyList<string> Verlengen = [Rollen.Examenregisseur, Rollen.Examenleider, Rollen.Platformbeheerder];
+
+    public static readonly IReadOnlyList<string> VerlengingVoorstellen =
+        [Rollen.Servicedesk, Rollen.Examenregisseur, Rollen.Examenleider, Rollen.Platformbeheerder];
+
+    /// <summary>Wie bij een besluit of incident een optie kiest.</summary>
+    public static readonly IReadOnlyList<string> Beslissen = [Rollen.Examenregisseur, Rollen.Examenleider, Rollen.Platformbeheerder];
+
     public static IReadOnlyList<string> VoorApp(RiseApp app) => PerApp[app];
 
     /// <summary>De apps die iemand met deze rollen ziet, in de volgorde van de balk.</summary>

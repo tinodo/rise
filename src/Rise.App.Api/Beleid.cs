@@ -32,6 +32,20 @@ public sealed record Beleid(string Naam, IReadOnlySet<string> ToegestaneRollen, 
 
     public static readonly Beleid NetwerkenSchrijven = Schrijven("netwerken.schrijven", RolToegang.Netwerken);
 
+    public static readonly Beleid RegieOverzicht = Schrijven("regie.overzicht", RolToegang.RegieOverzicht);
+
+    public static readonly Beleid Zaalstand = Schrijven("regie.zaalstand", RolToegang.Zaalstand);
+
+    public static readonly Beleid RegieZoeken = Schrijven("regie.zoeken", RolToegang.RegieZoeken);
+
+    public static readonly Beleid PlekVervangen = Schrijven("regie.vervangen", RolToegang.PlekVervangen);
+
+    public static readonly Beleid Verlengen = Schrijven("regie.verlengen", RolToegang.Verlengen);
+
+    public static readonly Beleid VerlengingVoorstellen = Schrijven("regie.verlengvoorstel", RolToegang.VerlengingVoorstellen);
+
+    public static readonly Beleid Beslissen = Schrijven("regie.beslissen", RolToegang.Beslissen);
+
     public bool ElkeGebruiker { get; init; }
 
     public static Beleid Lezen(RiseApp app) =>

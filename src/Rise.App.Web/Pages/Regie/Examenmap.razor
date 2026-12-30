@@ -1,0 +1,91 @@
+@page "/regie/map"
+@inherits RegiePagina<RegieExamenmapDto>
+@inject IJSRuntime Script
+
+<PageTitle>@T["Map_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@(Waarde is { } kop ? T["Map_Kop", O.Datum(kop.Dag)] : T["Map_Titel"])</h1>
+    <FluentButton Class="rise-paginakop__acties" Appearance="ButtonAppearance.Primary" Disabled="Waarde is null" OnClick="DrukAfAsync">@T["Knop_Afdrukken"]</FluentButton>
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        <div class="rise-kolom">
+            <p class="rise-zacht">@T["Map_ZonderStudenten"]</p>
+            @if (gegevens.Examens.Count == 0)
+            {
+                <FluentCard Class="rise-paneel">
+                    <p>@T["RegieNu_GeenExamen"]</p>
+                </FluentCard>
+            }
+            @foreach (var examen in gegevens.Examens)
+            {
+                <FluentCard Class="rise-paneel" @key="examen.Id">
+                    <h2>@examen.Naam</h2>
+                    <p>@T["Map_Tijden", O.Tijd(examen.Start), O.Tijd(examen.Einde), O.Aantal(examen.Reserve)]</p>
+                    <Schuifvlak Naam="@examen.Naam">
+                        <table class="rise-tabel">
+                            <caption class="rise-visueel-verborgen">@examen.Naam</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">@T["Kolom_Groep"]</th>
+                                    <th scope="col">@T["Kolom_Netwerk"]</th>
+                                    <th scope="col" class="rise-tabel__getal">@T["Kolom_Plekken"]</th>
+                                    <th scope="col" class="rise-tabel__getal">@T["Kolom_Einde"]</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var groep in examen.Groepen)
+                                {
+                                    <tr @key="groep.Groep">
+                                        <th scope="row">@groep.Groep</th>
+                                        <td>@groep.Netwerk</td>
+                                        <td class="rise-tabel__getal">@O.Aantal(groep.Plekken)</td>
+                                        <td class="rise-tabel__getal">@O.Tijd(groep.Einde)</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </Schuifvlak>
+                </FluentCard>
+            }
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Map_AlsHetNietWerkt"]</h2>
+                <ol>
+                    <li>@T["Map_Stap1"]</li>
+                    <li>@T["Map_Stap2"]</li>
+                    <li>@T["Map_Stap3"]</li>
+                    <li>@T["Map_Stap4"]</li>
+                </ol>
+                <p>@T["Map_Uitstel"]</p>
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Map_Contact"]</h2>
+                <dl class="rise-feiten">
+                    <dt>@T["Map_Examenleider"]</dt>
+                    <dd>@T["Map_Telefoon"]</dd>
+                    <dt>@T["Map_Examenregisseur"]</dt>
+                    <dd>@T["Map_Telefoon"]</dd>
+                    <dt>@T["Map_Servicedesk"]</dt>
+                    <dd>@T["Map_Telefoon"]</dd>
+                    <dt>@T["Map_Netwerkteam"]</dt>
+                    <dd>@T["Map_Telefoon"]</dd>
+                </dl>
+            </FluentCard>
+
+            <p class="rise-zacht">@T["Map_Afdruk", O.Datum(DateOnly.FromDateTime(Nu.DateTime)), O.TijdKort(Nu)]</p>
+        </div>
+
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    protected override string Pad => "api/regie/examenmap";
+
+    private async Task DrukAfAsync() => await Script.InvokeVoidAsync("print");
+}

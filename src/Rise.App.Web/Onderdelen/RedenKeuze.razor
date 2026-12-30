@@ -1,0 +1,23 @@
+@inject ITeksten T
+
+<label class="rise-veld">
+    <span>@T["Regie_Reden"]</span>
+    <select @onchange="@(e => OnKies.InvokeAsync(Lees(e.Value)))">
+        <option value="" selected="@(Gekozen is null)">@T["Regie_KiesReden"]</option>
+        @foreach (var reden in Enum.GetValues<RedenCode>())
+        {
+            <option value="@reden" selected="@(reden == Gekozen)">@T.Woord(reden)</option>
+        }
+    </select>
+</label>
+
+@code {
+    [Parameter]
+    public RedenCode? Gekozen { get; set; }
+
+    [Parameter]
+    public EventCallback<RedenCode?> OnKies { get; set; }
+
+    private static RedenCode? Lees(object? waarde) =>
+        Enum.TryParse<RedenCode>(waarde as string, out var reden) && Enum.IsDefined(reden) ? reden : null;
+}

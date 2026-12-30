@@ -1,0 +1,370 @@
+@page "/regie/zaal"
+@inherits RegiePagina<RegieZaalDto>
+
+<PageTitle>@T["Zaal_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@(Waarde?.Examen is { } gekozenExamen ? T["Zaal_KopExamen", gekozenExamen.Naam] : T["Zaal_Titel"])</h1>
+    @if (Waarde is { } kop)
+    {
+        <span class="rise-badge">@T["Regie_Nu", O.TijdKort(Nu)]</span>
+        <LeeftijdBadge ObservedAt="kop.GemetenOp" Nu="Nu" />
+        @if (kop.Examens.Count > 1)
+        {
+            <label class="rise-veld rise-paginakop__acties">
+                <span>@T["Kolom_Examen"]</span>
+                <select @onchange="@(e => KiesExamenAsync(e.Value as string))">
+                    @foreach (var keuze in kop.Examens)
+                    {
+                        <option value="@keuze.Id" selected="@(keuze.Id == kop.Examen?.Id)">@keuze.Naam · @O.Tijd(keuze.Start)</option>
+                    }
+                </select>
+            </label>
+        }
+    }
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { Examen: null } leeg)
+    {
+        <FluentCard Class="rise-paneel">
+            <p>@T["RegieNu_GeenExamen"]</p>
+            @if (leeg.EerstvolgendeDag is { } dag)
+            {
+                <p class="rise-zacht">@T["Regie_Eerstvolgende", O.Datum(dag)]</p>
+            }
+        </FluentCard>
+        <Voorbeeldmomenten Momenten="leeg.Voorbeeldmomenten" />
+    }
+    else if (Waarde is { Examen: { } examen } gegevens)
+    {
+        var stoel = Gekozen(gegevens);
+        <div class="rise-kolom">
+            <BewijsPoort Bewijs="examen.Bewijs" />
+
+            <div class="rise-tabs" role="group" aria-label="@T["Zaal_Weergave"]">
+                <button type="button" class="rise-tab" aria-pressed="@Ingedrukt(Weergave.Groepen)" @onclick="() => KiesWeergaveAsync(Weergave.Groepen)">@T["Zaal_Weergave_Groepen"]</button>
+                <button type="button" class="rise-tab" aria-pressed="@Ingedrukt(Weergave.Netwerken)" @onclick="() => KiesWeergaveAsync(Weergave.Netwerken)">@T["Nav_Netwerken"]</button>
+                <button type="button" class="rise-tab" aria-pressed="@Ingedrukt(Weergave.Lijst)" @onclick="() => KiesWeergaveAsync(Weergave.Lijst)">@T["Zaal_Weergave_Lijst"]</button>
+            </div>
+
+            <div class="@(stoel is null ? "rise-kolom" : "rise-kolommen")">
+                <div class="rise-kolom">
+                    @if (_weergave == Weergave.Groepen && gegevens.Groep is { } groep)
+                    {
+                        <ul class="rise-tegels">
+                            @foreach (var g in gegevens.Groepen)
+                            {
+                                <li @key="g.Naam">
+                                    <button type="button" class="rise-kaart" aria-pressed="@(g.Naam == groep.Naam ? "true" : "false")" @onclick="() => KiesGroepAsync(g.Naam)">
+                                        <span class="rise-kaart__naam">@Groepsnaam(g.Naam, g.Reserve)</span>
+                                        <span class="rise-zacht">@g.Netwerk</span>
+                                        <span>@Kort(g.Telling)</span>
+                                    </button>
+                                </li>
+                            }
+                        </ul>
+
+                        <FluentCard Class="rise-paneel">
+                            <h2>@Groepsnaam(groep.Naam, gegevens.Groepen.Any(g => g.Naam == groep.Naam && g.Reserve))</h2>
+                            <p>@Groepsregel(groep)</p>
+                            <Stoelenplan Plekken="Stoelen(groep)" Gekozen="@_plek" OnKies="Kies" />
+                            <p class="rise-zacht">@T["Zaal_CodeGeenNaam"]</p>
+                        </FluentCard>
+                    }
+                    else if (_weergave == Weergave.Netwerken)
+                    {
+                        <FluentCard Class="rise-paneel">
+                            <Schuifvlak Naam="@T["Nav_Netwerken"]">
+                                <table class="rise-tabel">
+                                    <caption class="rise-visueel-verborgen">@T["Nav_Netwerken"]</caption>
+                                    <thead>
+                                        <tr>
+                                            <th scope="col">@T["Kolom_Netwerk"]</th>
+                                            <th scope="col">@T["Kolom_Regio"]</th>
+                                            <th scope="col">@T["Kolom_Plekken"]</th>
+                                            <th scope="col">@T["Zaal_Vervangtijd"]</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach (var netwerk in gegevens.Netwerken)
+                                        {
+                                            <tr @key="netwerk.Naam">
+                                                <th scope="row">@netwerk.Naam</th>
+                                                <td>@netwerk.Regio</td>
+                                                <td><PlekTelling Telling="netwerk.Telling" /></td>
+                                                <td>@Vervangtijd(netwerk.Vervangen)</td>
+                                            </tr>
+                                        }
+                                    </tbody>
+                                </table>
+                            </Schuifvlak>
+                        </FluentCard>
+                    }
+                    else if (_weergave == Weergave.Lijst && gegevens.Lijst is { } lijst)
+                    {
+                        <FluentCard Class="rise-paneel">
+                            <Schuifvlak Naam="@T["Zaal_Weergave_Lijst"]">
+                                <table class="rise-tabel">
+                                    <caption class="rise-visueel-verborgen">@T["Zaal_Weergave_Lijst"]</caption>
+                                    <thead>
+                                        <tr>
+                                            <th scope="col">@T["ZoekSoort_Plek"]</th>
+                                            <th scope="col">@T["Kolom_Status"]</th>
+                                            <th scope="col">@T["Zaal_Punt"]</th>
+                                            <th scope="col">@T["Kolom_Groep"]</th>
+                                            <th scope="col">@T["Kolom_Netwerk"]</th>
+                                            <th scope="col">@T["Kolom_Einde"]</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach (var p in lijst)
+                                        {
+                                            <tr @key="p.Code">
+                                                <th scope="row">
+                                                    <button type="button" class="rise-plek rise-plek--@Stoelenplan.Klasse(p.Toestand)" aria-pressed="@(p.Code == _plek ? "true" : "false")" aria-label="@T["Plek_Label", p.Code, T.Woord(p.Toestand)]" @onclick="() => Kies(p.Code)">@p.Code</button>
+                                                </th>
+                                                <td>@T.Woord(p.Toestand)</td>
+                                                <td>@Punt(p)</td>
+                                                <td>@Groepsnaam(p.Groep, p.Groep == RegieGroepen.Reserve)</td>
+                                                <td>@p.Netwerk</td>
+                                                <td>@O.Tijd(p.Einde)</td>
+                                            </tr>
+                                        }
+                                    </tbody>
+                                </table>
+                            </Schuifvlak>
+                        </FluentCard>
+                    }
+
+                    @if (gegevens.Incident is { } incident)
+                    {
+                        <FluentCard Class="rise-paneel">
+                            <h2>@T.Bericht(incident.Omschrijving)</h2>
+                            <p class="rise-zacht">@T["Zaal_Sinds", O.TijdKort(incident.Sinds)]</p>
+                            <Schuifvlak Naam="@T["Zaal_Gemeen"]">
+                                <table class="rise-tabel">
+                                    <caption>@T["Zaal_Gemeen"]</caption>
+                                    <thead>
+                                        <tr>
+                                            <th scope="col">@T["Zaal_Kenmerk"]</th>
+                                            <th scope="col">@T["Zaal_MetFout"]</th>
+                                            <th scope="col">@T["Zaal_ZonderFout"]</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach (var kenmerk in incident.Gemeen)
+                                        {
+                                            <tr>
+                                                <th scope="row">@T.Bericht(kenmerk.Kenmerk)</th>
+                                                <td>@T["Zaal_VanAantal", O.Aantal(kenmerk.MetFout), O.Aantal(kenmerk.MetFoutVan)]</td>
+                                                <td>@T["Zaal_VanAantal", O.Aantal(kenmerk.Zonder), O.Aantal(kenmerk.ZonderVan)]</td>
+                                            </tr>
+                                        }
+                                    </tbody>
+                                </table>
+                            </Schuifvlak>
+                            <ul class="rise-opties">
+                                @foreach (var optie in incident.Opties)
+                                {
+                                    <li class="rise-optie @(optie.Advies ? "rise-optie--aanbevolen" : null)" @key="optie.Optie">
+                                        <h3 class="rise-optie__titel">
+                                            @T.Woord(optie.Optie)
+                                            @if (optie.Advies)
+                                            {
+                                                <span class="rise-badge">@T["Optie_Aanbevolen"]</span>
+                                            }
+                                        </h3>
+                                        <p>@T.Bericht(optie.Gevolg)</p>
+                                        <dl class="rise-feiten">
+                                            <dt>@T["Kolom_Plekken"]</dt>
+                                            <dd>@O.Aantal(optie.Plekken)</dd>
+                                            <dt>@T["Zaal_Tekort"]</dt>
+                                            <dd>@O.Aantal(optie.Tekort)</dd>
+                                            @if (optie.Duur is { } duur)
+                                            {
+                                                <dt>@T["Zaal_Vervangtijd"]</dt>
+                                                <dd>@Vervangtijd(duur)</dd>
+                                            }
+                                            @if (optie.Raming is { } raming)
+                                            {
+                                                <dt>@T["Kolom_Raming"]</dt>
+                                                <dd>@O.Euro(raming)</dd>
+                                            }
+                                        </dl>
+                                        @if (incident.Gekozen is null && Mag(RolToegang.Beslissen))
+                                        {
+                                            <FluentButton Appearance="@(optie.Advies ? ButtonAppearance.Primary : ButtonAppearance.Outline)" Disabled="Opdracht" OnClick="@(() => BeslisAsync(incident.Id, optie.Optie))">@T["Zaal_Kies", O.Aantal(optie.Plekken)]</FluentButton>
+                                        }
+                                    </li>
+                                }
+                            </ul>
+                            @if (incident is { Gekozen: { } keuzeOptie, GekozenDoor: { } door, GekozenOp: { } op })
+                            {
+                                <p>@T["Zaal_Gekozen", T.Woord(keuzeOptie), door, O.TijdKort(op)]</p>
+                            }
+                            <a href="@Paden.Examen(examen.Id)">@T["Zaal_Examenprofiel"]</a>
+                        </FluentCard>
+                    }
+                </div>
+
+                @if (stoel is { } s)
+                {
+                    <aside class="rise-zijpaneel" aria-labelledby="paneel-kop" @key="s.Code">
+                        <div class="rise-zijpaneel__kop">
+                            <h2 id="paneel-kop">@T["Regie_Plek", s.Code]</h2>
+                            <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="@(() => Kies(null))">@T["Knop_Sluiten"]</FluentButton>
+                        </div>
+                        <p>
+                            <strong>@T.Woord(s.Toestand)</strong>
+                            @if (s.Punt != PlekPunt.Geen)
+                            {
+                                <span> · @T.Woord(s.Punt)</span>
+                            }
+                            @if (s.Sinds is { } sinds)
+                            {
+                                <span class="rise-zacht"> · @T["Zaal_Sinds", O.TijdKort(sinds)]</span>
+                            }
+                        </p>
+                        <dl class="rise-feiten">
+                            <dt>@T["Kolom_Groep"]</dt>
+                            <dd>@Groepsnaam(s.Groep, s.Groep == RegieGroepen.Reserve)</dd>
+                            <dt>@T["Kolom_Netwerk"]</dt>
+                            <dd>@s.Netwerk</dd>
+                            @if (s.Gemaakt is { } gemaakt)
+                            {
+                                <dt>@T["Zaal_Gemaakt"]</dt>
+                                <dd>@O.TijdKort(gemaakt)</dd>
+                            }
+                            <dt>@T["Kolom_Einde"]</dt>
+                            <dd>@O.Tijd(s.Einde)</dd>
+                        </dl>
+                        @if (s.Vervangbaar && Mag(RolToegang.PlekVervangen))
+                        {
+                            <FluentButton Appearance="ButtonAppearance.Primary" Disabled="Opdracht" aria-label="@T["Regie_VervangPlek", s.Code]" OnClick="@(() => VervangAsync(examen.Id, s.Code))">@T["Regie_Vervangen"]</FluentButton>
+                            <p class="rise-zacht">@Vervangtijd(s.Vervangen)</p>
+                            <p class="rise-toelichting">@T["Zaal_VervangUitleg"]</p>
+                        }
+                        @if (Mag(RolToegang.Verlengen) && s.Toestand != PlekToestand.Afgelopen)
+                        {
+                            <RedenKeuze Gekozen="_reden" OnKies="@(r => _reden = r)" />
+                            <MinutenKeuze Gekozen="_minuten" OnKies="@(m => _minuten = m)" />
+                            <FluentButton Appearance="ButtonAppearance.Outline" Disabled="Opdracht || _reden is null" OnClick="@(() => VerlengAsync(examen.Id, s.Code))">@T["Zaal_Verleng", _minuten]</FluentButton>
+                        }
+                    </aside>
+                }
+            </div>
+        </div>
+
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    private enum Weergave
+    {
+        Groepen,
+        Netwerken,
+        Lijst,
+    }
+
+    private Weergave _weergave;
+    private string? _examen;
+    private string? _groep;
+    private string? _plek;
+    private string? _examenVraag;
+    private string? _groepVraag;
+    private RedenCode? _reden;
+    private int _minuten = MinutenKeuze.Standaard;
+
+    [SupplyParameterFromQuery(Name = "examen")]
+    public string? ExamenVraag { get; set; }
+
+    [SupplyParameterFromQuery(Name = "groep")]
+    public string? GroepVraag { get; set; }
+
+    protected override string Pad => Adres(
+        "api/regie/zaal",
+        ("examen", _examen),
+        ("groep", _groep),
+        ("weergave", _weergave == Weergave.Lijst ? "lijst" : null));
+
+    protected override Task OnParametersSetAsync()
+    {
+        if (ExamenVraag != _examenVraag || GroepVraag != _groepVraag)
+        {
+            (_examenVraag, _groepVraag) = (ExamenVraag, GroepVraag);
+            (_examen, _groep, _plek) = (ExamenVraag, GroepVraag, null);
+        }
+
+        return base.OnParametersSetAsync();
+    }
+
+    protected override void Geladen()
+    {
+        base.Geladen();
+
+        // Wat de server zelf koos blijft staan, zodat een verversing niet naar een ander examen of een andere groep springt.
+        _examen ??= Waarde?.Examen?.Id;
+        _groep ??= Waarde?.Groep?.Naam;
+        OnthoudPad();
+    }
+
+    private Task KiesExamenAsync(string? examen)
+    {
+        (_examen, _groep, _plek) = (examen, null, null);
+        return HerlaadAsync();
+    }
+
+    private Task KiesGroepAsync(string groep)
+    {
+        (_groep, _plek) = (groep, null);
+        return HerlaadAsync();
+    }
+
+    private Task KiesWeergaveAsync(Weergave weergave)
+    {
+        (_weergave, _plek) = (weergave, null);
+        return HerlaadAsync();
+    }
+
+    private void Kies(string? plek)
+    {
+        (_plek, _reden, _minuten) = (plek, null, MinutenKeuze.Standaard);
+    }
+
+    private RegiePlekDto? Gekozen(RegieZaalDto gegevens) =>
+        (_weergave == Weergave.Lijst ? gegevens.Lijst : gegevens.Groep?.Stoelen)?.FirstOrDefault(p => p.Code == _plek);
+
+    private string Ingedrukt(Weergave weergave) => _weergave == weergave ? "true" : "false";
+
+    private string Groepsnaam(string groep, bool reserve) => reserve ? T.Woord(PlekToestand.Reserve) : groep;
+
+    // De vaste spatie houdt woord en aantal bij elkaar; een reservegroep heeft geen "bezig 0" nodig.
+    private string Kort(PlekTellingDto telling) =>
+        string.Join(" · ", PlekTelling.Delen(telling)
+            .Where(d => d.Aantal > 0)
+            .Select(d => $"{O.Aantal(d.Aantal)}\u00a0{T.Woord(d.Toestand).Replace(' ', '\u00a0')}"));
+
+    private string Groepsregel(RegieGroepDetailDto groep) => groep.LaterEinde is { } later && groep.LaterPlekken > 0
+        ? T["Zaal_GroepLater", groep.Netwerk, O.Aantal(groep.Plekken), O.Tijd(later), O.Aantal(groep.LaterPlekken), O.Tijd(groep.Einde)]
+        : T["Zaal_Groep", groep.Netwerk, O.Aantal(groep.Plekken), O.Tijd(groep.Einde)];
+
+    private static IReadOnlyList<ZaalPlekDto> Stoelen(RegieGroepDetailDto groep) =>
+        [.. groep.Stoelen.Select(p => new ZaalPlekDto(p.Code, p.Toestand))];
+
+    private string Punt(RegiePlekDto plek) => plek.Punt == PlekPunt.Geen ? "–" : T.Woord(plek.Punt);
+
+    private Task VervangAsync(string examen, string plek) =>
+        DoeAsync("api/regie/plek/vervangen", new VervangOpdrachtDto(examen, plek, null));
+
+    private async Task VerlengAsync(string examen, string plek)
+    {
+        if (_reden is { } reden && await DoeAsync("api/regie/plek/verlengen", new VerlengOpdrachtDto(examen, plek, _minuten, reden)) is not null)
+        {
+            _reden = null;
+        }
+    }
+
+    private Task BeslisAsync(string id, IncidentOptie optie) => DoeAsync("api/regie/incident", new IncidentKeuzeDto(id, optie));
+}

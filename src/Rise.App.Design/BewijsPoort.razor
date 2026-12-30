@@ -2,17 +2,7 @@
 @inject ITeksten T
 
 <div class="rise-bewijs" role="group" aria-label="@T["Bewijs_Groep_Label"]">
-    @if (Bewijs.BewezenGereed && Bewijs.GereedSinds is { } sinds)
-    {
-        <span class="rise-bewijs__uitkomst rise-groen" data-bewezen="ja">
-            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5" /><path d="M5 8.2 L7.2 10.4 L11 5.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
-            @T["Bewijs_Gereed", T.Opmaak.TijdKort(sinds)]
-        </span>
-    }
-    else
-    {
-        <span class="rise-bewijs__uitkomst rise-neutraal" data-bewezen="nee">@T["Bewijs_NogNiet"]</span>
-    }
+    <BewijsUitkomst Sinds="@(Bewijs.BewezenGereed ? Bewijs.GereedSinds : null)" />
     <ul class="rise-bewijs__lagen">
         @foreach (var laag in Bewijs.Lagen)
         {

@@ -34,7 +34,8 @@ builder.Services.AddSingleton(diensten =>
         klok,
         new DemoRooster(wereld),
         new DemoSchil(wereld),
-        new DemoCapaciteit(wereld));
+        new DemoCapaciteit(wereld),
+        new DemoRegie(wereld));
 });
 
 var app = builder.Build();

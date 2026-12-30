@@ -60,11 +60,16 @@
         }
     }
 
-    // De zaal en het zoeken op een plek horen bij de Regiekamer, die er nog niet is.
-    private static IReadOnlyList<ZoekTrefferDto> Bestaand(IReadOnlyList<ZoekTrefferDto> treffers) =>
+    // De zaal en het zoeken op een plek alleen voor wie ze in de Regiekamer mag openen.
+    private IReadOnlyList<ZoekTrefferDto> Bestaand(IReadOnlyList<ZoekTrefferDto> treffers) =>
     [
         .. treffers
-            .Where(t => t.Soort is ZoekSoort.Examen or ZoekSoort.Netwerk)
+            .Where(t => t.Soort switch
+            {
+                ZoekSoort.Groep => Gebruiker.Mag(RolToegang.RegieOverzicht),
+                ZoekSoort.Plek => Gebruiker.Mag(RolToegang.RegieZoeken),
+                _ => true,
+            })
             .Select(t => t with { Pad = t.Soort == ZoekSoort.Netwerk ? Paden.Netwerken : t.Pad.TrimStart('/') }),
     ];
 

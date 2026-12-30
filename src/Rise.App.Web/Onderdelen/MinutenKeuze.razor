@@ -1,0 +1,25 @@
+@inject ITeksten T
+
+<label class="rise-veld">
+    <span>@T["Regie_Minuten"]</span>
+    <select @onchange="@(e => OnKies.InvokeAsync(Lees(e.Value)))">
+        @foreach (var minuten in Keuzes)
+        {
+            <option value="@minuten" selected="@(minuten == Gekozen)">@minuten</option>
+        }
+    </select>
+</label>
+
+@code {
+    public const int Standaard = 10;
+
+    private static readonly int[] Keuzes = [5, Standaard, 15, 20, 30, 45, 60];
+
+    [Parameter]
+    public int Gekozen { get; set; } = Standaard;
+
+    [Parameter]
+    public EventCallback<int> OnKies { get; set; }
+
+    private static int Lees(object? waarde) => int.TryParse(waarde as string, out var minuten) ? minuten : Standaard;
+}

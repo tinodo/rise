@@ -1,0 +1,85 @@
+@page "/regie/zak"
+@inherits RegiePagina<RegieNuDto>
+
+<PageTitle>@T["Zak_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Zak_Titel"]</h1>
+    @if (Waarde is { } kop)
+    {
+        <LeeftijdBadge ObservedAt="kop.GemetenOp" Nu="Nu" />
+    }
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        <div class="rise-zak">
+            @if (gegevens.Examens.Count == 0)
+            {
+                <FluentCard Class="rise-paneel">
+                    <p>@T["RegieNu_GeenExamen"]</p>
+                    @if (gegevens.EerstvolgendeDag is { } dag)
+                    {
+                        <p class="rise-zacht">@T["Regie_Eerstvolgende", O.Datum(dag)]</p>
+                    }
+                </FluentCard>
+            }
+            else
+            {
+                foreach (var examen in gegevens.Examens)
+                {
+                    <FluentCard Class="rise-paneel" @key="examen.Id">
+                        <h2>@examen.Naam</h2>
+                        <p><Gereedheid Bewijs="examen.Bewijs" Start="examen.Start" /></p>
+                        <PlekTelling Telling="examen.Telling" />
+                    </FluentCard>
+                }
+
+                if (gegevens.Uitzonderingen.Count > 0)
+                {
+                    var u = gegevens.Uitzonderingen[0];
+                    <FluentCard Class="rise-paneel">
+                        <h2>@T["Regie_Plek", u.Plek] · @T.Woord(u.Toestand)</h2>
+                        <p>@T["Regie_Plaats", u.Examen, u.Groep, u.Netwerk]</p>
+                        <p class="rise-zacht">@T["Regie_Sinds", T.Woord(u.Punt), O.TijdKort(u.Sinds)]</p>
+                        @if (u.Vervangen is { } duur && Mag(RolToegang.PlekVervangen))
+                        {
+                            <FluentButton Appearance="ButtonAppearance.Primary" Disabled="Opdracht" OnClick="@(() => VervangAsync(u.ExamenId, u.Plek))">@T["Regie_VervangPlek", u.Plek]</FluentButton>
+                            <p class="rise-zacht">@Vervangtijd(duur)</p>
+                        }
+                    </FluentCard>
+                }
+            }
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["RegieNu_Besluiten"]</h2>
+                @if (gegevens.Besluiten.Count == 0)
+                {
+                    <p>@T["Regie_NietsOpen"]</p>
+                }
+                else
+                {
+                    <ul class="rise-lijst">
+                        @foreach (var besluit in gegevens.Besluiten)
+                        {
+                            <li @key="besluit.Id">
+                                <a href="regie/besluit">@T["Regie_BesluitRegel", besluit.Examen, O.Aantal(besluit.Plekken)]</a>
+                                <span class="rise-zacht">@T["Regie_BeslisVoor", O.TijdKort(besluit.UiterlijkeKeuzetijd), besluit.Eigenaar]</span>
+                            </li>
+                        }
+                    </ul>
+                }
+            </FluentCard>
+        </div>
+
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    protected override string Pad => "api/regie/nu";
+
+    private Task VervangAsync(string examen, string plek) =>
+        DoeAsync("api/regie/plek/vervangen", new VervangOpdrachtDto(examen, plek, null));
+}

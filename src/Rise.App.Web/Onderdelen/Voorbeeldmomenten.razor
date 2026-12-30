@@ -1,0 +1,20 @@
+@inject ITeksten T
+@inject Tijdkeuze Tijdreis
+
+@if (Momenten.Count > 0)
+{
+    <div class="rise-stapknoppen rise-momenten" role="group" aria-label="@T["Voorbeeld_Momenten"]">
+        <span class="rise-zacht">@T["Voorbeeld_Momenten"]</span>
+        @foreach (var moment in Momenten)
+        {
+            <FluentButton Appearance="ButtonAppearance.Outline" OnClick="() => Tijdreis.Kies(moment.Moment)">
+                @T.Bericht(moment.Naam) · @T.Opmaak.DatumKort(DateOnly.FromDateTime(moment.Moment.DateTime)) @T.Opmaak.TijdKort(moment.Moment)
+            </FluentButton>
+        }
+    </div>
+}
+
+@code {
+    [Parameter, EditorRequired]
+    public IReadOnlyList<VoorbeeldMomentDto> Momenten { get; set; } = [];
+}

@@ -1,0 +1,142 @@
+@page "/regie/groep"
+@inherits RegiePagina<RegieGroepStandDto>
+
+<PageTitle>@T["Toezicht_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Toezicht_Titel"]</h1>
+    @if (Waarde is { } kop)
+    {
+        <LeeftijdBadge ObservedAt="kop.GemetenOp" Nu="Nu" />
+        @if (kop.Keuzes.Count > 1)
+        {
+            <label class="rise-veld rise-paginakop__acties">
+                <span>@T["Kolom_Groep"]</span>
+                <select @onchange="@(e => KiesAsync(e.Value as string))">
+                    @foreach (var keuze in kop.Keuzes)
+                    {
+                        <option value="@Sleutel(keuze.ExamenId, keuze.Groep)" selected="@(keuze.ExamenId == kop.Groep?.ExamenId && keuze.Groep == kop.Groep?.Groep)">@T["Toezicht_Keuze", keuze.Examen, keuze.Groep]</option>
+                    }
+                </select>
+            </label>
+        }
+    }
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { Groep: null } leeg)
+    {
+        <FluentCard Class="rise-paneel">
+            <p>@T["RegieNu_GeenExamen"]</p>
+        </FluentCard>
+        <Voorbeeldmomenten Momenten="leeg.Voorbeeldmomenten" />
+    }
+    else if (Waarde is { Groep: { } groep } gegevens)
+    {
+        <div class="rise-kolom rise-zaal">
+            <p class="rise-actie__naam">@Regel(groep)</p>
+            <p><BewijsUitkomst Sinds="groep.BewezenGereedSinds" /></p>
+            <PlekTelling Telling="groep.Telling" Surveillant="true" />
+
+            @if (groep.Zaalbericht is { } bericht)
+            {
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Toezicht_Zaalbericht"]</h2>
+                    <p>@T.Bericht(bericht.Tekst)</p>
+                    <p class="rise-zacht">@T["Besluit_Verstuurd", O.TijdKort(bericht.VerstuurdOp)]</p>
+                </FluentCard>
+            }
+
+            <Stoelenplan Plekken="groep.Stoelen" Gekozen="@_plek" Surveillant="true" Groot="true" OnKies="@(c => _plek = c)" />
+
+            <div class="rise-keuzes rise-actiebalk">
+                @if (Plek(groep) is { } plek)
+                {
+                    <FluentButton Appearance="ButtonAppearance.Primary" Disabled="Opdracht" OnClick="@(() => MeldAsync(groep, plek.Code))">@T["Toezicht_MeldPlek", plek.Code]</FluentButton>
+                }
+                <FluentButton Appearance="@(Plek(groep) is null ? ButtonAppearance.Primary : ButtonAppearance.Outline)" Disabled="Opdracht" OnClick="@(() => MeldAsync(groep, null))">@T["Toezicht_Hulp"]</FluentButton>
+            </div>
+
+            @if (groep.Hulpvragen.Count > 0)
+            {
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Toezicht_Vragen"]</h2>
+                    <ul class="rise-lijst">
+                        @foreach (var vraag in groep.Hulpvragen)
+                        {
+                            <li @key="vraag.Id">
+                                <span class="rise-actie__naam">@(vraag.Plek is { } code ? T["Regie_HulpPlek", code] : T["Regie_HulpGroep", vraag.Groep])</span>
+                                <span class="rise-zacht">@O.TijdKort(vraag.Tijdstip) · @(vraag.GezienOp is { } gezien ? T["Regie_GezienOm", O.TijdKort(gezien)] : T["Toezicht_NogNietGezien"])</span>
+                            </li>
+                        }
+                    </ul>
+                </FluentCard>
+            }
+        </div>
+
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    private string? _examen;
+    private string? _groep;
+    private string? _plek;
+    private string? _examenVraag;
+    private string? _groepVraag;
+
+    [SupplyParameterFromQuery(Name = "examen")]
+    public string? ExamenVraag { get; set; }
+
+    [SupplyParameterFromQuery(Name = "groep")]
+    public string? GroepVraag { get; set; }
+
+    protected override string Pad => Adres("api/regie/groep", ("examen", _examen), ("groep", _groep));
+
+    protected override Task OnParametersSetAsync()
+    {
+        if (ExamenVraag != _examenVraag || GroepVraag != _groepVraag)
+        {
+            (_examenVraag, _groepVraag) = (ExamenVraag, GroepVraag);
+            (_examen, _groep, _plek) = (ExamenVraag, GroepVraag, null);
+        }
+
+        return base.OnParametersSetAsync();
+    }
+
+    protected override void Geladen()
+    {
+        base.Geladen();
+        _examen ??= Waarde?.Groep?.ExamenId;
+        _groep ??= Waarde?.Groep?.Groep;
+        OnthoudPad();
+    }
+
+    private static string Sleutel(string examen, string groep) => $"{examen}|{groep}";
+
+    private Task KiesAsync(string? sleutel)
+    {
+        var delen = (sleutel ?? string.Empty).Split('|', 2);
+        if (delen.Length != 2)
+        {
+            return Task.CompletedTask;
+        }
+
+        (_examen, _groep, _plek) = (delen[0], delen[1], null);
+        return HerlaadAsync();
+    }
+
+    private ZaalPlekDto? Plek(ZaalstandDto groep) => groep.Stoelen.FirstOrDefault(p => p.Code == _plek);
+
+    private string Regel(ZaalstandDto groep) => groep.LaterEinde is { } later && groep.LaterPlekken > 0
+        ? T["Toezicht_GroepLater", groep.Groep, groep.Examen, O.Aantal(groep.Plekken), O.Tijd(later), O.Aantal(groep.LaterPlekken), O.Tijd(groep.Einde)]
+        : T["Toezicht_Groep", groep.Groep, groep.Examen, O.Aantal(groep.Plekken), O.Tijd(groep.Einde)];
+
+    private async Task MeldAsync(ZaalstandDto groep, string? plek)
+    {
+        if (await DoeAsync("api/regie/hulp", new HulpOpdrachtDto(groep.ExamenId, groep.Groep, plek)) is not null)
+        {
+            _plek = null;
+        }
+    }
+}
