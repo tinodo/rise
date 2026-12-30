@@ -209,8 +209,8 @@ function Get-DiskControllerStartVersion {
 
 $script:DiskControllerFeatureName = 'DiskControllerTypes'
 
-# Wat de definitie nu aan schijfcontrollers heeft, uit de lijst features die `az sig image-definition show --query features` geeft: $null zonder de feature
-# DiskControllerTypes, anders de typen (SCSI, NVMe) en de eerste versie die ze ondersteunt ('' als de definitie er geen noemt). Een waarde die de pipeline niet kent, is een fout:
+# Wat de definitie nu aan schijfcontrollers heeft, uit de lijst features van de definitie (properties.features van de REST-lezing, zie Get-LiveDiskControllerFeature): $null zonder de feature
+# DiskControllerTypes, anders de typen (SCSI, NVMe) en de eerste versie die ze ondersteunt ('' als de lijst er geen noemt). Een waarde die de pipeline niet kent, is een fout:
 # wat ze niet begrijpt, kan ze niet behouden, en een uitrol die de feature weglaat, weigert Azure.
 function ConvertTo-DiskControllerFeatureState {
     [CmdletBinding()]
@@ -253,11 +253,13 @@ function ConvertTo-DiskControllerFeatureState {
 # De feature DiskControllerTypes voor de uitrol van de definitie in een gallery: wat de configuratie vraagt (diskControllers) samengevoegd met wat de definitie al heeft
 # ($Live, zie ConvertTo-DiskControllerFeatureState; $null als de definitie of de feature er niet is). Gemeten op 30 december 2026 (az rest, API 2026-03-03, op een weggooidefinitie):
 # NVMe toevoegen aan een bestaande definitie lukt alleen met startsAtVersion; dezelfde uitrol nog eens, en startsAtVersion verhogen of verlagen, lukken; een uitrol die de feature
-# WEGLAAT wordt geweigerd, ook met allowUpdateImage. Daarom wordt er nooit iets weggelaten:
+# WEGLAAT wordt geweigerd, ook met allowUpdateImage. En gemeten na run 52612572441 (az rest GET voor en na): een uitrol die de feature met haar waarde stuurt maar ZONDER startsAtVersion,
+# wordt geaccepteerd en WIST de startversie van de definitie. Daarom verliest de uitrol nooit iets van wat de definitie heeft, ook de startversie niet:
 # - de definitie heeft de feature niet: de configuratie bepaalt (alleen SCSI geeft geen feature, NVMe geeft SCSI,NVMe vanaf de startversie van de configuratie);
-# - de definitie heeft de feature en de configuratie noemt geen NVMe of een latere start: de definitie wint, met een waarschuwing; de pipeline verhoogt de start nooit;
-# - de configuratie noemt een eerdere start: de start wordt verlaagd.
-# FromConfig is waar als de start uit de configuratie komt: de versie van de run moet hem halen (Assert-DiskControllerStartReached). Features is de lijst voor gallery.bicep.
+# - de definitie heeft de feature en de configuratie noemt geen NVMe of een latere start: de definitie wint, met haar waarde en haar startversie zoals ze zijn, en een waarschuwing; de pipeline verhoogt de start nooit;
+# - de configuratie noemt een eerdere start: de start wordt verlaagd;
+# - de definitie noemt NVMe zonder startversie: de run stopt, want de pipeline weet dan niet wat ze moet behouden en een uitrol zonder startversie kan iets wissen.
+# FromConfig is waar als de start uit de configuratie komt: de versie van de run moet hem halen (Assert-DiskControllerStartReached). Features is de lijst voor gallery.bicep. Gallery is alleen voor de melding.
 function Resolve-DiskControllerFeature {
     [CmdletBinding()]
     param(
@@ -265,7 +267,9 @@ function Resolve-DiskControllerFeature {
         [object] $Config,
 
         [AllowNull()]
-        [object] $Live = $null
+        [object] $Live = $null,
+
+        [string] $Gallery = ''
     )
 
     $wanted = @(Get-DiskControllerSetting -Config $Config)
@@ -283,33 +287,27 @@ function Resolve-DiskControllerFeature {
     if ($null -ne $Live) {
         $include = $true
         $liveStart = [string] $Live.StartsAtVersion
-        $liveText = $(if ($liveStart -ne '') { "NVMe vanaf $liveStart" } else { 'NVMe vanaf de eerste versie (de definitie noemt geen startversie)' })
         $liveHasNvme = @($Live.Types) -ccontains 'NVMe'
+        if ($liveHasNvme -and $liveStart -eq '') {
+            throw "$(if ($Gallery -ne '') { "Gallery ${Gallery}: " })de definitie noemt NVMe zonder startversie (het antwoord van Azure heeft geen startsAtVersion bij DiskControllerTypes). De pipeline weet dan niet wat ze moet behouden, en een uitrol zonder startversie wist die van de definitie (gemeten op 30 december 2026, na run 52612572441). Herstel de startversie van NVMe op de definitie (een PUT met startsAtVersion, zie image/build/README.md, sectie NVMe) en start de bouw opnieuw. Er is niets gemaakt."
+        }
         if (-not $wantsNvme) {
             $types = @($Live.Types)
             $start = $liveStart
             $fromConfig = $false
             $source = 'zo staat het in de definitie'
-            $warning = $(if ($liveHasNvme) { "de definitie houdt ${liveText}: een feature is niet te verwijderen (de configuratie noemt geen NVMe)." } else { 'de definitie heeft de feature DiskControllerTypes al (alleen SCSI): een feature is niet te verwijderen, dus de pipeline laat haar staan.' })
+            $warning = $(if ($liveHasNvme) { "de definitie houdt NVMe vanaf ${liveStart}: een feature is niet te verwijderen (de configuratie noemt geen NVMe)." } else { 'de definitie heeft de feature DiskControllerTypes al (alleen SCSI): een feature is niet te verwijderen, dus de pipeline laat haar staan.' })
         }
         elseif ($liveHasNvme) {
-            if ($liveStart -eq '') {
-                $start = ''
+            $order = Compare-ImageVersion -Left $wantedStart -Right $liveStart
+            if ($order -lt 0) {
+                $source = "uit de configuratie, de start is verlaagd van $liveStart"
+            }
+            elseif ($order -gt 0) {
+                $start = $liveStart
                 $fromConfig = $false
                 $source = 'zo staat het in de definitie'
-                $warning = "de definitie houdt $liveText; de configuratie noemt NVMe vanaf $wantedStart en de pipeline voegt daar geen startversie aan toe."
-            }
-            else {
-                $order = Compare-ImageVersion -Left $wantedStart -Right $liveStart
-                if ($order -lt 0) {
-                    $source = "uit de configuratie, de start is verlaagd van $liveStart"
-                }
-                elseif ($order -gt 0) {
-                    $start = $liveStart
-                    $fromConfig = $false
-                    $source = 'zo staat het in de definitie'
-                    $warning = "de definitie houdt NVMe vanaf $liveStart; de configuratie noemt een latere start ($wantedStart) en de pipeline verhoogt de start nooit."
-                }
+                $warning = "de definitie houdt NVMe vanaf $liveStart; de configuratie noemt een latere start ($wantedStart) en de pipeline verhoogt de start nooit."
             }
         }
     }

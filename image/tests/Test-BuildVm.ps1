@@ -477,6 +477,12 @@ function Invoke-FakeCommand {
         }
         'vm list' { return New-Answer -Json $(if ($vm.Exists) { '["vm-risebuild"]' } else { '[]' }) }
         'sig image-version list' { return New-Answer -Json (ConvertTo-Json -InputObject @($o.ExistingVersions) -Compress) }
+        'rest get' {
+            # De lezing van de definitie voor de uitrol (az rest, GET): een definitie met alleen SecurityType, zoals gallery.bicep haar maakt.
+            $url = [string] (Get-OptionValue -Arguments $Arguments -Name '--url')
+            $definitionName = ($url -split '/images/')[1] -replace '\?.*$', ''
+            return New-Answer -Json ('{"name":"' + $definitionName + '","properties":{"features":[{"name":"SecurityType","value":"TrustedLaunchSupported"}]}}')
+        }
         'sig image-version create' {
             $gallery = Get-OptionValue -Arguments $Arguments -Name '--gallery-name'
             $vm.VersionArgs.Add(@($Arguments))
