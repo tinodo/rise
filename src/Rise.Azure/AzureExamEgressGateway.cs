@@ -34,6 +34,7 @@ public sealed class AzureExamEgressGateway : IExamEgressGateway
     private const string CollectionPrefix = "rise-";
     private const int MaximumAttempts = 5;
     private const int MaximumPages = 100;
+    private const string NotRead = "Azure refused to read the network or the firewall.";
     private static readonly TimeSpan WriteTimeout = TimeSpan.FromMinutes(10);
     private static readonly string[] BusyMarkers =
         ["InProgress", "NotAllowedWhenUpdating", "AnotherOperation", "priority"];
@@ -88,7 +89,7 @@ public sealed class AzureExamEgressGateway : IExamEgressGateway
         var calls = new ArmCalls(client);
         var assessment = await AssessAsync(calls, request, cancellationToken).ConfigureAwait(false);
         return assessment is null
-            ? calls.Failure<IReadOnlyList<ExamEgressFinding>>()
+            ? Refused<IReadOnlyList<ExamEgressFinding>>(calls, NotRead)
             : calls.Success<IReadOnlyList<ExamEgressFinding>>(assessment.Findings);
     }
 
@@ -101,7 +102,7 @@ public sealed class AzureExamEgressGateway : IExamEgressGateway
         var assessment = await AssessAsync(calls, request, cancellationToken).ConfigureAwait(false);
         if (assessment is null)
         {
-            return calls.Failure<IReadOnlyList<ExamEgressFinding>>();
+            return Refused<IReadOnlyList<ExamEgressFinding>>(calls, NotRead);
         }
 
         if (assessment.Findings.Any(finding => finding.Blocking))
@@ -140,9 +141,10 @@ public sealed class AzureExamEgressGateway : IExamEgressGateway
 
             if (attempt >= MaximumAttempts || !IsTransient(written))
             {
-                return calls.Failure<IReadOnlyList<ExamEgressFinding>>(
-                    written.ReadErrorCode() ?? "EgressRulesNotWritten",
-                    written.ReadErrorMessage());
+                return Refused<IReadOnlyList<ExamEgressFinding>>(
+                    calls,
+                    "Azure did not accept the rules of the exam.",
+                    written.ReadErrorCode() ?? "EgressRulesNotWritten");
             }
 
             await delay(written.RetryAfter ?? TimeSpan.FromSeconds(15 * attempt), cancellationToken)
@@ -152,7 +154,7 @@ public sealed class AzureExamEgressGateway : IExamEgressGateway
                 var again = await AssessAsync(calls, request, cancellationToken).ConfigureAwait(false);
                 if (again is null)
                 {
-                    return calls.Failure<IReadOnlyList<ExamEgressFinding>>();
+                    return Refused<IReadOnlyList<ExamEgressFinding>>(calls, NotRead);
                 }
 
                 if (again.Findings.Any(finding => finding.Blocking))
@@ -168,7 +170,7 @@ public sealed class AzureExamEgressGateway : IExamEgressGateway
         var current = await ReadAsync(calls, uri, cancellationToken).ConfigureAwait(false);
         if (current is null)
         {
-            return calls.Failure<IReadOnlyList<ExamEgressFinding>>();
+            return Refused<IReadOnlyList<ExamEgressFinding>>(calls, NotRead);
         }
 
         if (!Is(current["properties"]?["provisioningState"], "Succeeded")
@@ -198,7 +200,7 @@ public sealed class AzureExamEgressGateway : IExamEgressGateway
 
         if (!current.Succeeded)
         {
-            return calls.Failure<bool>();
+            return Refused<bool>(calls, NotRead);
         }
 
         if (!IsOwnGroup(Parse(current)))
@@ -231,9 +233,10 @@ public sealed class AzureExamEgressGateway : IExamEgressGateway
 
             if (attempt >= MaximumAttempts || !IsTransient(removal))
             {
-                return calls.Failure<bool>(
-                    removal.ReadErrorCode() ?? "EgressRulesNotRemoved",
-                    removal.ReadErrorMessage());
+                return Refused<bool>(
+                    calls,
+                    "Azure did not remove the rules of the exam.",
+                    removal.ReadErrorCode() ?? "EgressRulesNotRemoved");
             }
 
             await delay(removal.RetryAfter ?? TimeSpan.FromSeconds(15 * attempt), cancellationToken)
@@ -249,8 +252,13 @@ public sealed class AzureExamEgressGateway : IExamEgressGateway
 
         return after.Succeeded
             ? calls.Failure<bool>("EgressRulesStillPresent", "The rule collection group still exists after the delete request.")
-            : calls.Failure<bool>();
+            : Refused<bool>(calls, NotRead);
     }
+
+    // Azure's error texts can name resources of the hub, and reports and logs may be public:
+    // keep Azure's error code, never its text.
+    private static PortCallResult<T> Refused<T>(ArmCalls calls, string message, string? code = null) =>
+        calls.Failure<T>(code, message);
 
     // Null means a read failed; the last response in calls says why.
     private async Task<Assessment?> AssessAsync(

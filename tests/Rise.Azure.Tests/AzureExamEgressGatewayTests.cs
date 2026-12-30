@@ -128,6 +128,20 @@ public sealed class AzureExamEgressGatewayTests
         Assert.AreEqual(Group, azure.Requests.Single(request => request.Method == HttpMethod.Delete).Path);
     }
 
+    [TestMethod]
+    public async Task A_refused_read_keeps_Azures_code_but_not_its_text()
+    {
+        var azure = HealthyHub();
+        azure.Forbidden = Policy;
+
+        var result = await Gateway(azure).EnsureAsync(Request, CancellationToken.None);
+
+        Assert.IsFalse(result.Succeeded);
+        Assert.AreEqual("AuthorizationFailed", result.AzureErrorCode);
+        Assert.AreEqual("Azure refused to read the network or the firewall.", result.AzureErrorMessage);
+        Assert.IsFalse(azure.Requests.Any(request => request.Method != HttpMethod.Get));
+    }
+
     private const string DenyPrivate = """
         {"properties":{"priority":100,"direction":"Outbound","access":"Deny","protocol":"*",
         "sourceAddressPrefix":"*","sourcePortRange":"*","destinationPortRange":"*",
@@ -187,6 +201,8 @@ public sealed class AzureExamEgressGatewayTests
 
         public List<(HttpMethod Method, string Path, string? Body)> Requests { get; } = [];
 
+        public string? Forbidden { get; set; }
+
         public void Set(string path, string json) => resources[path] = WithName(path, json);
 
         protected override async Task<HttpResponseMessage> SendAsync(
@@ -198,6 +214,13 @@ public sealed class AzureExamEgressGatewayTests
                 ? null
                 : await request.Content.ReadAsStringAsync(cancellationToken);
             Requests.Add((request.Method, path, body));
+            if (path.Equals(Forbidden, StringComparison.OrdinalIgnoreCase))
+            {
+                return QueueHandler.Json(
+                    HttpStatusCode.Forbidden,
+                    """{"error":{"code":"AuthorizationFailed","message":"No access to resourceGroups/rg-hub."}}""");
+            }
+
             if (path.Contains("/operations/", StringComparison.Ordinal))
             {
                 return QueueHandler.Json(HttpStatusCode.OK, """{"status":"Succeeded"}""");
