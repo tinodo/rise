@@ -450,7 +450,7 @@ Invoke-ImageTest -Name 'Firewall: de lokale gebruiker van een regel (SYSTEM) wor
     Assert-Equal '' (ConvertTo-RiseFirewallDetail -Rule $rule -Port $null -Address $null -Application $null -Service $null).LocalUser 'zonder filter is LocalUser leeg (en dat is Any)'
 
     $plan = @([pscustomobject]@{ Operation = 'CreateRule'; Name = 'rise-wireserver-system'; DisplayName = 'x'; Description = ''; Direction = 'Outbound'; Action = 'Allow'; Protocol = 'TCP'; RemoteAddress = [string[]] @('168.63.129.16'); RemotePort = [string[]] @('80', '32526'); Service = $null; Program = $null; LocalUser = 'D:(A;;CC;;;S-1-5-18)'; Hosts = @(); Profile = 'Any'; Enabled = 'True' })
-    $expected = @(Get-RiseExpectedFirewallRules -Plan $plan)
+    $expected = Get-RiseExpectedFirewallRules -Plan $plan
     Assert-Equal 'D:(A;;CC;;;S-1-5-18)' $expected[0].localUser 'het plan legt de gebruiker vast'
     Assert-True ($null -eq $expected[0].service -and $null -eq $expected[0].program) 'en geen service of programma'
 }

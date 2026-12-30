@@ -378,7 +378,9 @@ function New-LiveClosingPlan {
     $plan = New-Object System.Collections.Generic.List[object]
     # Deze test hangt niet af van de trefwoorden van Windows (een runner is geen Windows 11; Live-FirewallKeywords meet die): een regel met een host
     # krijgt hier de adressen van de nepresolver als vaste adressen, zoals de plannen van voor de trefwoorden.
-    foreach ($step in @(ConvertTo-LiveLiteralPlan -Plan @($BasePlan) -Addresses $fakeAddresses)) {
+    # Eerst toewijzen: ConvertTo-LiveLiteralPlan geeft een lijst met een komma terug, en @(...) daaromheen maakt daar een element van.
+    $literal = ConvertTo-LiveLiteralPlan -Plan @($BasePlan) -Addresses $fakeAddresses
+    foreach ($step in $literal) {
         if (@('RemoveRiseRules', 'CreateRule') -ccontains [string] $step.Operation) { $plan.Add($step) }
     }
     $plan.Add((New-LiveKeepStep -Name 'rise-live-keep-1' -Address @('0.0.0.0-168.63.129.15')))

@@ -231,7 +231,8 @@ Invoke-ImageTest -Name 'Gegevens: de lockdown herhaalt geen beleid en zet de opd
     foreach ($value in @($data.oneDrive.defaultUser.runValues)) {
         Assert-True ($value.key -like 'Software\Microsoft\Windows\CurrentVersion\Run') 'alleen de Run-sleutel van de Default-hive'
     }
-    Assert-True (@(Get-AllItems | Where-Object { $null -ne $_.PSObject.Properties['name'] -and $_.name -eq 'DisableFileSyncNGSC' }).Count -eq 0) 'het beleid van OneDrive staat in windows.json en niet hier'
+    $allItems = Get-AllItems
+    Assert-True (@($allItems | Where-Object { $null -ne $_.PSObject.Properties['name'] -and $_.name -eq 'DisableFileSyncNGSC' }).Count -eq 0) 'het beleid van OneDrive staat in windows.json en niet hier'
 
     # De pakketten die windows.json met beleid tegen terugkeer blokkeert, moeten de lockdown ook verwijderen.
     $windows = Get-Content -LiteralPath (Join-Path $imageRoot 'policy\registry\windows.json') -Raw | ConvertFrom-Json

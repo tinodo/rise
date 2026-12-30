@@ -668,7 +668,8 @@ Invoke-ImageTest -Name 'Lezer: een afgekapt, ontbrekend of ongeldig resultaat te
     Assert-True (-not (Test-RiseAcceptanceResult -Json ($good.Substring(0, $good.Length - 1) + ',"padding":"' + ('x' * 3600) + '"}'))) 'te groot voor Run Command'
     Assert-True (Test-RiseAcceptanceResult -Json $good -RequiredIds (Get-RiseAttackIds)) 'dezelfde lijst expliciet meegegeven'
     Assert-True (-not (Test-RiseAcceptanceResult -Json $good -RequiredIds @('cmd', 'wsl'))) 'een kleinere verwachte set: de extra pogingen in het resultaat horen er niet bij'
-    Assert-True (-not (Test-RiseAcceptanceResult -Json $good -RequiredIds (@(Get-RiseAttackIds) + 'bestaat-niet'))) 'een verwachte poging ontbreekt in het resultaat'
+    $attackIds = Get-RiseAttackIds
+    Assert-True (-not (Test-RiseAcceptanceResult -Json $good -RequiredIds (@($attackIds) + 'bestaat-niet'))) 'een verwachte poging ontbreekt in het resultaat'
 
     # De set en de uitkomsten: elke code heeft een toegestane uitkomst, het aantal en de set kloppen.
     $document = $good | ConvertFrom-Json
