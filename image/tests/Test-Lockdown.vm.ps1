@@ -11,12 +11,12 @@ $dataFile = Join-Path (Get-ImageRoot) 'policy\lockdown.json'
 $realData = Get-Content -LiteralPath $dataFile -Raw | ConvertFrom-Json
 
 $expectedSteps = @(
-    'appx-provisioned', 'appx-installed', 'onedrive', 'services', 'features', 'capabilities', 'audit', 'user-rights',
+    'appx-provisioned', 'appx-installed', 'onedrive', 'services', 'tasks', 'features', 'capabilities', 'audit', 'user-rights',
     'temp-files', 'logs', 'state-empty', 'event-logs', 'remove-staging'
 )
 $writeProviders = @(
     'RemoveProvisionedApp', 'RemoveInstalledApp', 'RunProgram', 'TestDefaultUserValue', 'RemoveDefaultUserValue',
-    'DisableService', 'DisableFeature', 'RemoveCapability', 'ClearEventLog', 'ProtectDirectory', 'SetUserRights'
+    'DisableService', 'DisableScheduledTask', 'DisableFeature', 'RemoveCapability', 'ClearEventLog', 'ProtectDirectory', 'SetUserRights'
 )
 
 function Invoke-Script {
@@ -46,6 +46,9 @@ function New-World {
         Provisioned = (New-Object System.Collections.ArrayList)
         Installed = (New-Object System.Collections.ArrayList)
         Services = @{}
+        ServiceDisableFails = @()
+        Tasks = [ordered]@{}
+        TaskDisableFails = @()
         Features = @{}
         Capabilities = (New-Object System.Collections.ArrayList)
         Registry = @{}
@@ -167,10 +170,26 @@ function New-FakeProvider {
         param([string] $Name)
         $w = $global:LockdownWorld
         [void] $w.Calls.Add('DisableService ' + $Name + ' staging=' + (Test-Path -LiteralPath $w.Staging))
+        if (@($w.ServiceDisableFails) -contains $Name) { throw 'nep: toegang geweigerd' }
         $w.Services[$Name].StartType = 'Disabled'
         if ($w.ServiceStopFails) { return $false }
         $w.Services[$Name].Status = 'Stopped'
         return $true
+    }
+    $p.GetScheduledTasks = {
+        $w = $global:LockdownWorld
+        foreach ($full in @($w.Tasks.Keys)) {
+            $split = $full.LastIndexOf('\')
+            [pscustomobject]@{ Path = $full.Substring(0, $split + 1); Name = $full.Substring($split + 1); State = [string] $w.Tasks[$full] }
+        }
+    }
+    $p.DisableScheduledTask = {
+        param([string] $Path, [string] $Name)
+        $w = $global:LockdownWorld
+        [void] $w.Calls.Add('DisableScheduledTask ' + $Path + $Name + ' staging=' + (Test-Path -LiteralPath $w.Staging))
+        if (@($w.TaskDisableFails) -contains ($Path + $Name)) { throw 'nep: toegang geweigerd' }
+        $w.Tasks[$Path + $Name] = 'Disabled'
+        return 'Disabled'
     }
     $p.GetFeatures = {
         $w = $global:LockdownWorld
@@ -589,6 +608,110 @@ try {
         $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
         Assert-Equal '' $result.Error 'een dienst die niet stopt, maar wel Disabled is, is geen fout'
         Assert-True ($result.Output -match 'WAARSCHUWING: dienst WebClient is niet gestopt') 'wel een waarschuwing'
+    }
+
+    Invoke-ImageTest -Name 'Updates: de diensten en taken van Windows Update, Edge Update en Office gaan uit; BITS, Delivery Optimization en ClickToRunSvc blijven' -Action {
+        $case = New-Case 'updates'
+        $world = New-World $case
+        $world.Services['wuauserv'] = @{ Status = 'Running'; StartType = 'Manual' }
+        $world.Services['UsoSvc'] = @{ Status = 'Running'; StartType = 'Automatic' }
+        $world.Services['edgeupdate'] = @{ Status = 'Stopped'; StartType = 'Automatic' }
+        $world.Services['edgeupdatem'] = @{ Status = 'Stopped'; StartType = 'Disabled' }
+        $world.Services['BITS'] = @{ Status = 'Stopped'; StartType = 'Manual' }
+        $world.Services['DoSvc'] = @{ Status = 'Stopped'; StartType = 'Manual' }
+        $world.Services['ClickToRunSvc'] = @{ Status = 'Running'; StartType = 'Automatic' }
+        foreach ($full in '\MicrosoftEdgeUpdateTaskMachineCoreVoorbeeld', '\MicrosoftEdgeUpdateTaskMachineUAVoorbeeld', '\Microsoft\Office\Office Automatic Updates 2.0',
+            '\Microsoft\Office\Office Feature Updates', '\Microsoft\Office\Office Feature Updates Logon', '\Microsoft\Office\Office ClickToRun Service Monitor',
+            '\Microsoft\Windows\WindowsUpdate\Scheduled Start', '\Microsoft\Windows\UpdateOrchestrator\Schedule Scan', '\Microsoft\Windows\Defrag\ScheduledDefrag') {
+            $world.Tasks[$full] = 'Ready'
+        }
+        $world.Tasks['\Microsoft\Windows\WaaSMedic\PerformRemediation'] = 'Disabled'
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
+        Assert-Equal '' $result.Error "uitvoeren slaagt: $($result.Output)"
+
+        $services = @(Get-WorldCalls 'DisableService *' | ForEach-Object { (($_ -replace '^DisableService ', '') -split ' ')[0] })
+        Assert-Equal 'WebClient,wuauserv,UsoSvc,edgeupdate' ($services -join ',') 'de diensten van de lijst die bestaan en nog niet uit stonden, in de volgorde van de lijst'
+        Assert-Equal 'Manual' $world.Services['BITS'].StartType 'BITS blijft: Learn zegt dat hij niet op Disabled hoort'
+        Assert-Equal 'Manual' $world.Services['DoSvc'].StartType 'Delivery Optimization gaat uit via beleid, niet via de dienst'
+        Assert-Equal 'Automatic' $world.Services['ClickToRunSvc'].StartType 'ClickToRunSvc blijft'
+        $step = Get-Step (Get-State $case) 'services'
+        Assert-Equal 'WebClient,wuauserv,UsoSvc,edgeupdate' (@($step.changed) -join ',') 'de staat noemt wat uitging'
+        Assert-Equal 'edgeupdatem' (@($step.unchanged) -join ',') 'en wat al uit stond'
+        Assert-True (@($step.absent) -contains 'WaaSMedicSvc') 'en wat niet bestaat'
+
+        $tasks = @(Get-WorldCalls 'DisableScheduledTask *' | ForEach-Object { ($_ -replace '^DisableScheduledTask ', '') -replace ' staging=True$', '' })
+        Assert-Equal 7 $tasks.Count 'zeven taken uitgezet'
+        foreach ($expected in '\MicrosoftEdgeUpdateTaskMachineCoreVoorbeeld', '\MicrosoftEdgeUpdateTaskMachineUAVoorbeeld', '\Microsoft\Office\Office Automatic Updates 2.0',
+            '\Microsoft\Office\Office Feature Updates', '\Microsoft\Office\Office Feature Updates Logon', '\Microsoft\Windows\WindowsUpdate\Scheduled Start',
+            '\Microsoft\Windows\UpdateOrchestrator\Schedule Scan') {
+            Assert-True ($tasks -contains $expected) "taak uitgezet: $expected"
+        }
+        Assert-Equal 'Ready' $world.Tasks['\Microsoft\Office\Office ClickToRun Service Monitor'] 'de monitor van ClickToRun blijft'
+        Assert-Equal 'Ready' $world.Tasks['\Microsoft\Windows\Defrag\ScheduledDefrag'] 'een taak buiten de lijst blijft'
+        $taskStep = Get-Step (Get-State $case) 'tasks'
+        Assert-Equal 7 @($taskStep.changed).Count 'de staat noemt zeven taken'
+        Assert-Equal '\Microsoft\Windows\WaaSMedic\PerformRemediation' (@($taskStep.unchanged) -join ',') 'een taak die al uit stond'
+        Assert-True (@($taskStep.absent) -notcontains '\Microsoft\Windows\WindowsUpdate\*') 'een patroon waar een taak bij past staat niet onder absent'
+        Assert-Equal 0 @($taskStep.absent).Count 'elk patroon had een taak in deze nepmachine'
+
+        $case = New-Case 'updates-done'
+        $world = New-World $case
+        $world.Services['wuauserv'] = @{ Status = 'Stopped'; StartType = 'Disabled' }
+        $world.Tasks['\Microsoft\Office\Office Automatic Updates 2.0'] = 'Disabled'
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
+        Assert-Equal '' $result.Error "een tweede keer slaagt: $($result.Output)"
+        Assert-Equal 0 @(Get-WorldCalls 'DisableScheduledTask *').Count 'een taak die al uit staat, wordt niet aangeraakt'
+        $calls = @(Get-WorldCalls 'DisableService *')
+        Assert-Equal 1 $calls.Count 'alleen een dienst is nog uitgezet'
+        Assert-True ($calls[0] -like 'DisableService WebClient *') 'en dat is WebClient'
+    }
+
+    Invoke-ImageTest -Name 'Updates: een dienst of taak met optional die niet uit te zetten is, geeft een waarschuwing en een regel in skipped; zonder optional blijft het een fout' -Action {
+        $case = New-Case 'updates-optional'
+        $world = New-World $case
+        $world.Services['wuauserv'] = @{ Status = 'Running'; StartType = 'Manual' }
+        $world.Services['WaaSMedicSvc'] = @{ Status = 'Running'; StartType = 'Manual' }
+        $world.ServiceDisableFails = @('WaaSMedicSvc')
+        $world.Tasks['\Microsoft\Windows\WaaSMedic\PerformRemediation'] = 'Ready'
+        $world.Tasks['\Microsoft\Windows\WindowsUpdate\Scheduled Start'] = 'Ready'
+        $world.TaskDisableFails = @('\Microsoft\Windows\WaaSMedic\PerformRemediation')
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
+        Assert-Equal '' $result.Error "de lockdown slaagt: $($result.Output)"
+        Assert-True ($result.Output -match 'WAARSCHUWING: dienst WaaSMedicSvc uitzetten mislukte: nep: toegang geweigerd \(optioneel: de lockdown gaat door\)') 'een waarschuwing voor de dienst'
+        Assert-True ($result.Output -match 'WAARSCHUWING: taak \\Microsoft\\Windows\\WaaSMedic\\PerformRemediation uitzetten mislukte') 'een waarschuwing voor de taak'
+        $state = Get-State $case
+        $skipped = @((Get-Step $state 'services').skipped)
+        Assert-Equal 'WaaSMedicSvc' $skipped[0].name 'de dienst staat onder skipped'
+        Assert-True ($skipped[0].reason -match 'toegang geweigerd') 'met de reden'
+        Assert-Equal '\Microsoft\Windows\WaaSMedic\PerformRemediation' @((Get-Step $state 'tasks').skipped)[0].name 'ook de taak'
+        Assert-Equal 'wuauserv' (@((Get-Step $state 'services').changed) | Where-Object { $_ -eq 'wuauserv' }) 'de rest is wel uitgezet'
+        Assert-True (@((Get-Step $state 'tasks').changed) -contains '\Microsoft\Windows\WindowsUpdate\Scheduled Start') 'ook de andere taak'
+
+        $case = New-Case 'updates-required'
+        $world = New-World $case
+        $world.ServiceDisableFails = @('WebClient')
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true })
+        Assert-True ($result.Output -match 'FOUT: dienst WebClient uitzetten mislukte: nep: toegang geweigerd') 'een dienst zonder optional blijft een fout'
+        Assert-True ($result.Error -match 'De lockdown is mislukt') 'het script faalt'
+    }
+
+    Invoke-ImageTest -Name 'Updates: het plan leest de taken en noemt wat het zou doen; een gegevensbestand zonder scheduledTasks slaat de stap over' -Action {
+        $case = New-Case 'updates-plan'
+        $world = New-World $case
+        $world.Tasks['\Microsoft\Windows\UpdateOrchestrator\Schedule Scan'] = 'Ready'
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Plan = $true } -ReadOnly)
+        Assert-Equal '' $result.Error 'plan-modus slaagt, ook als elke schrijfactie een fout geeft'
+        Assert-True ($result.Output -match 'PLAN: taak \\Microsoft\\Windows\\UpdateOrchestrator\\Schedule Scan uitzetten \(nu Ready\)') 'plan: taak'
+        Assert-True ($result.Output -match 'AFWEZIG: \\MicrosoftEdgeUpdate\* \(geen taak past\)') 'een patroon zonder taak is geen fout'
+        Assert-Equal 0 $world.Calls.Count 'geen schrijfactie'
+
+        $case = New-Case 'updates-nosection'
+        $world = New-World $case
+        $path = New-TamperedData $case { param($d) $d.PSObject.Properties.Remove('scheduledTasks') }
+        $result = Invoke-Script -Script $lockdownScript -Parameters (Get-Parameters $case @{ Apply = $true; DataPath = $path })
+        Assert-Equal '' $result.Error "uitvoeren slaagt: $($result.Output)"
+        Assert-True ($result.Output -notmatch 'Stap 3b') 'de stap voor taken ontbreekt'
+        Assert-Equal 0 @((Get-State $case).steps | Where-Object { $_.name -eq 'tasks' }).Count 'en staat niet in de staat'
     }
 
     Invoke-ImageTest -Name 'Onderdelen: alleen wat aan staat gaat uit; Hyper-V blijft; een herstart wordt gemeld en niet uitgevoerd' -Action {
@@ -1063,6 +1186,12 @@ try {
         & $tamper 'een BRON zonder bron' { param($d) $d.appx.remove[0].source = '' } 'mist source'
         & $tamper 'een jokerteken in een naam om te verwijderen' { param($d) $d.appx.remove = @($d.appx.remove) + (New-DataItem 'Microsoft.*') } 'ongeldige naam: Microsoft\.\*'
         & $tamper 'een naam die twee keer staat' { param($d) $d.services.disable = @($d.services.disable) + (New-DataItem 'webclient') } 'staat dubbel in services'
+        & $tamper 'een taak zonder beginnende backslash' { param($d) $d.scheduledTasks.disable = @($d.scheduledTasks.disable) + (New-DataItem 'Microsoft\Windows\Voorbeeld') } 'ongeldige naam: Microsoft\\Windows\\Voorbeeld'
+        & $tamper 'een taak met een teken dat niet mag' { param($d) $d.scheduledTasks.disable = @($d.scheduledTasks.disable) + (New-DataItem '\Microsoft\Voorbeeld;calc') } 'ongeldige naam'
+        & $tamper 'een taak die twee keer staat' { param($d) $d.scheduledTasks.disable = @($d.scheduledTasks.disable) + (New-DataItem '\MICROSOFTEDGEUPDATE*') } 'staat dubbel in scheduledTasks'
+        & $tamper 'een taak in de lijst niet aanraken' { param($d) $d.scheduledTasks.keep = @(New-DataItem '\Microsoft\Windows\WindowsUpdate\Scheduled Start') } 'wordt aangepakt in scheduledTasks en staat in de lijst niet aanraken'
+        & $tamper 'optional die geen boolean is' { param($d) $d.services.disable[1] | Add-Member -NotePropertyName optional -NotePropertyValue 'ja' -Force } 'heeft een optional die geen true of false is'
+        & $tamper 'een ontbrekende lijst in scheduledTasks' { param($d) $d.scheduledTasks.PSObject.Properties.Remove('keep') } 'mist keep'
         & $tamper 'een tijdelijk bestand zonder rise in de naam' { param($d) $d.cleanup.tempFilePatterns = @($d.cleanup.tempFilePatterns) + (New-DataItem '*.tmp') } 'moet rise bevatten'
         & $tamper 'een onbekende schemaVersion' { param($d) $d.schemaVersion = 2 } 'onbekende schemaVersion'
         & $tamper 'een ontbrekende sectie' { param($d) $d.PSObject.Properties.Remove('audit') } 'mist audit'

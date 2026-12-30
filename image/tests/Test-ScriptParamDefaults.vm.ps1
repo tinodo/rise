@@ -123,7 +123,7 @@ Invoke-ImageTest -Name 'Wat wel mag: vaste paden, een URL, een andere parameter,
 Invoke-ImageTest -Name 'Elk script van de VM heeft geen param-standaardwaarde die van $PSScriptRoot, $MyInvocation, een relatief pad of een RISE-functie afhangt' -Action {
     $files = Get-VmScriptFile
     $names = @($files | ForEach-Object { $_.Name })
-    foreach ($required in 'first-boot.ps1', 'acceptance.ps1', 'apply-profile.ps1', 'register-host.ps1', 'Install-FirstBootTask.ps1', 'Install-BootCanaryTask.ps1', 'build-shell.ps1', 'probe.ps1',
+    foreach ($required in 'first-boot.ps1', 'acceptance.ps1', 'apply-profile.ps1', 'prehydrate-firewall.ps1', 'register-host.ps1', 'Install-FirstBootTask.ps1', 'Install-BootCanaryTask.ps1', 'build-shell.ps1', 'probe.ps1',
         'Prepare-Capture.ps1', 'Install-Payload.ps1', 'Diagnose-FirstBoot.ps1', 'Start-FirstBootTask.ps1', 'RiseVm.psm1') {
         Assert-True ($names -contains $required) ('de toets leest ' + $required)
     }
@@ -147,6 +147,7 @@ Invoke-ImageTest -Name 'De scripts die vroeger $PSScriptRoot in param() hadden, 
         @{ File = 'payload\scripts\first-boot.ps1'; Parameter = 'LibPath'; Leaf = 'lib' },
         @{ File = 'payload\scripts\acceptance.ps1'; Parameter = 'LibPath'; Leaf = 'lib' },
         @{ File = 'payload\scripts\apply-profile.ps1'; Parameter = 'LibPath'; Leaf = 'lib' },
+        @{ File = 'payload\scripts\prehydrate-firewall.ps1'; Parameter = 'LibPath'; Leaf = 'lib' },
         @{ File = 'payload\scripts\register-host.ps1'; Parameter = 'LibPath'; Leaf = 'lib' },
         @{ File = 'payload\scripts\Install-FirstBootTask.ps1'; Parameter = 'LibPath'; Leaf = 'lib' },
         @{ File = 'payload\scripts\Install-BootCanaryTask.ps1'; Parameter = 'LibPath'; Leaf = 'lib' },

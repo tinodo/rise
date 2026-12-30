@@ -37,67 +37,77 @@
     {
       "host": "activation.sls.microsoft.com",
       "ports": [443],
-      "protocol": "tcp",
+      "protocol": "https",
+      "category": "license",
       "purpose": "Office-licentiedienst: activering (eindpunt 83 van de Microsoft 365 endpoints, versie 2026113000)"
     },
     {
       "host": "officeclient.microsoft.com",
       "ports": [443],
-      "protocol": "tcp",
+      "protocol": "https",
+      "category": "license",
       "purpose": "Office-licentiedienst: clientconfiguratie (eindpunt 86)"
     },
     {
       "host": "office15client.microsoft.com",
       "ports": [443],
-      "protocol": "tcp",
+      "protocol": "https",
+      "category": "license",
       "purpose": "Office-licentiedienst: clientconfiguratie, oudere naam (eindpunt 86)"
     },
     {
       "host": "login.microsoftonline.com",
       "ports": [443],
-      "protocol": "tcp",
+      "protocol": "https",
+      "category": "license",
       "purpose": "Aanmelden met een Entra-account voor de licentie per gebruiker (eindpunt 56)"
     },
     {
       "host": "crl.microsoft.com",
-      "ports": [80, 443],
-      "protocol": "tcp",
+      "ports": [80],
+      "protocol": "http",
+      "purpose": "Controle op ingetrokken certificaten (eindpunt 84)"
+    },
+    {
+      "host": "crl.microsoft.com",
+      "ports": [443],
+      "protocol": "https",
       "purpose": "Controle op ingetrokken certificaten (eindpunt 84)"
     },
     {
       "host": "mscrl.microsoft.com",
       "ports": [80],
-      "protocol": "tcp",
+      "protocol": "http",
       "purpose": "Controle op ingetrokken certificaten (eindpunt 125)"
     },
     {
       "host": "oneocsp.microsoft.com",
       "ports": [80],
-      "protocol": "tcp",
+      "protocol": "http",
       "purpose": "Controle op ingetrokken certificaten (eindpunt 125)"
     },
     {
       "host": "www.microsoft.com",
       "ports": [80],
-      "protocol": "tcp",
+      "protocol": "http",
       "purpose": "Lijsten met ingetrokken certificaten van Microsoft (eindpunt 125)"
     },
     {
       "host": "crl3.digicert.com",
       "ports": [80],
-      "protocol": "tcp",
+      "protocol": "http",
       "purpose": "Controle op ingetrokken certificaten (eindpunt 125)"
     },
     {
       "host": "crl4.digicert.com",
       "ports": [80],
-      "protocol": "tcp",
+      "protocol": "http",
       "purpose": "Controle op ingetrokken certificaten (eindpunt 125)"
     },
     {
       "host": "ocsp.digicert.com",
       "ports": [80],
-      "protocol": "tcp",
+      "protocol": "http",
       "purpose": "Controle op ingetrokken certificaten (eindpunt 125)"
     }
   ],

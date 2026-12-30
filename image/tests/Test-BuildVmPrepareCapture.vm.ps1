@@ -2749,7 +2749,7 @@ try {
     Invoke-ImageTest -Name 'Prepare-Capture: strategie StartProcess: zonder taak, LogonUser en CreateProcessAsUser als het tijdelijke account vanuit deze sessie, alles van het proces gesloten voor het account weg gaat; een fout (de Win32-foutcode) staat volledig bij de resultaatregel, zonder wachtwoord' -Action {
         $profilePath = Join-Path (Join-Path 'C:\' 'Users') $accountName
         $case = New-Case 'lab-startprocess'
-        $world = New-World @{ RunSeconds = 40; EndSeconds = 10; CreatesProfile = $true; ProfilePath = $profilePath }
+        $world = New-World @{ RunSeconds = 40; EndSeconds = 10; CreatesProfile = $true; ProfilePath = $profilePath; CloseNotes = @('profiel ontladen (UnloadUserProfile)', 'handvatten en token gesloten') }
         $run = Invoke-Capture -Case $case -World $world -Apply -Extra @{ Lab = $true; WeggegooideVm = $true; Strategy = 'StartProcess' }
         Assert-Equal 0 $run.Exit ('StartProcess: ' + $run.Text)
         Assert-Equal ('RISE-CAPTURE {"ok":true,"state":"' + $targetState + '","strategy":"StartProcess","lab":true}') $run.Last 'de laatste regel'
@@ -2769,7 +2769,7 @@ try {
         Assert-True ($run.Text -match 'OK: ImageState is IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE en het proces en sysprep zijn geeindigd met resultaat 0') 'het proces is geeindigd met 0'
         Assert-True (@($world.StatusLines | Where-Object { $_ -match ', taak Running/-, sysprep-proces 1 ' }).Count -ge 1 -and @($world.StatusLines | Where-Object { $_ -match ', taak Exited/0x0, ' }).Count -ge 0) 'de statusregel toont het gestarte proces als taak Running'
         # De aantekeningen van de start (welk logontype, het token, het profiel, poging 1) en wat het sluiten opleverde, staan bij de resultaatregel: na de aanmelding, voor de rest.
-        foreach ($note in 'LogonUser BATCH gelukt in 5 ms', 'token: verhoogd ja (type Full), integriteit High (12288)', 'profiel geladen (LoadUserProfile)', 'poging 1 (CreateProcessAsUser met lpDesktop leeg): proces 4242 gestart', 'profiel ontladen (UnloadUserProfile)') {
+        foreach ($note in 'LogonUser BATCH gelukt in 5 ms', 'token: verhoogd ja (type Full), integriteit High (12288)', 'profiel geladen (LoadUserProfile)', 'poging 1 (CreateProcessAsUser met lpDesktop leeg): proces 4242 gestart', 'profiel ontladen (UnloadUserProfile)', 'handvatten en token gesloten') {
             Assert-True ($run.Lines -contains ('STARTPROC: ' + $note)) ('de aantekening: ' + $note)
         }
         Assert-True ((Get-LineIndex $run 'AANMELDING (in het kort') -lt (Get-LineIndex $run 'STARTPROC: LogonUser BATCH gelukt') -and (Get-LineIndex $run 'STARTPROC: profiel ontladen') -lt ($run.Lines.Count - 1)) 'de aantekeningen staan na de aanmelding en voor de resultaatregel'

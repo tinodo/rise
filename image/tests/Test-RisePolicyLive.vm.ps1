@@ -34,22 +34,23 @@ function Find-CommandAst {
 
 Invoke-ImageTest -Name 'OnlySteps: een plan met het dichtzetten van de profielen of het weghalen van vreemde regels wordt geweigerd' -Action {
     $plan = @(Get-RiseFirewallPlan -Rules $rules -Resolver $resolver)
-    Assert-Equal 'RemoveRiseRules,CreateRule,CreateRule,RemoveForeignRules,SetProfile,SetProfile,SetProfile' (($plan | ForEach-Object { $_.Operation }) -join ',') 'het volledige plan heeft de stappen die de runner niet mag krijgen'
-    Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan $plan -OnlySteps 'RemoveRiseRules', 'CreateRule' } -Pattern 'RemoveForeignRules \(\*\).*Er is niets toegepast' -Message 'het volledige plan'
+    Assert-Equal 'RemoveRiseRules,CreateKeyword,CreateRule,CreateRule,RemoveForeignRules,SetProfile,SetProfile,SetProfile' (($plan | ForEach-Object { $_.Operation }) -join ',') 'het volledige plan heeft de stappen die de runner niet mag krijgen'
+    Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan $plan -OnlySteps 'RemoveRiseRules', 'CreateKeyword', 'CreateRule' } -Pattern 'RemoveForeignRules \(\*\).*Er is niets toegepast' -Message 'het volledige plan'
     $withoutForeign = @($plan | Where-Object { $_.Operation -cne 'RemoveForeignRules' })
-    Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan $withoutForeign -OnlySteps 'RemoveRiseRules', 'CreateRule' } -Pattern 'SetProfile \(Domain\).*Er is niets toegepast' -Message 'zonder het weghalen van vreemde regels'
+    Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan $withoutForeign -OnlySteps 'RemoveRiseRules', 'CreateKeyword', 'CreateRule' } -Pattern 'SetProfile \(Domain\).*Er is niets toegepast' -Message 'zonder het weghalen van vreemde regels'
     $onlyForeign = @($plan | Where-Object { $_.Operation -ceq 'RemoveForeignRules' })
     Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan $onlyForeign -OnlySteps 'CreateRule' } -Pattern 'RemoveForeignRules' -Message 'alleen het weghalen van vreemde regels'
 }
 
 Invoke-ImageTest -Name 'OnlySteps: een plan met alleen de toegestane stappen wordt getoond; een stap die niet genoemd is, wordt geweigerd' -Action {
     $plan = @(Get-RiseFirewallPlan -Rules $rules -Resolver $resolver)
-    $ruleSteps = @($plan | Where-Object { @('RemoveRiseRules', 'CreateRule') -ccontains $_.Operation })
-    Assert-Equal 3 $ruleSteps.Count 'een verwijderstap en twee regels'
-    $text = @(Invoke-RiseFirewallPlan -Plan $ruleSteps -OnlySteps 'RemoveRiseRules', 'CreateRule')
-    Assert-Equal 3 $text.Count 'een regel per stap'
+    $ruleSteps = @($plan | Where-Object { @('RemoveRiseRules', 'CreateKeyword', 'CreateRule') -ccontains $_.Operation })
+    Assert-Equal 4 $ruleSteps.Count 'een verwijderstap, een trefwoord en twee regels'
+    $text = @(Invoke-RiseFirewallPlan -Plan $ruleSteps -OnlySteps 'RemoveRiseRules', 'CreateKeyword', 'CreateRule')
+    Assert-Equal 4 $text.Count 'een regel per stap'
     foreach ($line in $text) { Assert-True ($line.StartsWith('plan: ')) "zonder de schakelaar om toe te passen wordt alleen getoond: $line" }
-    Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan $ruleSteps -OnlySteps 'CreateRule' } -Pattern 'RemoveRiseRules' -Message 'RemoveRiseRules staat niet in de lijst'
+    Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan $ruleSteps -OnlySteps 'CreateKeyword', 'CreateRule' } -Pattern 'RemoveRiseRules' -Message 'RemoveRiseRules staat niet in de lijst'
+    Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan $ruleSteps -OnlySteps 'RemoveRiseRules', 'CreateRule' } -Pattern 'CreateKeyword' -Message 'CreateKeyword staat niet in de lijst'
 
     $skipped = @(Get-RiseFirewallPlan -Rules @($rules[1]) -Resolver $nothingResolver -SkipUnresolved | Where-Object { $_.Operation -cin @('RemoveRiseRules', 'Warning', 'SkipRule') })
     Assert-Equal 'RemoveRiseRules,Warning,SkipRule' (($skipped | ForEach-Object { $_.Operation }) -join ',') 'waarschuwing en overgeslagen regel'
@@ -62,7 +63,7 @@ Invoke-ImageTest -Name 'OnlySteps: SetProfile en RemoveForeignRules zijn geen ge
     $command = Get-Command -Name 'Invoke-RiseFirewallPlan'
     $sets = @($command.Parameters['OnlySteps'].Attributes | Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] })
     Assert-Equal 1 $sets.Count 'een ValidateSet'
-    Assert-Equal 'CreateRule,RemoveRiseRules,SkipRule,Warning' (($sets[0].ValidValues | Sort-Object) -join ',') 'de toegestane stappen'
+    Assert-Equal 'CreateKeyword,CreateRule,RemoveRiseRules,SkipRule,Warning' (($sets[0].ValidValues | Sort-Object) -join ',') 'de toegestane stappen'
     Assert-True $command.Parameters['Apply'].SwitchParameter 'Apply is een schakelaar'
     foreach ($closing in @('SetProfile', 'RemoveForeignRules')) {
         Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan @() -OnlySteps $closing } -Pattern 'OnlySteps' -Message "$closing mag niet in -OnlySteps"
@@ -74,7 +75,7 @@ Invoke-ImageTest -Name 'OnlySteps: de controle zelf weigert ook een ongeldige st
     $plan = @(Get-RiseFirewallPlan -Rules $rules -Resolver $resolver)
     $check = $module.NewBoundScriptBlock({ param($Plan, $OnlySteps) Assert-RiseFirewallPlanAllowed -Plan $Plan -OnlySteps $OnlySteps })
     & $check $plan $null
-    & $check $plan @('SetProfile', 'RemoveForeignRules', 'RemoveRiseRules', 'CreateRule')
+    & $check $plan @('SetProfile', 'RemoveForeignRules', 'RemoveRiseRules', 'CreateKeyword', 'CreateRule')
     Assert-Throws -Action { & $check $plan @('CreateRule') } -Pattern 'Er is niets toegepast' -Message 'een stap buiten de lijst'
     $unknown = @([pscustomobject]@{ Operation = 'Format-Disk'; Name = 'x' })
     Assert-Throws -Action { & $check $unknown $null } -Pattern 'Onbekende stap' -Message 'een onbekende stap zonder lijst'

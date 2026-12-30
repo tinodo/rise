@@ -80,6 +80,8 @@ function New-FirstBootProviders {
         return 'ok'
     }.GetNewClosure()
     $firewallApplier = { param($Plan) $seen.Plans.Add($Plan) }.GetNewClosure()
+    # De taak die de trefwoorden van de firewall vult wordt nooit echt geregistreerd.
+    $taskRegistrar = { param($Name, $TaskXml) [void] $events.Add('register-task ' + $Name) }.GetNewClosure()
     $providers = @{
         JoinTest           = { $clock.JoinCalls++; [void] $events.Add('join'); $Joined }.GetNewClosure()
         TenantReader       = { $Tenant }.GetNewClosure()
@@ -112,6 +114,7 @@ function New-FirstBootProviders {
                 PolicyRefresh         = { return 0 }
                 AppLockerRunner       = $appLockerRunner
                 FirewallApplier       = $firewallApplier
+                TaskRegistrar         = $taskRegistrar
             }
             $null = & $applyScriptPath @arguments
             return [int] $LASTEXITCODE
@@ -897,12 +900,13 @@ Invoke-ImageTest -Name 'first-boot: de eigen controle eist dat de RISE-shell het
     }
 }
 
-Invoke-ImageTest -Name 'first-boot: de afsluitcode van apply-profile (21 tot en met 24, de firewall) wordt de reden in de staat; een andere afsluitcode blijft apply-profile-failed' -Action {
+Invoke-ImageTest -Name 'first-boot: de afsluitcode van apply-profile (21 tot en met 25, de firewall) wordt de reden in de staat; een andere afsluitcode blijft apply-profile-failed' -Action {
     $cases = @(
         @{ Exit = 21; Code = 'firewall-agent-unreachable' },
         @{ Exit = 22; Code = 'firewall-dns-unreachable' },
         @{ Exit = 23; Code = 'firewall-apply-failed' },
         @{ Exit = 24; Code = 'firewall-rollback-failed' },
+        @{ Exit = 25; Code = 'firewall-keyword-empty' },
         @{ Exit = 1; Code = 'apply-profile-failed' },
         @{ Exit = 99; Code = 'apply-profile-failed' }
     )

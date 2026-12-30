@@ -163,6 +163,8 @@ Invoke-ImageTest -Name 'Tekstwaarden: een keuzebeleid met tekst gebruikt de teke
     $enumerations = @{
         'DnsOverHttpsMode' = @('off', 'automatic', 'secure')
         'WebRtcLocalhostIpHandling' = @('default', 'default_public_and_private_interfaces', 'default_public_interface_only', 'disable_non_proxied_udp')
+        # Bron: in-box WindowsDefender.admx, beleid SignatureUpdateFallbackOrder: de bronnen (met | gescheiden). Alleen FileShares laat Defender geen echte bron.
+        'FallbackOrder' = @('InternalDefinitionUpdateServer', 'MicrosoftUpdateServer', 'MMPC', 'FileShares')
     }
     $checked = 0
     foreach ($setting in @($script:Settings | Where-Object { @('String', 'ExpandString', 'MultiString') -ccontains $_.type })) {
@@ -185,6 +187,10 @@ Invoke-ImageTest -Name 'Tekstwaarden: een keuzebeleid met tekst gebruikt de teke
         }
         elseif ($setting.name -ceq 'blockedextensions') {
             Assert-True ($text -cmatch '^[a-z0-9]+(;[a-z0-9]+)*$') "${where}: extensies gescheiden door ;"
+        }
+        elseif (@('WUServer', 'WUStatusServer') -ccontains $setting.name) {
+            # Bron: in-box WindowsUpdate.admx (CorpWuURL). Een .invalid-naam lost nooit op (RFC 6761): geen verkeer naar Microsoft Update.
+            Assert-True ($text -cmatch '^https://[a-z0-9.-]+\.invalid$') "${where}: een dummy-adres op een .invalid-naam"
         }
         else {
             Assert-True $false "$where is een nieuwe tekstwaarde: zet de toegestane waarden uit de ADMX of van Learn, met de bron, in deze test"
@@ -330,8 +336,12 @@ Invoke-ImageTest -Name 'Firewallplan van de echte regels: eerst de regels, stand
     }.GetNewClosure()
     $edge = @(Get-RiseEdgeFirewallRules -Sites @('exam.example.nl'))
     $plan = @(Get-RiseFirewallPlan -Rules (@($script:Rules) + $edge) -Resolver $resolver)
-    Assert-Equal ($script:Rules.Count + 1 + 5) $plan.Count 'vijf vaste stappen en een stap per regel, ook de Edge-regel'
+    Assert-Equal ($script:Rules.Count + 1 + 5 + 3) $plan.Count 'vijf vaste stappen, een stap per regel (ook de Edge-regel) en een trefwoord per host (drie)'
     Assert-Equal 'RemoveRiseRules' $plan[0].Operation 'de eigen regels gaan eerst weg en worden opnieuw gemaakt'
+    Assert-Equal 'azkms.core.windows.net,ctldl.windowsupdate.com,exam.example.nl' ((@($plan | Where-Object { $_.Operation -ceq 'CreateKeyword' } | ForEach-Object { $_.Keyword }) | Sort-Object) -join ',') 'elke host wordt een trefwoord, voor de regels'
+    $firstRule = [array]::FindIndex($plan, [Predicate[object]] { param($s) $s.Operation -ceq 'CreateRule' })
+    $lastKeyword = [array]::FindLastIndex($plan, [Predicate[object]] { param($s) $s.Operation -ceq 'CreateKeyword' })
+    Assert-True ($lastKeyword -lt $firstRule) 'de trefwoorden bestaan voordat een regel ernaar verwijst'
     Assert-Equal 'RemoveForeignRules,SetProfile,SetProfile,SetProfile' (($plan[($plan.Count - 4)..($plan.Count - 1)] | ForEach-Object { $_.Operation }) -join ',') 'eerst de vreemde regels weg, en dicht als laatste'
     Assert-Equal ($script:Rules.Count + 1) @($plan | Where-Object { $_.Operation -ceq 'CreateRule' }).Count 'alle regels staan voor de vreemde regels'
     $lastCreate = [array]::FindLastIndex($plan, [Predicate[object]] { param($s) $s.Operation -ceq 'CreateRule' })
@@ -347,9 +357,10 @@ Invoke-ImageTest -Name 'Firewallplan van de echte regels: eerst de regels, stand
         Assert-Equal 1 $bound "gebonden aan precies een service, programma of SYSTEM: $($step.Name)"
     }
     $kms = $creates | Where-Object { $_.Name -ceq 'rise-activation-kms' }
-    Assert-Equal '192.0.2.50' (@($kms.RemoteAddress) -join ',') 'de host van de activering is omgezet'
+    Assert-Equal '' (@($kms.RemoteAddress) -join ',') 'de activering heeft geen vast adres: Windows vult het trefwoord'
+    Assert-Equal (Get-RiseKeywordId -HostName 'azkms.core.windows.net') (@($kms.RemoteKeywordId) -join ',') 'de host van de activering is een trefwoord'
     $cert = $creates | Where-Object { $_.Name -ceq 'rise-cert-root-update' }
-    Assert-Equal '192.0.2.60,192.0.2.61' (@($cert.RemoteAddress) -join ',') 'de certificaathost is omgezet'
+    Assert-Equal (Get-RiseKeywordId -HostName 'ctldl.windowsupdate.com') (@($cert.RemoteKeywordId) -join ',') 'de certificaathost is een trefwoord'
     Assert-Equal 'azkms.core.windows.net,ctldl.windowsupdate.com,exam.example.nl' (($calls | Sort-Object) -join ',') 'de resolver kreeg alleen de hosts uit de gegevens en het profiel'
     $wire = $creates | Where-Object { $_.Name -ceq 'rise-wireserver-system' }
     Assert-Equal '168.63.129.16' (@($wire.RemoteAddress) -join ',') 'WireServer-adres'

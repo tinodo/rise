@@ -88,6 +88,14 @@
       "type": "String",
       "value": "C:\\Program Files\\RISE\\Shell",
       "note": "Werkmap van de RISE-shell. Besluit 2 en bijlage B; in-box ADMX TerminalServer.admx [BRON]."
+    },
+    {
+      "scope": "nonadmin",
+      "key": "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\WindowsUpdate",
+      "name": "DisableWindowsUpdateAccess",
+      "type": "DWord",
+      "value": 1,
+      "note": "Een student ziet en gebruikt de functies van Windows Update niet (beleid RemoveWindowsUpdate, klasse gebruiker). Hosts doen geen updates. In-box ADMX WindowsUpdate.admx [BRON]. Werking NIET GEMETEN."
     }
   ]
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Verwachte firewallregels (C:\\RISE\\state\\firewall-expected.json)",
-  "description": "apply-profile.ps1 noteert hier de regels die na het toepassen actief horen te zijn: de namen (rules) en per regel wat het plan wilde (details). De probe vergelijkt de actieve regels uit de ActiveStore met beide: de namen en per regel richting, actie, protocol, poorten, adressen, de binding aan een service of programma en de lokale gebruiker (SYSTEM).",
+  "description": "apply-profile.ps1 noteert hier de regels die na het toepassen actief horen te zijn: de namen (rules) en per regel wat het plan wilde (details), en de trefwoorden (keywords) waar regels naar verwijzen: hosts waarvan Windows Firewall de adressen zelf invult (dynamic keywords, AutoResolve). De probe vergelijkt de actieve regels uit de ActiveStore met de namen en per regel richting, actie, protocol, poorten, adressen, trefwoorden, de binding aan een service of programma en de lokale gebruiker (SYSTEM); de taak RISE Firewall Prehydrate maakt de trefwoorden bij elke opstart opnieuw en vult hun adressen.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "time", "rules", "details"],
@@ -15,8 +15,24 @@
       "uniqueItems": true,
       "items": { "type": "string", "pattern": "^rise-[a-z0-9-]{1,100}$" }
     },
+    "keywords": {
+      "description": "De trefwoorden die het plan maakt, een per host (FQDN, geen jokertekens). id is het vaste ID {GUID} dat uit de hostnaam wordt afgeleid; strict is waar als een regel van een eindpunt van het profiel de host gebruikt (dan is een adres in een prive- of platformbereik nooit toegestaan). Optioneel: een bestand van een eerdere versie heeft het niet en telt als een lege lijst.",
+      "type": "array",
+      "maxItems": 500,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["host", "id", "strict"],
+        "properties": {
+          "host": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$" },
+          "id": { "type": "string", "pattern": "^\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}$" },
+          "strict": { "type": "boolean" }
+        }
+      }
+    },
     "details": {
-      "description": "Per regel in rules een object met dezelfde naam. Een lege lijst met adressen of poorten betekent elk adres of elke poort. program en service zijn null als de regel niet aan een programma of service gebonden is.",
+      "description": "Per regel in rules een object met dezelfde naam. Een lege lijst met adressen of poorten betekent elk adres of elke poort, behalve bij een regel met trefwoorden: die geldt voor de adressen van die trefwoorden (en de vaste adressen in remoteAddress, als die er zijn). program en service zijn null als de regel niet aan een programma of service gebonden is.",
       "type": "array",
       "minItems": 1,
       "maxItems": 500,
@@ -30,6 +46,12 @@
           "action": { "enum": ["Allow", "Block"] },
           "protocol": { "enum": ["TCP", "UDP", "Any"] },
           "remoteAddress": { "type": "array", "maxItems": 500, "items": { "type": "string", "maxLength": 64 } },
+          "remoteKeyword": {
+            "description": "De hosts van de trefwoorden waar de regel naar verwijst (RemoteDynamicKeywordAddresses), in kleine letters. Optioneel: een bestand van een eerdere versie heeft het niet en telt als een lege lijst.",
+            "type": "array",
+            "maxItems": 50,
+            "items": { "type": "string", "maxLength": 253 }
+          },
           "remotePort": { "type": "array", "maxItems": 20, "items": { "type": "string", "pattern": "^[0-9]{1,5}$" } },
           "program": { "type": ["string", "null"], "maxLength": 260 },
           "service": { "type": ["string", "null"], "maxLength": 100 },

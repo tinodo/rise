@@ -51,6 +51,8 @@ $script:ModuleContract = [ordered]@{
         'Get-RiseFirewallPlan'         = @('Rules', 'Resolver', 'SkipUnresolved')
         'Invoke-RiseFirewallPlan'      = @('Plan', 'Apply', 'Verify', 'SnapshotPath')
         'Resolve-RiseHostAddress'      = @('HostName')
+        'Get-RiseKeywordId'            = @('HostName')
+        'Get-RiseAddressConflict'      = @('Address', 'Strict')
     }
     RiseAppControl = [ordered]@{
         'Get-RiseAppLockerXml'         = @('PolicyRoot', 'Apps', 'ShellPath', 'ShellHash')
@@ -300,17 +302,37 @@ function New-RuntimeAppControlState {
 
 # De verwachte firewallregels zoals apply-profile ze vastlegt (state\firewall-expected.json, details) en de actieve regels
 # zoals de ActiveStore ze geeft. Windows schrijft een blok als 168.0.0.0/255.255.0.0 en een lijst poorten als tekst.
+# rise-edge-sites-1 verwijst naar een trefwoord (de host exam.example.nl): zijn adressen vult Windows zelf in, dus het plan legt er geen vast. De
+# andere regels hebben vaste adressen.
+$script:RuntimeKeywordIds = @{
+    'exam.example.nl' = '{00000000-0000-0000-0000-000000000011}'
+}
+
 function New-RuntimeFirewallExpectedDetails {
     return , @(
-        [pscustomobject]@{ name = 'rise-azure-wireserver'; direction = 'Outbound'; action = 'Allow'; protocol = 'TCP'; remoteAddress = @('168.63.129.16'); remotePort = @('80', '32526'); program = $null; service = 'WindowsAzureGuestAgent' },
-        [pscustomobject]@{ name = 'rise-edge-sites-1'; direction = 'Outbound'; action = 'Allow'; protocol = 'TCP'; remoteAddress = @('192.0.2.0/24', '192.0.2.10'); remotePort = @('443'); program = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'; service = $null },
-        [pscustomobject]@{ name = 'rise-testapp-license'; direction = 'Outbound'; action = 'Allow'; protocol = 'TCP'; remoteAddress = @('192.0.2.10'); remotePort = @('27000'); program = 'C:\Program Files\RISE Testapp\testapp.exe'; service = $null }
+        [pscustomobject]@{ name = 'rise-azure-wireserver'; direction = 'Outbound'; action = 'Allow'; protocol = 'TCP'; remoteAddress = @('168.63.129.16'); remoteKeyword = @(); remotePort = @('80', '32526'); program = $null; service = 'WindowsAzureGuestAgent' },
+        [pscustomobject]@{ name = 'rise-edge-sites-1'; direction = 'Outbound'; action = 'Allow'; protocol = 'TCP'; remoteAddress = @(); remoteKeyword = @('exam.example.nl'); remotePort = @('443'); program = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'; service = $null },
+        [pscustomobject]@{ name = 'rise-testapp-license'; direction = 'Outbound'; action = 'Allow'; protocol = 'TCP'; remoteAddress = @('192.0.2.10'); remoteKeyword = @(); remotePort = @('27000'); program = 'C:\Program Files\RISE Testapp\testapp.exe'; service = $null }
     )
 }
 
-# Wat Windows na het toepassen van een plan laat zien: de regels die het plan maakt, in de vorm van de ActiveStore.
+# De trefwoorden die het plan maakt (state\firewall-expected.json, keywords) en de tabel van Windows (Get-RiseKeywordTable) met hun adressen.
+function New-RuntimeExpectedKeywords {
+    return , @([pscustomobject]@{ host = 'exam.example.nl'; id = $script:RuntimeKeywordIds['exam.example.nl']; strict = $false })
+}
+
+function New-RuntimeKeywordRows {
+    return , @([pscustomobject]@{ Id = $script:RuntimeKeywordIds['exam.example.nl']; Keyword = 'exam.example.nl'; AutoResolve = $true; Addresses = [string[]] @('192.0.2.10'); PlatformConflict = $null; StrictConflict = $null })
+}
+
+# Wat Windows na het toepassen van een plan laat zien: de regels die het plan maakt, in de vorm van de ActiveStore. Een regel met trefwoorden
+# krijgt de hosts erbij en de adressen die Windows zelf zou invullen (hier 192.0.2.10).
 function ConvertTo-RuntimeActualFirewallDetails {
     param([Parameter(Mandatory)][object[]] $Plan)
+    $hostById = @{}
+    foreach ($step in $Plan) {
+        if ($step.Operation -ceq 'CreateKeyword') { $hostById[[string] $step.Id] = [string] $step.Keyword }
+    }
     $details = New-Object System.Collections.Generic.List[object]
     foreach ($step in $Plan) {
         if ($step.Operation -cne 'CreateRule') { continue }
@@ -320,17 +342,42 @@ function ConvertTo-RuntimeActualFirewallDetails {
         if ($step.Service) { $service = [string] $step.Service }
         $localUser = 'Any'
         if ($step.LocalUser) { $localUser = [string] $step.LocalUser }
-        [void] $details.Add([pscustomobject]@{ Name = $step.Name; Direction = $step.Direction; Action = $step.Action; Enabled = 'True'; Protocol = $step.Protocol; RemotePort = [string[]] @($step.RemotePort); RemoteAddress = [string[]] @($step.RemoteAddress); Program = $program; Service = $service; LocalUser = $localUser })
+        $keywordHosts = New-Object System.Collections.Generic.List[string]
+        $addresses = New-Object System.Collections.Generic.List[string]
+        foreach ($address in @($step.RemoteAddress)) { [void] $addresses.Add([string] $address) }
+        if ($null -ne $step.PSObject.Properties['RemoteKeywordId']) {
+            foreach ($keywordId in @($step.RemoteKeywordId)) { [void] $keywordHosts.Add($hostById[[string] $keywordId]) }
+            if ($keywordHosts.Count -gt 0) { [void] $addresses.Add('192.0.2.10') }
+        }
+        [void] $details.Add([pscustomobject]@{ Name = $step.Name; Direction = $step.Direction; Action = $step.Action; Enabled = 'True'; Protocol = $step.Protocol; RemotePort = [string[]] @($step.RemotePort); RemoteAddress = [string[]] $addresses.ToArray(); RemoteKeyword = [string[]] $keywordHosts.ToArray(); Program = $program; Service = $service; LocalUser = $localUser })
     }
     return $details.ToArray()
 }
 
 function New-RuntimeFirewallActualDetails {
     return , @(
-        [pscustomobject]@{ Name = 'rise-testapp-license'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; Protocol = 'TCP'; RemotePort = @('27000'); RemoteAddress = @('192.0.2.10'); Program = 'C:\Program Files\RISE Testapp\testapp.exe'; Service = 'Any' },
-        [pscustomobject]@{ Name = 'rise-azure-wireserver'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; Protocol = 'TCP'; RemotePort = @('32526', '80'); RemoteAddress = @('168.63.129.16'); Program = 'Any'; Service = 'WindowsAzureGuestAgent' },
-        [pscustomobject]@{ Name = 'rise-edge-sites-1'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; Protocol = 'TCP'; RemotePort = @('443'); RemoteAddress = @('192.0.2.10', '192.0.2.0/255.255.255.0'); Program = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'; Service = 'Any' }
+        [pscustomobject]@{ Name = 'rise-testapp-license'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; Protocol = 'TCP'; RemotePort = @('27000'); RemoteAddress = @('192.0.2.10'); RemoteKeyword = @(); Program = 'C:\Program Files\RISE Testapp\testapp.exe'; Service = 'Any' },
+        [pscustomobject]@{ Name = 'rise-azure-wireserver'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; Protocol = 'TCP'; RemotePort = @('32526', '80'); RemoteAddress = @('168.63.129.16'); RemoteKeyword = @(); Program = 'Any'; Service = 'WindowsAzureGuestAgent' },
+        [pscustomobject]@{ Name = 'rise-edge-sites-1'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; Protocol = 'TCP'; RemotePort = @('443'); RemoteAddress = @('192.0.2.10', '192.0.2.0/255.255.255.0'); RemoteKeyword = @('exam.example.nl'); Program = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'; Service = 'Any' }
     )
+}
+
+# De staat van de lockdown van de build (state\lockdown.json) en wat de probe op de VM vindt voor hostUpdatesOff.
+function New-RuntimeHostUpdates {
+    $lockdown = [pscustomobject]@{
+        schemaVersion = 1
+        mode          = 'apply'
+        dataSha256    = ('a' * 64)
+        steps         = @(
+            [pscustomobject]@{ name = 'services'; changed = @('wuauserv', 'UsoSvc', 'edgeupdate'); unchanged = @('edgeupdatem'); absent = @('WaaSMedicSvc'); skipped = @(); notes = @() },
+            [pscustomobject]@{ name = 'tasks'; changed = @('\MicrosoftEdgeUpdateTaskMachineCoreVoorbeeld'); unchanged = @(); absent = @(); skipped = @(); notes = @() }
+        )
+    }
+    return [pscustomobject]@{
+        Lockdown = $lockdown
+        Services = @([pscustomobject]@{ Name = 'wuauserv'; StartType = 'Disabled' }, [pscustomobject]@{ Name = 'UsoSvc'; StartType = 'Disabled' }, [pscustomobject]@{ Name = 'edgeupdate'; StartType = 'Disabled' }, [pscustomobject]@{ Name = 'edgeupdatem'; StartType = 'Disabled' })
+        Tasks    = @([pscustomobject]@{ Name = '\MicrosoftEdgeUpdateTaskMachineCoreVoorbeeld'; State = 'Disabled' })
+    }
 }
 
 # Providers waarbij alles klopt (de sleutels van Get-RiseReadiness). Een test verandert een provider
@@ -366,8 +413,13 @@ function New-RuntimeGoodProviders {
     $p.FirewallRules = { , @('rise-azure-wireserver', 'rise-testapp-license', 'rise-edge-sites-1') }
     $firewallExpected = New-RuntimeFirewallExpectedDetails
     $firewallActual = New-RuntimeFirewallActualDetails
-    $p.FirewallExpected = { [pscustomobject]@{ schemaVersion = 1; time = '2026-12-21T12:00:00Z'; rules = @('rise-testapp-license', 'rise-azure-wireserver', 'rise-edge-sites-1'); details = $firewallExpected } }.GetNewClosure()
+    $expectedKeywords = New-RuntimeExpectedKeywords
+    $keywordRows = New-RuntimeKeywordRows
+    $hostUpdates = New-RuntimeHostUpdates
+    $p.FirewallExpected = { [pscustomobject]@{ schemaVersion = 1; time = '2026-12-21T12:00:00Z'; rules = @('rise-testapp-license', 'rise-azure-wireserver', 'rise-edge-sites-1'); details = $firewallExpected; keywords = $expectedKeywords } }.GetNewClosure()
     $p.FirewallDetails = { param($Names) , $firewallActual }.GetNewClosure()
+    $p.FirewallKeywords = { , $keywordRows }.GetNewClosure()
+    $p.HostUpdates = { $hostUpdates }.GetNewClosure()
     $p.AppLockerService = { 'Running' }
     $p.AppLockerStartType = { 'Automatic' }
     $p.AppLockerHash = { $hash }.GetNewClosure()
@@ -540,7 +592,7 @@ Invoke-ImageTest -Name 'Contract: de scripts van de VM gebruiken geen COM-object
     Assert-True (-not ('WScript.Quit(0)' -match $pattern)) 'WScript.Quit in een aanvalsbestand is geen COM-gebruik van de scripts zelf'
 
     $payload = Join-Path $script:RuntimeRepositoryRoot 'image\payload'
-    $relative = @('probe.ps1', 'scripts\first-boot.ps1', 'scripts\apply-profile.ps1', 'scripts\register-host.ps1', 'scripts\acceptance.ps1', 'scripts\Install-FirstBootTask.ps1', 'scripts\Install-BootCanaryTask.ps1', 'scripts\lib\RiseVm.psm1', 'shell\build-shell.ps1', 'shell\RiseShell.cs')
+    $relative = @('probe.ps1', 'scripts\first-boot.ps1', 'scripts\apply-profile.ps1', 'scripts\prehydrate-firewall.ps1', 'scripts\register-host.ps1', 'scripts\acceptance.ps1', 'scripts\Install-FirstBootTask.ps1', 'scripts\Install-BootCanaryTask.ps1', 'scripts\lib\RiseVm.psm1', 'shell\build-shell.ps1', 'shell\RiseShell.cs')
     foreach ($file in $relative) {
         $path = Join-Path $payload $file
         Assert-True (Test-Path -LiteralPath $path) "$file bestaat"
