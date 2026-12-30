@@ -27,6 +27,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ImageBuild.Azure.ps1')
 . (Join-Path $PSScriptRoot 'ImageCheck.Lib.ps1')
 . (Join-Path $PSScriptRoot 'ImageManifest.Lib.ps1')
+. (Join-Path $PSScriptRoot 'ImageLifecycle.Lib.ps1')
 . (Join-Path $PSScriptRoot 'VmBuild.Lib.ps1')
 . (Join-Path $PSScriptRoot 'Invoke-PostBuildTests.ps1')
 . (Join-Path $PSScriptRoot 'TestMode.Lib.ps1')
@@ -494,6 +495,9 @@ function New-BuildSummaryLine {
     foreach ($version in @($Facts.Versions)) {
         $lines.Add("| Versie in $($version.Gallery) | $($version.Version) ($($version.State)) |")
     }
+    # Het resultaat van de tests zoals het als tag op de versies staat (rise-tests): alleen na een teststap.
+    $testResult = [string] (Get-OptionalProperty -InputObject $Facts -Name 'TestResult' -Default '')
+    if ($testResult -ne '') { $lines.Add("| Testresultaat op de versies | $testResult |") }
     foreach ($row in @(Get-OptionalProperty -InputObject $Facts -Name 'DiskControllers' -Default @())) {
         $lines.Add("| Schijfcontrollers van de definitie in $($row.Gallery) | $($row.Text) |")
     }
@@ -647,6 +651,14 @@ function New-BuildSummaryLine {
         $lines.Add('')
         foreach ($line in $safetyNetLines) { $lines.Add($line) }
     }
+    # De levenscyclus van de versies in de galleries (ImageLifecycle.Lib.ps1): hoeveel geslaagd zijn, de nieuwste geslaagde versie en de versies voorbij hun einddatum. Alleen lezen, nooit verwijderen.
+    $lifecycleLines = @(Get-OptionalProperty -InputObject $Facts -Name 'LifecycleLines' -Default @())
+    if ($lifecycleLines.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('### Versies in de galleries (levenscyclus, alleen lezen)')
+        $lines.Add('')
+        foreach ($line in $lifecycleLines) { $lines.Add($line) }
+    }
     $lines.Add('')
     $lines.Add('### Telling voor het gedeelde budget')
     $lines.Add('')
@@ -744,6 +756,8 @@ function Invoke-ImageBuildAzure {
         PlatformLines = @()
         PatternRows = @()
         AuditVersion = (Test-AuditVersion -Config $config)
+        TestResult = ''
+        LifecycleLines = @()
         Warnings = @()
         Error = ''
     }
@@ -859,10 +873,26 @@ function Invoke-ImageBuildAzure {
             $facts.BootLines = @(Get-OptionalProperty -InputObject $hook -Name 'BootLines' -Default @())
             $facts.PlatformLines = @(Get-OptionalProperty -InputObject $hook -Name 'PlatformLines' -Default @())
             $facts.PatternRows = @(Get-OptionalProperty -InputObject $hook -Name 'PatternRows' -Default @())
-            if ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -ne $true) {
+            # Het resultaat van de tests op elke versie van de run (de tag rise-tests): passed, failed of audit (een auditversie is nooit bruikbaar voor een examen, ook niet als de tests slaagden). Zo kan
+            # de RISE-kern de nieuwste geslaagde versie kiezen. excludeFromLatest blijft aan.
+            $passedTests = ((Get-OptionalProperty -InputObject $hook -Name 'Passed' -Default $false) -eq $true)
+            $verdict = if ($facts.AuditVersion) { 'audit' } elseif ($passedTests) { 'passed' } else { 'failed' }
+            $recorded = Set-ImageVersionTestResult -Config $config -Versions @($facts.Versions) -Result $verdict
+            $facts.TestResult = "$($script:TestResultTagName)=$verdict op $($recorded.Recorded) versie(s)"
+            if (-not $passedTests) {
+                # Mislukt het vastleggen van failed, dan is dat een waarschuwing: de tests zijn al mislukt en de versie krijgt de tag passed niet.
+                $facts.Warnings = @($facts.Warnings) + @($recorded.Failures)
                 # De reden staat in de fout, en dus bovenaan de samenvatting (de rij Fout): een kanarie die niet blokkeert, staat altijd eerst.
                 $reason = [string] (Get-OptionalProperty -InputObject $hook -Name 'FailureReason' -Default '')
                 throw "De tests na de build zijn niet geslaagd. De versie komt niet op de lijst met goedgekeurde versies.$(if ($reason) { " Reden: $reason" } else { '' })"
+            }
+            if (@($recorded.Failures).Count -gt 0) {
+                # De tests slaagden, maar het resultaat staat niet op de versie: de RISE-kern kan hem dan niet kiezen. Dat is een fout, geen waarschuwing.
+                throw "De tests na de build zijn geslaagd, maar het resultaat is niet op elke versie vastgelegd: $(@($recorded.Failures) -join ' ')"
+            }
+            if ($verdict -eq 'passed') {
+                # Een volgende job (het egress-manifest) leest de versie hieruit; alleen na tests die slaagden en nooit voor een auditversie.
+                Set-WorkflowOutput -Name 'image_version' -Value $version
             }
         }
     }
@@ -886,6 +916,13 @@ function Invoke-ImageBuildAzure {
             }
             catch {
                 $facts.Warnings = @($facts.Warnings) + "Het activiteitenlogboek is niet gelezen: $(ConvertTo-SafeText -Text $_.Exception.Message)"
+            }
+            # De levenscyclus van de versies in de galleries (alleen lezen): welke versies voorbij hun einddatum zijn. Een fout hier maakt een run nooit mislukt of anders.
+            try {
+                $facts.LifecycleLines = @(Get-ImageVersionLifecycleLine -Config $config -Now $now)
+            }
+            catch {
+                $facts.Warnings = @($facts.Warnings) + "De levenscyclus van de versies is niet gelezen: $(ConvertTo-SafeText -Text $_.Exception.Message)"
             }
         }
         Add-StepSummary -Line (New-BuildSummaryLine -Facts $facts)

@@ -1,0 +1,181 @@
+name: Image maintenance (maandelijks)
+
+# Het maandelijkse onderhoud van het examenimage (besluit 14 van het ontwerp): elke maand opnieuw bouwen en testen, met de nieuwste Windows-image van de Marketplace, de updates van Windows
+# Update en de actuele Office-build, zodat een examen-VM nooit zelf hoeft bij te werken. De workflow leest image/config/rise-maintenance.json (een schakelaar en een kleine lijst bouwconfiguraties)
+# en draait voor elke configuratie dezelfde bouw en teststap als image-build.yml (Invoke-ImageBuild.ps1, mode build). Zie docs/image/onderhoud.html en image/build/README.md, sectie Onderhoud.
+# Het schema: de 16e van elke maand om 04:17 UTC. Patch Tuesday is de tweede dinsdag van de maand (de 8e tot en met de 14e), dus de 16e ligt er altijd na. Een tijd vlak na het hele uur is
+# niet gekozen: GitHub kan een geplande run vertragen of laten vallen op het begin van elk uur (GitHub Docs, Events that trigger workflows, schedule). Een geplande workflow draait alleen vanaf de
+# standaardbranch (main) en wordt in een openbare repository uitgezet na 60 dagen zonder activiteit in de repository (zie docs/image/onderhoud.html).
+# Een handmatige start (workflow_dispatch) doet hetzelfde; met dry_run blijft het bij het plan en de controles zonder Azure.
+# De Azure-taak gebruikt dezelfde aanmelding (OpenID Connect, drie geheimen van de environment), dezelfde tijden en dezelfde wachtrij (rise-azure) als image-build.yml en start pas na goedkeuring in de
+# environment azure-proof, tenzij de repositoryvariabele RISE_MAINTENANCE_ENVIRONMENT een andere environment noemt (bijvoorbeeld een voor runs zonder goedkeuring). Deze workflow maakt geen environment,
+# geen identiteit en geen rol: een andere environment heeft eigen geheimen en een eigen federatieve referentie nodig, en dat is een wijziging van de identiteit.
+# Na een geslaagde bouw met tests (de tag rise-tests=passed staat dan op de versie) zet een aparte taak zonder Azure en zonder environment het egress-manifest van de versie op main.
+# Deze workflow uploadt geen artifacts: de repository is publiek en iedereen kan ze lezen.
+
+on:
+  schedule:
+    - cron: '17 4 16 * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Alleen het plan en de controles zonder Azure (geen bouw en geen goedkeuring nodig); handig om de configuratie te toetsen zonder iets te maken
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan en controles zonder Azure
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      enabled: ${{ steps.plan.outputs.enabled }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lees en controleer het onderhoudsplan
+        id: plan
+        shell: pwsh
+        run: ./image/build/Get-MaintenancePlan.ps1
+
+      - name: Controleer elke configuratie, de pakketten, het manifest en de Bicep-bestanden
+        if: ${{ steps.plan.outputs.enabled == 'true' }}
+        shell: pwsh
+        env:
+          PLAN_MATRIX: ${{ steps.plan.outputs.matrix }}
+        run: |
+          $plan = $env:PLAN_MATRIX | ConvertFrom-Json
+          foreach ($item in @($plan.include)) {
+            ./image/build/Invoke-ImageBuild.ps1 `
+              -PreflightOnly `
+              -Mode build `
+              -Config $item.config `
+              -Repository $env:GITHUB_REPOSITORY `
+              -CommitSha $env:GITHUB_SHA `
+              -Ref $env:GITHUB_REF `
+              -RunId $env:GITHUB_RUN_ID `
+              -RunAttempt ([int] $env:GITHUB_RUN_ATTEMPT) `
+              -WorkDirectory (Join-Path $env:RUNNER_TEMP "rise-plan-$($item.slot)")
+          }
+
+  azure:
+    name: Azure
+    needs: plan
+    # Een Azure-taak per configuratie, een tegelijk (max-parallel 1) en zonder dat een mislukte bouw de andere tegenhoudt (fail-fast false). Hoogstens twee: alle Azure-taken delen de wachtrij
+    # rise-azure, waarin een wachtende taak door een nieuwere wordt vervangen (GitHub Docs, concurrency). De voorwaarde van de taak wordt beoordeeld voordat de matrix wordt toegepast (GitHub Docs, jobs.<job_id>.if).
+    # Annuleren: zoals in image-build.yml heeft de taak always() en blijft de opruimstap lopen na een annulering; zie de toelichting daar.
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.enabled == 'true' && !inputs.dry_run }}
+    runs-on: windows-latest
+    # De getallen (360, 270 en 80 minuten) zijn die van image-build.yml; image/tests/Test-BuildWorkflow.ps1 controleert dat ze gelijk blijven.
+    timeout-minutes: 360
+    environment: ${{ vars.RISE_MAINTENANCE_ENVIRONMENT || 'azure-proof' }}
+    permissions:
+      id-token: write
+      contents: read
+    concurrency:
+      group: rise-azure
+      cancel-in-progress: false
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    # De versie die de bouw maakte en testte, per taak onder een eigen naam (de uitvoer van een matrix wordt samengevoegd; een lege uitvoer wordt niet gezet). Alleen na tests die slaagden.
+    outputs:
+      version_1: ${{ matrix.slot == 1 && steps.build.outputs.image_version || '' }}
+      version_2: ${{ matrix.slot == 2 && steps.build.outputs.image_version || '' }}
+    env:
+      AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      INPUT_CONFIG: ${{ matrix.config }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Maskeer de ID's in het log, voor de aanmelding
+        shell: pwsh
+        env:
+          RISE_ID_CLIENT: ${{ secrets.AZURE_CLIENT_ID }}
+          RISE_ID_TENANT: ${{ secrets.AZURE_TENANT_ID }}
+          RISE_ID_SUBSCRIPTION: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: ./image/build/Add-LogMask.ps1 -EnvironmentVariable RISE_ID_CLIENT, RISE_ID_TENANT, RISE_ID_SUBSCRIPTION
+
+      - name: Meld aan bij Azure met OpenID Connect
+        id: login
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          mask-client-id: true
+
+      - name: Bouw het image en test het
+        id: build
+        shell: pwsh
+        timeout-minutes: 270
+        run: |
+          $arguments = @{
+            Config = $env:INPUT_CONFIG
+            Repository = $env:GITHUB_REPOSITORY
+            CommitSha = $env:GITHUB_SHA
+            Ref = $env:GITHUB_REF
+            RunId = $env:GITHUB_RUN_ID
+            RunAttempt = [int] $env:GITHUB_RUN_ATTEMPT
+            WorkDirectory = (Join-Path $env:RUNNER_TEMP 'rise-build')
+          }
+          ./image/build/Invoke-ImageBuild.ps1 @arguments
+
+      - name: Ruim het sjabloon en de resource groups van deze run op
+        if: ${{ always() && steps.login.outcome == 'success' }}
+        shell: pwsh
+        timeout-minutes: 80
+        run: |
+          ./image/build/Invoke-ImageCleanup.ps1 -Mode Run -RunId $env:GITHUB_RUN_ID -RunAttempt ([int] $env:GITHUB_RUN_ATTEMPT)
+
+  egress:
+    name: Egress-manifest
+    needs: [plan, azure]
+    # Alleen na een geslaagde bouw met tests: de uitvoer van de Azure-taak noemt dan de versie. Een aparte taak zonder Azure, zonder environment en met alleen het recht om in de repository te schrijven:
+    # het script (Publish-EgressManifest.ps1) schrijft alleen image/egress/<versie>.json, bovenop de nieuwste main, nooit met force, en mislukt als er al een ander bestand voor die versie staat.
+    if: ${{ always() && github.ref == 'refs/heads/main' && (needs.azure.outputs.version_1 != '' || needs.azure.outputs.version_2 != '') }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      PLAN_MATRIX: ${{ needs.plan.outputs.matrix }}
+      VERSION_1: ${{ needs.azure.outputs.version_1 }}
+      VERSION_2: ${{ needs.azure.outputs.version_2 }}
+    steps:
+      - name: Checkout (de commit van de build, met de geschiedenis)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Schrijf de egress-manifesten en zet ze op main
+        shell: pwsh
+        run: |
+          $plan = $env:PLAN_MATRIX | ConvertFrom-Json
+          $failed = @()
+          foreach ($item in @($plan.include)) {
+            $version = [Environment]::GetEnvironmentVariable("VERSION_$($item.slot)")
+            if ([string]::IsNullOrEmpty($version)) { continue }
+            try {
+              ./image/build/Publish-EgressManifest.ps1 -Config $item.config -ImageVersion $version -BuildCommit $env:GITHUB_SHA -Ref $env:GITHUB_REF -RunId $env:GITHUB_RUN_ID
+            }
+            catch {
+              $failed += "$($item.config): $($_.Exception.Message)"
+              Write-Host "FOUT voor $($item.config): $($_.Exception.Message)"
+            }
+          }
+          if ($failed.Count -gt 0) {
+            throw ("Het egress-manifest is niet gezet voor:`n" + ($failed -join "`n"))
+          }

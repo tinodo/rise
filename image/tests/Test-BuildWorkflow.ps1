@@ -315,4 +315,235 @@ Invoke-ImageTest -Name 'Workflow: de scripts die de stappen noemen bestaan en de
     Assert-True ($text -match 'postBuild\.enabled') 'de workflow noemt waar de tests na de build aan staan'
 }
 
+# --- De taak egress en het maandelijkse onderhoud (image-maintenance.yml) ---
+
+$maintenancePath = Join-Path $repositoryRoot '.github\workflows\image-maintenance.yml'
+$maintenanceText = Get-Content -LiteralPath $maintenancePath -Raw
+$maintenanceLines = @($maintenanceText -split "`r?`n")
+
+function Get-JobLineOf {
+    param([Parameter(Mandatory)] [AllowEmptyString()] [string[]] $Source, [Parameter(Mandatory)] [string] $Name)
+
+    $start = -1
+    for ($index = 0; $index -lt $Source.Count; $index++) {
+        if ($Source[$index] -match "^  ${Name}:\s*$") { $start = $index; break }
+    }
+    Assert-True ($start -ge 0) "job $Name bestaat"
+    $result = @()
+    for ($index = $start; $index -lt $Source.Count; $index++) {
+        if ($index -gt $start -and $Source[$index] -match '^  [A-Za-z0-9_-]+:\s*$') { break }
+        if ($index -gt $start -and $Source[$index] -match '^\S') { break }
+        $result += $Source[$index]
+    }
+    return $result
+}
+
+# De regels van een blok (bijvoorbeeld permissions) onder een sleutel van een job: alles met meer inspringing dan de sleutel.
+function Get-KeyBlock {
+    param([Parameter(Mandatory)] [AllowEmptyString()] [string[]] $JobLine, [Parameter(Mandatory)] [string] $Key)
+
+    $block = @()
+    $inside = $false
+    foreach ($line in $JobLine) {
+        if (-not $inside -and $line -match "^    ${Key}:\s*$") { $inside = $true; continue }
+        if ($inside -and $line -match '^      \S') { $block += $line.Trim(); continue }
+        if ($inside) { break }
+    }
+    return $block
+}
+
+$maintenancePlanJob = Get-JobLineOf -Source $maintenanceLines -Name 'plan'
+$maintenanceAzure = Get-JobLineOf -Source $maintenanceLines -Name 'azure'
+$maintenanceEgress = Get-JobLineOf -Source $maintenanceLines -Name 'egress'
+$buildEgress = Get-JobLineOf -Source $lines -Name 'egress'
+$maintenanceSteps = @(Get-StepBlock -JobLine $maintenanceAzure)
+$maintenancePlanSteps = @(Get-StepBlock -JobLine $maintenancePlanJob)
+
+Invoke-ImageTest -Name 'Onderhoud: een schema op de 16e van de maand na Patch Tuesday (op een tijd die niet het hele uur is) en een handmatige start met alleen dry_run, zonder een keuze van de configuratie' -Action {
+    $onBlock = @()
+    $inside = $false
+    foreach ($line in $maintenanceLines) {
+        if ($line -match '^on:\s*$') { $inside = $true; continue }
+        if ($inside -and $line -match '^\S') { break }
+        if ($inside) { $onBlock += $line }
+    }
+    $triggers = @($onBlock | Where-Object { $_ -match '^  [A-Za-z_]+:\s*$' } | ForEach-Object { $_.Trim().TrimEnd(':') })
+    Assert-Equal 'schedule,workflow_dispatch' ($triggers -join ',') 'een schema en een handmatige start'
+    $crons = @($onBlock | Where-Object { $_ -match '^\s+- cron:' })
+    Assert-Equal 1 $crons.Count 'een schema'
+    Assert-True ($crons[0] -match "^\s+- cron: '(?<minute>[0-9]{1,2}) (?<hour>[0-9]{1,2}) (?<day>[0-9]{1,2}) \* \*'\s*$") 'minuut, uur en dag van de maand, elke maand en elke dag van de week'
+    $minute = [int] $Matches['minute']
+    $hour = [int] $Matches['hour']
+    $day = [int] $Matches['day']
+    Assert-True ($minute -ge 1 -and $minute -le 59) 'niet op het hele uur: GitHub kan een geplande run dan vertragen of laten vallen (GitHub Docs, schedule)'
+    Assert-True ($hour -ge 0 -and $hour -le 23) 'een uur van de dag (UTC)'
+    Assert-True ($day -ge 15 -and $day -le 28) 'na Patch Tuesday (de tweede dinsdag: de 8e tot en met de 14e) en in elke maand een dag die bestaat'
+    $block = $onBlock -join "`n"
+    Assert-True ($block -match '(?m)^      dry_run:\s*$') 'de invoer dry_run'
+    Assert-Equal 1 @($onBlock | Where-Object { $_ -match '^      [a-z_]+:\s*$' }).Count 'dry_run is de enige invoer'
+    Assert-True ($block -match '(?ms)^      dry_run:\s*\n        description: [^\n]*\n        type: boolean\s*\n        required: false\s*\n        default: false\s*\n') 'een boolean, niet verplicht, standaard uit'
+    Assert-True ($block -notmatch '(?m)^      (config|mode|version):') 'geen keuze van de configuratie: die staat in image/config/rise-maintenance.json'
+}
+
+Invoke-ImageTest -Name 'Onderhoud: rechten per taak: alleen de Azure-taak vraagt id-token, alleen de taak egress mag schrijven, en de taak plan en de Azure-taak alleen lezen' -Action {
+    Assert-True ($maintenanceText -match '(?ms)^permissions:\s*\r?\n  contents: read\s*\r?\n\r?\n') 'bovenaan alleen contents: read'
+    Assert-Equal 1 ([regex]::Matches($maintenanceText, '(?m)^\s*id-token:\s*write').Count) 'alleen een taak vraagt id-token: write'
+    Assert-Equal 1 ([regex]::Matches($maintenanceText, '(?m)^\s*contents:\s*write').Count) 'alleen een taak mag schrijven'
+    Assert-Equal 'id-token: write|contents: read' ((Get-KeyBlock -JobLine $maintenanceAzure -Key 'permissions') -join '|') 'de Azure-taak: id-token: write en contents: read'
+    Assert-Equal 'contents: write' ((Get-KeyBlock -JobLine $maintenanceEgress -Key 'permissions') -join '|') 'de taak egress: alleen contents: write'
+    Assert-Equal 0 @(Get-KeyBlock -JobLine $maintenancePlanJob -Key 'permissions').Count 'de taak plan heeft geen eigen rechten: alleen lezen van bovenaf'
+    foreach ($job in $maintenancePlanJob, $maintenanceEgress) {
+        $jobText = $job -join "`n"
+        Assert-True ($jobText -notmatch 'id-token|azure/login|AZURE_|secrets\.') 'zonder aanmelding bij Azure en zonder geheimen'
+        Assert-True ($jobText -notmatch '(?m)^    environment:') 'zonder environment'
+    }
+    Assert-Equal 'contents: write' ((Get-KeyBlock -JobLine $buildEgress -Key 'permissions') -join '|') 'ook in image-build.yml mag de taak egress alleen schrijven'
+    Assert-True ((($buildEgress -join "`n") -notmatch 'id-token|azure/login|AZURE_|secrets\.|(?m)^    environment:')) 'en heeft daar ook geen aanmelding, geheimen of environment'
+    Assert-True ((($azure -join "`n") -notmatch 'contents:\s*write')) 'de Azure-taak van image-build.yml schrijft nooit in de repository'
+}
+
+Invoke-ImageTest -Name 'Onderhoud: de environment van de Azure-taak komt uit de repositoryvariabele RISE_MAINTENANCE_ENVIRONMENT met azure-proof als standaard; image-build.yml houdt azure-proof, en niets in deze workflow maakt een environment, identiteit of rol' -Action {
+    $azureText = $maintenanceAzure -join "`n"
+    Assert-True ($azureText -match "(?m)^    environment: \`$\{\{ vars\.RISE_MAINTENANCE_ENVIRONMENT \|\| 'azure-proof' \}\}\s*$") 'environment: de variabele, anders azure-proof'
+    Assert-Equal 1 ([regex]::Matches($maintenanceText, '(?m)^\s+environment:').Count) 'een taak met een environment'
+    Assert-True ([regex]::Matches($maintenanceText, 'RISE_MAINTENANCE_ENVIRONMENT').Count -gt 0) 'de variabele wordt gebruikt'
+    Assert-True ($text -match '(?m)^    environment: azure-proof\s*$') 'handmatige bouwen in image-build.yml houden de goedkeuring van azure-proof (een run door een agent heeft de poort van de eigenaar nodig)'
+    Assert-True ($text -notmatch 'vars\.') 'image-build.yml leest geen variabele voor de environment'
+    foreach ($forbidden in '(?i)\bgh\s+api', '(?i)/environments', '(?i)az\s+(role|identity|ad)\b', '(?i)New-Az', '(?i)federated', '(?i)roleAssignment') {
+        Assert-True ($maintenanceText -notmatch $forbidden) "de workflow maakt geen environment, identiteit of rol ($forbidden)"
+    }
+}
+
+Invoke-ImageTest -Name 'Onderhoud: een Azure-taak per configuratie uit de matrix van het plan, een tegelijk, zonder dat een mislukking de andere tegenhoudt, met uitvoer per taak en dezelfde wachtrij als image-build.yml' -Action {
+    $azureText = $maintenanceAzure -join "`n"
+    Assert-True ($azureText -match '(?m)^    needs: plan\s*$') 'wacht op de taak plan'
+    Assert-True ($azureText -match "(?m)^    if: \`$\{\{ always\(\) && needs\.plan\.result == 'success' && needs\.plan\.outputs\.enabled == 'true' && !inputs\.dry_run \}\}\s*$") 'always() (de opruiming blijft lopen), een geslaagd plan, enabled true en geen dry_run'
+    Assert-True ($azureText -match '(?ms)^    strategy:\s*\n      max-parallel: 1\s*\n      fail-fast: false\s*\n      matrix: \$\{\{ fromJSON\(needs\.plan\.outputs\.matrix\) \}\}\s*\n') 'max-parallel 1, fail-fast false en de matrix uit het plan'
+    Assert-True ($azureText -match '(?ms)^    concurrency:\s*\n      group: rise-azure\s*\n      cancel-in-progress: false\s*\n') 'dezelfde wachtrij als image-build.yml, zonder annuleren'
+    Assert-True ($azureText -match "(?m)^      version_1: \`$\{\{ matrix\.slot == 1 && steps\.build\.outputs\.image_version \|\| '' \}\}\s*$") 'de uitvoer van de eerste taak'
+    Assert-True ($azureText -match "(?m)^      version_2: \`$\{\{ matrix\.slot == 2 && steps\.build\.outputs\.image_version \|\| '' \}\}\s*$") 'en van de tweede'
+    Assert-True ($azureText -match '(?m)^      INPUT_CONFIG: \$\{\{ matrix\.config \}\}\s*$') 'de configuratie komt uit de matrix, als omgevingsvariabele'
+    Assert-Equal 2 @($maintenanceAzure | Where-Object { $_ -match '^      version_[0-9]+:' }).Count 'twee uitvoeren: de lijst heeft hoogstens twee configuraties'
+    $schema = Get-Content -LiteralPath (Join-Path $repositoryRoot 'image\schemas\maintenance.schema.json') -Raw | ConvertFrom-Json
+    Assert-Equal 2 ([int] $schema.properties.configs.maxItems) 'het schema laat hoogstens twee configuraties toe (zoveel uitvoeren heeft de workflow)'
+    $egressText = $maintenanceEgress -join "`n"
+    Assert-True ($egressText -match '(?m)^    needs: \[plan, azure\]\s*$') 'egress wacht op het plan en op de Azure-taken'
+    Assert-True ($egressText -match "(?m)^    if: \`$\{\{ always\(\) && github\.ref == 'refs/heads/main' && \(needs\.azure\.outputs\.version_1 != '' \|\| needs\.azure\.outputs\.version_2 != ''\) \}\}\s*$") 'egress draait ook als een andere configuratie mislukte, alleen vanaf main en alleen als een versie is gebouwd en getest'
+    foreach ($name in 'PLAN_MATRIX: ${{ needs.plan.outputs.matrix }}', 'VERSION_1: ${{ needs.azure.outputs.version_1 }}', 'VERSION_2: ${{ needs.azure.outputs.version_2 }}') {
+        Assert-True ($egressText.Contains("      $name")) "egress krijgt $name als omgevingsvariabele"
+    }
+}
+
+Invoke-ImageTest -Name 'Onderhoud: de Azure-taak heeft dezelfde maskering, aanmelding, bouwstap, opruimstap, tijden en actie-versies als image-build.yml' -Action {
+    function Get-StepMatching { param($Steps, [string] $Pattern) $found = @($Steps | Where-Object { ($_ -join "`n") -match $Pattern }); Assert-Equal 1 $found.Count "een stap past bij $Pattern"; return $found[0] }
+    $mask = Get-StepMatching -Steps $maintenanceSteps -Pattern 'Add-LogMask\.ps1'
+    $login = Get-StepMatching -Steps $maintenanceSteps -Pattern 'azure/login@'
+    $build = Get-StepMatching -Steps $maintenanceSteps -Pattern 'Invoke-ImageBuild\.ps1'
+    $cleanup = Get-StepMatching -Steps $maintenanceSteps -Pattern 'Invoke-ImageCleanup\.ps1'
+    $checkout = Get-StepMatching -Steps $maintenanceSteps -Pattern 'actions/checkout@'
+    Assert-Equal 5 $maintenanceSteps.Count 'vijf stappen: uitchecken, maskeren, aanmelden, bouwen en opruimen'
+    Assert-Equal (@(Get-StepMatching -Steps $azureSteps -Pattern 'Add-LogMask\.ps1') -join "`n") ($mask -join "`n") 'de maskering is gelijk aan die van image-build.yml'
+    Assert-Equal (@(Get-StepMatching -Steps $azureSteps -Pattern 'azure/login@') -join "`n") ($login -join "`n") 'de aanmelding is gelijk'
+    Assert-Equal (@(Get-StepMatching -Steps $azureSteps -Pattern 'actions/checkout@') -join "`n") ($checkout -join "`n") 'het uitchecken is gelijk'
+    $buildInBuild = @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageBuild\.ps1' -and ($_ -join "`n") -match "if: \`$\{\{ inputs\.mode == 'build' \}\}" })
+    Assert-Equal 1 $buildInBuild.Count 'de buildstap van image-build.yml'
+    Assert-Equal ((Get-RunScript -Block $buildInBuild[0]) -join "`n") ((Get-RunScript -Block $build) -join "`n") 'de bouwstap roept Invoke-ImageBuild.ps1 met dezelfde argumenten aan'
+    Assert-True (($build -join "`n") -match '(?m)^        id: build\s*$') 'de bouwstap heeft id build (de uitvoer image_version)'
+    Assert-True (($build -join "`n") -notmatch '(?m)^\s+if:') 'de bouwstap heeft geen voorwaarde: elke taak bouwt zijn configuratie'
+    $cleanupInBuild = Get-StepMatching -Steps $azureSteps -Pattern 'Invoke-ImageCleanup\.ps1 -Mode Run '
+    Assert-Equal ((Get-RunScript -Block $cleanupInBuild) -join "`n") ((Get-RunScript -Block $cleanup) -join "`n") 'de opruimstap draait hetzelfde script'
+    Assert-True (($cleanup -join "`n") -match "(?m)^        if: \`$\{\{ always\(\) && steps\.login\.outcome == 'success' \}\}\s*$") 'de opruimstap draait altijd na een geslaagde aanmelding'
+    Assert-Equal ($cleanup -join "`n") ($maintenanceSteps[$maintenanceSteps.Count - 1] -join "`n") 'en is de laatste stap'
+    Assert-Equal 1 @($maintenanceSteps | Where-Object { ($_ -join "`n") -match '(?m)^\s+if: .*(always|cancelled)\(\)' }).Count 'alleen de opruimstap heeft always()'
+    $maskIndex = -1
+    $loginIndex = -1
+    for ($index = 0; $index -lt $maintenanceSteps.Count; $index++) {
+        $stepText = $maintenanceSteps[$index] -join "`n"
+        if ($stepText -match 'Add-LogMask\.ps1') { $maskIndex = $index }
+        if ($stepText -match 'azure/login@') { $loginIndex = $index }
+    }
+    Assert-True ($maskIndex -ge 0 -and $loginIndex -gt $maskIndex) 'de ID''s worden gemaskeerd voor de aanmelding'
+    $maintenanceAzureText = $maintenanceAzure -join "`n"
+    Assert-Equal $script:JobTimeoutMinutes ([int] ([regex]::Match($maintenanceAzureText, '(?m)^    timeout-minutes: (\d+)\s*$').Groups[1].Value)) 'de tijd van de job is die van de bibliotheek'
+    Assert-Equal $script:BuildStepTimeoutMinutes ([int] ([regex]::Match(($build -join "`n"), '(?m)^        timeout-minutes: (\d+)\s*$').Groups[1].Value)) 'de tijd van de bouwstap is die van de bibliotheek'
+    Assert-Equal $script:CleanupStepTimeoutMinutes ([int] ([regex]::Match(($cleanup -join "`n"), '(?m)^        timeout-minutes: (\d+)\s*$').Groups[1].Value)) 'de tijd van de opruimstap is die van de bibliotheek'
+    $usesLines = @($maintenanceLines | Where-Object { $_ -match '^\s*-?\s*uses:' })
+    Assert-True ($usesLines.Count -ge 4) 'de acties staan erin (uitchecken in drie taken en de aanmelding)'
+    $known = @($lines | Where-Object { $_ -match '^\s*-?\s*uses:' } | ForEach-Object { $_.Trim() -replace '^- ', '' })
+    foreach ($line in $usesLines) {
+        Assert-True ($line -match 'uses:\s*\S+@[0-9a-f]{40}\s+#\s*v[0-9]+\.[0-9]+\.[0-9]+\s*$') "vastgezet met versie: $($line.Trim())"
+        Assert-True ($known -contains ($line.Trim() -replace '^- ', '')) "dezelfde actie en versie als in image-build.yml: $($line.Trim())"
+    }
+}
+
+Invoke-ImageTest -Name 'Onderhoud: de taak plan draait zonder Azure, schrijft het plan en controleert elke configuratie voor de Azure-taak; geheimen, artifacts en scripts voldoen aan dezelfde regels als image-build.yml' -Action {
+    $planText = $maintenancePlanJob -join "`n"
+    Assert-True ($planText -match '(?m)^    name: Plan en controles zonder Azure\s*$') 'de naam van de taak'
+    Assert-True ($planText -match '(?ms)^    outputs:\s*\n      enabled: \$\{\{ steps\.plan\.outputs\.enabled \}\}\s*\n      matrix: \$\{\{ steps\.plan\.outputs\.matrix \}\}\s*\n') 'de uitvoer enabled en matrix'
+    $planStep = @($maintenancePlanSteps | Where-Object { ($_ -join "`n") -match 'Get-MaintenancePlan\.ps1' })
+    Assert-Equal 1 $planStep.Count 'een stap leest het plan'
+    Assert-True (($planStep[0] -join "`n") -match '(?m)^        id: plan\s*$') 'met id plan'
+    $preflight = @($maintenancePlanSteps | Where-Object { ($_ -join "`n") -match '-PreflightOnly' })
+    Assert-Equal 1 $preflight.Count 'een stap controleert elke configuratie vooraf'
+    $preflightText = $preflight[0] -join "`n"
+    Assert-True ($preflightText -match "(?m)^        if: \`$\{\{ steps\.plan\.outputs\.enabled == 'true' \}\}\s*$") 'alleen als het onderhoud aan staat'
+    Assert-True ($preflightText -match '(?ms)^        env:\s*\n          PLAN_MATRIX: \$\{\{ steps\.plan\.outputs\.matrix \}\}') 'de matrix komt als omgevingsvariabele binnen'
+    foreach ($needle in '-Mode build', '-Config $item.config', '-CommitSha $env:GITHUB_SHA', '-Ref $env:GITHUB_REF') {
+        Assert-True ($preflightText.Contains($needle)) "de controle geeft $needle door"
+    }
+    Assert-True ($planText -notmatch 'Run-AllTests') 'de tests van de repository draaien in de CI van elke merge, niet bij elke maandrun'
+
+    $secretLines = @($maintenanceLines | Where-Object { $_ -match 'secrets\.' })
+    Assert-True ($secretLines.Count -ge 7) 'de geheimen staan erin'
+    foreach ($line in $secretLines) {
+        $allowed = $line -match '^\s+(client-id|tenant-id|subscription-id):\s*\$\{\{ secrets\.AZURE_(CLIENT|TENANT|SUBSCRIPTION)_ID \}\}\s*$' -or
+            $line -match '^      AZURE_SUBSCRIPTION_ID: \$\{\{ secrets\.AZURE_SUBSCRIPTION_ID \}\}\s*$' -or
+            $line -match '^          RISE_ID_(CLIENT|TENANT|SUBSCRIPTION): \$\{\{ secrets\.AZURE_(CLIENT|TENANT|SUBSCRIPTION)_ID \}\}\s*$'
+        Assert-True $allowed "geheim alleen bij het aanmelden, bij het maskeren of als omgevingsvariabele: $($line.Trim())"
+    }
+    $scripts = @(Get-RunScript -Block $maintenanceLines)
+    Assert-True ($scripts.Count -ge 5) 'de scripts staan erin'
+    foreach ($script in $scripts) {
+        Assert-True ($script -notmatch '\$\{\{') "geen expressie in een script (injectie): $($script.Trim())"
+        Assert-True ($script -notmatch '(?i)echo|Write-Host.*AZURE_|Write-Output.*AZURE_|\$env:AZURE_|\$env:RISE_ID_') "geen geheim of subscription in een script: $($script.Trim())"
+        foreach ($match in [regex]::Matches($script, '\./(image/[A-Za-z0-9._/-]+\.ps1)')) {
+            Assert-True (Test-Path -LiteralPath (Join-Path $repositoryRoot ($match.Groups[1].Value -replace '/', '\'))) "script bestaat: $($match.Groups[1].Value)"
+        }
+    }
+    Assert-True ($maintenanceText -notmatch '(?i)upload-artifact|download-artifact|actions/cache') 'geen artifacts'
+    Assert-True ($maintenanceText -notmatch '(?i)Start-Transcript|Tee-Object|Out-File|Set-Content|Add-Content') 'geen logbestanden vanuit de workflow'
+    Assert-True ($maintenanceText -notmatch '(?i)ACTIONS_STEP_DEBUG|ACTIONS_RUNNER_DEBUG|--debug|-Verbose') 'geen debuguitvoer'
+    Assert-True ($maintenanceText -notmatch '(?i)az\s+login|az\s+account\s+set') 'geen az login en geen az account set'
+    Assert-True ($maintenanceText -notmatch '(?i)\baz\s+(group|deployment|image|sig|resource|role|provider|bicep|vm|network)\b') 'geen directe az-opdracht in de workflow'
+    Assert-True ($maintenanceText -notmatch '(?m)^\s+if: .*github\.event_name') 'geen voorwaarde op de gebeurtenis: een geplande run en een handmatige start gaan hetzelfde'
+}
+
+Invoke-ImageTest -Name 'Egress: de taak egress (in image-build.yml en in het onderhoud) is een aparte taak na de Azure-taak, zonder Azure en environment, die alleen na een versie met geslaagde tests draait, alleen vanaf main, en het script nooit met force pusht' -Action {
+    Assert-True ((($azure -join "`n") -match "(?ms)^    outputs:\s*\n      image_version: \`$\{\{ steps\.build\.outputs\.image_version \}\}\s*\n")) 'image-build.yml: de Azure-taak geeft image_version uit de bouwstap door'
+    $buildStep = @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageBuild\.ps1' -and ($_ -join "`n") -match "if: \`$\{\{ inputs\.mode == 'build' \}\}" })
+    Assert-True (($buildStep[0] -join "`n") -match '(?m)^        id: build\s*$') 'image-build.yml: de bouwstap heeft id build'
+    $buildEgressText = $buildEgress -join "`n"
+    Assert-True ($buildEgressText -match '(?m)^    name: Egress-manifest\s*$') 'de taak heet Egress-manifest'
+    Assert-True ($buildEgressText -match '(?m)^    needs: azure\s*$') 'image-build.yml: egress wacht op de Azure-taak'
+    Assert-True ($buildEgressText -match "(?m)^    if: \`$\{\{ always\(\) && github\.ref == 'refs/heads/main' && needs\.azure\.outputs\.image_version != '' \}\}\s*$") 'image-build.yml: alleen vanaf main en alleen als de bouw een versie met geslaagde tests meldde'
+    Assert-True ($buildEgressText -match '(?m)^      IMAGE_VERSION: \$\{\{ needs\.azure\.outputs\.image_version \}\}\s*$' -and $buildEgressText -match '(?m)^      INPUT_CONFIG: \$\{\{ inputs\.config \}\}\s*$') 'image-build.yml: versie en configuratie als omgevingsvariabele'
+    foreach ($pair in @(@('image-build.yml', $buildEgress), @('image-maintenance.yml', $maintenanceEgress))) {
+        $jobText = $pair[1] -join "`n"
+        $name = $pair[0]
+        Assert-True ($jobText -match '(?m)^    timeout-minutes: [0-9]+\s*$') "$name`: een tijdslimiet"
+        Assert-True ($jobText -match '(?ms)uses: actions/checkout@[0-9a-f]{40} # v[0-9.]+\s*\n        with:\s*\n          fetch-depth: 0\s*\n') "$name`: uitchecken met de hele geschiedenis (voor de push bovenop de nieuwste main)"
+        Assert-True ($jobText -notmatch 'persist-credentials') "$name`: de standaard: de token van de taak blijft beschikbaar voor de push"
+        Assert-True ($jobText -match 'Publish-EgressManifest\.ps1' -and $jobText.Contains('-BuildCommit $env:GITHUB_SHA') -and $jobText.Contains('-Ref $env:GITHUB_REF')) "$name`: het script krijgt de commit van de build en de ref"
+        Assert-True ($jobText -match '(?m)^    runs-on: windows-latest\s*$') "$name`: windows-latest, zoals de andere taken"
+        Assert-True ($jobText -match "github\.ref == 'refs/heads/main'") "$name`: alleen vanaf main"
+    }
+    # Het manifest komt nooit met force op main.
+    foreach ($file in 'Egress.Lib.ps1', 'Publish-EgressManifest.ps1', 'Write-EgressManifest.ps1') {
+        $code = (Get-Content -LiteralPath (Join-Path (Get-ImageRoot) "build\$file") | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
+        Assert-True ($code -notmatch "--force|force-with-lease|'-f'|'\+HEAD|push\s+-f") "$file pusht nooit met force"
+    }
+    Assert-True ($text -notmatch '(?i)\bgit\s+(push|fetch|commit|rebase|checkout)\b|force-with-lease' -and $maintenanceText -notmatch '(?i)\bgit\s+(push|fetch|commit|rebase|checkout)\b|force-with-lease') 'de workflows roepen git niet zelf aan: dat doet het script'
+    Assert-True (($text.Contains('persist-credentials: false')) -and ($maintenanceText.Contains('persist-credentials: false'))) 'de andere taken bewaren de token niet (persist-credentials: false)'
+}
+
 Write-TestSummary
