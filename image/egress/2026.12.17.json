@@ -1,0 +1,138 @@
+{
+  "schemaVersion": 1,
+  "imageVersion": "2026.12.17",
+  "endpoints": [
+    {
+      "name": "rise-office-activation.sls.microsoft.com-https",
+      "host": "activation.sls.microsoft.com",
+      "protocol": "https",
+      "ports": [443],
+      "purpose": "license",
+      "apps": ["office-word", "office-excel", "office-powerpoint"],
+      "pack": "rise-office"
+    },
+    {
+      "name": "rise-office-officeclient.microsoft.com-https",
+      "host": "officeclient.microsoft.com",
+      "protocol": "https",
+      "ports": [443],
+      "purpose": "license",
+      "apps": ["office-word", "office-excel", "office-powerpoint"],
+      "pack": "rise-office"
+    },
+    {
+      "name": "rise-office-office15client.microsoft.com-https",
+      "host": "office15client.microsoft.com",
+      "protocol": "https",
+      "ports": [443],
+      "purpose": "license",
+      "apps": ["office-word", "office-excel", "office-powerpoint"],
+      "pack": "rise-office"
+    },
+    {
+      "name": "rise-office-login.microsoftonline.com-https",
+      "host": "login.microsoftonline.com",
+      "protocol": "https",
+      "ports": [443],
+      "purpose": "license",
+      "apps": ["office-word", "office-excel", "office-powerpoint"],
+      "pack": "rise-office"
+    },
+    {
+      "name": "rise-office-crl.microsoft.com-http",
+      "host": "crl.microsoft.com",
+      "protocol": "http",
+      "ports": [80],
+      "purpose": "service",
+      "apps": ["office-word", "office-excel", "office-powerpoint"],
+      "pack": "rise-office"
+    },
+    {
+      "name": "rise-office-crl.microsoft.com-https",
+      "host": "crl.microsoft.com",
+      "protocol": "https",
+      "ports": [443],
+      "purpose": "service",
+      "apps": ["office-word", "office-excel", "office-powerpoint"],
+      "pack": "rise-office"
+    },
+    {
+      "name": "rise-office-mscrl.microsoft.com-http",
+      "host": "mscrl.microsoft.com",
+      "protocol": "http",
+      "ports": [80],
+      "purpose": "service",
+      "apps": ["office-word", "office-excel", "office-powerpoint"],
+      "pack": "rise-office"
+    },
+    {
+      "name": "rise-office-oneocsp.microsoft.com-http",
+      "host": "oneocsp.microsoft.com",
+      "protocol": "http",
+      "ports": [80],
+      "purpose": "service",
+      "apps": ["office-word", "office-excel", "office-powerpoint"],
+      "pack": "rise-office"
+    },
+    {
+      "name": "rise-office-www.microsoft.com-http",
+      "host": "www.microsoft.com",
+      "protocol": "http",
+      "ports": [80],
+      "purpose": "service",
+      "apps": ["office-word", "office-excel", "office-powerpoint"],
+      "pack": "rise-office"
+    },
+    {
+      "name": "rise-office-crl3.digicert.com-http",
+      "host": "crl3.digicert.com",
+      "protocol": "http",
+      "ports": [80],
+      "purpose": "service",
+      "apps": ["office-word", "office-excel", "office-powerpoint"],
+      "pack": "rise-office"
+    },
+    {
+      "name": "rise-office-crl4.digicert.com-http",
+      "host": "crl4.digicert.com",
+      "protocol": "http",
+      "ports": [80],
+      "purpose": "service",
+      "apps": ["office-word", "office-excel", "office-powerpoint"],
+      "pack": "rise-office"
+    },
+    {
+      "name": "rise-office-ocsp.digicert.com-http",
+      "host": "ocsp.digicert.com",
+      "protocol": "http",
+      "ports": [80],
+      "purpose": "service",
+      "apps": ["office-word", "office-excel", "office-powerpoint"],
+      "pack": "rise-office"
+    },
+    {
+      "name": "platform-kms-20.118.99.224",
+      "host": "20.118.99.224",
+      "protocol": "tcp",
+      "ports": [1688],
+      "purpose": "platform",
+      "apps": []
+    },
+    {
+      "name": "platform-kms-40.83.235.53",
+      "host": "40.83.235.53",
+      "protocol": "tcp",
+      "ports": [1688],
+      "purpose": "platform",
+      "apps": []
+    },
+    {
+      "name": "platform-ctldl.windowsupdate.com",
+      "host": "ctldl.windowsupdate.com",
+      "protocol": "http",
+      "ports": [80],
+      "purpose": "platform",
+      "apps": []
+    }
+  ]
+}
