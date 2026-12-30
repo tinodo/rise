@@ -8,10 +8,16 @@
 <header class="rise-kop">
     <a class="rise-merk" href="" aria-label="@T["Shell_Merk_Label"]">RISE</a>
     <AppKeuze />
-    <Zoekveld />
+    @if (Personeel)
+    {
+        <Zoekveld />
+    }
     <Tijdbalk />
     <span class="rise-kop__rechts">
-        <NotificatieKnop />
+        @if (Personeel)
+        {
+            <NotificatieKnop />
+        }
         <Hulpknop />
         <TaalSchakelaar />
         <ThemaSchakelaar />
@@ -36,6 +42,10 @@
 @code {
     // Met een base-adres wijst "#hoofdinhoud" naar de startpagina; daarom staat het pad van de pagina ervoor.
     private string SlaOver => Navigatie.ToBaseRelativePath(Navigatie.Uri).Split('#')[0] + "#hoofdinhoud";
+
+    // Zoeken en meldingen gaan over het organiseren van examens; op het scherm van een student horen ze niet.
+    private bool Personeel => Gebruiker.Ik?.Apps.Any(a => a != RiseApp.MijnExamen) == true
+        && Paden.AppVan(Navigatie.ToBaseRelativePath(Navigatie.Uri)) != RiseApp.MijnExamen;
 
     protected override void OnInitialized() => Gebruiker.Gewijzigd += Herteken;
 

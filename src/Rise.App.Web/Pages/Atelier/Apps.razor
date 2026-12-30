@@ -1,0 +1,215 @@
+@page "/atelier/apps"
+@inherits RisePagina<AtelierAppsDto>
+@using System.Globalization
+
+<PageTitle>@T["Atelier_Apps_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Atelier_Apps_Titel"]</h1>
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        <div class="rise-kolom">
+            <FluentCard Class="rise-paneel">
+                <Schuifvlak Naam="@T["Atelier_Apps_Titel"]">
+                    <table class="rise-tabel">
+                        <caption class="rise-visueel-verborgen">@T["Atelier_Apps_Titel"]</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@T["Kolom_App"]</th>
+                                <th scope="col">@T["Kolom_Versie"]</th>
+                                <th scope="col">@T["Kolom_Licentie"]</th>
+                                <th scope="col">@T["Kolom_Netwerk"]</th>
+                                <th scope="col">@T["Kolom_Code"]</th>
+                                <th scope="col" class="rise-tabel__getal">@T["Kolom_Profielen"]</th>
+                                <th scope="col">@T["Kolom_Status"]</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var app in gegevens.Apps)
+                            {
+                                <tr @key="@($"{app.Naam} {app.Versie}")">
+                                    <th scope="row">@app.Naam</th>
+                                    <td>@app.Versie</td>
+                                    <td>
+                                        @T.Woord(app.Licentie)
+                                        @if (app.Licentie == LicentieVorm.NamedUser && !app.NamedUserBevestigd)
+                                        {
+                                            <div class="rise-ontbreekt">@T["Atelier_AccountsBevestigen"]</div>
+                                        }
+                                    </td>
+                                    <td>@Netwerk(app)</td>
+                                    <td>
+                                        @if (app.VoertCodeUit)
+                                        {
+                                            <span class="rise-badge">@T["Atelier_CodeUit"]</span>
+                                        }
+                                        else
+                                        {
+                                            <span class="rise-zacht">@T["Atelier_Geen"]</span>
+                                        }
+                                    </td>
+                                    <td class="rise-tabel__getal">@app.Profielen</td>
+                                    <td>
+                                        @T.Woord(app.Status)
+                                        @if (app.Status == AppStatus.Aangevraagd && app.Methode is { } methode)
+                                        {
+                                            <div class="rise-zacht">@T.Woord(methode)</div>
+                                        }
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </Schuifvlak>
+                <p class="rise-toelichting">@T["Atelier_Apps_Voetnoot"]</p>
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Atelier_Licenties"]</h2>
+                <p class="rise-toelichting">@T["Atelier_LicentiesUitleg"]</p>
+                <ul class="rise-lijst rise-actielijst">
+                    @foreach (var licentie in gegevens.Licenties)
+                    {
+                        <li class="rise-actie" @key="licentie.Naam">
+                            <div class="rise-actie__tekst">
+                                <span>@LicentieTekst(licentie)</span>
+                            </div>
+                            @if (Gebruiker.Mag(RolToegang.AtelierLicentie))
+                            {
+                                <div class="rise-actie__knop">
+                                    <label class="rise-veld">
+                                        <span class="rise-visueel-verborgen">@T["Veld_Licentieaantal", licentie.Naam]</span>
+                                        <input type="number" min="1" max="@Grenzen.MaxLicentieAantal" value="@Invoer(licentie.Naam)" @oninput="@(e => _aantallen[licentie.Naam] = e.Value as string ?? string.Empty)" />
+                                    </label>
+                                    <FluentButton Appearance="ButtonAppearance.Outline" Disabled="@(Opdracht || Aantal(licentie.Naam) is null)" OnClick="() => VastleggenAsync(licentie.Naam)" aria-label="@T["Atelier_VastleggenLabel", licentie.Naam]">@T["Atelier_Vastleggen"]</FluentButton>
+                                </div>
+                            }
+                        </li>
+                    }
+                </ul>
+            </FluentCard>
+
+            @if (Gebruiker.Mag(RolToegang.AtelierBeheren))
+            {
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Atelier_AppToevoegen"]</h2>
+                    <div class="rise-kolommen rise-kolommen--gelijk">
+                        <label class="rise-veld">
+                            <span>@T["Veld_Appnaam"]</span>
+                            <input type="text" maxlength="@Grenzen.MaxNaam" value="@_naam" @oninput="@(e => _naam = e.Value as string ?? string.Empty)" />
+                        </label>
+                        <label class="rise-veld">
+                            <span>@T["Veld_Appversie"]</span>
+                            <input type="text" maxlength="@Grenzen.MaxVersie" value="@_versie" @oninput="@(e => _versie = e.Value as string ?? string.Empty)" />
+                        </label>
+                        <label class="rise-veld">
+                            <span>@T["Veld_Installatiemethode"]</span>
+                            <select value="@_methode" @onchange="@(e => _methode = Lees(e.Value, _methode))">
+                                @foreach (var methode in Enum.GetValues<Installatiemethode>())
+                                {
+                                    <option value="@methode">@T.Woord(methode)</option>
+                                }
+                            </select>
+                        </label>
+                        <label class="rise-veld">
+                            <span>@T["Veld_Licentievorm"]</span>
+                            <select value="@_licentie" @onchange="@(e => _licentie = Lees(e.Value, _licentie))">
+                                @foreach (var vorm in Enum.GetValues<LicentieVorm>())
+                                {
+                                    <option value="@vorm">@T.Woord(vorm)</option>
+                                }
+                            </select>
+                        </label>
+                    </div>
+                    <fieldset class="rise-keuzes">
+                        <legend>@T["Atelier_Netwerkeisen"]</legend>
+                        <label class="rise-keuze">
+                            <input type="checkbox" checked="@_licentieserver" @onchange="@(e => _licentieserver = e.Value is true)" />
+                            <span>@T["Atelier_HeeftLicentieserver"]</span>
+                        </label>
+                    </fieldset>
+                    @if (_licentieserver)
+                    {
+                        <label class="rise-veld">
+                            <span>@T["Veld_Poort"]</span>
+                            <input type="number" min="1" max="65535" value="@_poort" @oninput="@(e => _poort = e.Value as string ?? string.Empty)" />
+                        </label>
+                        <p class="rise-toelichting">@T["Atelier_Netwerkverzoek"]</p>
+                    }
+                    <fieldset class="rise-keuzes">
+                        <legend class="rise-visueel-verborgen">@T["Kolom_Code"]</legend>
+                        <label class="rise-keuze">
+                            <input type="checkbox" checked="@_code" @onchange="@(e => _code = e.Value is true)" />
+                            <span>@T["Atelier_VoertCodeUit"]</span>
+                        </label>
+                    </fieldset>
+                    <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Opdracht || string.IsNullOrWhiteSpace(_naam) || !PoortGeldig)" OnClick="AanvragenAsync">@T["Atelier_AanvragenVoorTesten"]</FluentButton>
+                    <p class="rise-toelichting">@T["Atelier_NieuweApp"]</p>
+                </FluentCard>
+            }
+        </div>
+    }
+</Paginakader>
+
+@code {
+    private readonly Dictionary<string, string> _aantallen = new(StringComparer.Ordinal);
+    private string _naam = string.Empty;
+    private string _versie = string.Empty;
+    private Installatiemethode _methode = Installatiemethode.Winget;
+    private LicentieVorm _licentie = LicentieVorm.Geen;
+    private bool _licentieserver;
+    private string _poort = string.Empty;
+    private bool _code;
+
+    protected override string Pad => "api/atelier/apps";
+
+    private bool PoortGeldig => !_licentieserver || _poort.Length == 0 || Poort is not null;
+
+    private int? Poort =>
+        int.TryParse(_poort, NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n is >= 1 and <= 65535 ? n : null;
+
+    private static TEnum Lees<TEnum>(object? waarde, TEnum anders)
+        where TEnum : struct, Enum =>
+        Enum.TryParse<TEnum>(waarde as string, out var gelezen) && Enum.IsDefined(gelezen) ? gelezen : anders;
+
+    private string Netwerk(CatalogusAppDto app) => app switch
+    {
+        { Licentieserver: true, Poort: { } poort } => T["Atelier_LicentieserverPoort", poort],
+        { Licentieserver: true } => T["Atelier_LicentieserverKort"],
+        _ => T["Atelier_Geen"],
+    };
+
+    private string LicentieTekst(LicentieDto licentie) =>
+        licentie is { Opgegeven: true, Aantal: { } aantal, Door: { } door, Op: { } op }
+            ? T["Atelier_Opgegeven", licentie.Naam, aantal, door, O.DatumKort(op)]
+            : T["Atelier_OpgaveOntbreekt", licentie.Naam];
+
+    private string Invoer(string licentie) => _aantallen.GetValueOrDefault(licentie, string.Empty);
+
+    private int? Aantal(string licentie) =>
+        int.TryParse(Invoer(licentie), NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n is >= 1 and <= Grenzen.MaxLicentieAantal ? n : null;
+
+    private async Task VastleggenAsync(string licentie)
+    {
+        if (Aantal(licentie) is { } aantal && await DoeAsync("api/atelier/licenties", new LicentieAantalDto(licentie, aantal)) is not null)
+        {
+            _aantallen.Remove(licentie);
+        }
+    }
+
+    private async Task AanvragenAsync()
+    {
+        var app = new NieuweAppDto(_naam.Trim(), _versie.Trim(), _methode, _licentie, _licentieserver, _licentieserver ? Poort : null, _code);
+        if (await DoeAsync("api/atelier/apps", app) is not null)
+        {
+            _naam = string.Empty;
+            _versie = string.Empty;
+            _poort = string.Empty;
+            _licentieserver = false;
+            _code = false;
+        }
+    }
+}

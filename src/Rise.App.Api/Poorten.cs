@@ -75,6 +75,47 @@ public interface ICapaciteitBron
 }
 
 /// <summary>
+/// Het Atelier: examenprofielen, apps, imageversies en proefzittingen. Een profiel versmalt alleen wat het image kan,
+/// en een aantal licenties is een verklaring van de instelling, geen meting.
+/// </summary>
+public interface IAtelierBron
+{
+    ValueTask<AtelierProfielenDto> ProfielenAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<AtelierVersiesDto> VersiesAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<AtelierAppsDto> AppsAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<AtelierAanvragenDto> AanvragenAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<ProefzittingDto?> ProefzittingAsync(string? profielId, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> VraagVersieAsync(NieuweVersieDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> KeurAsync(AkkoordOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> TrekInAsync(IntrekkenDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> KiesVersieAsync(KiesVersieDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> VraagAppAsync(NieuweAppDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> ZetLicentieAsync(LicentieAantalDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> VraagLicentieAsync(VraagLicentieDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> StartProefAsync(ProefStartDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> VinkProefAsync(ProefVinkDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+}
+
+/// <summary>Mijn examen: alleen wat over het eigen examen van de aangemelde student gaat.</summary>
+public interface IMijnExamenBron
+{
+    ValueTask<MijnExamenDto> MijnExamenAsync(Gebruiker student, DateTimeOffset nu, CancellationToken cancellationToken);
+}
+
+/// <summary>
 /// De Regiekamer: de stand van de examens van vandaag en de handelingen daarop. Een identiteit wordt alleen op
 /// verzoek en alleen live opgezocht; zij staat nooit in een antwoord van een overzicht.
 /// </summary>

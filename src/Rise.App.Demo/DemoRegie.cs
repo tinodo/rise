@@ -15,7 +15,6 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
     private const int BewaarDagen = 90;
     private const int MaximaalVerlengen = 60;
     private const int Regels = 10;
-    private const string VorigeVersie = "2026.11.2";
 
     private sealed record Lopende(Examen Examen, IReadOnlyList<PlekStand> Plekken);
 
@@ -552,7 +551,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
     }
 
     /// <summary>Hoe lang vervangen in een netwerk duurde: de eerdere pogingen plus wat er intussen is vervangen.</summary>
-    private static Dictionary<string, DuurDto> Duren(Examenstand stand)
+    internal static Dictionary<string, DuurDto> Duren(Examenstand stand)
     {
         var gedaan = stand.Beeld.Regie.Vervangingen
             .Where(v => v.Tijdstip.AddMinutes(Draaiboek.Vervangminuten) <= stand.Nu)
@@ -882,6 +881,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
         var reserve = stand.Netwerk(examen.Netwerken[0]).Naam;
         var fout = IncidentDonderdag.Plekken;
         var goed = groep.Plekken - fout;
+        var versie = stand.Atelier.VersieVan(Voorbeeldinstelling.Profiel(examen.ProfielId), examen.Begin);
         return new(
             IncidentDonderdag.Id,
             Omschrijving(),
@@ -891,11 +891,11 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
                 new(BerichtDto.Van(BerichtSoort.KenmerkHardware, "AMD", "NVMe"), fout, fout, 0, goed),
                 new(BerichtDto.Van(BerichtSoort.KenmerkHardware, "Intel", "SCSI"), 0, fout, goed, goed),
                 new(BerichtDto.Van(BerichtSoort.KenmerkGroep, groep.Naam, netwerk), fout, fout, goed, goed),
-                new(BerichtDto.Van(BerichtSoort.KenmerkImageversie, Voorbeeldinstelling.Profiel(examen.ProfielId).ImageVersie), fout, fout, goed, goed),
+                new(BerichtDto.Van(BerichtSoort.KenmerkImageversie, versie), fout, fout, goed, goed),
             ],
             [
                 new(IncidentOptie.PlekkenVervangen, true, fout, 0, Duren(stand)[groep.NetwerkId], 3.10m, BerichtDto.Van(BerichtSoort.GevolgAndereHardware)),
-                new(IncidentOptie.VorigeVersie, false, fout, 0, null, null, BerichtDto.Van(BerichtSoort.GevolgVorigeVersie, VorigeVersie, Voorbeeldinstelling.Security)),
+                new(IncidentOptie.VorigeVersie, false, fout, 0, null, null, BerichtDto.Van(BerichtSoort.GevolgVorigeVersie, stand.Atelier.Vorige(versie) ?? versie, Voorbeeldinstelling.Security)),
                 new(IncidentOptie.NaarReserve, false, examen.Reserve, fout - examen.Reserve, null, null, BerichtDto.Van(BerichtSoort.GevolgNaarReserve, examen.Reserve, reserve)),
             ],
             keuze?.Optie,

@@ -389,6 +389,49 @@ div.rise-keuzes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
 .rise-zak { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; max-width: 480px; }
 .rise-momenten { margin-top: 24px; padding-top: 10px; border-top: 1px dashed var(--colorNeutralStroke2, #e0e0e0); }
 
+/* Atelier: links de profielen, rechts het gekozen profiel. */
+.rise-smal { max-width: 720px; }
+.rise-kiezer { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); gap: 14px; align-items: start; }
+.rise-profielen { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.rise-profielen a {
+    display: grid;
+    gap: 2px;
+    justify-items: start;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--colorNeutralStroke2, #e0e0e0);
+    background: var(--colorNeutralBackground1, #fff);
+    color: var(--colorNeutralForeground1, #242424);
+    text-decoration: none;
+}
+.rise-profielen a:hover { border-color: var(--colorBrandStroke2, #95cbe0); }
+.rise-profielen a[aria-current="page"] { border-color: var(--colorBrandStroke1, #007696); background: var(--colorBrandBackground2, #ebf4f7); }
+.rise-profielen__naam { font-weight: 600; }
+.rise-kopregel { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
+.rise-inhoud .rise-kopregel h2 { margin: 0; }
+.rise-paneel--aandacht { border-left: 3px solid var(--colorStatusWarningForeground1, #bc4b09); }
+.rise-regels li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.rise-akkoorden li + li, .rise-akkoorden + .rise-akkoorden { border-top: 1px solid var(--colorNeutralStroke2, #e0e0e0); padding-top: 10px; }
+.rise-akkoorden + .rise-akkoorden { margin-top: 10px; }
+.rise-akkoorden li { display: grid; gap: 6px; }
+.rise-akkoord { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.rise-akkoord__naam { min-width: 200px; font-weight: 600; }
+.rise-stand::before { margin-right: 4px; }
+.rise-stand[data-stand="Akkoord"]::before { content: "✓" / ""; }
+.rise-stand[data-stand="Open"] { border-style: dashed; }
+.rise-stand[data-stand="Open"]::before { content: "…" / ""; }
+.rise-stand[data-stand="Afgewezen"]::before { content: "×" / ""; }
+.rise-veld.rise-veld--tekst { max-width: 560px; }
+.rise-veld--tekst textarea { font-family: var(--fontFamilyBase, system-ui); white-space: pre-wrap; }
+.rise-actie .rise-veld { margin-bottom: 0; }
+.rise-actie__knop { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.rise-keuzes--onder { justify-items: start; }
+.rise-keuze__door { flex-basis: 100%; }
+
+/* Zonder menu krijgt de inhoud de hele breedte. */
+.rise-lichaam > main:only-child { grid-column: 1 / -1; }
+.rise-lichaam > main:only-child .rise-zak { margin: 0 auto; }
+
 /* Muurbeeld: altijd donker, groot en zonder bediening. */
 .rise-muur {
     --colorNeutralForeground1: #f5f5f5;
@@ -460,6 +503,9 @@ div.rise-keuzes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
     .rise-kop { gap: 8px; padding: 8px 12px; flex-wrap: wrap; }
     .rise-zoek { order: 1; flex-basis: 100%; max-width: none; }
     .rise-lichaam { grid-template-columns: minmax(0, 1fr); }
+    .rise-kiezer { grid-template-columns: minmax(0, 1fr); }
+    .rise-profielen { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+    .rise-akkoord__naam { min-width: 0; }
     /* De vervaging rechts laat zien dat er meer te schuiven valt. */
     .rise-rail { display: flex; overflow-x: auto; padding: 6px 40px 6px 8px; scroll-padding-right: 40px; mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent); }
     .rise-rail a { white-space: nowrap; }

@@ -71,6 +71,8 @@ public sealed partial class RiseApi
         RoosterRoutes(routes);
         CapaciteitRoutes(routes);
         RegieRoutes(routes);
+        AtelierRoutes(routes);
+        MijnExamenRoutes(routes);
         return routes;
     }
 

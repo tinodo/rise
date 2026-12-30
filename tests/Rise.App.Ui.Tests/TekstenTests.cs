@@ -83,7 +83,19 @@ public sealed partial class TekstenTests
             .Concat(Enum.GetValues<ZoekKenmerk>().Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<ZoekHandeling>().Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<BesluitOptie>().Select(Teksten.Sleutel))
-            .Concat(Enum.GetValues<IncidentOptie>().Select(Teksten.Sleutel));
+            .Concat(Enum.GetValues<IncidentOptie>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<GoedkeurRol>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<GoedkeurDoel>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<AkkoordStand>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<ProfielRegel>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<LicentieVorm>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<Installatiemethode>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<AppStatus>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<HardwareKlasse>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<VersieStap>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<VersieStatus>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<ProefPunt>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<StudentStand>().Select(Teksten.Sleutel));
 
     private static IEnumerable<string> SleutelsUitDeCode()
     {

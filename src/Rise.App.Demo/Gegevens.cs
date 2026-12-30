@@ -10,7 +10,6 @@ internal sealed record Profiel(
     IReadOnlyList<string> Apps,
     int Vcpu = 4,
     int GeheugenGb = 16,
-    string? Licentie = null,
     string ImageVersie = "2026.12.4");
 
 /// <summary>Een netwerk van de instelling. <c>Aangewezen</c> is de beginstand; wat er daarna gebeurt staat in de wereld.</summary>
@@ -96,10 +95,10 @@ internal static class Voorbeeldinstelling
 
     public static readonly IReadOnlyList<Profiel> Profielen =
     [
-        new("wiskunde", "Wiskunde met MATLAB", false, ["MATLAB R2026b", "Signal Processing Toolbox"], Licentie: "MATLAB"),
+        new("wiskunde", "Wiskunde met MATLAB", false, ["MATLAB R2026b", "Signal Processing Toolbox"]),
         new("wiskunde-basis", "Wiskunde basis", false, ["Calculator"]),
         new("basis", "Basis Windows 11", false, ["Word", "Excel"]),
-        new("statistiek", "Statistiek met SPSS en R", false, ["SPSS 31", "R 4.5", "RStudio"], Licentie: "SPSS"),
+        new("statistiek", "Statistiek met SPSS en R", false, ["SPSS 31", "R 4.5", "RStudio"]),
         new("natuurkunde", "Natuurkunde met Python", false, ["Python 3.13", "Jupyter"]),
         new("scheikunde", "Scheikunde met ChemDraw", false, ["ChemDraw 23"]),
         new("informatica", "Informatica met Visual Studio", false, ["Visual Studio 2026", "Git"]),
@@ -118,9 +117,6 @@ internal static class Voorbeeldinstelling
     [
         new("n-duitsland", "Duitsland", "germanywestcentral", "/27", 21, 0, false, [BeperkingsFactor.Adressen], 0),
     ];
-
-    /// <summary>De licenties waarvan het aantal is opgegeven; SPSS ontbreekt nog.</summary>
-    public static readonly IReadOnlySet<string> OpgegevenLicenties = new HashSet<string>(StringComparer.Ordinal) { "MATLAB" };
 
     private const int PerZaal = 48;
 

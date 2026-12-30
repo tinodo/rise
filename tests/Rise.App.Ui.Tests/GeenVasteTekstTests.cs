@@ -9,6 +9,7 @@ using Rise.App.Contracts;
 using Rise.App.Design;
 using Rise.App.Web.Layout;
 using Rise.App.Web.Pages;
+using Rise.App.Web.Pages.Atelier;
 using Rise.App.Web.Pages.Capaciteit;
 using Rise.App.Web.Pages.Regie;
 using Rise.App.Web.Pages.Rooster;
@@ -94,6 +95,13 @@ public sealed partial class GeenVasteTekstTests
         "ArcGIS Pro 3.6",
         "MATLAB",
         "SPSS",
+        "R2026b",
+        "R",
+        "Python",
+        "AutoCAD",
+        "ArcGIS Pro",
+        "ChemDraw",
+        "Visual Studio",
         "schermvergroting",
         "Marloes Bakker",
         "Noor Verhoeven",
@@ -191,14 +199,14 @@ public sealed partial class GeenVasteTekstTests
         }
     }
 
-    private static BunitContext Context(Func<TestTijd, AgendaVraag, AgendaResultaat>? antwoord = null, IReadOnlyList<VerwachtingDto>? verwachtingen = null)
+    private static BunitContext Context(Func<TestTijd, AgendaVraag, AgendaResultaat>? antwoord = null, IReadOnlyList<VerwachtingDto>? verwachtingen = null, string[]? rollen = null)
     {
         var ctx = new BunitContext();
         ctx.JSInterop.Mode = JSRuntimeMode.Loose;
         ctx.Services.AddRiseUi(new TaalKeuze());
         ctx.Services.AddSingleton<ITeksten>(new PseudoTeksten());
         var tijd = new TestTijd(Nu);
-        ctx.VoegDemoToe(tijd);
+        ctx.VoegDemoToe(tijd, rollen ?? []);
         ctx.Services.AddSingleton<IRiseClient>(new TestClient { Antwoord = v => (antwoord ?? ((t, vraag) => Voorbeeld.Ok(t.GetUtcNow().AddSeconds(-20), filter: vraag.Filter)))(tijd, v), Verwachtingen = verwachtingen });
         return ctx;
     }
@@ -523,6 +531,99 @@ public sealed partial class GeenVasteTekstTests
         await Toets<Examenmap>("map", incident);
 
         Assert.AreEqual(0, fouten.Distinct().Count(), "Vaste tekst in de regiekamer:" + Environment.NewLine + string.Join(Environment.NewLine, fouten.Distinct()));
+    }
+
+    [TestMethod]
+    public async Task Atelier_en_mijn_examen_tonen_alleen_teksten_uit_de_taalbestanden_en_namen_uit_de_gegevens()
+    {
+        var voorExamen = new DateTimeOffset(2027, 1, 14, 8, 0, 0, Voorbeeld.Amsterdam);
+        var klaar = new DateTimeOffset(2027, 1, 14, 8, 52, 0, Voorbeeld.Amsterdam);
+        var bezig = new DateTimeOffset(2027, 1, 14, 9, 5, 0, Voorbeeld.Amsterdam);
+        var vervangen = new DateTimeOffset(2027, 1, 14, 9, 21, 0, Voorbeeld.Amsterdam);
+        var voorbij = new DateTimeOffset(2027, 1, 14, 13, 0, 0, Voorbeeld.Amsterdam);
+        var naAkkoordAanvraag = new DateTimeOffset(2026, 12, 31, 11, 15, 0, Voorbeeld.Amsterdam);
+        var fouten = new List<string>();
+
+        async Task Toets<TPagina>(
+            string naam,
+            DateTimeOffset? moment = null,
+            string? pad = null,
+            Func<IRiseGegevens, Task>? vooraf = null,
+            Action<IRenderedComponent<TPagina>>? daarna = null,
+            params string[] rollen)
+            where TPagina : IComponent
+        {
+            using var ctx = Context(rollen: rollen);
+            if (moment is { } kies)
+            {
+                ctx.Services.GetRequiredService<Tijdkeuze>().Kies(kies);
+            }
+
+            if (vooraf is not null)
+            {
+                await vooraf(ctx.Services.GetRequiredService<IRiseGegevens>());
+            }
+
+            if (pad is not null)
+            {
+                ctx.Services.GetRequiredService<NavigationManager>().NavigateTo(pad);
+            }
+
+            var cut = ctx.Render<TPagina>();
+            cut.WaitForState(() => !cut.Markup.Contains("rise-laden", StringComparison.Ordinal));
+            daarna?.Invoke(cut);
+            Assert.IsTrue(cut.Markup.Contains('\u27E6', StringComparison.Ordinal), $"{naam}: de pagina gebruikt de proeftaal niet.");
+            fouten.AddRange(Vondsten(cut.Markup).Select(v => $"{naam}: \"{v}\""));
+        }
+
+        static void Klik<TPagina>(IRenderedComponent<TPagina> cut, string sleutel)
+            where TPagina : IComponent =>
+            cut.FindAll("fluent-button").First(b => b.TextContent.Contains($"\u27E6{sleutel}", StringComparison.Ordinal)).Click();
+
+        static async Task Keur(IRiseGegevens gegevens)
+        {
+            var gedaan = await gegevens.DoeAsync<UitkomstDto>(
+                "api/atelier/akkoord",
+                new AkkoordOpdrachtDto(GoedkeurDoel.Imageversie, "2027.01.1", GoedkeurRol.Security, false, "poortregel te ruim"),
+                CancellationToken.None);
+            Assert.AreEqual(LeesUitkomst.Ok, gedaan.Uitkomst, $"akkoord lukte niet: {gedaan.Melding?.Code}");
+        }
+
+        string[] alles = [Rollen.Platformbeheerder, Rollen.ApplicatieBeheerder, Rollen.SecurityPrivacy, Rollen.Examinator];
+
+        await Toets<Profielen>("profielen", rollen: alles);
+        await Toets<Profielen>("profielen na vragen", daarna: c =>
+        {
+            Klik(c, "Atelier_Vraag");
+            c.WaitForState(() => c.Markup.Contains("\u27E6Atelier_Gevraagd", StringComparison.Ordinal));
+            Klik(c, "Akkoord_Wijs");
+        }, rollen: alles);
+        await Toets<Versies>("versies", rollen: alles);
+        await Toets<Versies>("versies met formulieren", daarna: c =>
+        {
+            Klik(c, "Atelier_NieuweVersie");
+            Klik(c, "Atelier_Intrekken\u27E7");
+        }, rollen: alles);
+        await Toets<Versies>("versie wacht op akkoord", naAkkoordAanvraag, rollen: alles);
+        await Toets<Versies>("versie afgewezen", naAkkoordAanvraag, vooraf: Keur, rollen: alles);
+        await Toets<Apps>("apps", rollen: alles);
+        await Toets<Proefzitting>("proefzitting", pad: "atelier/proefzitting?profiel=natuurkunde", rollen: alles);
+        await Toets<Proefzitting>("proefzitting gestart", pad: "atelier/proefzitting?profiel=natuurkunde", daarna: c =>
+        {
+            Klik(c, "Atelier_Proef_Starten");
+            c.WaitForState(() => !c.Find("fieldset").HasAttribute("disabled"));
+            c.Find("fieldset input[type=checkbox]").Change(true);
+        }, rollen: alles);
+        await Toets<Aanvragen>("aanvragen", rollen: alles);
+
+        await Toets<MijnExamen>("mijn examen geen", rollen: Rollen.Student);
+        await Toets<MijnExamen>("mijn examen straks", voorExamen, rollen: Rollen.Student);
+        await Toets<MijnExamen>("mijn examen klaar", klaar, rollen: Rollen.Student);
+        await Toets<MijnExamen>("mijn examen bezig", bezig, rollen: Rollen.Student);
+        await Toets<MijnExamen>("mijn examen vervangen", vervangen, rollen: Rollen.Student);
+        await Toets<MijnExamen>("mijn examen voorbij", voorbij, rollen: Rollen.Student);
+
+        Assert.AreEqual(0, fouten.Distinct().Count(), "Vaste tekst in Atelier of Mijn examen:" + Environment.NewLine + string.Join(Environment.NewLine, fouten.Distinct()));
     }
 
     [TestMethod]

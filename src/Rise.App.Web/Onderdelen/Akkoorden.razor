@@ -1,0 +1,111 @@
+@inject GebruikerInfo Gebruiker
+@inject ITeksten T
+
+<ul class="rise-lijst rise-akkoorden">
+    @foreach (var akkoord in Lijst)
+    {
+        var sleutel = $"{akkoord.Doel}:{akkoord.Rol}";
+        var naam = ToonDoel ? T["Akkoord_Naam", T.Woord(akkoord.Doel), T.Woord(akkoord.Rol)] : T.Woord(akkoord.Rol);
+        <li @key="sleutel">
+            <div class="rise-akkoord">
+                <span class="rise-akkoord__naam">@naam</span>
+                <span class="@(akkoord.Stand == AkkoordStand.Afgewezen ? "rise-badge rise-badge--aandacht rise-stand" : "rise-badge rise-stand")" data-stand="@akkoord.Stand">@T.Woord(akkoord.Stand)</span>
+                @if (akkoord.Persoon is { } persoon && akkoord.Moment is { } moment)
+                {
+                    <span class="rise-zacht">@T["Akkoord_Door", persoon, T.Opmaak.DatumKort(DateOnly.FromDateTime(moment.DateTime)), T.Opmaak.TijdKort(moment)]</span>
+                }
+            </div>
+            @if (akkoord.Opmerking is { Length: > 0 } opmerking)
+            {
+                <p class="rise-zacht">@T["Akkoord_Opmerking", opmerking]</p>
+            }
+            @if (MagBesluiten(akkoord))
+            {
+                if (_afwijzen == sleutel)
+                {
+                    <label class="rise-veld rise-veld--tekst">
+                        <span>@T["Veld_Afwijsreden"]</span>
+                        <textarea rows="3" maxlength="@Grenzen.MaxToelichting" value="@_opmerking" @oninput="@(e => _opmerking = e.Value as string ?? string.Empty)"></textarea>
+                    </label>
+                    <div class="rise-stapknoppen">
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Bezig || string.IsNullOrWhiteSpace(_opmerking))" OnClick="() => BesluitAsync(akkoord, false)">@T["Akkoord_AfwijzenBevestig"]</FluentButton>
+                        <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="Annuleer">@T["Akkoord_TochNiet"]</FluentButton>
+                    </div>
+                }
+                else
+                {
+                    <div class="rise-stapknoppen">
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Bezig || NogNietGoed is not null)" OnClick="() => BesluitAsync(akkoord, true)" aria-label="@T["Akkoord_KeurLabel", naam]">@T["Akkoord_Keur"]</FluentButton>
+                        <FluentButton Appearance="ButtonAppearance.Outline" Disabled="Bezig" OnClick="() => Begin(sleutel)" aria-label="@T["Akkoord_WijsLabel", naam]">@T["Akkoord_Wijs"]</FluentButton>
+                    </div>
+                    if (NogNietGoed is { } reden)
+                    {
+                        <p class="rise-zacht">@reden</p>
+                    }
+                }
+            }
+        </li>
+    }
+</ul>
+
+@code {
+    private string? _afwijzen;
+    private string _opmerking = string.Empty;
+
+    [Parameter, EditorRequired]
+    public IReadOnlyList<AkkoordDto> Lijst { get; set; } = [];
+
+    /// <summary>Het onderwerp van een goedkeuring op de imageversie.</summary>
+    [Parameter]
+    public string? Versie { get; set; }
+
+    /// <summary>Het onderwerp van een goedkeuring op het profiel of de proefzitting.</summary>
+    [Parameter]
+    public string? Profiel { get; set; }
+
+    [Parameter]
+    public bool Bezig { get; set; }
+
+    /// <summary>Kan er nu een besluit vallen? De API handhaaft dat zelf; dit verbergt alleen de knoppen.</summary>
+    [Parameter]
+    public bool Toestaan { get; set; } = true;
+
+    /// <summary>Waarom goedkeuren nog niet kan; afwijzen kan dan wel.</summary>
+    [Parameter]
+    public string? NogNietGoed { get; set; }
+
+    [Parameter]
+    public bool ToonDoel { get; set; } = true;
+
+    [Parameter]
+    public EventCallback<AkkoordOpdrachtDto> Besluit { get; set; }
+
+    private bool MagBesluiten(AkkoordDto akkoord) =>
+        Toestaan && Besluit.HasDelegate && akkoord.Stand == AkkoordStand.Open && Gebruiker.Mag([AppRol(akkoord.Rol)]);
+
+    private static string AppRol(GoedkeurRol rol) => rol switch
+    {
+        GoedkeurRol.ApplicatieBeheerder => Rollen.ApplicatieBeheerder,
+        GoedkeurRol.Security => Rollen.SecurityPrivacy,
+        _ => Rollen.Examinator,
+    };
+
+    private void Begin(string sleutel)
+    {
+        _afwijzen = sleutel;
+        _opmerking = string.Empty;
+    }
+
+    private void Annuleer() => _afwijzen = null;
+
+    private async Task BesluitAsync(AkkoordDto akkoord, bool goed)
+    {
+        var onderwerp = akkoord.Doel == GoedkeurDoel.Imageversie ? Versie : Profiel;
+        if (onderwerp is null)
+        {
+            return;
+        }
+
+        await Besluit.InvokeAsync(new(akkoord.Doel, onderwerp, akkoord.Rol, goed, goed ? null : _opmerking.Trim()));
+    }
+}

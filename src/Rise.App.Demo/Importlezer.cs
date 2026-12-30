@@ -35,9 +35,14 @@ internal static class Importlezer
             .ToDictionary(e => e.Id);
         List<Examen> wereld = [.. stand.Gepubliceerd, .. nieuw.Values];
         return [.. gelezen.Select(r => nieuw.TryGetValue($"import-{r.Regel.Regel}", out var examen)
-            ? r with { Regel = r.Regel with { Verwachting = stand.Verwachting(examen, wereld) } }
+            ? r with { Regel = r.Regel with { Verwachting = stand.Verwachting(examen, wereld), Opmerking = Licenties(stand, examen, wereld) } }
             : r)];
     }
+
+    private static BerichtDto Licenties(Examenstand stand, Examen examen, IReadOnlyList<Examen> wereld) =>
+        stand.Atelier.OntbrekendeLicentie(examen, wereld) is not { } tekort ? BerichtDto.Van(BerichtSoort.ImportOk)
+        : tekort.Aantal is null ? BerichtDto.Van(BerichtSoort.ImportLicentie, tekort.Naam)
+        : BerichtDto.Van(BerichtSoort.ImportLicentieTeWeinig, tekort.Naam);
 
     private static string[] Splits(string regel) =>
         [.. regel.Split(regel.Contains('\t', StringComparison.Ordinal) ? '\t' : ';').Select(c => c.Trim())];
@@ -100,9 +105,7 @@ internal static class Importlezer
                 DemoRooster.StandaardDoel);
         }
 
-        var opmerking = fout ?? (profiel?.Licentie is { } licentie && !Voorbeeldinstelling.OpgegevenLicenties.Contains(licentie)
-            ? BerichtDto.Van(BerichtSoort.ImportLicentie, licentie)
-            : BerichtDto.Van(BerichtSoort.ImportOk));
+        var opmerking = fout ?? BerichtDto.Van(BerichtSoort.ImportOk);
         return new(
             new(nummer, naam, dag, start, duur, aantal, Cel(5), profiel?.Id, null, opmerking, fout is not null),
             aanvraag,

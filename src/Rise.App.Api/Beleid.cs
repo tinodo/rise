@@ -46,6 +46,20 @@ public sealed record Beleid(string Naam, IReadOnlySet<string> ToegestaneRollen, 
 
     public static readonly Beleid Beslissen = Schrijven("regie.beslissen", RolToegang.Beslissen);
 
+    public static readonly Beleid AtelierLezen = Lezen(RiseApp.Atelier);
+
+    public static readonly Beleid AtelierBeheren = Schrijven("atelier.beheren", RolToegang.AtelierBeheren);
+
+    public static readonly Beleid AtelierIntrekken = Schrijven("atelier.intrekken", RolToegang.AtelierIntrekken);
+
+    public static readonly Beleid AtelierLicentie = Schrijven("atelier.licentie", RolToegang.AtelierLicentie);
+
+    public static readonly Beleid AtelierGoedkeuren = Schrijven("atelier.goedkeuren", RolToegang.AtelierGoedkeuren);
+
+    public static readonly Beleid Proefzitting = Schrijven("atelier.proefzitting", RolToegang.Proefzitting);
+
+    public static readonly Beleid MijnExamenLezen = Lezen(RiseApp.MijnExamen);
+
     public bool ElkeGebruiker { get; init; }
 
     public static Beleid Lezen(RiseApp app) =>

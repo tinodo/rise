@@ -1,0 +1,173 @@
+@page "/atelier"
+@inherits RisePagina<AtelierProfielenDto>
+@using System.Globalization
+
+<PageTitle>@T["Atelier_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Atelier_Titel"]</h1>
+    <span class="rise-badge">@T["AppVraag_Atelier"]</span>
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        var gekozen = Gekozen(gegevens);
+        @if (gegevens.VriesdatumVandaag)
+        {
+            <div class="rise-melding" role="status">
+                <FluentMessageBar Intent="MessageBarIntent.Warning" Layout="MessageBarLayout.MultiLine">@T["Atelier_VriesdatumVandaag"]</FluentMessageBar>
+            </div>
+        }
+        <div class="rise-kiezer">
+            <nav aria-label="@T["Atelier_Titel"]">
+                <ul class="rise-profielen">
+                    @foreach (var profiel in gegevens.Profielen)
+                    {
+                        <li @key="profiel.Id">
+                            <a href="@($"{Paden.Atelier}?profiel={Uri.EscapeDataString(profiel.Id)}")" aria-current="@(profiel.Id == gekozen?.Id ? "page" : null)">
+                                <span class="rise-profielen__naam">@profiel.Naam</span>
+                                <span class="rise-zacht">@Maat(profiel)</span>
+                                <span class="rise-zacht">@(profiel.Examens == 1 ? T["Atelier_AantalExamens_Een"] : T["Atelier_AantalExamens", profiel.Examens])</span>
+                                @if (profiel.Ontbreekt is not null)
+                                {
+                                    <span class="rise-badge rise-badge--aandacht">@T["Atelier_VoorwaardeKort"]</span>
+                                }
+                            </a>
+                        </li>
+                    }
+                </ul>
+            </nav>
+            @if (gekozen is not null)
+            {
+                <div class="rise-kolom" @key="gekozen.Id">
+                    <div class="rise-kopregel">
+                        <h2>@gekozen.Naam</h2>
+                        @if (gekozen.Vriesdatum is { } vries)
+                        {
+                            <span class="rise-badge">@(gekozen.Bevroren ? T["Atelier_Bevroren", O.DagMaand(vries)] : T["Atelier_BevriestOp", O.DagMaand(vries)])</span>
+                        }
+                    </div>
+
+                    @if (gekozen.Ontbreekt is { } mist)
+                    {
+                        <FluentCard Class="rise-paneel rise-paneel--aandacht">
+                            <h3>@T["Atelier_Voorwaarde", mist.ExamenNaam, O.DatumKort(mist.Dag), O.Tijd(mist.Start)]</h3>
+                            <p>@OntbreektTekst(gekozen, mist)</p>
+                            <p class="rise-zacht">@T["Atelier_UiterlijkOp", O.DagMaand(mist.UiterlijkOp)]</p>
+                            @if (mist.Gevraagd)
+                            {
+                                <p role="status">@T["Atelier_Gevraagd", mist.Eigenaar]</p>
+                            }
+                            else if (Gebruiker.Mag(RolToegang.AtelierBeheren))
+                            {
+                                <FluentButton Appearance="ButtonAppearance.Primary" Disabled="Opdracht" OnClick="() => VraagLicentieAsync(gekozen.Id)">@T["Atelier_Vraag", mist.Eigenaar]</FluentButton>
+                            }
+                            @if (Gebruiker.Mag(RolToegang.AtelierLicentie))
+                            {
+                                <label class="rise-veld">
+                                    <span>@T["Veld_Licentieaantal", mist.Licentie]</span>
+                                    <input type="number" min="1" max="@Grenzen.MaxLicentieAantal" value="@_aantal" @oninput="@(e => _aantal = e.Value as string ?? string.Empty)" />
+                                </label>
+                                <FluentButton Appearance="ButtonAppearance.Outline" Disabled="@(Opdracht || Aantal is null)" OnClick="() => VastleggenAsync(mist.Licentie)">@T["Atelier_Vastleggen"]</FluentButton>
+                            }
+                        </FluentCard>
+                    }
+
+                    <FluentCard Class="rise-paneel">
+                        <h3>@T["Atelier_WatStaatErop"]</h3>
+                        <p>@T["Atelier_Basis", gekozen.ImageVersie] · <a href="@Paden.AtelierVersies">@T["Atelier_Versies_Link"]</a></p>
+                        <ul class="rise-lijst rise-regels">
+                            @foreach (var app in gekozen.Apps)
+                            {
+                                <li @key="app.Naam">
+                                    <span>@app.Naam</span>
+                                    @if (app.VoertCodeUit)
+                                    {
+                                        <span class="rise-badge">@T["Atelier_CodeUit"]</span>
+                                    }
+                                    @if (app.Licentie != LicentieVorm.Geen)
+                                    {
+                                        <span class="rise-zacht">@T["Atelier_AppLicentie", T.Woord(app.Licentie)]</span>
+                                    }
+                                </li>
+                            }
+                        </ul>
+                        @foreach (var licentie in gekozen.Licenties)
+                        {
+                            <p class="rise-zacht" @key="licentie.Naam">@LicentieTekst(licentie)</p>
+                        }
+                        <p>@string.Join(" · ", gekozen.Regels.Select(r => T.Woord(r)))</p>
+                        <p class="rise-zacht">@T["Atelier_Hardware", gekozen.Vcpu, gekozen.GeheugenGb, gekozen.Gpu ? T["Atelier_MetGpu"] : T["Atelier_ZonderGpu"], gekozen.SchijfGb]</p>
+                        @if (gekozen.LicentieserverNodig)
+                        {
+                            <p class="rise-zacht">@T["Atelier_Licentieserver"]</p>
+                        }
+                    </FluentCard>
+
+                    <FluentCard Class="rise-paneel">
+                        <h3>@T["Atelier_Student"]</h3>
+                        <p>@T["Atelier_StudentTekst", T.Lijst(gekozen.Apps.Select(a => a.Naam)), T.Lijst(gekozen.Regels.Select(r => T.Woord(r)))]</p>
+                    </FluentCard>
+
+                    <FluentCard Class="rise-paneel">
+                        <h3>@T["Atelier_Goedkeuringen"]</h3>
+                        <Akkoorden Lijst="@([.. gekozen.Akkoorden.Where(a => a.Doel != GoedkeurDoel.Proefzitting)])" Versie="@gekozen.ImageVersie" Profiel="@gekozen.Id" Bezig="Opdracht" Besluit="BesluitAsync" />
+                        <Akkoorden Lijst="@([.. gekozen.Akkoorden.Where(a => a.Doel == GoedkeurDoel.Proefzitting)])" />
+                        <p><a href="@($"{Paden.AtelierProefzitting}?profiel={Uri.EscapeDataString(gekozen.Id)}")">@T["Atelier_NaarProef"]</a></p>
+                    </FluentCard>
+                </div>
+            }
+        </div>
+    }
+</Paginakader>
+
+@code {
+    private string _aantal = string.Empty;
+    private string? _vorige;
+
+    [SupplyParameterFromQuery(Name = "profiel")]
+    public string? Profiel { get; set; }
+
+    protected override string Pad => "api/atelier/profielen";
+
+    private int? Aantal =>
+        int.TryParse(_aantal, NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n is >= 1 and <= Grenzen.MaxLicentieAantal ? n : null;
+
+    protected override void OnParametersSet()
+    {
+        if (Profiel != _vorige)
+        {
+            _vorige = Profiel;
+            _aantal = string.Empty;
+        }
+    }
+
+    private ProfielDto? Gekozen(AtelierProfielenDto gegevens) =>
+        gegevens.Profielen.FirstOrDefault(p => p.Id == Profiel) ?? gegevens.Profielen.FirstOrDefault();
+
+    private string Maat(ProfielDto profiel) =>
+        profiel.Gpu ? T["Atelier_MaatGpu", profiel.Vcpu, profiel.GeheugenGb] : T["Atelier_Maat", profiel.Vcpu, profiel.GeheugenGb];
+
+    private string OntbreektTekst(ProfielDto profiel, OntbreektDto mist) =>
+        profiel.Licenties.FirstOrDefault(l => l.Naam == mist.Licentie) is { Opgegeven: true, Aantal: { } aantal }
+            ? T["Atelier_TeWeinig", aantal, mist.Licentie]
+            : T["Atelier_NietOpgegeven", mist.Licentie];
+
+    private string LicentieTekst(LicentieDto licentie) =>
+        licentie is { Opgegeven: true, Aantal: { } aantal, Door: { } door, Op: { } op }
+            ? T["Atelier_Opgegeven", licentie.Naam, aantal, door, O.DatumKort(op)]
+            : T["Atelier_OpgaveOntbreekt", licentie.Naam];
+
+    private Task VraagLicentieAsync(string profielId) => DoeAsync("api/atelier/licenties/vragen", new VraagLicentieDto(profielId));
+
+    private async Task VastleggenAsync(string licentie)
+    {
+        if (Aantal is { } aantal && await DoeAsync("api/atelier/licenties", new LicentieAantalDto(licentie, aantal)) is not null)
+        {
+            _aantal = string.Empty;
+        }
+    }
+
+    private Task BesluitAsync(AkkoordOpdrachtDto opdracht) => DoeAsync("api/atelier/akkoord", opdracht);
+}
