@@ -733,6 +733,54 @@ public interface IAvdExamObjectsGateway
 }
 
 /// <summary>
+/// Een bevinding van de netwerkcontrole. Zonder regio geldt ze voor het hele examen.
+/// </summary>
+public sealed record ExamEgressFinding(
+    /// <summary>Stabiele code.</summary>
+    string Code,
+    /// <summary>Uitleg zonder resource-ID's en adressen; mag in een openbaar logboek.</summary>
+    string Message,
+    /// <summary>Met een blokkerende bevinding schrijft de firewall niets.</summary>
+    bool Blocking,
+    /// <summary>De regio van het subnet, of null.</summary>
+    string? Region = null);
+
+/// <summary>Een subnet waarin het examen VM's mag plaatsen.</summary>
+public sealed record ExamEgressSubnet(string Region, string SubnetResourceId);
+
+/// <summary>Wat de centrale firewall voor een examen toelaat, en vanaf welke subnetten.</summary>
+public sealed record ExamEgressRequest(
+    string ExamId,
+    Network.EgressRules Rules,
+    IReadOnlyList<ExamEgressSubnet> Subnets);
+
+/// <summary>
+/// De internettoegang van een examen op de centrale Azure Firewall: standaard alles
+/// dicht. Elk examen heeft een eigen regelgroep; andere groepen worden alleen gelezen.
+/// Een mislukt resultaat betekent dat Azure niet te lezen of te schrijven was.
+/// </summary>
+public interface IExamEgressGateway
+{
+    /// <summary>Controleert subnetten, route, NSG en vreemde regels, zonder te schrijven.</summary>
+    Task<PortCallResult<IReadOnlyList<ExamEgressFinding>>> CheckAsync(
+        ExamEgressRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Controleert opnieuw en schrijft de regelgroep van het examen, niets bij een
+    /// blokkerende bevinding. Geslaagd zonder blokkade: de groep is teruggelezen.
+    /// </summary>
+    Task<PortCallResult<IReadOnlyList<ExamEgressFinding>>> EnsureAsync(
+        ExamEgressRequest request,
+        CancellationToken cancellationToken);
+
+    /// <summary>Verwijdert de regelgroep; geslaagd als een GET daarna 404 geeft.</summary>
+    Task<PortCallResult<bool>> RemoveAsync(
+        string examId,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
 /// AVD-schrijfacties. Ze horen bij een geplande actie; een waarneming start er nooit een.
 /// </summary>
 public interface IAvdCommandGateway
