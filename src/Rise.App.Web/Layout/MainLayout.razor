@@ -1,16 +1,47 @@
 @inherits LayoutComponentBase
+@implements IDisposable
 @inject ITeksten T
+@inject NavigationManager Navigatie
+@inject GebruikerInfo Gebruiker
 
-<a class="rise-sla-over" href="#hoofdinhoud">@T["Shell_SlaOver"]</a>
+<a class="rise-sla-over" href="@SlaOver">@T["Shell_SlaOver"]</a>
 <header class="rise-kop">
     <a class="rise-merk" href="" aria-label="@T["Shell_Merk_Label"]">RISE</a>
-    <nav class="rise-nav" aria-label="@T["Shell_Nav_Label"]">
-        <NavLink href="" Match="NavLinkMatch.All">@T["Nav_Agenda"]</NavLink>
-        <NavLink href="ontwerp">@T["Nav_Ontwerp"]</NavLink>
-    </nav>
-    <span class="rise-kop__rechts"><TaalSchakelaar /> <ThemaSchakelaar /></span>
+    <AppKeuze />
+    <Zoekveld />
+    <Tijdbalk />
+    <span class="rise-kop__rechts">
+        <NotificatieKnop />
+        <Hulpknop />
+        <TaalSchakelaar />
+        <ThemaSchakelaar />
+        @if (Gebruiker.Ik is { } ik)
+        {
+            <FluentAvatar Name="@ik.Code" />
+        }
+    </span>
 </header>
-<main id="hoofdinhoud" class="rise-inhoud">
-    @Body
-</main>
+<div class="rise-lichaam">
+    <Navigatierail />
+    <main id="hoofdinhoud" class="rise-inhoud" tabindex="-1">
+        @if (Gebruiker.Ik?.Voorbeeld == true)
+        {
+            <p class="rise-voorbeeld" role="note">@T["Shell_Voorbeeld"]</p>
+        }
+        @Body
+    </main>
+</div>
 <FluentProviders />
+
+@code {
+    // Met een base-adres wijst "#hoofdinhoud" naar de startpagina; daarom staat het pad van de pagina ervoor.
+    private string SlaOver => Navigatie.ToBaseRelativePath(Navigatie.Uri).Split('#')[0] + "#hoofdinhoud";
+
+    protected override void OnInitialized() => Gebruiker.Gewijzigd += Herteken;
+
+    protected override Task OnInitializedAsync() => Gebruiker.LaadAsync();
+
+    private void Herteken() => _ = InvokeAsync(StateHasChanged);
+
+    public void Dispose() => Gebruiker.Gewijzigd -= Herteken;
+}

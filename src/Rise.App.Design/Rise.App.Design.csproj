@@ -8,6 +8,7 @@
     <PackageReference Include="Microsoft.FluentUI.AspNetCore.Components" Version="5.1.0" />
     <!-- Fluent haalt 10.0.15 binnen (CVE-2026-136568, GHSA-rqwp-67g9-2w53); 10.0.16 is de gepatchte versie. -->
     <PackageReference Include="Microsoft.Extensions.Validation" Version="10.0.16" />
+    <PackageReference Include="Microsoft.FluentUI.AspNetCore.Components.Icons" Version="5.1.0" />
   </ItemGroup>
 
   <ItemGroup>

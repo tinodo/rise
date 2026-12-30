@@ -1,0 +1,72 @@
+@inherits RisePagina<ExamenDetailDto>
+
+<aside class="rise-zijpaneel" aria-label="@T["Paneel_Examen_Label"]">
+    <div class="rise-zijpaneel__kop">
+        <h2>@(Waarde?.Kaart.Naam ?? T["Paneel_Examen_Label"])</h2>
+        <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="@(() => OnSluit.InvokeAsync())">@T["Knop_Sluiten"]</FluentButton>
+    </div>
+    <Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+        @if (Waarde is { } detail)
+        {
+            var kaart = detail.Kaart;
+            <p class="rise-zacht">@T["Paneel_Moment", O.DatumKort(kaart.Dag), O.Tijd(kaart.Start), O.Tijd(kaart.Einde), O.Aantal(kaart.Plekken)]</p>
+            @if (kaart.Fase is ExamenFase.Concept or ExamenFase.Geannuleerd)
+            {
+                <p>@T.Woord(kaart.Fase)</p>
+            }
+            else
+            {
+                <div class="rise-zijpaneel__ring">
+                    <VerwachtingsRing Status="kaart.Verwachting.Status" Kans="kaart.Verwachting.Kans" Doel="kaart.Verwachting.Doel"
+                                      Vulling="kaart.Verwachting.Vulling" DoelVulling="kaart.Verwachting.DoelVulling" Raming="kaart.Verwachting.Raming" Grootte="72" />
+                    <div>
+                        <StatusLabel Status="kaart.Verwachting.Status" />
+                        <div class="rise-zacht">@T["Rooster_Doel", O.Procent(kaart.Verwachting.Doel)]</div>
+                    </div>
+                </div>
+            }
+
+            @if (detail.ZwaksteSchakel is { } schakel && kaart.Verwachting.Status != StatusTaal.OpDoel)
+            {
+                <p>@T.Bericht(schakel.Zin)</p>
+            }
+
+            @if (detail.Opties.Count > 0)
+            {
+                <h3>@T["Examen_Opties_Kop"]</h3>
+                <OptieLijst Opties="detail.Opties" ExamenId="@kaart.Id" Uit="Opdracht" OnOpdracht="VoerUitAsync" />
+            }
+
+            <div class="rise-zijpaneel__knoppen">
+                <FluentAnchorButton Href="@Paden.Examen(kaart.Id)" Appearance="ButtonAppearance.Primary">@T["Knop_OpenExamen"]</FluentAnchorButton>
+                @if (kaart.Fase is not (ExamenFase.Concept or ExamenFase.Geannuleerd) && Gebruiker.Mag(RolToegang.Plannen))
+                {
+                    <FluentAnchorButton Href="@Paden.WatAls(kaart.Id)">@T["Knop_SleepEnZie"]</FluentAnchorButton>
+                }
+            </div>
+        }
+    </Paginakader>
+</aside>
+
+@code {
+    [Parameter, EditorRequired]
+    public string Id { get; set; } = string.Empty;
+
+    [Parameter]
+    public EventCallback OnSluit { get; set; }
+
+    /// <summary>Na een geslaagde opdracht, zodat de lijst ernaast mee verandert.</summary>
+    [Parameter]
+    public EventCallback OnGewijzigd { get; set; }
+
+    protected override string Pad => "api/rooster/examen/" + Uri.EscapeDataString(Id);
+
+    private async Task VoerUitAsync(RoosterActieDto actie)
+    {
+        await ActieAsync(actie);
+        if (Terugkoppeling is { Gelukt: true })
+        {
+            await OnGewijzigd.InvokeAsync();
+        }
+    }
+}

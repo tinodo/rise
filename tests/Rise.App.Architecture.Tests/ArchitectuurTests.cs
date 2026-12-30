@@ -44,7 +44,7 @@ public sealed class ArchitectuurTests
     public void De_app_heeft_de_verwachte_projecten()
     {
         CollectionAssert.AreEquivalent(
-            new[] { "Rise.App.Api", "Rise.App.Contracts", "Rise.App.Design", "Rise.App.Domain", "Rise.App.Host.Dev", "Rise.App.Web" },
+            new[] { "Rise.App.Api", "Rise.App.Contracts", "Rise.App.Demo", "Rise.App.Design", "Rise.App.Domain", "Rise.App.Host.Dev", "Rise.App.Web" },
             Projecten().ToArray());
     }
 
@@ -82,7 +82,7 @@ public sealed class ArchitectuurTests
 
         CollectionAssert.AreEqual(new[] { "Rise.App.Contracts" }, projecten);
         CollectionAssert.AreEquivalent(
-            new[] { "Microsoft.Extensions.Validation", "Microsoft.FluentUI.AspNetCore.Components" },
+            new[] { "Microsoft.Extensions.Validation", "Microsoft.FluentUI.AspNetCore.Components", "Microsoft.FluentUI.AspNetCore.Components.Icons" },
             pakketten);
     }
 
@@ -96,11 +96,20 @@ public sealed class ArchitectuurTests
     }
 
     [TestMethod]
+    public void De_voorbeeldwereld_kent_alleen_de_api_de_contracten_en_het_domein()
+    {
+        var (projecten, pakketten) = Verwijzingen("Rise.App.Demo");
+
+        CollectionAssert.AreEqual(new[] { "Rise.App.Api", "Rise.App.Contracts", "Rise.App.Domain" }, projecten);
+        Assert.AreEqual(0, pakketten.Length);
+    }
+
+    [TestMethod]
     public void Alleen_de_ontwikkelhost_kent_api_en_web_samen()
     {
         var (projecten, _) = Verwijzingen("Rise.App.Host.Dev");
 
-        CollectionAssert.AreEqual(new[] { "Rise.App.Api", "Rise.App.Web" }, projecten);
+        CollectionAssert.AreEqual(new[] { "Rise.App.Api", "Rise.App.Demo", "Rise.App.Web" }, projecten);
         foreach (var project in Projecten().Where(p => p != "Rise.App.Host.Dev"))
         {
             Assert.IsFalse(Verwijzingen(project).Projecten.Contains("Rise.App.Host.Dev"), $"{project} verwijst naar de ontwikkelhost.");

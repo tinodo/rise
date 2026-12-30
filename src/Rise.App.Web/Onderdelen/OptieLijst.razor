@@ -1,0 +1,49 @@
+@inject ITeksten T
+
+<ul class="rise-opties">
+    @foreach (var optie in Opties)
+    {
+        <li class="rise-optie @(optie.Aanbevolen ? "rise-optie--aanbevolen" : null)">
+            <div class="rise-optie__titel">
+                <strong>@T.Bericht(optie.Titel)</strong>
+                @if (optie.Aanbevolen)
+                {
+                    <span class="rise-badge">@T["Optie_Aanbevolen"]</span>
+                }
+            </div>
+            <div>@T.Bericht(optie.Effect)</div>
+            <div class="rise-zacht">@Extra(optie)</div>
+            <ActieKnop Actie="optie.Actie" ExamenId="@ExamenId" Uit="Uit" OnOpdracht="OnOpdracht" />
+        </li>
+    }
+</ul>
+
+@code {
+    [Parameter, EditorRequired]
+    public IReadOnlyList<OptieDto> Opties { get; set; } = [];
+
+    [Parameter, EditorRequired]
+    public string ExamenId { get; set; } = string.Empty;
+
+    [Parameter]
+    public bool Uit { get; set; }
+
+    [Parameter]
+    public EventCallback<RoosterActieDto> OnOpdracht { get; set; }
+
+    private string Extra(OptieDto optie)
+    {
+        var delen = new List<string>();
+        if (optie.Duur is { } duur)
+        {
+            delen.Add(T.Bericht(duur));
+        }
+
+        if (optie.Kosten is { } kosten)
+        {
+            delen.Add(T.Bericht(kosten));
+        }
+
+        return string.Join(" · ", delen);
+    }
+}

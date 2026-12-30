@@ -1,0 +1,92 @@
+@page "/rooster/week"
+@inherits RisePagina<RoosterOverzichtDto>
+
+<PageTitle>@T["Week_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@(Waarde is { } week ? Weken.Kop(T, week) : T["Week_Titel"])</h1>
+    @if (Waarde is { } kop)
+    {
+        <span class="rise-paginakop__acties">
+            <FluentAnchorButton Href="@Weken.Link(Paden.Week, kop.Van.AddDays(-7))">@T["Week_Vorige"]</FluentAnchorButton>
+            <FluentAnchorButton Href="@Weken.Link(Paden.Week, kop.Van.AddDays(7))">@T["Week_Volgende"]</FluentAnchorButton>
+        </span>
+    }
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } overzicht)
+    {
+        <div class="rise-kolommen">
+            <div class="rise-kolom rise-week">
+                @foreach (var dag in Dagen(overzicht))
+                {
+                    <section class="rise-dag @(Krap(overzicht, dag) ? "rise-dag--krap" : null)" aria-labelledby="@($"dag-{dag:yyyy-MM-dd}")">
+                        <h2 id="@($"dag-{dag:yyyy-MM-dd}")">@O.DatumKort(dag)</h2>
+                        @if (Krap(overzicht, dag))
+                        {
+                            <p class="rise-dag__krap">@T["Week_Krap"]</p>
+                        }
+
+                        @foreach (var examen in overzicht.Examens.Where(e => e.Dag == dag))
+                        {
+                            <button type="button" class="rise-kaart" aria-pressed="@(examen.Id == _gekozen ? "true" : "false")"
+                                    @onclick="@(() => Kies(examen.Id))">
+                                @if (examen.Fase is not (ExamenFase.Concept or ExamenFase.Geannuleerd))
+                                {
+                                    <VerwachtingsRing Status="examen.Verwachting.Status" Kans="examen.Verwachting.Kans" Doel="examen.Verwachting.Doel"
+                                                      Vulling="examen.Verwachting.Vulling" DoelVulling="examen.Verwachting.DoelVulling" Raming="examen.Verwachting.Raming" Grootte="44" />
+                                }
+
+                                <span class="rise-kaart__naam">@examen.Naam</span>
+                                <span class="rise-zacht">@(examen.VraagtGpu
+                                        ? T["Week_Kaart_Gpu", O.Tijd(examen.Start), O.Aantal(examen.Plekken)]
+                                        : T["Week_Kaart", O.Tijd(examen.Start), O.Aantal(examen.Plekken)])</span>
+                                @if (examen.Fase is ExamenFase.Concept or ExamenFase.Geannuleerd)
+                                {
+                                    <span>@T.Woord(examen.Fase)</span>
+                                }
+                                else
+                                {
+                                    <StatusLabel Status="examen.Verwachting.Status" />
+                                }
+                            </button>
+                        }
+                    </section>
+                }
+            </div>
+
+            @if (_gekozen is { } id)
+            {
+                <ExamenZijpaneel @key="id" Id="@id" OnSluit="@(() => _gekozen = null)" />
+            }
+        </div>
+    }
+</Paginakader>
+
+@code {
+    private string? _gekozen;
+    private int? _geladenWeek;
+
+    [SupplyParameterFromQuery(Name = "week")]
+    public int? Weeknummer { get; set; }
+
+    protected override string Pad => Weken.ApiPad(Weeknummer);
+
+    protected override void OnParametersSet()
+    {
+        if (_geladenWeek != Weeknummer)
+        {
+            _geladenWeek = Weeknummer;
+            _gekozen = null;
+        }
+    }
+
+    private void Kies(string id) => _gekozen = _gekozen == id ? null : id;
+
+    private static IEnumerable<DateOnly> Dagen(RoosterOverzichtDto overzicht) =>
+        overzicht.Weer.Select(w => w.Dag).Distinct().Order();
+
+    private static bool Krap(RoosterOverzichtDto overzicht, DateOnly dag) =>
+        overzicht.Weer.Any(w => w.Dag == dag && w.Risico);
+}

@@ -1,0 +1,484 @@
+@page "/rooster/nieuw"
+@inherits RisePagina<RoosterKeuzesDto>
+@using System.Globalization
+@inject NavigationManager Navigatie
+
+<PageTitle>@T["Nieuw_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Nieuw_Titel"]</h1>
+    <span class="rise-badge">@T.Woord(ExamenFase.Concept)</span>
+    @if (MagPlannen && _stap < AantalStappen)
+    {
+        <span class="rise-paginakop__acties">
+            <FluentButton Disabled="@(!KanOpslaan)" OnClick="OpslaanAsync">@T["Nieuw_Opslaan"]</FluentButton>
+        </span>
+    }
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } keuzes)
+    {
+        @if (!MagPlannen)
+        {
+            <p>@T["Nieuw_AlleenLezen"]</p>
+        }
+        else
+        {
+            <ol class="rise-stappen" aria-label="@T["Nieuw_Stappen_Label"]">
+                @for (var i = 1; i <= AantalStappen; i++)
+                {
+                    var stap = i;
+                    <li>
+                        <button type="button" class="rise-stap" aria-current="@(stap == _stap ? "step" : null)"
+                                disabled="@(!Bereikbaar(stap))" @onclick="() => _stap = stap">
+                            <span class="rise-stap__nummer">@stap</span>
+                            <span>@Stapnaam(stap)</span>
+                        </button>
+                    </li>
+                }
+            </ol>
+
+            <div class="rise-kolommen">
+                <section class="rise-kolom" aria-labelledby="stap-kop">
+                    <h2 id="stap-kop">@Stapnaam(_stap)</h2>
+                    @switch (_stap)
+                    {
+                        case 1:
+                            <label class="rise-veld">
+                                <span>@T["Veld_Naam"]</span>
+                                <input type="text" id="naam" maxlength="@Grenzen.MaxNaam" value="@_naam" @oninput="@(e => _naam = e.Value as string ?? string.Empty)" />
+                            </label>
+                            <label class="rise-veld">
+                                <span>@T["Veld_Datum"]</span>
+                                <input type="date" id="dag" min="@Isodag(keuzes.VroegsteDag)" value="@(_dag is { } d ? Isodag(d) : null)" @onchange="KiesDagAsync" />
+                            </label>
+                            <p class="rise-zacht">@T["Nieuw_VroegsteDag", O.Datum(keuzes.VroegsteDag)]</p>
+                            <label class="rise-veld">
+                                <span>@T["Veld_Start"]</span>
+                                <input type="time" id="start" value="@(_start is { } s ? O.Tijd(s) : null)" @onchange="KiesStartAsync" />
+                            </label>
+                            <label class="rise-veld">
+                                <span>@T["Veld_Duur"]</span>
+                                <input type="number" id="duur" min="@Grenzen.MinDuur" max="@Grenzen.MaxDuur" step="15" value="@_duur" @onchange="KiesDuurAsync" />
+                            </label>
+                            break;
+
+                        case 2:
+                            <fieldset class="rise-keuzes">
+                                <legend>@T["Veld_Profiel"]</legend>
+                                @foreach (var profiel in keuzes.Profielen)
+                                {
+                                    <label class="rise-keuze">
+                                        <input type="radio" name="profiel" value="@profiel.Id" checked="@(profiel.Id == _profielId)" @onchange="() => KiesProfielAsync(profiel.Id)" />
+                                        <span>
+                                            <strong>@profiel.Naam</strong>
+                                            @if (profiel.VraagtGpu)
+                                            {
+                                                <span class="rise-badge">@T["Nieuw_Gpu"]</span>
+                                            }
+                                            <span class="rise-zacht">@string.Join(", ", profiel.Apps)</span>
+                                        </span>
+                                    </label>
+                                }
+                            </fieldset>
+                            break;
+
+                        case 3:
+                            <label class="rise-veld">
+                                <span>@T["Veld_Plekken"]</span>
+                                <input type="number" id="plekken" min="1" max="@Grenzen.MaxPlekken" value="@_plekken" @onchange="KiesPlekkenAsync" />
+                            </label>
+                            <fieldset class="rise-keuzes">
+                                <legend>@T["Veld_Netwerken"]</legend>
+                                @foreach (var netwerk in keuzes.Netwerken)
+                                {
+                                    <label class="rise-keuze">
+                                        <input type="checkbox" value="@netwerk.Naam" checked="@_netwerken.Contains(netwerk.Naam)" disabled="@(!netwerk.Aangewezen)"
+                                               @onchange="e => KiesNetwerkAsync(netwerk.Naam, e.Value is true)" />
+                                        <span>
+                                            <strong>@netwerk.Naam</strong>
+                                            <span class="rise-zacht">@(netwerk.Aangewezen
+                                                    ? T["Nieuw_Netwerk_Plekken", O.Aantal(netwerk.Plekken)]
+                                                    : T["Nieuw_Netwerk_NietAangewezen"])</span>
+                                        </span>
+                                    </label>
+                                }
+                            </fieldset>
+                            break;
+
+                        case 4:
+                            <p>@T["Nieuw_Doel_Uitleg", O.Procent(keuzes.MinimumDoel)]</p>
+                            @if (_schatting is { } schatting)
+                            {
+                            <Schuifvlak Naam="@T["Stap_Doel"]">
+                                <table class="rise-tabel">
+                                    <thead>
+                                        <tr>
+                                            <th scope="col">@T["Kolom_Doel"]</th>
+                                            <th scope="col" class="rise-tabel__getal">@T["Kolom_Bureaubladen"]</th>
+                                            <th scope="col" class="rise-tabel__getal">@T["Kolom_Raming"]</th>
+                                            <th scope="col">@T["Kolom_Opmerking"]</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach (var regel in schatting.Doelen)
+                                        {
+                                            <tr>
+                                                <th scope="row">
+                                                    <label class="rise-keuze">
+                                                        <input type="radio" name="doel" value="@regel.Doel.ToString(CultureInfo.InvariantCulture)" checked="@(regel.Doel == _doel)"
+                                                               disabled="@(!regel.TeKoop)" @onchange="() => KiesDoelAsync(regel.Doel)" />
+                                                        <span>@T["Procent", O.Procent(regel.Doel)]</span>
+                                                    </label>
+                                                </th>
+                                                <td class="rise-tabel__getal">@(regel.Bureaubladen is { } n ? O.Aantal(n) : "–")</td>
+                                                <td class="rise-tabel__getal">@(regel.Prijs is { } prijs ? O.Euro(prijs) : "–")</td>
+                                                <td>
+                                                    @if (!regel.TeKoop)
+                                                    {
+                                                        <strong>@T["Nieuw_NietTeKoop"]</strong>
+                                                    }
+                                                    else if (regel.Doel == _doel)
+                                                    {
+                                                        <strong>@T["Nieuw_Gekozen"]</strong>
+                                                    }
+                                                    @if (regel.Opmerking is { } opmerking)
+                                                    {
+                                                        <div class="rise-zacht">@T.Bericht(opmerking)</div>
+                                                    }
+                                                </td>
+                                            </tr>
+                                        }
+                                    </tbody>
+                                </table>
+                            </Schuifvlak>
+                                <p class="rise-toelichting">@T["Nieuw_Raming_Toelichting", O.Procent(keuzes.MinimumDoel)]</p>
+                                @if (schatting.Doelen.Any(d => !d.TeKoop))
+                                {
+                                    <p class="rise-toelichting"><a href="@Paden.Capaciteit">@T["Nieuw_BekijkNetwerken"]</a></p>
+                                }
+                            }
+                            else
+                            {
+                                <p class="rise-zacht">@(_rekent ? T["Nieuw_Berekenen"] : T["Nieuw_Onvolledig"])</p>
+                            }
+                            break;
+
+                        case 5:
+                            <p>@T["Nieuw_Voorzieningen_Uitleg"]</p>
+                            break;
+
+                        default:
+                            <dl class="rise-feiten">
+                                <dt>@T["Veld_Naam"]</dt>
+                                <dd>@_naam.Trim()</dd>
+                                <dt>@T["Veld_Datum"]</dt>
+                                <dd>@(_dag is { } dag && _start is { } begin && _duur is { } minuten
+                                        ? T["Nieuw_Moment", O.Datum(dag), O.Tijd(begin), O.Tijd(begin.AddMinutes(minuten))]
+                                        : "–")</dd>
+                                <dt>@T["Veld_Profiel"]</dt>
+                                <dd>@Profielnaam(keuzes)</dd>
+                                <dt>@T["Veld_Plekken"]</dt>
+                                <dd>@(_plekken is { } p ? O.Aantal(p) : "–")</dd>
+                                <dt>@T["Veld_Netwerken"]</dt>
+                                <dd>@string.Join(", ", _netwerken.Order(StringComparer.Ordinal))</dd>
+                                <dt>@T["Veld_Doel"]</dt>
+                                <dd>@(_doel is { } doel ? T["Procent", O.Procent(doel)] : "–")</dd>
+                            </dl>
+                            <p class="rise-toelichting">@T["Nieuw_Concept_Uitleg"]</p>
+                            break;
+                    }
+
+                    @if (Ontbreekt(_stap) is { Count: > 0 } ontbreekt)
+                    {
+                        <p class="rise-ontbreekt" role="status">@T["Nieuw_Ontbreekt", T.Lijst(ontbreekt)]</p>
+                    }
+
+                    <div class="rise-stapknoppen">
+                        @if (_stap > 1)
+                        {
+                            <FluentButton OnClick="() => _stap--">@T["Nieuw_Vorige"]</FluentButton>
+                        }
+                        @if (_stap < AantalStappen)
+                        {
+                            <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(!Bereikbaar(_stap + 1))" OnClick="() => _stap++">
+                                @T["Nieuw_Volgende", Stapnaam(_stap + 1).ToLowerInvariant()]
+                            </FluentButton>
+                        }
+                        else
+                        {
+                            <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(!KanOpslaan)" OnClick="OpslaanAsync">@T["Nieuw_Opslaan"]</FluentButton>
+                        }
+                    </div>
+                </section>
+
+                <aside class="rise-kolom" aria-label="@T["Nieuw_Samenvatting"]">
+                    <FluentCard Class="rise-paneel">
+                        <h2>@T["Nieuw_Samenvatting"]</h2>
+                        <p><strong>@(_naam.Trim().Length > 0 ? _naam.Trim() : T["Nieuw_NaamLeeg"])</strong></p>
+                        @if (_dag is { } sdag && _start is { } sstart && _duur is { } sduur)
+                        {
+                            <p class="rise-zacht">@T["Nieuw_Moment", O.DatumKort(sdag), O.Tijd(sstart), O.Tijd(sstart.AddMinutes(sduur))]</p>
+                        }
+                        @if (_plekken is { } splekken)
+                        {
+                            <p class="rise-zacht">@(_schatting is { } s0
+                                    ? T["Nieuw_Plekken_Reserve", O.Aantal(splekken), O.Aantal(s0.Reserve)]
+                                    : T["Nieuw_Plekken", O.Aantal(splekken)])</p>
+                        }
+
+                        @if (_schatting is { Verwachting: var verwachting })
+                        {
+                            <div class="rise-zijpaneel__ring">
+                                <VerwachtingsRing Status="verwachting.Status" Kans="verwachting.Kans" Doel="verwachting.Doel"
+                                                  Vulling="verwachting.Vulling" DoelVulling="verwachting.DoelVulling" Raming="verwachting.Raming" Grootte="72" />
+                                <div>
+                                    <StatusLabel Status="verwachting.Status" />
+                                    <div class="rise-zacht">@T["Rooster_Doel", O.Procent(verwachting.Doel)]</div>
+                                </div>
+                            </div>
+                            <Voorwaarden Items="verwachting.Voorwaarden" />
+                            @if (Gekozen is { Prijs: { } raming })
+                            {
+                                <p>@T["Nieuw_Raming", O.Euro(raming)]</p>
+                            }
+                        }
+                        else if (_rekent)
+                        {
+                            <p class="rise-zacht">@T["Nieuw_Berekenen"]</p>
+                        }
+
+                        @if (_profielId is not null)
+                        {
+                            <p class="rise-zacht">@T["Nieuw_Samenvatting_Profiel", Profielnaam(keuzes)]</p>
+                        }
+                        @if (_netwerken.Count > 0)
+                        {
+                            <p class="rise-zacht">@T["Nieuw_Samenvatting_Netwerken", string.Join(", ", _netwerken.Order(StringComparer.Ordinal))]</p>
+                        }
+                    </FluentCard>
+                </aside>
+            </div>
+        }
+    }
+</Paginakader>
+
+@code {
+    private const int AantalStappen = 6;
+
+    private int _stap = 1;
+    private string _naam = string.Empty;
+    private DateOnly? _dag;
+    private TimeOnly? _start = new TimeOnly(9, 0);
+    private int? _duur = 180;
+    private string? _profielId;
+    private int? _plekken;
+    private readonly HashSet<string> _netwerken = new(StringComparer.Ordinal);
+    private bool _netwerkenGekozen;
+    private double? _doel;
+    private SchattingDto? _schatting;
+    private bool _rekent;
+    private int _vraagnummer;
+
+    protected override string Pad => "api/rooster/keuzes";
+
+    private bool MagPlannen => Gebruiker.Mag(RolToegang.Plannen);
+
+    private bool KanOpslaan => !Opdracht && _naam.Trim().Length > 0 && Compleet && Gekozen is { TeKoop: true };
+
+    private bool Compleet => Aanvraag is not null;
+
+    private DoelPrijsDto? Gekozen => _schatting?.Doelen.FirstOrDefault(d => d.Doel == _doel);
+
+    /// <summary>De aanvraag zoals de server haar kan schatten; null zolang er iets ontbreekt of niet klopt.</summary>
+    private NieuwExamenDto? Aanvraag =>
+        Waarde is { } keuzes && _dag is { } dag && dag >= keuzes.VroegsteDag && _start is { } start &&
+        _duur is >= Grenzen.MinDuur and <= Grenzen.MaxDuur && _profielId is { } profiel &&
+        keuzes.Profielen.Any(p => p.Id == profiel) && _plekken is >= 1 and <= Grenzen.MaxPlekken &&
+        _netwerken.Count > 0 && _doel is { } doel && keuzes.Doelen.Contains(doel)
+            ? new(_naam.Trim(), dag, start, _duur.Value, profiel, _plekken.Value, [.. _netwerken.Order(StringComparer.Ordinal)], doel)
+            : null;
+
+    protected override void Geladen()
+    {
+        if (Waarde is not { } keuzes)
+        {
+            return;
+        }
+
+        if (!_netwerkenGekozen && _netwerken.Count == 0)
+        {
+            _netwerken.UnionWith(keuzes.Netwerken.Where(n => n.Aangewezen).Select(n => n.Naam));
+        }
+
+        _doel ??= keuzes.Doelen.Count > 1 ? keuzes.Doelen[1] : keuzes.Doelen.Count == 1 ? keuzes.Doelen[0] : null;
+    }
+
+    private bool Bereikbaar(int stap) => Enumerable.Range(1, stap - 1).All(s => Ontbreekt(s).Count == 0);
+
+    private List<string> Ontbreekt(int stap)
+    {
+        var mist = new List<string>();
+        if (Waarde is not { } keuzes)
+        {
+            return mist;
+        }
+
+        switch (stap)
+        {
+            case 1:
+                if (_naam.Trim().Length == 0)
+                {
+                    mist.Add(T["Ontbreekt_Naam"]);
+                }
+
+                if (_dag is null || _dag < keuzes.VroegsteDag)
+                {
+                    mist.Add(T["Ontbreekt_Datum"]);
+                }
+
+                if (_start is null)
+                {
+                    mist.Add(T["Ontbreekt_Start"]);
+                }
+
+                if (_duur is not (>= Grenzen.MinDuur and <= Grenzen.MaxDuur))
+                {
+                    mist.Add(T["Ontbreekt_Duur", Grenzen.MinDuur, Grenzen.MaxDuur]);
+                }
+
+                break;
+
+            case 2:
+                if (_profielId is null)
+                {
+                    mist.Add(T["Ontbreekt_Profiel"]);
+                }
+
+                break;
+
+            case 3:
+                if (_plekken is not (>= 1 and <= Grenzen.MaxPlekken))
+                {
+                    mist.Add(T["Ontbreekt_Plekken", O.Aantal(Grenzen.MaxPlekken)]);
+                }
+
+                if (_netwerken.Count == 0)
+                {
+                    mist.Add(T["Ontbreekt_Netwerken"]);
+                }
+
+                break;
+
+            case 4:
+                if (Gekozen is not { TeKoop: true })
+                {
+                    mist.Add(T["Ontbreekt_Doel"]);
+                }
+
+                break;
+        }
+
+        return mist;
+    }
+
+    private string Stapnaam(int stap) => stap switch
+    {
+        1 => T["Stap_Examen"],
+        2 => T["Stap_Profiel"],
+        3 => T["Stap_Netwerken"],
+        4 => T["Stap_Doel"],
+        5 => T["Stap_Voorzieningen"],
+        _ => T["Stap_Controleren"],
+    };
+
+    private string Profielnaam(RoosterKeuzesDto keuzes) => keuzes.Profielen.FirstOrDefault(p => p.Id == _profielId)?.Naam ?? "–";
+
+    private static string Isodag(DateOnly dag) => dag.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+    private Task KiesDagAsync(ChangeEventArgs e)
+    {
+        _dag = DateOnly.TryParseExact(e.Value as string, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var dag) ? dag : null;
+        return SchatAsync();
+    }
+
+    private Task KiesStartAsync(ChangeEventArgs e)
+    {
+        _start = TimeOnly.TryParse(e.Value as string, CultureInfo.InvariantCulture, out var start) ? start : null;
+        return SchatAsync();
+    }
+
+    private Task KiesDuurAsync(ChangeEventArgs e)
+    {
+        _duur = int.TryParse(e.Value as string, NumberStyles.Integer, CultureInfo.InvariantCulture, out var duur) ? duur : null;
+        return SchatAsync();
+    }
+
+    private Task KiesPlekkenAsync(ChangeEventArgs e)
+    {
+        _plekken = int.TryParse(e.Value as string, NumberStyles.Integer, CultureInfo.InvariantCulture, out var plekken) ? plekken : null;
+        return SchatAsync();
+    }
+
+    private Task KiesProfielAsync(string id)
+    {
+        _profielId = id;
+        return SchatAsync();
+    }
+
+    private Task KiesNetwerkAsync(string naam, bool aan)
+    {
+        _netwerkenGekozen = true;
+        if (aan)
+        {
+            _netwerken.Add(naam);
+        }
+        else
+        {
+            _netwerken.Remove(naam);
+        }
+
+        return SchatAsync();
+    }
+
+    private Task KiesDoelAsync(double doel)
+    {
+        _doel = doel;
+        return SchatAsync();
+    }
+
+    private async Task SchatAsync()
+    {
+        var nummer = ++_vraagnummer;
+        _schatting = null;
+        _rekent = false;
+        if (Aanvraag is not { } aanvraag)
+        {
+            return;
+        }
+
+        _rekent = true;
+        var antwoord = await VraagAsync<SchattingDto>("api/rooster/schatting", aanvraag);
+        if (nummer != _vraagnummer)
+        {
+            return;
+        }
+
+        _rekent = false;
+        _schatting = antwoord is { Uitkomst: LeesUitkomst.Ok } ? antwoord.Waarde : null;
+    }
+
+    private async Task OpslaanAsync()
+    {
+        if (!KanOpslaan || Aanvraag is not { } aanvraag)
+        {
+            return;
+        }
+
+        if (await DoeAsync("api/rooster/examen", aanvraag) is { Id: { } id })
+        {
+            Navigatie.NavigateTo(Paden.Examen(id));
+        }
+    }
+}

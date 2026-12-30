@@ -1,0 +1,255 @@
+@page "/rooster"
+@inherits RisePagina<RoosterOverzichtDto>
+
+<PageTitle>@T["Rooster_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@Kop</h1>
+    @if (Waarde is { Acties.Count: > 0 } metActies)
+    {
+        <span class="rise-badge rise-badge--aandacht">@(metActies.Acties.Count == 1 ? T["Rooster_Acties_Een"] : T["Rooster_Acties_Meer", O.Aantal(metActies.Acties.Count)])</span>
+    }
+    @if (Waarde is { } kop)
+    {
+        <span class="rise-paginakop__acties">
+            <FluentAnchorButton Href="@Weken.Link(Paden.Rooster, kop.Van.AddDays(-7))">@T["Week_Vorige"]</FluentAnchorButton>
+            <FluentAnchorButton Href="@Weken.Link(Paden.Rooster, kop.Van.AddDays(7))">@T["Week_Volgende"]</FluentAnchorButton>
+            @if (Gebruiker.Mag(RolToegang.Plannen))
+            {
+                <FluentAnchorButton Href="@Paden.Nieuw" Appearance="ButtonAppearance.Primary">@T["Nav_Nieuw"]</FluentAnchorButton>
+            }
+        </span>
+    }
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } overzicht)
+    {
+        <p class="rise-toelichting">
+            @T["Rooster_Raming_Toelichting"]
+            @if (!overzicht.Examens.Any(e => e.Bewijs == BewijsStand.Bewezen))
+            {
+                @(" ")
+                @T["Rooster_NogNietsBewezen"]
+            }
+        </p>
+
+        <div class="rise-kolommen">
+            <div class="rise-kolom">
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Rooster_Actie_Kop"]</h2>
+                    @if (overzicht.Acties.Count == 0)
+                    {
+                        <p>@T["Rooster_Actie_Geen"]</p>
+                    }
+                    else
+                    {
+                        <ul class="rise-lijst rise-actielijst">
+                            @foreach (var regel in overzicht.Acties)
+                            {
+                                var examen = overzicht.Examens.FirstOrDefault(e => e.Id == regel.ExamenId);
+                                <li class="rise-actie">
+                                    @if (examen is not null)
+                                    {
+                                        <span class="rise-actie__ring">
+                                            <VerwachtingsRing Status="examen.Verwachting.Status" Kans="examen.Verwachting.Kans" Doel="examen.Verwachting.Doel"
+                                                              Vulling="examen.Verwachting.Vulling" DoelVulling="examen.Verwachting.DoelVulling" Raming="examen.Verwachting.Raming" Grootte="56" />
+                                        </span>
+                                    }
+                                    <div class="rise-actie__tekst">
+                                        @if (examen is not null)
+                                        {
+                                            <div>
+                                                <a class="rise-actie__naam" href="@Paden.Examen(examen.Id)">@examen.Naam</a>
+                                                <StatusLabel Status="examen.Verwachting.Status" />
+                                                <span class="rise-zacht">@T["Rooster_Doel", O.Procent(examen.Verwachting.Doel)]</span>
+                                            </div>
+                                        }
+                                        <div>@T.Bericht(regel.Reden)</div>
+                                        <div class="rise-zacht">@Meta(examen, regel)</div>
+                                    </div>
+                                    <div class="rise-actie__knop">
+                                        <ActieKnop Actie="regel.Actie" ExamenId="@regel.ExamenId" Uit="Opdracht" OnOpdracht="ActieAsync" />
+                                    </div>
+                                </li>
+                            }
+                        </ul>
+                    }
+                </FluentCard>
+
+                @if (Overige(overzicht) is { Count: > 0 } overige)
+                {
+                    var overigeKop = overige.All(e => e.Verwachting.Status == StatusTaal.OpDoel && e.Fase != ExamenFase.Concept)
+                        ? T["Rooster_OpKoers_Kop", O.Aantal(overige.Count)]
+                        : T["Rooster_Overige_Kop", O.Aantal(overige.Count)];
+                    <FluentCard Class="rise-paneel">
+                        <h2>@overigeKop</h2>
+                        <Schuifvlak Naam="@overigeKop">
+                            <table class="rise-tabel">
+                                <thead>
+                                    <tr>
+                                        <th scope="col">@T["Kolom_Examen"]</th>
+                                        <th scope="col">@T["Kolom_Moment"]</th>
+                                        <th scope="col" class="rise-tabel__getal">@T["Kolom_Plekken"]</th>
+                                        <th scope="col">@T["Kolom_Verwachting"]</th>
+                                        <th scope="col">@T["Kolom_Bewijs"]</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    @foreach (var examen in (_alles ? overige : overige.Take(Kort)))
+                                    {
+                                        <tr>
+                                            <th scope="row"><a href="@Paden.Examen(examen.Id)">@examen.Naam</a></th>
+                                            <td>@O.DatumKort(examen.Dag) @O.Tijd(examen.Start)</td>
+                                            <td class="rise-tabel__getal">@O.Aantal(examen.Plekken)</td>
+                                            <td>
+                                                @if (examen.Fase is ExamenFase.Concept or ExamenFase.Geannuleerd)
+                                                {
+                                                    @T.Woord(examen.Fase)
+                                                }
+                                                else
+                                                {
+                                                    <span class="rise-tabel__kans">
+                                                        <StatusLabel Status="examen.Verwachting.Status" />
+                                                        @if (examen.Verwachting.Kans is { } kans)
+                                                        {
+                                                            <span class="rise-zacht">@T["Procent", O.Procent(kans)]</span>
+                                                        }
+                                                    </span>
+                                                }
+                                            </td>
+                                            <td>@T.Woord(examen.Bewijs)</td>
+                                        </tr>
+                                    }
+                                </tbody>
+                            </table>
+                        </Schuifvlak>
+                        @if (overige.Count > Kort)
+                        {
+                            <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="@(() => _alles = !_alles)">
+                                @(_alles ? T["Rooster_ToonMinder"] : T["Rooster_ToonAlles", O.Aantal(overige.Count)])
+                            </FluentButton>
+                        }
+                    </FluentCard>
+                }
+            </div>
+
+            <div class="rise-kolom">
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Rooster_Weer_Kop"]</h2>
+                    <table class="rise-weertabel">
+                        <caption class="rise-visueel-verborgen">@T["Rooster_Weer_Caption"]</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col"><span class="rise-visueel-verborgen">@T["Kolom_Dagdeel"]</span></th>
+                                @foreach (var dag in overzicht.Weer.Select(w => w.Dag).Distinct())
+                                {
+                                    <th scope="col">@O.DatumKort(dag)</th>
+                                }
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var middag in new[] { false, true })
+                            {
+                                <tr>
+                                    <th scope="row">@(middag ? T["Dagdeel_Middag"] : T["Dagdeel_Ochtend"])</th>
+                                    @foreach (var deel in overzicht.Weer.Where(w => w.Middag == middag))
+                                    {
+                                        <td class="@(deel.Risico ? "rise-weertabel__risico" : null)">
+                                            @O.Aantal(deel.Vraag)
+                                            @if (deel.Risico)
+                                            {
+                                                <span class="rise-weertabel__woord">@T["Weer_Tekort"]</span>
+                                            }
+                                        </td>
+                                    }
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                    @if (Krapste(overzicht) is { } krapste)
+                    {
+                        <p class="rise-toelichting">
+                            @T["Rooster_Weer_Krapste", DagdeelNaam(krapste), O.Aantal(krapste.Vraag), O.Aantal(krapste.Aanbod)]
+                            <a href="@Paden.Capaciteit">@T["Rooster_Weer_Agenda"]</a>
+                        </p>
+                    }
+                    else
+                    {
+                        <p class="rise-toelichting">@T["Rooster_Weer_GeenVraag"]</p>
+                    }
+                </FluentCard>
+
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Rooster_Stand_Kop"]</h2>
+                    <dl class="rise-feiten">
+                        @foreach (var groep in Gepubliceerd(overzicht).GroupBy(e => e.Verwachting.Status).OrderBy(g => g.Key))
+                        {
+                            <dt>@T.Woord(groep.Key)</dt>
+                            <dd>@O.Aantal(groep.Count())</dd>
+                        }
+                        <dt>@T["Rooster_Stand_NogNietBewezen"]</dt>
+                        <dd>@O.Aantal(Gepubliceerd(overzicht).Count(e => e.Bewijs == BewijsStand.NogNiet))</dd>
+                    </dl>
+                    @if (overzicht.EersteStartcontrole is { } controle)
+                    {
+                        <p class="rise-toelichting">@T["Rooster_EersteStartcontrole", O.Datum(DateOnly.FromDateTime(controle.DateTime)), O.TijdKort(controle)]</p>
+                    }
+                </FluentCard>
+            </div>
+        </div>
+    }
+</Paginakader>
+
+@code {
+    private const int Kort = 6;
+    private bool _alles;
+
+    [SupplyParameterFromQuery(Name = "week")]
+    public int? Weeknummer { get; set; }
+
+    protected override string Pad => Weken.ApiPad(Weeknummer);
+
+    private string Kop => Waarde is { } overzicht ? Weken.Kop(T, overzicht) : T["Rooster_Titel"];
+
+    private static List<ExamenKaartDto> Overige(RoosterOverzichtDto overzicht)
+    {
+        var metActie = overzicht.Acties.Select(a => a.ExamenId).ToHashSet(StringComparer.Ordinal);
+        return [.. overzicht.Examens.Where(e => !metActie.Contains(e.Id))];
+    }
+
+    private static IEnumerable<ExamenKaartDto> Gepubliceerd(RoosterOverzichtDto overzicht) =>
+        overzicht.Examens.Where(e => e.Fase is not (ExamenFase.Concept or ExamenFase.Geannuleerd));
+
+    private static DagdeelDto? Krapste(RoosterOverzichtDto overzicht) =>
+        overzicht.Weer.Where(w => w.Vraag > 0).MaxBy(w => w.Vraag - w.Aanbod);
+
+    private string DagdeelNaam(DagdeelDto deel) =>
+        deel.Middag ? T["Dagdeel_Middag_Van", O.Datum(deel.Dag)] : T["Dagdeel_Ochtend_Van", O.Datum(deel.Dag)];
+
+    private string Meta(ExamenKaartDto? examen, ActieRegelDto regel)
+    {
+        var delen = new List<string>();
+        if (examen is not null)
+        {
+            delen.Add($"{O.DatumKort(examen.Dag)} {O.Tijd(examen.Start)}");
+            delen.Add(T["Meta_Plekken", O.Aantal(examen.Plekken), O.Aantal(examen.Reserve)]);
+            if (examen.Apps.Count > 0)
+            {
+                delen.Add(T.Lijst(examen.Apps));
+            }
+        }
+
+        if (regel.Eigenaar is { } eigenaar)
+        {
+            delen.Add(T["Meta_Eigenaar", eigenaar]);
+        }
+
+        if (regel.Uiterlijk is { } uiterlijk)
+        {
+            delen.Add(T["Meta_Uiterlijk", O.DatumKort(uiterlijk)]);
+        }
+
+        return string.Join(" · ", delen);
+    }
+}

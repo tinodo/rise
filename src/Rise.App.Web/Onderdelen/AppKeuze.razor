@@ -1,0 +1,37 @@
+@inherits SchilOnderdeel
+
+@if (Apps.Count > 0)
+{
+    <details class="rise-uitklap rise-appkeuze" @key="Navigatie.Uri">
+        <summary>
+            <FluentIcon Value="@(new Icons.Regular.Size20.Apps())" />
+            <span>@(HuidigeApp is { } huidig ? T.Woord(huidig) : T["Shell_Apps"])</span>
+        </summary>
+        <ul class="rise-uitklap__inhoud">
+            @foreach (var app in Apps)
+            {
+                <li>
+                    <a href="@Pad(app)" aria-current="@(app == HuidigeApp ? "page" : null)">
+                        <span class="rise-appkeuze__naam">@T.Woord(app)</span>
+                        <span class="rise-appkeuze__vraag">@Vraag(app)</span>
+                    </a>
+                </li>
+            }
+        </ul>
+    </details>
+}
+
+@code {
+    // Alleen de apps die er zijn; de andere verschijnen als ze gebouwd zijn.
+    private IReadOnlyList<RiseApp> Apps =>
+        [.. (Gebruiker.Ik?.Apps ?? []).Where(a => a is RiseApp.Rooster or RiseApp.Capaciteit)];
+
+    private static string Pad(RiseApp app) => app == RiseApp.Capaciteit ? Paden.Capaciteit : Paden.Rooster;
+
+    private string Vraag(RiseApp app) => app switch
+    {
+        RiseApp.Rooster => T["AppVraag_Rooster"],
+        RiseApp.Capaciteit => T["AppVraag_Capaciteit"],
+        _ => string.Empty,
+    };
+}

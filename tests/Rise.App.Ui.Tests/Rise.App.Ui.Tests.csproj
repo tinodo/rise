@@ -10,6 +10,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\Rise.App.Api\Rise.App.Api.csproj" />
+    <ProjectReference Include="..\..\src\Rise.App.Demo\Rise.App.Demo.csproj" />
     <ProjectReference Include="..\..\src\Rise.App.Design\Rise.App.Design.csproj" />
     <ProjectReference Include="..\..\src\Rise.App.Web\Rise.App.Web.csproj" />
   </ItemGroup>

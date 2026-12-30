@@ -1,6 +1,10 @@
+using System.Globalization;
+using System.Text.Json;
 using Bunit;
 using Microsoft.Extensions.DependencyInjection;
+using Rise.App.Api;
 using Rise.App.Contracts;
+using Rise.App.Demo;
 using Rise.App.Design;
 using Rise.App.Web.Services;
 
@@ -75,6 +79,78 @@ internal sealed class TestClient : IRiseClient
         Task.FromResult(Verwachtingen);
 }
 
+/// <summary>
+/// De schermen praten met de echte API en de voorbeeldwereld, zonder netwerk. Antwoorden en opdrachten gaan als JSON
+/// heen en weer, zoals in de browser.
+/// </summary>
+internal sealed class DemoGegevens : IRiseGegevens
+{
+    private readonly RiseApi _api;
+    private readonly Tijdkeuze _tijdkeuze;
+    private readonly HashSet<string> _rollen;
+
+    public DemoGegevens(TimeProvider tijd, Tijdkeuze tijdkeuze, params string[] rollen)
+    {
+        var wereld = new DemoWereld();
+        var klok = new DemoKlok(tijd);
+        var opties = new ApiOpties { TijdreizenToegestaan = true, Voorbeeldgegevens = true, VerzoekenPerMinuut = 100_000 };
+        _api = new RiseApi(new DemoFeedBron(wereld, klok, tijd), tijd, opties, klok, new DemoRooster(wereld), new DemoSchil(wereld));
+        _tijdkeuze = tijdkeuze;
+        _rollen = new HashSet<string>(rollen.Length > 0 ? rollen : [Rollen.Platformbeheerder], StringComparer.Ordinal);
+    }
+
+    public DateTimeOffset? Nu { get; private set; }
+
+    public event Action? NuGewijzigd;
+
+    public Task<Antwoord<T>> LeesAsync<T>(string pad, CancellationToken cancellationToken)
+        where T : class =>
+        VerwerkAsync<T>("GET", pad, null, cancellationToken);
+
+    public Task<Antwoord<T>> DoeAsync<T>(string pad, object opdracht, CancellationToken cancellationToken)
+        where T : class =>
+        VerwerkAsync<T>("POST", pad, JsonSerializer.Serialize(opdracht, opdracht.GetType(), RiseJson.Opties), cancellationToken);
+
+    private async Task<Antwoord<T>> VerwerkAsync<T>(string methode, string pad, string? inhoud, CancellationToken cancellationToken)
+        where T : class
+    {
+        var delen = _tijdkeuze.Toevoegen(pad).Split('?', 2);
+        var query = delen.Length < 2
+            ? new Dictionary<string, string>(StringComparer.Ordinal)
+            : delen[1].Split('&').Select(p => p.Split('=', 2))
+                .ToDictionary(p => p[0], p => Uri.UnescapeDataString(p.Length > 1 ? p[1] : string.Empty), StringComparer.Ordinal);
+        var verzoek = new ApiVerzoek("/" + delen[0], query, null, new Gebruiker("M-TEST0000", _rollen), "test")
+        {
+            Methode = methode,
+            Inhoud = inhoud,
+            InhoudType = inhoud is null ? null : "application/json",
+            RiseKop = "1",
+        };
+        var antwoord = await _api.VerwerkAsync(verzoek, cancellationToken);
+        if (antwoord.Koppen?.TryGetValue(RiseApi.NuKop, out var kop) == true)
+        {
+            Nu = DateTimeOffset.Parse(kop, CultureInfo.InvariantCulture);
+            NuGewijzigd?.Invoke();
+        }
+
+        var uitkomst = antwoord.Status switch
+        {
+            200 => LeesUitkomst.Ok,
+            401 => LeesUitkomst.NietIngelogd,
+            403 => LeesUitkomst.GeenToegang,
+            404 => LeesUitkomst.NietGevonden,
+            409 => LeesUitkomst.Geweigerd,
+            429 => LeesUitkomst.TeVeelVerzoeken,
+            503 => LeesUitkomst.GeenGegevens,
+            _ => LeesUitkomst.Fout,
+        };
+        var json = antwoord.Body is null ? null : JsonSerializer.Serialize(antwoord.Body, antwoord.Body.GetType(), RiseJson.Opties);
+        return uitkomst == LeesUitkomst.Ok
+            ? new(uitkomst, JsonSerializer.Deserialize<T>(json!, RiseJson.Opties), null, Nu)
+            : new(uitkomst, null, json is null ? null : JsonSerializer.Deserialize<MeldingDto>(json, RiseJson.Opties), Nu);
+    }
+}
+
 internal static class Voorbeeld
 {
     public static readonly TimeSpan Amsterdam = TimeSpan.FromHours(1);
@@ -106,6 +182,21 @@ internal static class Voorbeeld
         new(AgendaUitkomst.Ok, new AgendaAntwoordDto(true, null, Agenda(bronMoment, filter)), serverTijd);
 
     public static AgendaResultaat Weiger(AgendaUitkomst uitkomst) => new(uitkomst, null, null);
+}
+
+internal static class DemoDiensten
+{
+    /// <summary>Alles wat de schil en de pagina's op gegevens nodig hebben, met de voorbeeldwereld erachter.</summary>
+    public static BunitContext VoegDemoToe(this BunitContext ctx, TimeProvider tijd, params string[] rollen)
+    {
+        var tijdkeuze = new Tijdkeuze();
+        var gegevens = new DemoGegevens(tijd, tijdkeuze, rollen);
+        ctx.Services.AddSingleton(tijd);
+        ctx.Services.AddSingleton(tijdkeuze);
+        ctx.Services.AddSingleton<IRiseGegevens>(gegevens);
+        ctx.Services.AddSingleton(new GebruikerInfo(gegevens));
+        return ctx;
+    }
 }
 
 public abstract class UiTestBasis : BunitContext

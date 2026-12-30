@@ -1,0 +1,21 @@
+@page "/"
+@inject GebruikerInfo Gebruiker
+@inject NavigationManager Navigatie
+@inject ITeksten T
+
+<PageTitle>RISE</PageTitle>
+
+<h1>RISE</h1>
+<p class="rise-laden" role="status">@T["Pagina_Laden"]</p>
+
+@code {
+    protected override async Task OnInitializedAsync()
+    {
+        // De eerste app die iemand kan openen; zonder antwoord toont Rooster zelf wat er mis is.
+        var ik = await Gebruiker.LaadAsync();
+        var doel = ik is not null && !ik.Apps.Contains(RiseApp.Rooster) && ik.Apps.Contains(RiseApp.Capaciteit)
+            ? Paden.Capaciteit
+            : Paden.Rooster;
+        Navigatie.NavigateTo(doel, replace: true);
+    }
+}

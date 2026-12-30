@@ -24,24 +24,42 @@ public sealed record ApiOpties
     public TimeOnly StandaardTot { get; init; } = new(12, 0);
 
     public int VerzoekenPerMinuut { get; init; } = 120;
+
+    /// <summary>Mag een verzoek een ander moment vragen (parameter op)? Alleen in de voorbeeldomgeving.</summary>
+    public bool TijdreizenToegestaan { get; init; }
+
+    /// <summary>Toont de app voorbeeldgegevens (er gebeurt niets in Azure)? De schil zegt dat dan.</summary>
+    public bool Voorbeeldgegevens { get; init; }
 }
 
 /// <summary>
 /// De eindpunten als gewone C#: geen host, geen Azure. Elke host (Functions, ontwikkeling) roept deze
 /// methoden aan. Volgorde per aanroep: snelheidsbegrenzing, beleid, dan pas de gegevens.
 /// </summary>
-public sealed class RiseApi
+public sealed partial class RiseApi
 {
     private readonly IEngineFeedBron _bron;
     private readonly TimeProvider _tijd;
     private readonly ApiOpties _opties;
+    private readonly IPlanningsklok _klok;
+    private readonly IRoosterBron? _rooster;
+    private readonly ISchilBron? _schil;
     private readonly SnelheidsBegrenzer _begrenzer;
 
-    public RiseApi(IEngineFeedBron bron, TimeProvider tijd, ApiOpties opties)
+    public RiseApi(
+        IEngineFeedBron bron,
+        TimeProvider tijd,
+        ApiOpties opties,
+        IPlanningsklok? klok = null,
+        IRoosterBron? rooster = null,
+        ISchilBron? schil = null)
     {
         _bron = bron;
         _tijd = tijd;
         _opties = opties;
+        _klok = klok ?? new SysteemKlok(tijd);
+        _rooster = rooster;
+        _schil = schil;
         _begrenzer = new SnelheidsBegrenzer(opties.VerzoekenPerMinuut, TimeSpan.FromMinutes(1), tijd);
     }
 
@@ -121,7 +139,7 @@ public sealed class RiseApi
 
         var dag = verzoek.Waarde("dag") is { } tekst
             ? DateOnly.TryParseExact(tekst, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var gelezen) ? gelezen : (DateOnly?)null
-            : feed.Exams.Select(e => e.Dag).DefaultIfEmpty().Min();
+            : StandaardDag(feed) ?? DateOnly.MinValue;
         if (dag is null)
         {
             return ApiAntwoord.Fout(400, MeldingCode.VraagOnjuist);
@@ -154,6 +172,24 @@ public sealed class RiseApi
         return ApiAntwoord.Ok(new HealthDto(status));
     }
 
+    /// <summary>
+    /// Zonder gevraagde dag: de eerste dag waarop de vraag in het standaardvenster groter is dan het bewezen aanbod, en
+    /// anders de eerste dag met een examen. Null als er geen examens zijn.
+    /// </summary>
+    private DateOnly? StandaardDag(EngineFeed feed)
+    {
+        var dagen = feed.Exams.Select(e => e.Dag).Distinct().Order().ToList();
+        foreach (var dag in dagen)
+        {
+            if (AgendaBerekening.Bereken(feed, dag, _opties.StandaardVan, _opties.StandaardTot, ProfielFilter.Alles).Tekort > 0)
+            {
+                return dag;
+            }
+        }
+
+        return dagen.Count > 0 ? dagen[0] : null;
+    }
+
     private readonly record struct AgendaVraag(DateOnly Dag, TimeOnly Van, TimeOnly Tot, ProfielFilter Filter);
 
     private bool TryVraag(ApiVerzoek verzoek, EngineFeed feed, out AgendaVraag vraag)
@@ -167,9 +203,9 @@ public sealed class RiseApi
                 return false;
             }
         }
-        else if (feed.Exams.Count > 0)
+        else if (StandaardDag(feed) is { } standaard)
         {
-            dag = feed.Exams.Min(e => e.Dag);
+            dag = standaard;
         }
         else
         {

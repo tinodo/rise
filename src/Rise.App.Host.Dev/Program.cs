@@ -1,15 +1,34 @@
+using Microsoft.Extensions.Options;
 using Rise.App.Api;
-using Rise.App.Contracts;
+using Rise.App.Demo;
 using Rise.App.Host.Dev;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// De instellingen worden pas bij het eerste verzoek gelezen, zodat ook later toegevoegde instellingen meetellen.
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.Configure<ReplayOpties>(builder.Configuration.GetSection("Replay"));
-builder.Services.AddSingleton(_ => builder.Configuration.GetSection("Dev").Get<DevOpties>() ?? new DevOpties());
-builder.Services.AddSingleton(_ => builder.Configuration.GetSection("Api").Get<ApiOpties>() ?? new ApiOpties());
-builder.Services.AddSingleton<IEngineFeedBron, ReplayFeedBron>();
-builder.Services.AddSingleton<RiseApi>();
+builder.Services.AddSingleton(diensten => diensten.GetRequiredService<IConfiguration>().GetSection("Dev").Get<DevOpties>() ?? new DevOpties());
+builder.Services.AddSingleton(diensten =>
+{
+    // De ontwikkelserver toont altijd voorbeeldgegevens en mag door de tijd reizen; de instellingen kunnen dat uitzetten.
+    var configuratie = diensten.GetRequiredService<IConfiguration>();
+    var opties = configuratie.GetSection("Api").Get<ApiOpties>() ?? new ApiOpties();
+    return opties with { Voorbeeldgegevens = true, TijdreizenToegestaan = configuratie.GetValue("Api:TijdreizenToegestaan", true) };
+});
+builder.Services.AddSingleton(diensten =>
+{
+    var tijd = diensten.GetRequiredService<TimeProvider>();
+    var opties = diensten.GetRequiredService<ApiOpties>();
+    if (string.Equals(diensten.GetRequiredService<DevOpties>().Feed, DevOpties.Replay, StringComparison.OrdinalIgnoreCase))
+    {
+        return new RiseApi(new ReplayFeedBron(diensten.GetRequiredService<IOptions<ReplayOpties>>(), tijd), tijd, opties);
+    }
+
+    var wereld = new DemoWereld();
+    var klok = new DemoKlok(tijd);
+    return new RiseApi(new DemoFeedBron(wereld, klok, tijd), tijd, opties, klok, new DemoRooster(wereld), new DemoSchil(wereld));
+});
 
 var app = builder.Build();
 
@@ -26,16 +45,9 @@ app.Use(async (context, volgende) =>
 app.UseBlazorFrameworkFiles();
 app.UseStaticFiles();
 
-app.MapGet("/api/agenda", async (HttpContext context, RiseApi api, DevOpties dev) =>
-    Vertaler.Schrijf(context, await api.AgendaAsync(Vertaler.Verzoek(context, dev), context.RequestAborted)));
+app.MapMethods("/api/{**pad}", ["GET", "POST"], async (HttpContext context, RiseApi api, DevOpties opties) =>
+    Vertaler.Schrijf(context, await api.VerwerkAsync(await Vertaler.VerzoekAsync(context, opties), context.RequestAborted)));
 
-app.MapGet("/api/verwachtingen", async (HttpContext context, RiseApi api, DevOpties dev) =>
-    Vertaler.Schrijf(context, await api.VerwachtingenAsync(Vertaler.Verzoek(context, dev), context.RequestAborted)));
-
-app.MapGet("/api/health", async (HttpContext context, RiseApi api, DevOpties dev) =>
-    Vertaler.Schrijf(context, await api.GezondheidAsync(Vertaler.Verzoek(context, dev), context.RequestAborted)));
-
-app.MapFallback("/api/{**rest}", () => Results.Json(new MeldingDto(MeldingCode.OnbekendEindpunt), RiseJson.Opties, statusCode: 404));
 app.MapFallbackToFile("index.html");
 
 app.Run();

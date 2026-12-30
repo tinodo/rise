@@ -27,6 +27,8 @@ Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Rise.App.Ui.Tests", "tests\
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Rise.App.Architecture.Tests", "tests\Rise.App.Architecture.Tests\Rise.App.Architecture.Tests.csproj", "{4A64DA4F-9115-4DDB-BB8C-A77DFBDA6886}"
 EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Rise.App.Demo", "src\Rise.App.Demo\Rise.App.Demo.csproj", "{8626AE97-677E-47C8-8474-F070CE0A5847}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -73,6 +75,10 @@ Global
 		{4A64DA4F-9115-4DDB-BB8C-A77DFBDA6886}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{4A64DA4F-9115-4DDB-BB8C-A77DFBDA6886}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{4A64DA4F-9115-4DDB-BB8C-A77DFBDA6886}.Release|Any CPU.Build.0 = Release|Any CPU
+		{8626AE97-677E-47C8-8474-F070CE0A5847}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{8626AE97-677E-47C8-8474-F070CE0A5847}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{8626AE97-677E-47C8-8474-F070CE0A5847}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{8626AE97-677E-47C8-8474-F070CE0A5847}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -88,6 +94,7 @@ Global
 		{06853216-6478-425E-AFCE-E467236B4DA4} = {8329260D-93DD-4334-81EB-6F36CB878B9F}
 		{9DDF5AE2-78E7-4173-A07E-0831439D7DEB} = {8329260D-93DD-4334-81EB-6F36CB878B9F}
 		{4A64DA4F-9115-4DDB-BB8C-A77DFBDA6886} = {8329260D-93DD-4334-81EB-6F36CB878B9F}
+		{8626AE97-677E-47C8-8474-F070CE0A5847} = {BD4BE32A-4D7E-4DE7-8EE2-F5A1EDE41D29}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {914EF775-6577-440F-891F-BA7CCDB18AD8}

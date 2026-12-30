@@ -9,13 +9,11 @@
 
   <!-- Shell and general -->
   <data name="Shell_SlaOver" xml:space="preserve"><value>Skip to content</value></data>
-  <data name="Shell_Merk_Label" xml:space="preserve"><value>RISE, go to the schedule</value></data>
-  <data name="Shell_Nav_Label" xml:space="preserve"><value>Main navigation</value></data>
+  <data name="Shell_Merk_Label" xml:space="preserve"><value>RISE, to the start</value></data>
   <data name="Nav_Agenda" xml:space="preserve"><value>Schedule</value></data>
-  <data name="Nav_Ontwerp" xml:space="preserve"><value>Design</value></data>
   <data name="NietGevonden_Kop" xml:space="preserve"><value>Not found</value></data>
   <data name="NietGevonden_Tekst" xml:space="preserve"><value>This page does not exist. Go back to the {0}.</value></data>
-  <data name="NietGevonden_Link" xml:space="preserve"><value>schedule</value></data>
+  <data name="NietGevonden_Link" xml:space="preserve"><value>home page</value></data>
   <data name="Taal_Nl" xml:space="preserve"><value>Nederlands</value></data>
   <data name="Taal_En" xml:space="preserve"><value>English</value></data>
   <data name="Lijst_Scheiding" xml:space="preserve"><value>, </value></data>
@@ -146,13 +144,453 @@
   <data name="Voetnoot_4" xml:space="preserve"><value>The binding constraint says in one sentence what determines the supply now, in the hour in which supply is smallest.</value></data>
   <data name="Voetnoot_5" xml:space="preserve"><value>Supply and demand are per profile, not one total: GPU, licences and addresses can each be a constraint on their own. This schedule says nothing about licences: the feed gives no counts for them.</value></data>
 
-  <!-- Exam conditions (no screen yet; the contract already knows them) -->
+  <!-- Exam conditions -->
   <data name="VoorwaardeSoort_NetwerkAangewezen" xml:space="preserve"><value>Network {0} designated</value></data>
   <data name="VoorwaardeSoort_NetwerkBewezen" xml:space="preserve"><value>Network {0} proven</value></data>
   <data name="VoorwaardeSoort_ImageGoedgekeurd" xml:space="preserve"><value>Image version approved</value></data>
   <data name="VoorwaardeSoort_LicentieOpgegeven" xml:space="preserve"><value>Licence {0} declared</value></data>
   <data name="VoorwaardeSoort_GpuBeschikbaar" xml:space="preserve"><value>GPU seats available</value></data>
   <data name="VoorwaardeSoort_QuotumGemeten" xml:space="preserve"><value>Quota of {0} measured</value></data>
+
+  <data name="Voorwaarde_TeWeinigPlekken" xml:space="preserve"><value>Enough seats on the designated networks</value></data>
+
+  <!-- Shell: apps, search, notifications, help, time and navigation -->
+  <data name="AppVraag_Rooster" xml:space="preserve"><value>When are the exams, and will they succeed?</value></data>
+  <data name="AppVraag_Capaciteit" xml:space="preserve"><value>How many seats are there, and what limits them?</value></data>
+  <data name="Shell_Apps" xml:space="preserve"><value>Apps</value></data>
+  <data name="Shell_Rail_Label" xml:space="preserve"><value>Pages of this app</value></data>
+  <data name="Shell_Voorbeeld" xml:space="preserve"><value>Sample data: nothing happens in Azure.</value></data>
+  <data name="Shell_Zoek_Label" xml:space="preserve"><value>Search</value></data>
+  <data name="Shell_Zoek_Plaatshouder" xml:space="preserve"><value>Search for an exam, group, network or seat</value></data>
+  <data name="Shell_Zoek_Resultaten" xml:space="preserve"><value>Search results</value></data>
+  <data name="Shell_Zoek_Niets" xml:space="preserve"><value>Nothing found.</value></data>
+  <data name="Shell_Meldingen" xml:space="preserve"><value>Notifications</value></data>
+  <data name="Shell_Meldingen_Aantal" xml:space="preserve"><value>Notifications: {0}</value></data>
+  <data name="Shell_Meldingen_Geen" xml:space="preserve"><value>There are no notifications.</value></data>
+  <data name="Shell_Hulp" xml:space="preserve"><value>Help</value></data>
+  <data name="Shell_Hulp_Raming" xml:space="preserve"><value>An estimate is not a promise.</value></data>
+  <data name="Shell_Hulp_Groen" xml:space="preserve"><value>Green appears only once something has been measured.</value></data>
+  <data name="Shell_Hulp_Zoeken" xml:space="preserve"><value>Search by exam, group, network or seat code.</value></data>
+  <data name="Shell_Tijd_Gekozen" xml:space="preserve"><value>Chosen moment</value></data>
+  <data name="Shell_Tijd_Moment" xml:space="preserve"><value>Moment to view</value></data>
+  <data name="Shell_Tijd_Terug" xml:space="preserve"><value>Back to now</value></data>
+  <data name="Nav_Overzicht" xml:space="preserve"><value>Overview</value></data>
+  <data name="Nav_Week" xml:space="preserve"><value>Week</value></data>
+  <data name="Nav_Nieuw" xml:space="preserve"><value>New exam</value></data>
+  <data name="Nav_Importeren" xml:space="preserve"><value>Import</value></data>
+  <data name="Nav_Voorzieningen" xml:space="preserve"><value>Accommodations</value></data>
+  <data name="Pagina_Laden" xml:space="preserve"><value>Loading the page…</value></data>
+  <data name="Optie_Aanbevolen" xml:space="preserve"><value>Recommended</value></data>
+
+  <!-- Why a page could not be loaded -->
+  <data name="LeesUitkomst_NietIngelogd" xml:space="preserve"><value>Sign in with your account from your own organisation.</value></data>
+  <data name="LeesUitkomst_GeenToegang" xml:space="preserve"><value>You have no role for this. Ask Security and privacy.</value></data>
+  <data name="LeesUitkomst_NietGevonden" xml:space="preserve"><value>This was not found. It may have been removed.</value></data>
+  <data name="LeesUitkomst_GeenGegevens" xml:space="preserve"><value>No data from the engine is available.</value></data>
+  <data name="LeesUitkomst_TeVeelVerzoeken" xml:space="preserve"><value>Too many requests. Try again in a few seconds.</value></data>
+  <data name="LeesUitkomst_Geweigerd" xml:space="preserve"><value>This is not possible right now. Refresh the page and try again.</value></data>
+  <data name="LeesUitkomst_Fout" xml:space="preserve"><value>The server cannot be reached or gave an unexpected answer. Try again in a moment.</value></data>
+  <data name="LeesUitkomst_Onverwacht" xml:space="preserve"><value>The page could not be refreshed. Try again in a moment.</value></data>
+
+  <!-- Buttons, columns and fields -->
+  <data name="Knop_OpenExamen" xml:space="preserve"><value>Open exam</value></data>
+  <data name="Knop_SleepEnZie" xml:space="preserve"><value>Move and see the effect</value></data>
+  <data name="Knop_Sluiten" xml:space="preserve"><value>Close</value></data>
+  <data name="Kolom_Aangeleverd" xml:space="preserve"><value>Supplied</value></data>
+  <data name="Kolom_Bewijs" xml:space="preserve"><value>Proof</value></data>
+  <data name="Kolom_Bureaubladen" xml:space="preserve"><value>Desktops</value></data>
+  <data name="Kolom_Dagdeel" xml:space="preserve"><value>Part of day</value></data>
+  <data name="Kolom_Doel" xml:space="preserve"><value>Target</value></data>
+  <data name="Kolom_Door" xml:space="preserve"><value>By</value></data>
+  <data name="Kolom_Effect" xml:space="preserve"><value>Effect</value></data>
+  <data name="Kolom_Einde" xml:space="preserve"><value>End</value></data>
+  <data name="Kolom_Examen" xml:space="preserve"><value>Exam</value></data>
+  <data name="Kolom_Groep" xml:space="preserve"><value>Group</value></data>
+  <data name="Kolom_Moment" xml:space="preserve"><value>When</value></data>
+  <data name="Kolom_Netwerk" xml:space="preserve"><value>Network</value></data>
+  <data name="Kolom_Nu" xml:space="preserve"><value>Now</value></data>
+  <data name="Kolom_Opmerking" xml:space="preserve"><value>Note</value></data>
+  <data name="Kolom_Plekken" xml:space="preserve"><value>Seats</value></data>
+  <data name="Kolom_Profiel" xml:space="preserve"><value>Profile</value></data>
+  <data name="Kolom_Raming" xml:space="preserve"><value>Estimate</value></data>
+  <data name="Kolom_Regel" xml:space="preserve"><value>#</value></data>
+  <data name="Kolom_Status" xml:space="preserve"><value>Status</value></data>
+  <data name="Kolom_Straks" xml:space="preserve"><value>After</value></data>
+  <data name="Kolom_Tijdstip" xml:space="preserve"><value>Time</value></data>
+  <data name="Kolom_Verwachting" xml:space="preserve"><value>Forecast (estimate)</value></data>
+  <data name="Kolom_Voorziening" xml:space="preserve"><value>Accommodation</value></data>
+  <data name="Kolom_Wat" xml:space="preserve"><value>What</value></data>
+  <data name="Veld_Naam" xml:space="preserve"><value>Name</value></data>
+  <data name="Veld_Datum" xml:space="preserve"><value>Date</value></data>
+  <data name="Veld_Start" xml:space="preserve"><value>Start time</value></data>
+  <data name="Veld_Duur" xml:space="preserve"><value>Duration in minutes</value></data>
+  <data name="Veld_Profiel" xml:space="preserve"><value>Exam profile</value></data>
+  <data name="Veld_Plekken" xml:space="preserve"><value>Seats</value></data>
+  <data name="Veld_Netwerken" xml:space="preserve"><value>Networks</value></data>
+  <data name="Veld_Doel" xml:space="preserve"><value>Target</value></data>
+  <data name="Veld_Examen" xml:space="preserve"><value>Exam</value></data>
+  <data name="Veld_Groep" xml:space="preserve"><value>Group</value></data>
+  <data name="Veld_AantalPlekken" xml:space="preserve"><value>Number of seats</value></data>
+  <data name="Veld_Soort" xml:space="preserve"><value>Kind of accommodation</value></data>
+  <data name="Veld_ExtraTijd" xml:space="preserve"><value>Extra time</value></data>
+  <data name="Veld_AnderPercentage" xml:space="preserve"><value>Other percentage</value></data>
+  <data name="Veld_Hulpmiddel" xml:space="preserve"><value>Tool</value></data>
+  <data name="Procent" xml:space="preserve"><value>{0}%</value></data>
+
+  <!-- Timetable: overview -->
+  <data name="Rooster_Titel" xml:space="preserve"><value>Timetable</value></data>
+  <data name="Rooster_Doel" xml:space="preserve"><value>target {0}%</value></data>
+  <data name="Rooster_Acties_Een" xml:space="preserve"><value>1 action</value></data>
+  <data name="Rooster_Acties_Meer" xml:space="preserve"><value>{0} actions</value></data>
+  <data name="Rooster_Raming_Toelichting" xml:space="preserve"><value>All chances are estimates, not yet calibrated. Green appears only when proof has been measured.</value></data>
+  <data name="Rooster_NogNietsBewezen" xml:space="preserve"><value>Nothing has been proven for this week yet.</value></data>
+  <data name="Rooster_Actie_Kop" xml:space="preserve"><value>What needs action?</value></data>
+  <data name="Rooster_Actie_Geen" xml:space="preserve"><value>Nothing needs action right now.</value></data>
+  <data name="Rooster_OpKoers_Kop" xml:space="preserve"><value>On track ({0})</value></data>
+  <data name="Rooster_Overige_Kop" xml:space="preserve"><value>Other exams ({0})</value></data>
+  <data name="Rooster_ToonAlles" xml:space="preserve"><value>Show all {0}</value></data>
+  <data name="Rooster_ToonMinder" xml:space="preserve"><value>Show fewer</value></data>
+  <data name="Rooster_Weer_Kop" xml:space="preserve"><value>Capacity outlook</value></data>
+  <data name="Rooster_Weer_Caption" xml:space="preserve"><value>Demand and supply per part of day this week</value></data>
+  <data name="Rooster_Weer_Krapste" xml:space="preserve"><value>The tightest is {0}: {1} desktops requested, {2} offered on proven networks.</value></data>
+  <data name="Rooster_Weer_GeenVraag" xml:space="preserve"><value>No desktops are requested this week.</value></data>
+  <data name="Rooster_Weer_Agenda" xml:space="preserve"><value>Open the schedule</value></data>
+  <data name="Weer_Tekort" xml:space="preserve"><value>short</value></data>
+  <data name="Dagdeel_Ochtend" xml:space="preserve"><value>Morning</value></data>
+  <data name="Dagdeel_Middag" xml:space="preserve"><value>Afternoon</value></data>
+  <data name="Dagdeel_Ochtend_Van" xml:space="preserve"><value>the morning of {0}</value></data>
+  <data name="Dagdeel_Middag_Van" xml:space="preserve"><value>the afternoon of {0}</value></data>
+  <data name="Rooster_Stand_Kop" xml:space="preserve"><value>Status this week</value></data>
+  <data name="Rooster_Stand_NogNietBewezen" xml:space="preserve"><value>Not yet proven</value></data>
+  <data name="Rooster_EersteStartcontrole" xml:space="preserve"><value>First start check: {0} at {1}.</value></data>
+  <data name="Meta_Plekken" xml:space="preserve"><value>{0} seats + {1} spare</value></data>
+  <data name="Meta_Eigenaar" xml:space="preserve"><value>owner {0}</value></data>
+  <data name="Meta_Uiterlijk" xml:space="preserve"><value>latest date {0}</value></data>
+
+  <!-- Timetable: week and side panel -->
+  <data name="Week_Titel" xml:space="preserve"><value>Week view</value></data>
+  <data name="Week_Kop" xml:space="preserve"><value>Week {0} · {1} to {2} {3}</value></data>
+  <data name="Week_Vorige" xml:space="preserve"><value>Previous week</value></data>
+  <data name="Week_Volgende" xml:space="preserve"><value>Next week</value></data>
+  <data name="Week_Kaart" xml:space="preserve"><value>{0} · {1} seats</value></data>
+  <data name="Week_Kaart_Gpu" xml:space="preserve"><value>{0} · {1} seats · GPU</value></data>
+  <data name="Week_Krap" xml:space="preserve"><value>Tight</value></data>
+  <data name="Paneel_Examen_Label" xml:space="preserve"><value>Exam at a glance</value></data>
+  <data name="Paneel_Moment" xml:space="preserve"><value>{0} · {1} to {2} · {3} seats</value></data>
+
+  <!-- New exam -->
+  <data name="Nieuw_Titel" xml:space="preserve"><value>New exam</value></data>
+  <data name="Nieuw_Opslaan" xml:space="preserve"><value>Save as draft</value></data>
+  <data name="Nieuw_AlleenLezen" xml:space="preserve"><value>Read only: saving needs the role of assessment coordinator, exam lead or platform administrator.</value></data>
+  <data name="Nieuw_Stappen_Label" xml:space="preserve"><value>Steps</value></data>
+  <data name="Stap_Examen" xml:space="preserve"><value>Exam</value></data>
+  <data name="Stap_Profiel" xml:space="preserve"><value>Exam profile</value></data>
+  <data name="Stap_Netwerken" xml:space="preserve"><value>Groups and networks</value></data>
+  <data name="Stap_Doel" xml:space="preserve"><value>Target and price</value></data>
+  <data name="Stap_Voorzieningen" xml:space="preserve"><value>Accommodations</value></data>
+  <data name="Stap_Controleren" xml:space="preserve"><value>Check</value></data>
+  <data name="Nieuw_VroegsteDag" xml:space="preserve"><value>Earliest: {0}.</value></data>
+  <data name="Nieuw_Gpu" xml:space="preserve"><value>GPU</value></data>
+  <data name="Nieuw_Netwerk_Plekken" xml:space="preserve"><value>{0} seats</value></data>
+  <data name="Nieuw_Netwerk_NietAangewezen" xml:space="preserve"><value>not designated</value></data>
+  <data name="Nieuw_Doel_Uitleg" xml:space="preserve"><value>Choose how certain you want to be that all desktops are ready, and see what it costs, if it can be bought. The institution's lowest target is {0}%.</value></data>
+  <data name="Nieuw_NietTeKoop" xml:space="preserve"><value>not for sale</value></data>
+  <data name="Nieuw_Gekozen" xml:space="preserve"><value>chosen</value></data>
+  <data name="Nieuw_Raming_Toelichting" xml:space="preserve"><value>Amounts are estimates from the price list × hours, not invoices. Below {0}% needs approval.</value></data>
+  <data name="Nieuw_BekijkNetwerken" xml:space="preserve"><value>View networks</value></data>
+  <data name="Nieuw_Berekenen" xml:space="preserve"><value>Calculating…</value></data>
+  <data name="Nieuw_Onvolledig" xml:space="preserve"><value>Complete the previous steps first to see the chance.</value></data>
+  <data name="Nieuw_Voorzieningen_Uitleg" xml:space="preserve"><value>Record extra time and tools per group under Accommodations once the exam is published. RISE stores no names or diagnoses.</value></data>
+  <data name="Nieuw_Moment" xml:space="preserve"><value>{0}, {1} to {2}</value></data>
+  <data name="Nieuw_Concept_Uitleg" xml:space="preserve"><value>Saving creates a draft: nothing is published and no seats are claimed.</value></data>
+  <data name="Nieuw_Ontbreekt" xml:space="preserve"><value>Still needed: {0}.</value></data>
+  <data name="Ontbreekt_Naam" xml:space="preserve"><value>a name</value></data>
+  <data name="Ontbreekt_Datum" xml:space="preserve"><value>a date</value></data>
+  <data name="Ontbreekt_Start" xml:space="preserve"><value>a start time</value></data>
+  <data name="Ontbreekt_Duur" xml:space="preserve"><value>a duration of {0} to {1} minutes</value></data>
+  <data name="Ontbreekt_Profiel" xml:space="preserve"><value>an exam profile</value></data>
+  <data name="Ontbreekt_Plekken" xml:space="preserve"><value>the number of seats (1 to {0})</value></data>
+  <data name="Ontbreekt_Netwerken" xml:space="preserve"><value>at least one designated network</value></data>
+  <data name="Ontbreekt_Doel" xml:space="preserve"><value>a target</value></data>
+  <data name="Nieuw_Vorige" xml:space="preserve"><value>Previous</value></data>
+  <data name="Nieuw_Volgende" xml:space="preserve"><value>Next: {0}</value></data>
+  <data name="Nieuw_Samenvatting" xml:space="preserve"><value>Summary</value></data>
+  <data name="Nieuw_NaamLeeg" xml:space="preserve"><value>No name yet</value></data>
+  <data name="Nieuw_Plekken_Reserve" xml:space="preserve"><value>{0} seats + {1} spare</value></data>
+  <data name="Nieuw_Plekken" xml:space="preserve"><value>{0} seats</value></data>
+  <data name="Nieuw_Raming" xml:space="preserve"><value>Estimate ± {0} up front. Proof follows at the start check.</value></data>
+  <data name="Nieuw_Samenvatting_Profiel" xml:space="preserve"><value>Exam profile: {0}</value></data>
+  <data name="Nieuw_Samenvatting_Netwerken" xml:space="preserve"><value>Networks: {0}</value></data>
+
+  <!-- Exam page -->
+  <data name="Examen_Titel" xml:space="preserve"><value>Exam</value></data>
+  <data name="Kruimels_Label" xml:space="preserve"><value>Breadcrumb</value></data>
+  <data name="Kruimel_Week" xml:space="preserve"><value>Week {0}</value></data>
+  <data name="Tabs_Label" xml:space="preserve"><value>Sections of this exam</value></data>
+  <data name="Tab_Overzicht" xml:space="preserve"><value>Overview</value></data>
+  <data name="Tab_Examenprofiel" xml:space="preserve"><value>Exam profile</value></data>
+  <data name="Tab_Netwerken" xml:space="preserve"><value>Networks</value></data>
+  <data name="Tab_Logboek" xml:space="preserve"><value>Log</value></data>
+  <data name="Examen_Moment" xml:space="preserve"><value>{0} · {1} to {2}</value></data>
+  <data name="Examen_Profiel_Naam" xml:space="preserve"><value>Profile: {0}</value></data>
+  <data name="Examen_Aangevraagd" xml:space="preserve"><value>Requested by {0}</value></data>
+  <data name="Examen_Verwachting_Kop" xml:space="preserve"><value>Forecast</value></data>
+  <data name="Examen_Raming" xml:space="preserve"><value>Estimate, not yet calibrated</value></data>
+  <data name="Examen_Berekend" xml:space="preserve"><value>calculated at {0}</value></data>
+  <data name="Examen_Pogingen" xml:space="preserve"><value>{0} attempts</value></data>
+  <data name="Examen_AlleenAllocatie" xml:space="preserve"><value>allocation only</value></data>
+  <data name="Examen_Onafhankelijk" xml:space="preserve"><value>failures assumed independent</value></data>
+  <data name="Examen_Voorwaarden_InOrde" xml:space="preserve"><value>All required conditions met</value></data>
+  <data name="Examen_Schakel" xml:space="preserve"><value>Weakest link:</value></data>
+  <data name="Examen_Bindend" xml:space="preserve"><value>Binding: {0} in network {1}.</value></data>
+  <data name="Examen_Bindend_Zonder" xml:space="preserve"><value>Binding: {0}.</value></data>
+  <data name="Examen_Opties_Kop" xml:space="preserve"><value>What can you do?</value></data>
+  <data name="Examen_Tijdlijn_Kop" xml:space="preserve"><value>Timeline</value></data>
+  <data name="Examen_Tijdlijn_Geen" xml:space="preserve"><value>There is no timeline for this exam.</value></data>
+  <data name="Examen_Tijdlijn_Tot" xml:space="preserve"><value>{0} to {1}</value></data>
+  <data name="Examen_Vriesdatum_Uitleg" xml:space="preserve"><value>After {0} the image version and the profile are frozen: a change needs a new test and approval.</value></data>
+  <data name="Examen_Profiel_Kop" xml:space="preserve"><value>Exam profile</value></data>
+  <data name="Examen_Image" xml:space="preserve"><value>{0} · image version {1}</value></data>
+  <data name="Examen_GeenInternet" xml:space="preserve"><value>Only these apps, no internet</value></data>
+  <data name="Examen_Hardware" xml:space="preserve"><value>{0} vCPUs, {1} GB memory</value></data>
+  <data name="Examen_Gpu" xml:space="preserve"><value>With GPU</value></data>
+  <data name="Examen_Goedkeuring_Gegeven" xml:space="preserve"><value>{0} approved by {1} on {2}</value></data>
+  <data name="Examen_Goedkeuring_Op" xml:space="preserve"><value>{0} approved on {1}</value></data>
+  <data name="Examen_Goedkeuring_Gepland" xml:space="preserve"><value>{0} expected on {1}</value></data>
+  <data name="Examen_Claims_Kop" xml:space="preserve"><value>Claims in the capacity ledger</value></data>
+  <data name="Examen_Claims_Geen" xml:space="preserve"><value>No seats are claimed for this exam yet.</value></data>
+  <data name="Examen_Claims_Uitleg" xml:space="preserve"><value>A claim is a provisional hold in the capacity ledger, not an Azure reservation. Claims are checked again on save.</value></data>
+  <data name="Examen_Bewijs_Kop" xml:space="preserve"><value>Proof</value></data>
+  <data name="Examen_Badge_NogNiet" xml:space="preserve"><value>Not yet proven</value></data>
+  <data name="Examen_Badge_Bewezen" xml:space="preserve"><value>Proven</value></data>
+  <data name="Examen_Badge_Verouderd" xml:space="preserve"><value>Proof out of date</value></data>
+  <data name="Examen_Badge_Mislukt" xml:space="preserve"><value>Proof failed</value></data>
+  <data name="Examen_Bewijs_Uitleg" xml:space="preserve"><value>Green appears only once the layers are measured. Everything is measured again at the start check.</value></data>
+  <data name="Examen_WaaromNiet_Kop" xml:space="preserve"><value>Why not higher?</value></data>
+  <data name="Examen_Logboek_Leeg" xml:space="preserve"><value>Nothing recorded yet.</value></data>
+  <data name="Examen_Voorziening_Tijd" xml:space="preserve"><value>{0} seats with {1}% extra time (ends {2})</value></data>
+  <data name="Examen_Voorziening_Hulpmiddel" xml:space="preserve"><value>{0} seats with {1}</value></data>
+  <data name="Examen_Voorziening_Herkomst" xml:space="preserve"><value>Supplied by student support on {0} · without names or diagnoses</value></data>
+  <data name="Examen_Voorzieningen_Geen" xml:space="preserve"><value>No accommodations recorded.</value></data>
+  <data name="Examen_Voorzieningen_Alle" xml:space="preserve"><value>All accommodations</value></data>
+  <data name="Examen_Annuleren_Vraag" xml:space="preserve"><value>Cancel this exam? The claims are released.</value></data>
+  <data name="Examen_Annuleren_Ja" xml:space="preserve"><value>Yes, cancel the exam</value></data>
+  <data name="Examen_Annuleren_Nee" xml:space="preserve"><value>Keep the exam</value></data>
+
+  <!-- What if -->
+  <data name="WatAls_Titel" xml:space="preserve"><value>What if</value></data>
+  <data name="WatAls_Kop" xml:space="preserve"><value>What if {0} starts at another time?</value></data>
+  <data name="WatAls_NietsOpgeslagen" xml:space="preserve"><value>What-if, nothing saved yet</value></data>
+  <data name="WatAls_Terug" xml:space="preserve"><value>Back to {0}</value></data>
+  <data name="WatAls_Terug_Examen" xml:space="preserve"><value>Back to the exam</value></data>
+  <data name="WatAls_Verschuiving_Kop" xml:space="preserve"><value>Shift</value></data>
+  <data name="WatAls_Minuten" xml:space="preserve"><value>{0} min</value></data>
+  <data name="WatAls_Eigen" xml:space="preserve"><value>Own number of minutes</value></data>
+  <data name="WatAls_Start" xml:space="preserve"><value>Starts at {0} instead of {1}</value></data>
+  <data name="WatAls_Gepubliceerd_Kop" xml:space="preserve"><value>This is a published change.</value></data>
+  <data name="WatAls_Gepubliceerd" xml:space="preserve"><value>Moving the start time needs exam office approval and a message to students and invigilators. "Start the rollout earlier" is something else and needs no approval.</value></data>
+  <data name="WatAls_Voorstellen" xml:space="preserve"><value>Propose the change</value></data>
+  <data name="WatAls_NietsWijzigen" xml:space="preserve"><value>Change nothing</value></data>
+  <data name="WatAls_Effect_Kop" xml:space="preserve"><value>Effect on the exams</value></data>
+  <data name="WatAls_Berekenen" xml:space="preserve"><value>Calculating…</value></data>
+  <data name="WatAls_Berekend" xml:space="preserve"><value>Calculated at {0}</value></data>
+  <data name="WatAls_Ramingen" xml:space="preserve"><value>All numbers are estimates.</value></data>
+  <data name="WatAls_BlijftOnder" xml:space="preserve"><value>Even with {0}, {1} stays below the target of {2}%.</value></data>
+
+  <!-- Import -->
+  <data name="Import_Titel" xml:space="preserve"><value>Import a timetable</value></data>
+  <data name="Import_Plakken_Kop" xml:space="preserve"><value>1 Paste your timetable</value></data>
+  <data name="Import_Voorbeeld" xml:space="preserve"><value>Example from Excel</value></data>
+  <data name="Import_Voorbeeld_Naam" xml:space="preserve"><value>Sample exam {0}</value></data>
+  <data name="Import_Sjabloon" xml:space="preserve"><value>Download template</value></data>
+  <data name="Import_SjabloonBestand" xml:space="preserve"><value>rise-timetable.tsv</value></data>
+  <data name="Import_Sjabloon_Kop" xml:space="preserve"><value>Exam&#9;Date&#9;Start&#9;Duration&#9;Count&#9;Profile</value></data>
+  <data name="Import_Rooster" xml:space="preserve"><value>Timetable</value></data>
+  <data name="Import_Kolommen" xml:space="preserve"><value>Columns in this order: exam, date (dd-mm-yyyy), start (hh:mm), duration (h:mm), count, profile. Separated by a tab or semicolon.</value></data>
+  <data name="Import_Controleer" xml:space="preserve"><value>Check</value></data>
+  <data name="Import_NaarRooster" xml:space="preserve"><value>To the timetable</value></data>
+  <data name="Import_Controle_Kop" xml:space="preserve"><value>2 Check what RISE makes of it</value></data>
+  <data name="Import_GeenRaming" xml:space="preserve"><value>No estimate</value></data>
+  <data name="Import_Samenvatting_Kop" xml:space="preserve"><value>Summary · all chances are estimates</value></data>
+  <data name="Import_Fouten" xml:space="preserve"><value>Rows with an error: {0}</value></data>
+  <data name="Import_Concept_Uitleg" xml:space="preserve"><value>Everything comes in as a draft: nothing is published and no seats are claimed.</value></data>
+  <data name="Import_Alles_Een" xml:space="preserve"><value>Import 1 row as a draft</value></data>
+  <data name="Import_Alles_Meer" xml:space="preserve"><value>Import all {0} rows as drafts</value></data>
+  <data name="Import_ZonderFout_Een" xml:space="preserve"><value>Import 1 error-free row as a draft</value></data>
+  <data name="Import_ZonderFout_Meer" xml:space="preserve"><value>Import {0} error-free rows as drafts</value></data>
+
+  <!-- Accommodations -->
+  <data name="Voorzieningen_Titel" xml:space="preserve"><value>Accommodations per group</value></data>
+  <data name="Voorzieningen_AlleenTijd" xml:space="preserve"><value>Only time and tools, no diagnoses</value></data>
+  <data name="Voorzieningen_Geen" xml:space="preserve"><value>No accommodations recorded yet.</value></data>
+  <data name="Voorzieningen_Aangeleverd" xml:space="preserve"><value>student support · {0}</value></data>
+  <data name="Voorzieningen_Verwerkt" xml:space="preserve"><value>Processed</value></data>
+  <data name="Voorzieningen_Wacht" xml:space="preserve"><value>Waiting for the exam</value></data>
+  <data name="Voorzieningen_Uitleg" xml:space="preserve"><value>An accommodation applies to a group of seats, not to a person. So nobody can see in RISE who has extra time.</value></data>
+  <data name="Voorzieningen_Nieuw" xml:space="preserve"><value>New accommodation</value></data>
+  <data name="Voorzieningen_Examen" xml:space="preserve"><value>{0} · {1}</value></data>
+  <data name="Voorzieningen_Procent" xml:space="preserve"><value>{0}%</value></data>
+  <data name="Voorzieningen_ExtraTijd" xml:space="preserve"><value>{0}% extra time</value></data>
+  <data name="Voorzieningen_Einde" xml:space="preserve"><value>The end becomes {0} for this group ({1} min + {2} min).</value></data>
+  <data name="Voorzieningen_EindeGelijk" xml:space="preserve"><value>The end stays {0}.</value></data>
+  <data name="Voorzieningen_Privacy" xml:space="preserve"><value>RISE stores no names or diagnoses. The sign-in service links students to a group; RISE only knows seat codes.</value></data>
+  <data name="Voorzieningen_Opslaan" xml:space="preserve"><value>Save accommodation</value></data>
+
+  <!-- Words for the enumerations -->
+  <data name="RiseApp_Rooster" xml:space="preserve"><value>Timetable</value></data>
+  <data name="RiseApp_Regiekamer" xml:space="preserve"><value>Control room</value></data>
+  <data name="RiseApp_Capaciteit" xml:space="preserve"><value>Capacity</value></data>
+  <data name="RiseApp_Atelier" xml:space="preserve"><value>Studio</value></data>
+  <data name="RiseApp_Inzicht" xml:space="preserve"><value>Insights</value></data>
+  <data name="RiseApp_Beheer" xml:space="preserve"><value>Admin</value></data>
+  <data name="RiseApp_MijnExamen" xml:space="preserve"><value>My exam</value></data>
+  <data name="ActieSoort_Openen" xml:space="preserve"><value>Open exam</value></data>
+  <data name="ActieSoort_VraagLicentieAantal" xml:space="preserve"><value>Ask {0} for the number</value></data>
+  <data name="ActieSoort_NaarQuotum" xml:space="preserve"><value>Go to quota</value></data>
+  <data name="ActieSoort_VerzoekNetwerk" xml:space="preserve"><value>Request network {0}</value></data>
+  <data name="ActieSoort_BekijkVerschuiving" xml:space="preserve"><value>View the shift</value></data>
+  <data name="ActieSoort_VraagDoelVerlaging" xml:space="preserve"><value>Request approval for a lower target</value></data>
+  <data name="ActieSoort_BereidQuotumVoor" xml:space="preserve"><value>Prepare the quota request</value></data>
+  <data name="ActieSoort_KiesProfiel" xml:space="preserve"><value>Choose another profile</value></data>
+  <data name="ActieSoort_Annuleren" xml:space="preserve"><value>Cancel exam</value></data>
+  <data name="ActieSoort_WatKanIk" xml:space="preserve"><value>What can I do?</value></data>
+  <data name="ActieSoort_StelStartVoor" xml:space="preserve"><value>Propose this start time</value></data>
+  <data name="ZoekSoort_Examen" xml:space="preserve"><value>Exam</value></data>
+  <data name="ZoekSoort_Groep" xml:space="preserve"><value>Group</value></data>
+  <data name="ZoekSoort_Netwerk" xml:space="preserve"><value>Network</value></data>
+  <data name="ZoekSoort_Plek" xml:space="preserve"><value>Seat</value></data>
+  <data name="BewijsStand_NogNiet" xml:space="preserve"><value>not yet</value></data>
+  <data name="BewijsStand_Bewezen" xml:space="preserve"><value>proven</value></data>
+  <data name="BewijsStand_Verouderd" xml:space="preserve"><value>out of date</value></data>
+  <data name="BewijsStand_Mislukt" xml:space="preserve"><value>failed</value></data>
+  <data name="ExamenFase_Concept" xml:space="preserve"><value>Draft</value></data>
+  <data name="ExamenFase_Gepland" xml:space="preserve"><value>Planned</value></data>
+  <data name="ExamenFase_Voorbereid" xml:space="preserve"><value>Prepared</value></data>
+  <data name="ExamenFase_Opbouw" xml:space="preserve"><value>Rolling out</value></data>
+  <data name="ExamenFase_BewezenGereed" xml:space="preserve"><value>Proven ready</value></data>
+  <data name="ExamenFase_Live" xml:space="preserve"><value>Live</value></data>
+  <data name="ExamenFase_Afbouw" xml:space="preserve"><value>Winding down</value></data>
+  <data name="ExamenFase_Opgeruimd" xml:space="preserve"><value>Cleaned up</value></data>
+  <data name="ExamenFase_Afgerond" xml:space="preserve"><value>Completed</value></data>
+  <data name="ExamenFase_Verplaatst" xml:space="preserve"><value>Moved</value></data>
+  <data name="ExamenFase_Geannuleerd" xml:space="preserve"><value>Cancelled</value></data>
+  <data name="ExamenFase_Onderbroken" xml:space="preserve"><value>Interrupted</value></data>
+  <data name="ExamenFase_Mislukt" xml:space="preserve"><value>Failed</value></data>
+  <data name="FeedVoorwaardeToestand_InOrde" xml:space="preserve"><value>Met</value></data>
+  <data name="FeedVoorwaardeToestand_Ontbreekt" xml:space="preserve"><value>Missing</value></data>
+  <data name="FeedVoorwaardeToestand_Onhaalbaar" xml:space="preserve"><value>Not feasible</value></data>
+  <data name="FeedVoorwaardeToestand_NietGemeten" xml:space="preserve"><value>Not measured</value></data>
+  <data name="TijdlijnStap_Plan" xml:space="preserve"><value>Plan</value></data>
+  <data name="TijdlijnStap_Proefzitting" xml:space="preserve"><value>Trial sitting</value></data>
+  <data name="TijdlijnStap_Vriesdatum" xml:space="preserve"><value>Freeze date</value></data>
+  <data name="TijdlijnStap_Startcontrole" xml:space="preserve"><value>Start check</value></data>
+  <data name="TijdlijnStap_Opbouw" xml:space="preserve"><value>Rollout</value></data>
+  <data name="TijdlijnStap_TweedeControle" xml:space="preserve"><value>Second check</value></data>
+  <data name="TijdlijnStap_Start" xml:space="preserve"><value>Start</value></data>
+  <data name="TijdlijnStap_Afbouw" xml:space="preserve"><value>Wind-down</value></data>
+  <data name="StapStand_Gedaan" xml:space="preserve"><value>Done</value></data>
+  <data name="StapStand_Bewezen" xml:space="preserve"><value>Proven</value></data>
+  <data name="StapStand_Nu" xml:space="preserve"><value>Now</value></data>
+  <data name="StapStand_Gepland" xml:space="preserve"><value>Planned</value></data>
+  <data name="GoedkeuringSoort_Image" xml:space="preserve"><value>Image</value></data>
+  <data name="GoedkeuringSoort_Security" xml:space="preserve"><value>Security</value></data>
+  <data name="GoedkeuringSoort_Profiel" xml:space="preserve"><value>Profile</value></data>
+  <data name="EffectSoort_Geen" xml:space="preserve"><value>No change</value></data>
+  <data name="EffectSoort_Beter" xml:space="preserve"><value>Better</value></data>
+  <data name="EffectSoort_Slechter" xml:space="preserve"><value>Worse</value></data>
+  <data name="EffectSoort_Onbekend" xml:space="preserve"><value>Cannot be calculated</value></data>
+  <data name="VoorzieningSoort_ExtraTijd" xml:space="preserve"><value>Extra time</value></data>
+  <data name="VoorzieningSoort_Hulpmiddel" xml:space="preserve"><value>Tool</value></data>
+
+  <!-- Messages: why an exam needs attention -->
+  <data name="BerichtSoort_TekortZonderGpu" xml:space="preserve"><value>On {0} at {1}, {2} desktops without GPU are needed; the supply on proven networks is {3}.</value></data>
+  <data name="BerichtSoort_GpuBufferTeKlein" xml:space="preserve"><value>GPU: {0} desktops needed, {1} available. Not enough buffer for the target.</value></data>
+  <data name="BerichtSoort_LicentieNietOpgegeven" xml:space="preserve"><value>The number of {0} licences has not been entered. Without it no chance can be calculated.</value></data>
+  <data name="BerichtSoort_TeGroot" xml:space="preserve"><value>This exam needs more seats than all networks together can provide.</value></data>
+  <data name="BerichtSoort_SchakelNetwerk" xml:space="preserve"><value>Network {0} provides {1} of the {2} seats without GPU.</value></data>
+  <data name="BerichtSoort_SchakelGpu" xml:space="preserve"><value>GPU seats come from the GPU pool; the quota sets how many there are.</value></data>
+
+  <!-- Messages: options, with effect, duration and cost -->
+  <data name="BerichtSoort_OptieNetwerkAanwijzen" xml:space="preserve"><value>Designate network {0}</value></data>
+  <data name="BerichtSoort_OptieLaterStarten" xml:space="preserve"><value>Start {0} {1} minutes later</value></data>
+  <data name="BerichtSoort_OptieDoelVerlagen" xml:space="preserve"><value>Lower the target to {0}%</value></data>
+  <data name="BerichtSoort_OptieQuotumVerhogen" xml:space="preserve"><value>Raise the quota in network {0}</value></data>
+  <data name="BerichtSoort_OptieGpuQuotum" xml:space="preserve"><value>Raise the GPU quota</value></data>
+  <data name="BerichtSoort_OptieLicentie" xml:space="preserve"><value>Enter the number of {0} licences</value></data>
+  <data name="BerichtSoort_EffectNetwerkAanwijzen" xml:space="preserve"><value>+{0} seats conditionally; to an estimated {1}% once designated, proven and the quota is {2} vCPU higher</value></data>
+  <data name="BerichtSoort_EffectLaterStarten" xml:space="preserve"><value>to an estimated {0}%</value></data>
+  <data name="BerichtSoort_EffectDoelVerlagen" xml:space="preserve"><value>the institution's lowest target; needs approval and is logged</value></data>
+  <data name="BerichtSoort_EffectQuotumPunten" xml:space="preserve"><value>+{0} percentage points</value></data>
+  <data name="BerichtSoort_EffectGpuQuotum" xml:space="preserve"><value>{0} GPU seats; to an estimated {1}%</value></data>
+  <data name="BerichtSoort_EffectLicentie" xml:space="preserve"><value>then RISE can calculate the chance</value></data>
+  <data name="BerichtSoort_DuurDagen" xml:space="preserve"><value>takes days</value></data>
+  <data name="BerichtSoort_DuurDagenDoor" xml:space="preserve"><value>takes days, through {0}</value></data>
+  <data name="BerichtSoort_DuurDirect" xml:space="preserve"><value>immediate</value></data>
+  <data name="BerichtSoort_DuurDirectGoedkeuring" xml:space="preserve"><value>immediate · exam office approval and message to students</value></data>
+  <data name="BerichtSoort_KostenGeen" xml:space="preserve"><value>no cost</value></data>
+  <data name="BerichtSoort_KostenRaming" xml:space="preserve"><value>estimated {0}</value></data>
+  <data name="BerichtSoort_KostenLager" xml:space="preserve"><value>lower cost</value></data>
+  <data name="BerichtSoort_WaaromNietDoel" xml:space="preserve"><value>For {0}%, {2} spare seats are missing in network {1}.</value></data>
+
+  <!-- Messages: exam log -->
+  <data name="BerichtSoort_LogAangevraagd" xml:space="preserve"><value>Requested by {0}</value></data>
+  <data name="BerichtSoort_LogDoel" xml:space="preserve"><value>Target set to {0}%</value></data>
+  <data name="BerichtSoort_LogImage" xml:space="preserve"><value>Image version {0} fixed by {1}</value></data>
+  <data name="BerichtSoort_LogClaim" xml:space="preserve"><value>{0} seats claimed in network {1}</value></data>
+  <data name="BerichtSoort_LogNetwerkAangevraagd" xml:space="preserve"><value>Network requested</value></data>
+  <data name="BerichtSoort_LogDoelVerlaging" xml:space="preserve"><value>Approval requested for target {0}%</value></data>
+  <data name="BerichtSoort_LogStartVoorstel" xml:space="preserve"><value>New start time proposed: {0}</value></data>
+  <data name="BerichtSoort_LogLicentieGevraagd" xml:space="preserve"><value>Number of {0} licences asked from {1}</value></data>
+  <data name="BerichtSoort_LogQuotumTekst" xml:space="preserve"><value>Quota request prepared</value></data>
+  <data name="BerichtSoort_LogGeannuleerd" xml:space="preserve"><value>Exam cancelled</value></data>
+  <data name="BerichtSoort_LogConcept" xml:space="preserve"><value>Draft saved</value></data>
+  <data name="BerichtSoort_LogVoorziening" xml:space="preserve"><value>Accommodation recorded for {0} seats</value></data>
+
+  <!-- Messages: result of a command -->
+  <data name="BerichtSoort_GedaanNetwerkAangevraagd" xml:space="preserve"><value>Network requested. Once designated, RISE can prove it.</value></data>
+  <data name="BerichtSoort_GedaanDoelAangevraagd" xml:space="preserve"><value>Approval requested for the lower target.</value></data>
+  <data name="BerichtSoort_GedaanTijdVoorgesteld" xml:space="preserve"><value>New start time proposed. The change awaits approval.</value></data>
+  <data name="BerichtSoort_GedaanLicentieGevraagd" xml:space="preserve"><value>The number of licences has been requested.</value></data>
+  <data name="BerichtSoort_GedaanQuotumTekst" xml:space="preserve"><value>The quota request has been prepared.</value></data>
+  <data name="BerichtSoort_GedaanGeannuleerd" xml:space="preserve"><value>The exam is cancelled. The claims are released.</value></data>
+  <data name="BerichtSoort_GedaanConcept" xml:space="preserve"><value>Saved as a draft. Nothing has been published.</value></data>
+  <data name="BerichtSoort_GedaanGeimporteerd" xml:space="preserve"><value>Imported as drafts: {0}.</value></data>
+  <data name="BerichtSoort_GedaanVoorziening" xml:space="preserve"><value>Accommodation recorded. The group ends at {0}.</value></data>
+
+  <!-- Messages: rules that block a command -->
+  <data name="BerichtSoort_RegelNaam" xml:space="preserve"><value>The name is missing or too long.</value></data>
+  <data name="BerichtSoort_RegelPlekken" xml:space="preserve"><value>Choose 1 to {0} seats.</value></data>
+  <data name="BerichtSoort_RegelDag" xml:space="preserve"><value>Choose a date on or after {0}.</value></data>
+  <data name="BerichtSoort_RegelDuur" xml:space="preserve"><value>Choose a duration of 15 minutes to 8 hours.</value></data>
+  <data name="BerichtSoort_RegelDoel" xml:space="preserve"><value>Choose a target of at least {0}%.</value></data>
+  <data name="BerichtSoort_RegelProfiel" xml:space="preserve"><value>Choose an exam profile.</value></data>
+  <data name="BerichtSoort_RegelNetwerk" xml:space="preserve"><value>Choose at least one designated network.</value></data>
+  <data name="BerichtSoort_RegelNietTeKoop" xml:space="preserve"><value>This target cannot be bought: there is not enough supply for the extra buffer.</value></data>
+  <data name="BerichtSoort_RegelAlGeannuleerd" xml:space="preserve"><value>This exam has already been cancelled.</value></data>
+  <data name="BerichtSoort_RegelAlAangevraagd" xml:space="preserve"><value>This has already been requested.</value></data>
+  <data name="BerichtSoort_RegelVoorbij" xml:space="preserve"><value>Not possible: the exam is not published or has already started.</value></data>
+  <data name="BerichtSoort_RegelVoorzieningPlekken" xml:space="preserve"><value>That is too many: {0} of the {1} seats in this group are still free.</value></data>
+  <data name="BerichtSoort_RegelVoorzieningExtra" xml:space="preserve"><value>Choose 1 to 100% extra time.</value></data>
+  <data name="BerichtSoort_RegelImportFouten" xml:space="preserve"><value>Some rows have an error. Fix them or import only the rows without errors.</value></data>
+  <data name="BerichtSoort_RegelImportLeeg" xml:space="preserve"><value>There is no row to import.</value></data>
+
+  <!-- Messages: import -->
+  <data name="BerichtSoort_ImportOk" xml:space="preserve"><value>ready to import</value></data>
+  <data name="BerichtSoort_ImportKolommen" xml:space="preserve"><value>not exactly 6 columns, or the name is empty or too long</value></data>
+  <data name="BerichtSoort_ImportDatum" xml:space="preserve"><value>date not recognised (dd-mm-yyyy) or too early</value></data>
+  <data name="BerichtSoort_ImportTijd" xml:space="preserve"><value>start time not recognised (hh:mm)</value></data>
+  <data name="BerichtSoort_ImportDuur" xml:space="preserve"><value>duration not recognised (h:mm, 15 minutes to 8 hours)</value></data>
+  <data name="BerichtSoort_ImportAantal" xml:space="preserve"><value>count must be 1 to 1000</value></data>
+  <data name="BerichtSoort_ImportProfiel" xml:space="preserve"><value>profile "{0}" does not exist</value></data>
+  <data name="BerichtSoort_ImportLicentie" xml:space="preserve"><value>the {0} count is missing</value></data>
+
+  <!-- Messages: price per target and notifications -->
+  <data name="BerichtSoort_PrijsMinimum" xml:space="preserve"><value>the institution's lowest target</value></data>
+  <data name="BerichtSoort_PrijsStandaard" xml:space="preserve"><value>standard</value></data>
+  <data name="BerichtSoort_PrijsNetwerkMist" xml:space="preserve"><value>network {0} is {1} seats short</value></data>
+  <data name="BerichtSoort_NotificatieOnderDoel" xml:space="preserve"><value>{0} does not meet its target.</value></data>
+  <data name="BerichtSoort_NotificatieVoorwaarde" xml:space="preserve"><value>{0}: a condition is missing ({1}).</value></data>
+  <data name="BerichtSoort_NotificatieStartcontrole" xml:space="preserve"><value>Start check on {0} at {1}.</value></data>
 
   <!-- Design -->
   <data name="Ontwerp_Titel" xml:space="preserve"><value>Design · RISE</value></data>
