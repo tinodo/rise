@@ -117,7 +117,7 @@
 <p>De configuratie zet na de bouw een einddatum op elke versie (<code>versioning.endOfLifeDays</code>). De samenvatting van de bouw heeft de sectie <em>Versies in de galleries (levenscyclus, alleen lezen)</em>: per gallery het aantal versies per testresultaat, de nieuwste geslaagde versie en de lijst met versies voorbij hun einddatum. Is de nieuwste geslaagde versie zelf verlopen, dan staat er een waarschuwing.</p>
 <ul>
 <li>Er wordt niets verwijderd: de galleries hebben een slot tegen verwijderen, bewust. Verwijderen blijft een besluit van de eigenaar.</li>
-<li>De configuratie van de referentiebouw heeft <code>endOfLifeDays: 30</code>. Bij een bouw per maand is 45 of meer verstandiger: anders is de vorige versie al verlopen voordat de nieuwe is gebouwd, getest en goedgekeurd. Het plan waarschuwt daarvoor. Dat getal is niet aangepast, omdat het de metadata van de referentiebouw verandert.</li>
+<li>De configuratie van de referentiebouw heeft <code>endOfLifeDays: 45</code> (tot en met versie 2026.12.16 was dat 30). Bij een bouw per maand is 45 of meer nodig: anders is de vorige versie al verlopen voordat de nieuwe is gebouwd, getest en goedgekeurd. Onder 45 waarschuwt het plan.</li>
 <li>Of Azure een versie na zijn einddatum weigert, is niet gemeten. Learn noemt de eigenschap bruikbaar ‘for decommissioning purposes’ en zegt niets over afdwingen [ONBEKEND].<sup class="ref"><a href="#b6">[6]</a></sup></li>
 </ul>
 

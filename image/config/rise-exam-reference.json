@@ -50,7 +50,7 @@
     "licensing": "user"
   },
   "versioning": {
-    "endOfLifeDays": 30
+    "endOfLifeDays": 45
   },
   "postBuild": {
     "enabled": true,
