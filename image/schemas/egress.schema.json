@@ -1,0 +1,79 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Egress-manifest van een imageversie (image/egress/<imageversie>.json)",
+  "description": "Welke eindpunten de VM's van een imageversie buiten het netwerk van Azure moeten bereiken, voor een centrale firewall zonder FQDN in netwerkregels (Azure Firewall Basic). De pipeline schrijft dit bestand na een geslaagde build met tests (Egress.Lib.ps1); het is nooit met de hand bewerkt. Regels als bij de eindpunten van een profiel: bij protocol http en https is host een openbare naam (FQDN, in kleine letters, zonder jokerteken), bij tcp en udp precies een openbaar IPv4-adres. Niet opgenomen: AVD, de Entra-join, TURN, de metadata-service en WireServer, en wat een profiel zelf noemt (sites en eindpunten). Dat een host openbaar is, controleert de code (Test-EgressManifest); dit schema controleert de vorm.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "imageVersion", "endpoints"],
+  "properties": {
+    "schemaVersion": { "enum": [1] },
+    "imageVersion": {
+      "description": "De exacte naam van de imageversie, jjjj.m.n zonder voorloopnullen (de naam van het bestand).",
+      "type": "string",
+      "pattern": "^[0-9]{4}\\.(?:[1-9]|1[0-2])\\.[1-9][0-9]{0,5}$"
+    },
+    "endpoints": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 200,
+      "items": { "$ref": "#/definitions/endpoint" }
+    }
+  },
+  "definitions": {
+    "endpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "host", "protocol", "ports", "purpose", "apps"],
+      "properties": {
+        "name": {
+          "description": "De naam van de regel: uniek in het bestand, 1 tot 80 tekens, letters, cijfers, punt, streepje en onderstreping (de eisen aan de naam van een regel in Azure Firewall).",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9]([A-Za-z0-9._-]{0,78}[A-Za-z0-9_])?$"
+        },
+        "host": {
+          "description": "http en https: een openbare naam (FQDN, kleine letters, geen jokerteken). tcp en udp: een openbaar IPv4-adres.",
+          "type": "string",
+          "maxLength": 253
+        },
+        "protocol": { "enum": ["http", "https", "tcp", "udp"] },
+        "ports": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 1, "maximum": 65535 }
+        },
+        "purpose": {
+          "description": "license: de licentie van een applicatie, service: de werking van een applicatie, platform: Windows zelf (activering, certificaatlijsten).",
+          "enum": ["license", "service", "platform"]
+        },
+        "apps": {
+          "description": "De id's van de startbestanden van het pakket dat het eindpunt noemt. Leeg bij een eindpunt van het platform.",
+          "type": "array",
+          "maxItems": 40,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,38}[a-z0-9]$" }
+        },
+        "pack": {
+          "description": "De naam van het pakket dat het eindpunt noemt. Ontbreekt bij een eindpunt van het platform.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{1,38}[a-z0-9]$"
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "protocol": { "enum": ["http", "https"] },
+            "host": { "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" }
+          }
+        },
+        {
+          "properties": {
+            "protocol": { "enum": ["tcp", "udp"] },
+            "host": { "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$" }
+          }
+        }
+      ]
+    }
+  }
+}

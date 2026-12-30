@@ -14,7 +14,8 @@ name: Image build (Azure)
 # Alle uitvoer van az gaat door image/build/Invoke-AzSafe.ps1: dat toont van een foutmelding alleen foutcodes van een toegestane lijst, en
 # houdt ID's uit het log. De actie azure/login loopt niet door dat script. Daarom maskeert een stap vóór de aanmelding de drie ID's
 # (client, tenant en subscription) in elke vorm; wat de actie zelf afdrukt staat in image/build/README.md.
-# De tests na de build (test-VM, probe en aanvalstest) draaien alleen als postBuild.enabled in de configuratie op true staat.
+# De tests na de build (test-VM, probe en aanvalstest) draaien alleen als postBuild.enabled in de configuratie op true staat. Slagen ze, dan krijgt elke versie van de run de tag rise-tests=passed (mislukken
+# ze failed, een auditversie audit) en zet de taak egress het egress-manifest van de versie op main (image/egress/<versie>.json). Het maandelijkse onderhoud staat in image-maintenance.yml.
 # Deze workflow uploadt geen artifacts: de repository is publiek en iedereen kan ze lezen.
 
 on:
@@ -111,6 +112,9 @@ jobs:
     concurrency:
       group: rise-azure
       cancel-in-progress: false
+    # De versie die de bouw maakte en testte: alleen gezet na tests die slaagden (en nooit voor een auditversie). De taak egress hieronder leest hem.
+    outputs:
+      image_version: ${{ steps.build.outputs.image_version }}
     env:
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       INPUT_CONFIG: ${{ inputs.config }}
@@ -141,6 +145,7 @@ jobs:
           mask-client-id: true
 
       - name: Bouw het image
+        id: build
         if: ${{ inputs.mode == 'build' }}
         shell: pwsh
         timeout-minutes: 270
@@ -204,3 +209,32 @@ jobs:
         timeout-minutes: 80
         run: |
           ./image/build/Invoke-ImageCleanup.ps1 -Mode Run -RunId $env:GITHUB_RUN_ID -RunAttempt ([int] $env:GITHUB_RUN_ATTEMPT)
+
+  egress:
+    name: Egress-manifest
+    needs: azure
+    # Alleen na een geslaagde bouw met tests: de uitvoer van de Azure-taak noemt dan de versie. Een aparte taak zonder Azure, zonder environment en met alleen het recht om in de repository te schrijven:
+    # het script (Publish-EgressManifest.ps1) schrijft alleen image/egress/<versie>.json, bovenop de nieuwste main, nooit met force, en mislukt als er al een ander bestand voor die versie staat.
+    if: ${{ always() && github.ref == 'refs/heads/main' && needs.azure.outputs.image_version != '' }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      IMAGE_VERSION: ${{ needs.azure.outputs.image_version }}
+      INPUT_CONFIG: ${{ inputs.config }}
+    steps:
+      - name: Checkout (de commit van de build, met de geschiedenis)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Schrijf het egress-manifest en zet het op main
+        shell: pwsh
+        run: |
+          ./image/build/Publish-EgressManifest.ps1 `
+            -Config $env:INPUT_CONFIG `
+            -ImageVersion $env:IMAGE_VERSION `
+            -BuildCommit $env:GITHUB_SHA `
+            -Ref $env:GITHUB_REF `
+            -RunId $env:GITHUB_RUN_ID

@@ -319,9 +319,20 @@ function Get-FirstCallIndex {
     return -1
 }
 
+# De aanroepen die het testresultaat op een versie zetten (de tag rise-tests met deze waarde), als lijst met indexen.
+function Get-TestResultCallIndex {
+    param([Parameter(Mandatory)] [string] $Value)
+    $found = [System.Collections.Generic.List[int]]::new()
+    for ($index = 0; $index -lt $script:Calls.Count; $index++) {
+        if ($script:Calls[$index] -eq 'sig image-version update' -and @($script:CallArgs[$index]) -contains "tags.rise-tests=$Value") { $found.Add($index) }
+    }
+    return @($found)
+}
+
 $work = New-TestWorkspace
 $previousSubscription = $env:AZURE_SUBSCRIPTION_ID
 $previousSummary = $env:GITHUB_STEP_SUMMARY
+$previousOutput = $env:GITHUB_OUTPUT
 $env:AZURE_SUBSCRIPTION_ID = $subscription
 try {
     Invoke-ImageTest -Name 'Build: de volgorde van de Azure-stappen, het versienummer en de samenvatting zonder ID''s' -Action {
@@ -804,6 +815,135 @@ try {
         Assert-True ($summary -match 'onverwachte fout in het haakpunt') 'de samenvatting noemt de fout'
     }
 
+    # Het resultaat van de tests staat als tag rise-tests op elke versie van de run (ImageLifecycle.Lib.ps1), zodat de RISE-kern de nieuwste geslaagde versie kan kiezen. Een gehandhaafde bouw krijgt
+    # passed na geslaagde tests; een bouw met de applicatiecontrole (deels) in audit krijgt audit, ook als de tests slaagden; mislukte tests geven failed. Alleen passed meldt de versie als uitvoer van de run.
+    Invoke-ImageTest -Name 'Build: slagen de tests van een gehandhaafde bouw, dan krijgt elke versie de tag rise-tests=passed, meldt de run de versie als uitvoer en toont de samenvatting het resultaat en de levenscyclus, zonder iets te verwijderen' -Action {
+        $summaryFile = Join-Path $work 'summary-verdict.md'
+        $outputFile = Join-Path $work 'output-verdict.txt'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
+        $env:GITHUB_OUTPUT = $outputFile
+        $script:CallsAtHook = -1
+        function Invoke-PostBuildTests {
+            param([object] $Context)
+            $script:CallsAtHook = $script:Calls.Count
+            return [pscustomobject]@{ Passed = $true; TestVms = @(); Lines = @('- Rooktest geslaagd') }
+        }
+        $base = New-BuildHandler
+        Set-FakeAz -Handler {
+            param($Command, $Arguments)
+            if ($Command -eq 'sig image-version list' -and [string] (Get-OptionValue -Arguments $Arguments -Name '--query') -match 'eol:') {
+                if ((Get-OptionValue -Arguments $Arguments -Name '--gallery-name') -eq 'rise_exam_primary') {
+                    return New-Answer -Json '[{"name":"2026.11.4","eol":"2026-12-10T00:00:00+00:00","tags":{"rise-tests":"passed"}},{"name":"2026.12.2","eol":"2027-01-20T00:00:00+00:00","tags":{"rise-tests":"passed"}}]'
+                }
+                return New-Answer -Json '[]'
+            }
+            & $base $Command $Arguments
+        }
+        $captured = Invoke-Capture -Action { Invoke-BuildWithPostBuild -Context (New-TestContext -WorkDirectory (Join-Path $work 'v1')) -AppControl @{ mode = 'enforced' } }
+        Assert-Equal '' $captured.Error 'de build slaagt'
+        $tagCalls = @(Get-TestResultCallIndex -Value 'passed')
+        Assert-Equal 2 $tagCalls.Count 'de tag staat op elke versie van de run'
+        $galleries = @($tagCalls | ForEach-Object { Get-OptionValue -Arguments $script:CallArgs[$_] -Name '--gallery-name' })
+        Assert-True (($galleries -contains 'rise_exam_primary') -and ($galleries -contains 'rise_exam_standby')) 'in beide galleries'
+        Assert-True ($tagCalls[0] -ge $script:CallsAtHook -and $script:CallsAtHook -gt 0) "pas nadat de tests klaar zijn (eerste tag: aanroep $($tagCalls[0]), einde van de tests: aanroep $($script:CallsAtHook))"
+        Assert-Equal 0 @(Get-TestResultCallIndex -Value 'failed').Count 'niet als failed'
+        Assert-Equal 0 @(Get-TestResultCallIndex -Value 'audit').Count 'en niet als audit'
+        foreach ($index in $tagCalls) {
+            Assert-Equal 'tags.rise-tests=passed' (Get-OptionValue -Arguments $script:CallArgs[$index] -Name '--set') 'een wijziging per aanroep'
+            Assert-True (@($script:CallArgs[$index] | Where-Object { $_ -like '--exclude-from-latest*' }).Count -eq 0) 'excludeFromLatest blijft ongemoeid'
+        }
+        Assert-Equal 'image_version=2026.12.2' (@(Get-Content -LiteralPath $outputFile) -join '|') 'de run meldt de versie als uitvoer voor de taak egress'
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -match '\| Testresultaat op de versies \| rise-tests=passed op 2 versie\(s\) \|') 'het resultaat staat in de samenvatting'
+        Assert-True ($summary -match '### Versies in de galleries \(levenscyclus, alleen lezen\)') 'de levenscyclus van de versies'
+        Assert-True ($summary -match 'Nieuwste geslaagde versie: 2026\.12\.2 \(einddatum 2027-01-20\)') 'de nieuwste geslaagde versie'
+        Assert-True ($summary -match 'Voorbij hun einddatum in gallery rise_exam_primary \(1; niet verwijderd[^)]*\): 2026\.11\.4 \(einddatum 2026-12-10\)') 'de versie voorbij zijn einddatum, zonder verwijdering'
+        Assert-True ($summary -notmatch '\| Fout \|') 'geen fout'
+        Assert-True (-not (Test-TextContainsGuid -Text $summary)) 'geen ID''s in de samenvatting'
+        Assert-Equal (-1) (Get-FirstCallIndex 'sig image-version delete') 'er wordt nooit een versie verwijderd'
+    }
+
+    Invoke-ImageTest -Name 'Build: mislukken de tests, dan krijgt elke versie de tag rise-tests=failed en meldt de run geen versie; een tag die niet lukt is dan een waarschuwing en de run mislukt om de tests' -Action {
+        $summaryFile = Join-Path $work 'summary-verdict-failed.md'
+        $outputFile = Join-Path $work 'output-verdict-failed.txt'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
+        $env:GITHUB_OUTPUT = $outputFile
+        function Invoke-PostBuildTests {
+            param([object] $Context)
+            return [pscustomobject]@{ Passed = $false; TestVms = @(); Lines = @('- Test-VM 1: MISLUKT') }
+        }
+        $base = New-BuildHandler
+        Set-FakeAz -Handler {
+            param($Command, $Arguments)
+            if ($Command -eq 'sig image-version update' -and @($Arguments) -contains 'tags.rise-tests=failed' -and (Get-OptionValue -Arguments $Arguments -Name '--gallery-name') -eq 'rise_exam_standby') {
+                return New-Answer -ExitCode 1 -Error 'ERROR: (Conflict) tijdelijk niet bereikbaar'
+            }
+            & $base $Command $Arguments
+        }
+        $captured = Invoke-Capture -Action { Invoke-BuildWithPostBuild -Context (New-TestContext -WorkDirectory (Join-Path $work 'v2')) -AppControl @{ mode = 'enforced' } }
+        Assert-True ($captured.Error -match 'De tests na de build zijn niet geslaagd') 'de run mislukt om de tests, niet om de tag'
+        Assert-Equal 2 @(Get-TestResultCallIndex -Value 'failed').Count 'de tag failed is op beide versies geprobeerd'
+        Assert-Equal 0 @(Get-TestResultCallIndex -Value 'passed').Count 'nooit passed'
+        Assert-True (-not (Test-Path -LiteralPath $outputFile)) 'geen versie als uitvoer: de taak egress draait niet'
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -match '\| Testresultaat op de versies \| rise-tests=failed op 1 versie\(s\) \|') 'het resultaat staat in de samenvatting'
+        Assert-True ($summary -match '- Waarschuwing: Het testresultaat \(rise-tests=failed\) staat niet op versie 2026\.12\.2 in rise_exam_standby\.') 'de tag die niet lukte is een waarschuwing'
+        Assert-True ($summary -match '### Versies in de galleries') 'de levenscyclus staat er ook na mislukte tests'
+    }
+
+    Invoke-ImageTest -Name 'Build: een auditbouw met geslaagde tests krijgt de tag rise-tests=audit en meldt geen versie als uitvoer; zonder tests na de build komt er geen tag' -Action {
+        $summaryFile = Join-Path $work 'summary-verdict-audit.md'
+        $outputFile = Join-Path $work 'output-verdict-audit.txt'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
+        $env:GITHUB_OUTPUT = $outputFile
+        function Invoke-PostBuildTests {
+            param([object] $Context)
+            return [pscustomobject]@{ Passed = $true; TestVms = @(); Lines = @('- Rooktest geslaagd') }
+        }
+        Set-FakeAz -Handler (New-BuildHandler)
+        $captured = Invoke-Capture -Action { Invoke-BuildWithPostBuild -Context (New-TestContext -WorkDirectory (Join-Path $work 'v3')) }
+        Assert-Equal '' $captured.Error 'een geslaagde auditbouw slaagt'
+        Assert-Equal 2 @(Get-TestResultCallIndex -Value 'audit').Count 'beide versies krijgen audit'
+        Assert-Equal 0 @(Get-TestResultCallIndex -Value 'passed').Count 'nooit passed: een auditversie is nooit bruikbaar voor een examen'
+        Assert-True (-not (Test-Path -LiteralPath $outputFile)) 'geen versie als uitvoer: er komt geen egress-manifest voor een auditversie'
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -match '\| Testresultaat op de versies \| rise-tests=audit op 2 versie\(s\) \|') 'het resultaat staat in de samenvatting'
+
+        $off = Join-Path $work 'output-verdict-off.txt'
+        $env:GITHUB_OUTPUT = $off
+        Set-FakeAz -Handler (New-BuildHandler)
+        $plain = Invoke-Capture -Action { Invoke-ImageBuildMain -Context (New-TestContext -WorkDirectory (Join-Path $work 'v4')) }
+        Assert-Equal '' $plain.Error 'zonder tests na de build slaagt de build'
+        Assert-Equal 0 (@(Get-TestResultCallIndex -Value 'passed').Count + @(Get-TestResultCallIndex -Value 'failed').Count + @(Get-TestResultCallIndex -Value 'audit').Count) 'zonder tests geen tag: een versie zonder tag is niet getest'
+        Assert-True (-not (Test-Path -LiteralPath $off)) 'en geen uitvoer'
+    }
+
+    Invoke-ImageTest -Name 'Build: slagen de tests maar lukt de tag rise-tests=passed niet op elke versie, dan mislukt de run (de RISE-kern kan de versie dan niet kiezen) en komt er geen uitvoer' -Action {
+        $summaryFile = Join-Path $work 'summary-verdict-tagfail.md'
+        $outputFile = Join-Path $work 'output-verdict-tagfail.txt'
+        $env:GITHUB_STEP_SUMMARY = $summaryFile
+        $env:GITHUB_OUTPUT = $outputFile
+        function Invoke-PostBuildTests {
+            param([object] $Context)
+            return [pscustomobject]@{ Passed = $true; TestVms = @(); Lines = @('- Rooktest geslaagd') }
+        }
+        $base = New-BuildHandler
+        Set-FakeAz -Handler {
+            param($Command, $Arguments)
+            if ($Command -eq 'sig image-version update' -and @($Arguments) -contains 'tags.rise-tests=passed' -and (Get-OptionValue -Arguments $Arguments -Name '--gallery-name') -eq 'rise_exam_standby') {
+                return New-Answer -ExitCode 1 -Error 'ERROR: (Conflict) tijdelijk niet bereikbaar'
+            }
+            & $base $Command $Arguments
+        }
+        $captured = Invoke-Capture -Action { Invoke-BuildWithPostBuild -Context (New-TestContext -WorkDirectory (Join-Path $work 'v5')) -AppControl @{ mode = 'enforced' } }
+        Assert-True ($captured.Error -match 'geslaagd, maar het resultaat is niet op elke versie vastgelegd') 'een duidelijke fout'
+        Assert-True ($captured.Error -match 'rise_exam_standby') 'met de gallery'
+        Assert-True (-not (Test-Path -LiteralPath $outputFile)) 'geen uitvoer: de taak egress draait niet'
+        $summary = Get-Content -LiteralPath $summaryFile -Raw
+        Assert-True ($summary -match '\| Fout \| .*niet op elke versie vastgelegd') 'de fout staat in de samenvatting'
+        Assert-True ($summary -match 'rise-tests=passed op 1 versie\(s\)') 'en hoeveel versies de tag wel kregen'
+    }
+
     Invoke-ImageTest -Name 'Build: de sloten van de galleries en het bouwnetwerk worden alleen gelezen en gemeld' -Action {
         $summaryFile = Join-Path $work 'summary-locks.md'
         $env:GITHUB_STEP_SUMMARY = $summaryFile
@@ -1216,6 +1356,7 @@ finally {
     Set-AzSafeRunner -Runner $null
     $env:AZURE_SUBSCRIPTION_ID = $previousSubscription
     $env:GITHUB_STEP_SUMMARY = $previousSummary
+    $env:GITHUB_OUTPUT = $previousOutput
     Remove-TestWorkspace -Path $work
 }
 

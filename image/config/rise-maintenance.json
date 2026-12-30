@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "enabled": true,
+  "configs": [
+    "image/config/rise-exam-reference.json"
+  ]
+}

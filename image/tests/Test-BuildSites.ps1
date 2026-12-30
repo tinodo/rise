@@ -138,8 +138,8 @@ try {
         Assert-Equal 'exam.example.nl' (@($sample.edge.allowedSites) -join ',') 'image.sample.json is een voorbeeld en blijft op exam.example.nl'
         $profileSample = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'examples\profile.sample.json') -Raw | ConvertFrom-Json
         Assert-Equal 'exam.example.nl' (@($profileSample.sites) -join ',') 'profile.sample.json ook'
-        # Geen enkele configuratie noemt exam.example.nl in een lijst die in een testprofiel komt, tenzij postBuild.sites leeg is.
-        foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path (Get-ImageRoot) 'config') -Filter 'rise-*.json' -File)) {
+        # Geen enkele configuratie noemt exam.example.nl in een lijst die in een testprofiel komt, tenzij postBuild.sites leeg is. rise-maintenance.json is geen bouwconfiguratie.
+        foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path (Get-ImageRoot) 'config') -Filter 'rise-*.json' -File | Where-Object { $_.Name -ne 'rise-maintenance.json' })) {
             $config = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
             $sites = @((Get-PostBuildSettings -Config $config).Sites)
             Assert-True ($sites -notcontains 'exam.example.nl') "$($file.Name) heeft exam.example.nl niet in het testprofiel (die host bestaat niet)"

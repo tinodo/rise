@@ -181,7 +181,9 @@ Invoke-ImageTest -Name 'Workflows van het image: vaste versies, goedkeuring en c
         $usesAzure = $text -match '(?m)^\s*id-token:\s*write' -or
             $text -match '(?m)^\s*environment:\s*azure-proof'
         if ($usesAzure) {
-            Assert-True ($text -match '(?m)^\s*environment:\s*azure-proof\s*$') `
+            # De enige afwijking: het onderhoud (image-maintenance.yml) leest de environment uit de repositoryvariabele RISE_MAINTENANCE_ENVIRONMENT en valt terug op azure-proof.
+            $environmentFromVariable = "(?m)^\s*environment:\s*\`$\{\{ vars\.RISE_MAINTENANCE_ENVIRONMENT \|\| 'azure-proof' \}\}\s*$"
+            Assert-True ($text -match '(?m)^\s*environment:\s*azure-proof\s*$' -or ($workflow.Name -eq 'image-maintenance.yml' -and $text -match $environmentFromVariable)) `
                 "$($workflow.Name): een Azure-job hoort in de environment azure-proof"
             Assert-True ($text -match '(?m)^\s*group:\s*rise-azure\s*$') `
                 "$($workflow.Name): concurrency group rise-azure ontbreekt"
