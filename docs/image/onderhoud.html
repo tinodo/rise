@@ -53,11 +53,11 @@
 <table>
 <tr><th>Onderdeel</th><th>Hoe het in de bouw komt</th></tr>
 <tr><td>Windows</td><td>De nieuwste image van de Marketplace (<code>windows.version: latest</code>). De bouw leest de exacte versie en legt hem vast in de samenvatting en in de tag <code>rise-source-version</code>. De uitgave ligt vast door de sku (<code>win11-25h2-ent</code>): een nieuwe uitgave van Windows vraagt een wijziging van de configuratie.</td></tr>
-<tr><td>Updates van Windows</td><td>De lus van Windows Update in de bouw zoekt, downloadt en installeert wat op de dag van de bouw beschikbaar is, in passes en met herstarten. Titels met ‘Preview’ en ‘Feature update’ blijven buiten de lus. Een bouw met Windows Update is gemeten (versies 2026.12.14 en 2026.12.16: drie passes, 0 mislukt) [GEMETEN run 52503587792 en 52612572441]. De lijst met titels van de geïnstalleerde updates staat in de samenvatting van de bouw.</td></tr>
+<tr><td>Updates van Windows</td><td>De lus van Windows Update in de bouw zoekt, downloadt en installeert wat op de dag van de bouw beschikbaar is, in passes en met herstarten. Titels met ‘Preview’ en ‘Feature update’ blijven buiten de lus. Een bouw met Windows Update is gemeten (versies 2026.12.14, 2026.12.16 en 2026.12.17: drie passes, 0 mislukt) [GEMETEN run 52503587792, 52612572441 en 52798503683]. De lijst met titels van de geïnstalleerde updates staat in de samenvatting van de bouw.</td></tr>
 <tr><td>Office</td><td>Het pakket <code>rise-office</code> kiest in <code>configuration.xml</code> het kanaal <code>MonthlyEnterprise</code> zonder <code>Version</code>. De Office Deployment Tool haalt dan bij de bouw de actuele build van dat kanaal van de Office-CDN [AFGELEID uit <code>configuration.xml</code>; de gekozen build staat in het log van de bouw].</td></tr>
 <tr><td>Office Deployment Tool</td><td><strong>Vastgezet</strong>: <code>officedeploymenttool_20527-20150.exe</code> met zijn SHA-256 in <code>pack.json</code>. Een nieuwere versie van de tool is een wijziging van het pakket, dus een pull request. Of een oude versie van de tool ooit een nieuwere Office-build niet meer kan installeren, is niet gemeten.</td></tr>
 <tr><td>Microsoft Edge</td><td>Niet vastgezet en met geen eigen stap bijgewerkt: Edge zit in het Windows-image. Of de lus van Windows Update Edge ooit bijwerkt, is niet gemeten.</td></tr>
-<tr><td>Defender</td><td>De definities en het platform komen via dezelfde lus (KB2267602 en KB4052623 stonden in de lijst van versie 2026.12.16) [GEMETEN run 52612572441].</td></tr>
+<tr><td>Defender</td><td>De definities en het platform komen via dezelfde lus (KB2267602 en KB4052623 stonden in de lijst van versie 2026.12.17) [GEMETEN run 52798503683]. Op de host zelf werkt Defender zich standaard niet bij; de keuze <code>hostUpdates.defenderDefinitions</code> kan dat aanzetten (zie <a href="netwerk-per-examen.html#updates">Updates op de host</a>).</td></tr>
 </table>
 </div>
 
@@ -78,11 +78,11 @@
 
 <h2 id="eigenaar">Wat de eigenaar vandaag moet doen</h2>
 <ol>
-<li><strong>Niets installeren.</strong> Zodra de wijziging op <code>main</code> staat, is de planning actief. De eerstvolgende 16e om 04:17 UTC (05:17 in de wintertijd, 06:17 in de zomertijd) start de run.</li>
+<li><strong>Niets installeren.</strong> De workflow staat op <code>main</code>, dus de planning is actief. De eerstvolgende 16e om 04:17 UTC (05:17 in de wintertijd, 06:17 in de zomertijd) start de run.</li>
 <li><strong>Het plan proberen (aanbevolen).</strong> Open in GitHub Actions de workflow <em>Image maintenance (maandelijks)</em>, kies <em>Run workflow</em> en vink <code>dry_run</code> aan. Dat kost niets, vraagt geen goedkeuring en toont het plan in de samenvatting.</li>
 <li><strong>Een echte run goedkeuren.</strong> Bij een run zonder <code>dry_run</code> (geplande of met de hand gestarte) blijft de taak <em>Azure</em> op ‘Waiting’ staan. Open de run, kies <em>Review deployments</em>, vink <code>azure-proof</code> aan en kies <em>Approve and deploy</em>. Eén van de beoordelaars van de environment is genoeg. Een run mag hoogstens 30 dagen op goedkeuring wachten en duurt hoogstens 35 dagen, de wachttijd meegeteld. Wat er precies gebeurt na 30 dagen zonder goedkeuring, staat daar niet [ONBEKEND].<sup class="ref"><a href="#b4">[4]</a></sup></li>
 <li><strong>Let op het hulpscript.</strong> <code>approve-run.ps1</code> van de eigenaar zoekt een run met de naam <em>Image build (Azure)</em> en de gebeurtenis <code>workflow_dispatch</code> [AFGELEID uit de tekst waarmee de tests dat vastleggen]. Een onderhoudsrun keurt de eigenaar dus met de hand goed in GitHub, of past het script aan.</li>
-<li><strong>De kosten.</strong> Een run met de referentieconfiguratie duurde 65,2 minuten en kostte naar schatting EUR 0,72 [GEMETEN run 52612572441]. Met twee configuraties is dat tweemaal, na elkaar.</li>
+<li><strong>De kosten.</strong> Een run met de referentieconfiguratie duurde 67,4 minuten en kostte naar schatting EUR 0,74 [GEMETEN run 52798503683]. Met twee configuraties is dat tweemaal, na elkaar.</li>
 </ol>
 <p><strong>Later onbewaakt.</strong> De environment van de Azure-taak komt uit de repositoryvariabele <code>RISE_MAINTENANCE_ENVIRONMENT</code> (Settings, Secrets and variables, Actions, Variables), en is <code>azure-proof</code> als die variabele niet bestaat. Een andere environment heeft eigen secrets (<code>AZURE_CLIENT_ID</code>, <code>AZURE_TENANT_ID</code> en <code>AZURE_SUBSCRIPTION_ID</code>) en een eigen federatieve referentie bij de identiteit nodig, omdat de naam van de environment in het token zit dat de aanmelding controleert [AFGELEID uit de documentatie van GitHub; niet gemeten].<sup class="ref"><a href="#b5">[5]</a></sup> Dat is een wijziging van de identiteit. Deze workflow maakt geen environment, geen secrets, geen federatieve referentie en geen rol: dat is een besluit van de eigenaar en de RISE-kern. De gewone bouw (<code>image-build.yml</code>) blijft altijd in <code>azure-proof</code>.</p>
 
@@ -117,7 +117,7 @@
 <p>De configuratie zet na de bouw een einddatum op elke versie (<code>versioning.endOfLifeDays</code>). De samenvatting van de bouw heeft de sectie <em>Versies in de galleries (levenscyclus, alleen lezen)</em>: per gallery het aantal versies per testresultaat, de nieuwste geslaagde versie en de lijst met versies voorbij hun einddatum. Is de nieuwste geslaagde versie zelf verlopen, dan staat er een waarschuwing.</p>
 <ul>
 <li>Er wordt niets verwijderd: de galleries hebben een slot tegen verwijderen, bewust. Verwijderen blijft een besluit van de eigenaar.</li>
-<li>De configuratie van de referentiebouw heeft <code>endOfLifeDays: 45</code> (tot en met versie 2026.12.16 was dat 30). Bij een bouw per maand is 45 of meer nodig: anders is de vorige versie al verlopen voordat de nieuwe is gebouwd, getest en goedgekeurd. Onder 45 waarschuwt het plan.</li>
+<li>De configuratie van de referentiebouw heeft <code>endOfLifeDays: 45</code> (tot en met versie 2026.12.17 was dat 30). Bij een bouw per maand is 45 of meer nodig: anders is de vorige versie al verlopen voordat de nieuwe is gebouwd, getest en goedgekeurd. Onder 45 waarschuwt het plan.</li>
 <li>Of Azure een versie na zijn einddatum weigert, is niet gemeten. Learn noemt de eigenschap bruikbaar ‘for decommissioning purposes’ en zegt niets over afdwingen [ONBEKEND].<sup class="ref"><a href="#b6">[6]</a></sup></li>
 </ul>
 
@@ -127,7 +127,7 @@
 <table>
 <tr><th>Veld</th><th>Betekenis</th></tr>
 <tr><td><code>schemaVersion</code></td><td>1.</td></tr>
-<tr><td><code>imageVersion</code></td><td>De versie van het image, bijvoorbeeld <code>2026.12.16</code>.</td></tr>
+<tr><td><code>imageVersion</code></td><td>De versie van het image, bijvoorbeeld <code>2026.12.17</code>.</td></tr>
 <tr><td><code>endpoints[].name</code></td><td>Een vaste naam per eindpunt: <code>&lt;pakket&gt;-&lt;host&gt;-&lt;protocol&gt;</code>, of <code>platform-…</code> voor het platform.</td></tr>
 <tr><td><code>endpoints[].host</code></td><td>Bij <code>http</code> en <code>https</code> een openbare naam (FQDN, geen jokerteken); bij <code>tcp</code> en <code>udp</code> precies één openbaar IPv4-adres.</td></tr>
 <tr><td><code>endpoints[].protocol</code></td><td><code>http</code>, <code>https</code>, <code>tcp</code> of <code>udp</code>.</td></tr>
@@ -142,21 +142,22 @@
 <li>Het platform staat op één plek in de code: KMS-activering (<code>tcp</code> 1688 naar 20.118.99.224 en 40.83.235.53, de twee adressen van <code>azkms.core.windows.net</code>) en de lijst met basiscertificaten (<code>ctldl.windowsupdate.com</code>, <code>http</code> 80).<sup class="ref"><a href="#b7">[7]</a></sup> Een test eist dat elke regel met hosts in het basisbeleid van de firewall gedekt is. Niet opgenomen: AVD, de Entra-join, TURN, de metadata-service en WireServer, en wat een profiel zelf noemt.</li>
 <li>De taak heet <em>Egress-manifest</em> (taak <code>egress</code>), in <code>image-build.yml</code> en in <code>image-maintenance.yml</code>. Het is een aparte taak na de Azure-taak, met alleen het recht om in de repository te schrijven (<code>contents: write</code>), zonder aanmelding bij Azure, zonder secrets en zonder environment. Ze draait alleen vanaf <code>main</code> en alleen als de bouw een versie met geslaagde tests meldde. Het script zet het bestand bovenop de nieuwste <code>main</code>, nooit met force, doet niets als precies dit bestand er al staat en mislukt als er een ander bestand voor die versie staat.</li>
 <li><code>image/egress/2026.12.16.json</code> is eenmalig gemaakt uit de bron van die bouw. De eindpunten van <code>rise-office</code> hadden toen nog geen <code>protocol</code> en <code>category</code>; die zijn met de hand toegevoegd: poort 443 is <code>https</code>, poort 80 is <code>http</code>, de activering en aanmelding zijn <code>license</code> en de certificaatintrekking is <code>service</code>.</li>
+<li><code>image/egress/2026.12.17.json</code> (15 eindpunten) is door de taak <em>Egress-manifest</em> van de bouwrun zelf op <code>main</code> gezet [GEMETEN run 52798503683].</li>
 </ul>
 
 <h2 id="waarom">Waarom niet Azure Image Builder of Packer</h2>
 <ul>
 <li><strong>Azure Image Builder.</strong> Image Builder maakt voor zijn werk een opslagaccount zonder firewall in de staging-groep (Azure Files). Een omgeving waarvan het beleid opslagaccounts dichtzet, past daar niet bij. Dat is gelezen in Learn en in het beleid, niet gemeten.<sup class="ref"><a href="#b8">[8]</a></sup> De eigen bouwmethode <code>vm</code> gebruikt geen opslagonderdeel van ons.</li>
 <li><strong>Packer.</strong> De <code>azure-arm</code>-bouwer praat met een Windows-VM via WinRM en gebruikt voor het certificaat een Key Vault als tussenpersoon.<sup class="ref"><a href="#b9">[9]</a></sup> Dat vraagt een WinRM-poort (5985 of 5986) die de runner kan bereiken. Een door GitHub gehoste runner zit niet in ons netwerk: dan staat die poort open voor het internet, of er komt een eigen runner in Azure [AFGELEID uit de documentatie; niet gemeten in deze omgeving].<sup class="ref"><a href="#b10">[10]</a></sup></li>
-<li><strong>De eigen bouw-VM met Run Command.</strong> De pipeline maakt een VM zonder inkomende poort en stuurt hem aan met Run Command via het beheervlak van Azure. Dat doet hetzelfde werk (scripts op de VM, sysprep, een versie in de gallery) zonder inkomende poort, zonder runner in Azure en zonder opslagaccount van ons. De bouwmethode is in meerdere bouwen in Azure gemeten, de laatste (versie 2026.12.16) met Windows Update, Office, NVMe en twee regio's [GEMETEN run 52612572441].</li>
+<li><strong>De eigen bouw-VM met Run Command.</strong> De pipeline maakt een VM zonder inkomende poort en stuurt hem aan met Run Command via het beheervlak van Azure. Dat doet hetzelfde werk (scripts op de VM, sysprep, een versie in de gallery) zonder inkomende poort, zonder runner in Azure en zonder opslagaccount van ons. De bouwmethode is in meerdere bouwen in Azure gemeten, de laatste (versie 2026.12.17) met Windows Update, Office, NVMe, twee regio's en firewallregels op naam [GEMETEN run 52798503683].</li>
 </ul>
 
 <h2 id="niet-gemeten">Niet gemeten</h2>
 <ul>
-<li>Een echte geplande run en een run met de hand gestart in GitHub Actions: de workflow stond nog niet op <code>main</code>. De goedkeuring in de environment bij zo'n run en de meldingen daarvan zijn niet gezien.</li>
+<li>Een echte geplande run en een met de hand gestarte run van de maandelijkse workflow in GitHub Actions: de workflow staat op <code>main</code> maar is nog niet gedraaid. De goedkeuring in de environment bij zo'n run en de meldingen daarvan zijn niet gezien.</li>
 <li>Hoe de wachtrij <code>rise-azure</code> zich gedraagt als een taak op goedkeuring wacht terwijl een andere workflow ook wil draaien, en een run met twee configuraties.</li>
-<li>De tag <code>rise-tests</code> op een versie met twee doelregio's of in een tweede gallery, in Azure. De aanroep is dezelfde als die voor de einddatum, die in eerdere bouwen werkte.</li>
-<li>De taak <em>Egress-manifest</em> in GitHub Actions: de push vanaf de runner met de <code>GITHUB_TOKEN</code>. De taak is getest met echte git tegen een lokale repository, niet op GitHub. <code>main</code> heeft nu geen branchbeveiliging; met beveiliging zou de push mislukken.</li>
+<li>De tag <code>rise-tests</code> in een tweede gallery. Op een versie met twee doelregio's is hij wel gemeten: versie 2026.12.17 draagt <code>rise-tests=passed</code> [GEMETEN run 52798503683].</li>
+<li>De taak <em>Egress-manifest</em> vanuit de maandelijkse workflow. Vanuit de gewone bouw werkte de push vanaf de runner [GEMETEN run 52798503683]. <code>main</code> heeft nu geen branchbeveiliging; met beveiliging zou de push mislukken.</li>
 <li>De weg van een cumulatieve update van Windows (met een herstart door Windows zelf): in de gemeten bouwen was er geen.</li>
 <li>Of Edge bij de bouw wordt bijgewerkt, en of een oude versie van de Office Deployment Tool een veel nieuwere Office-build blijft installeren.</li>
 <li>Of Azure een versie na de einddatum weigert.</li>
