@@ -926,28 +926,56 @@ function ConvertTo-VmDownloadLine {
 
 # Eén pass van Windows Update: het script ophalen (met controlesom), draaien en weer verwijderen. Elke pass staat op zichzelf, zodat
 # een herstart ertussen niets kapot maakt. -AcceptEula hoort erbij: zonder slaat het script een update met een gebruiksrechtovereenkomst
-# over en telt die als nog te doen, en dan komt de lus niet tot een pass zonder werk.
+# over en telt die als nog te doen, en dan komt de lus niet tot een pass zonder werk. -AfterRestart: de vorige pass vroeg een herstart en
+# die is gedaan (zie Update-Windows.ps1: een herstart die dan blijft staan, blokkeert niet als WUA er zelf vooraf geen vraagt).
 function ConvertTo-VmWindowsUpdateLine {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [object] $Step
+        [object] $Step,
+
+        [switch] $AfterRestart
     )
 
     $destination = ConvertTo-PowerShellLiteral -Text ([string] $Step['destination'])
     $patterns = (@($Step['excludeTitles'] | ForEach-Object { ConvertTo-PowerShellLiteral -Text ([string] $_) }) -join ',')
     $limit = [int] $Step['updateLimit']
+    $resume = ''
+    if ($AfterRestart) { $resume = ' -AfterRestart' }
     return @(ConvertTo-VmDownloadLine -SourceUri ([string] $Step['sourceUri']) -Sha256 ([string] $Step['sha256Checksum']) -Destination ([string] $Step['destination'])) + @(
         '$global:LASTEXITCODE = 0',
         '$code = 0',
         'try {',
-        "    & $destination -Apply -ExcludeTitle $patterns -Limit $limit -AcceptEula",
+        "    & $destination -Apply -ExcludeTitle $patterns -Limit $limit -AcceptEula$resume",
         '    $code = $LASTEXITCODE',
         '}',
         'finally {',
         "    Remove-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue",
         '}',
         'exit $code')
+}
+
+# De regels van een pass die niets installeerde: wat hij vond, wat hij wilde installeren en waarom niet (DIAGNOSE, zie Update-Windows.ps1).
+# Alleen ASCII en zonder ID's: ze komen in het log en, bij een mislukte stap, in de openbare samenvatting.
+$script:VmWindowsUpdateDiagnosisPattern = '^(Gevonden:|Overgeslagen:|TE INSTALLEREN|HERSTART NODIG|Herstart nodig|DIAGNOSE)'
+
+function Get-VmWindowsUpdateDiagnosisLine {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [string] $Output,
+
+        [int] $MaxLines = 20
+    )
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($raw in ([string] $Output -split "\r?\n")) {
+        $line = [regex]::Replace($raw, '[^\x20-\x7E]', '?').Trim()
+        if ($line -cmatch $script:VmWindowsUpdateDiagnosisPattern) {
+            $lines.Add((ConvertTo-SafeText -Text $line))
+        }
+    }
+    return @($lines | Select-Object -Last $MaxLines)
 }
 
 # De regels van Update-Windows.ps1 over wat een pas installeerde: GEINSTALLEERD <KB-nummer of -> | <titel> (een regel per update) en GEINSTALLEERD +N meer
@@ -1044,10 +1072,13 @@ function Get-VmWindowsUpdateListLine {
 
 # Windows Update in passes: een pass zoekt, downloadt en installeert (Update-Windows.ps1) en meldt als laatste regel
 # RISE-WU {"installed":N,"failed":M,"remaining":R,"rebootRequired":true|false}. Na een pass die een herstart vraagt, herstart de
-# pipeline en volgt een nieuwe pass. De stap is pas klaar na een pass die niets installeerde, geen werk overlaat (remaining 0) en geen
-# herstart vraagt: een verse zoekactie die niets vond. remaining van een pass die wel iets installeerde is gevonden min geinstalleerd,
-# een aftrekking en geen nieuwe zoekactie, dus zo'n pass sluit de lus niet. Is dat na maxPasses passes niet zo, of installeert een pass
-# niets terwijl er nog iets te doen is, dan mislukt de build.
+# pipeline en volgt een nieuwe pass met -AfterRestart. De stap is pas klaar na een pass die niets installeerde, geen werk overlaat
+# (remaining 0) en geen herstart vraagt: een verse zoekactie die niets vond. remaining van een pass die wel iets installeerde is gevonden
+# min geinstalleerd, een aftrekking en geen nieuwe zoekactie, dus zo'n pass sluit de lus niet. Vraagt een pass na een herstart nog een
+# herstart terwijl er niets te doen is en niets is geinstalleerd, dan stopt de lus met een waarschuwing: nog een keer herstarten haalt dat
+# niet weg, en de stap restart-after-updates en Prepare-Capture controleren opnieuw. Van een pass die niets installeerde terwijl er werk of
+# een herstart wacht, komen de regels met de redenen in het log en bij een mislukking in de samenvatting. Is de stap na maxPasses passes niet
+# klaar, of installeert een pass niets terwijl er nog iets te doen is (en geen herstart), dan mislukt de build.
 function Invoke-VmWindowsUpdate {
     [CmdletBinding()]
     param(
@@ -1060,15 +1091,17 @@ function Invoke-VmWindowsUpdate {
 
     $maxPasses = [int] $Step['maxPasses']
     $reports = [System.Collections.Generic.List[object]]::new()
+    $diagnosis = @()
+    $afterRestart = $false
     $pass = 0
     while ($true) {
         $pass++
         if ($pass -gt $maxPasses) {
             $last = $reports[$reports.Count - 1]
             $message = "Windows Update is na $maxPasses passes niet klaar: de laatste pass installeerde nog $($last.Installed) update(s) (nog te doen: $($last.Remaining), herstart nodig: $($last.RebootRequired)) en een pass zonder werk is niet gezien. Verhoog windowsUpdate.maxPasses of onderzoek de update."
-            throw (New-VmStepFailure -Message $message -Label 'windows-update' -ExitCode $null -Tail @(Get-ShortText -Text $message -MaxLength 220))
+            throw (New-VmStepFailure -Message $message -Label 'windows-update' -ExitCode $null -Tail (@(Get-ShortText -Text $message -MaxLength 220) + $diagnosis))
         }
-        $answer = Invoke-VmScript -Session $Session -Label "windows-update, pass $pass" -Line @(ConvertTo-VmWindowsUpdateLine -Step $Step) -MaxMinutes $script:VmWindowsUpdatePassMinutes
+        $answer = Invoke-VmScript -Session $Session -Label "windows-update, pass $pass" -Line @(ConvertTo-VmWindowsUpdateLine -Step $Step -AfterRestart:$afterRestart) -MaxMinutes $script:VmWindowsUpdatePassMinutes
         $report = Get-VmSentinel -Output $answer.Output -Name 'WU'
         if ($null -eq $report -or $null -eq (Get-OptionalProperty -InputObject $report -Name 'remaining') -or
             $null -eq (Get-OptionalProperty -InputObject $report -Name 'installed') -or $null -eq (Get-OptionalProperty -InputObject $report -Name 'rebootRequired')) {
@@ -1099,16 +1132,31 @@ function Invoke-VmWindowsUpdate {
         if ($entry.Failed -gt 0) {
             $Session.Warnings.Add("Windows Update, pass ${pass}: $($entry.Failed) update(s) konden niet worden geinstalleerd.")
         }
+        $diagnosis = @()
+        if ($entry.Installed -eq 0 -and ($entry.Remaining -gt 0 -or $entry.RebootRequired)) {
+            $diagnosis = @(Get-VmWindowsUpdateDiagnosisLine -Output $answer.Output)
+            foreach ($line in $diagnosis) {
+                Write-SafeLine "  vm: $line"
+            }
+        }
         if ($entry.RebootRequired) {
+            if ($afterRestart -and $entry.Installed -eq 0 -and $entry.Remaining -eq 0) {
+                $warning = "Windows Update, pass ${pass}: niets meer te doen, maar na een herstart staat er nog een herstart open; de lus stopt (voor sysprep volgt nog een herstart en een controle)."
+                Write-SafeLine "  WAARSCHUWING: $warning"
+                $Session.Warnings.Add($warning)
+                break
+            }
             Invoke-VmRestart -Session $Session
+            $afterRestart = $true
             continue
         }
+        $afterRestart = $false
         if ($entry.Installed -eq 0 -and $entry.Remaining -eq 0) {
             break
         }
         if ($entry.Installed -eq 0) {
             $message = "Windows Update maakt geen voortgang: pass $pass installeerde niets en er zijn er nog $($entry.Remaining) te doen (mislukt: $($entry.Failed))."
-            throw (New-VmStepFailure -Message $message -Label 'windows-update' -ExitCode $null -Tail @(Get-ShortText -Text $message -MaxLength 220))
+            throw (New-VmStepFailure -Message $message -Label 'windows-update' -ExitCode $null -Tail (@(Get-ShortText -Text $message -MaxLength 220) + $diagnosis))
         }
     }
     # De regel van de samenvatting, met daaronder per pass de lijst van wat er is geinstalleerd (KB-nummer en titel) als geneste punten: de regel is een punt van de lijst

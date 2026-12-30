@@ -81,6 +81,12 @@ function New-World {
         InstallError = $null
         InstallRebootRequired = $false
         InstallerSettings = $null
+        InstallerRebootAnswer = $false
+        RegistryValues = @{}
+        CbsInProgress = $false
+        PendingPackages = @()
+        History = @()
+        BootTime = [datetime] '2026-12-30 10:00:00'
         Calls = (New-Object System.Collections.ArrayList)
     }
     foreach ($key in $Override.Keys) { $world[$key] = $Override[$key] }
@@ -97,6 +103,11 @@ function New-FakeSession {
         [void] $world.Calls.Add('Search ' + $Criteria)
         if ($null -ne $world.SearchError) { throw (New-ComError $world.SearchError) }
         return [pscustomobject]@{ ResultCode = $world.SearchResultCode; Updates = @($world.Updates) }
+    }
+    Add-Member -InputObject $searcher -MemberType ScriptMethod -Name GetTotalHistoryCount -Value { return @($global:UpdateWorld.History).Count }
+    Add-Member -InputObject $searcher -MemberType ScriptMethod -Name QueryHistory -Value {
+        param($Start, $Count)
+        return @($global:UpdateWorld.History | Select-Object -Skip $Start -First $Count)
     }
     Add-Member -InputObject $session -MemberType ScriptMethod -Name CreateUpdateSearcher -Value { return $searcher }.GetNewClosure()
 
@@ -118,7 +129,9 @@ function New-FakeSession {
     }
 
     Add-Member -InputObject $session -MemberType ScriptMethod -Name CreateUpdateInstaller -Value {
-        $installer = [pscustomobject]@{ Updates = $null; ClientApplicationID = ''; AllowSourcePrompts = $true; ForceQuiet = $false }
+        $answer = $global:UpdateWorld.InstallerRebootAnswer
+        if ($answer -is [string]) { throw 'de installer is niet te lezen' }
+        $installer = [pscustomobject]@{ Updates = $null; ClientApplicationID = ''; AllowSourcePrompts = $true; ForceQuiet = $false; RebootRequiredBeforeInstallation = $answer }
         Add-Member -InputObject $installer -MemberType ScriptMethod -Name Install -Value {
             $world = $global:UpdateWorld
             $items = @($this.Updates.Items)
@@ -167,18 +180,26 @@ function New-Provider {
         param($Path)
         if ($Path -like '*Auto Update\RebootRequired') { return [bool] $w.WuKey }
         if ($Path -like '*Component Based Servicing\RebootPending') { return [bool] $w.CbsKey }
+        if ($Path -like '*Component Based Servicing\RebootInProgress') { return [bool] $w.CbsInProgress }
         return $false
     }.GetNewClosure()
+    $p['GetRegistrySubKeyNames'] = {
+        param($Path)
+        if ($Path -like '*Component Based Servicing\PackagesPending') { return , @($w.PendingPackages) }
+        return , @()
+    }.GetNewClosure()
+    $p['GetBootTime'] = { return $w.BootTime }.GetNewClosure()
     $p['GetRegistryValue'] = {
         param($Key, $Name)
         if ($Name -eq 'AutoDownload') { return $w.StoreValue }
-        return $null
+        return , $w.RegistryValues[$Name]
     }.GetNewClosure()
     $p['SetRegistryValue'] = {
         param($Key, $Name, $Value)
         [void] $w.Calls.Add('SetRegistryValue ' + $Name + '=' + $Value)
         if ($w.StoreFails) { throw 'schrijven mislukt' }
-        if (-not $w.StoreIgnored) { $w.StoreValue = $Value }
+        if ($w.StoreIgnored) { return }
+        if ($Name -eq 'AutoDownload') { $w.StoreValue = $Value } else { $w.RegistryValues[$Name] = $Value }
     }.GetNewClosure()
     return $p
 }
@@ -242,7 +263,7 @@ Invoke-ImageTest -Name 'Update-Windows: alleen COM via New-Object -ComObject (Mi
     foreach ($progId in $progIds) { Assert-True ($progId -like 'Microsoft.Update.*') "alleen de objecten van de Windows Update Agent: $progId" }
     Assert-True ($code -notmatch '(?i)Read-Host|-Credential|Get-Credential|PauseBeforeExit') 'niets dat een vraag kan stellen'
     Assert-True ($code -notmatch '(?i)IsForced') 'IsForced (opnieuw installeren) wordt nooit gezet'
-    foreach ($provider in 'IsElevated', 'GetService', 'SetStartType', 'StartService', 'NewSession', 'NewCollection', 'SystemRebootRequired', 'RegistryKeyExists', 'GetRegistryValue', 'SetRegistryValue') {
+    foreach ($provider in 'IsElevated', 'GetService', 'SetStartType', 'StartService', 'NewSession', 'NewCollection', 'SystemRebootRequired', 'RegistryKeyExists', 'GetRegistrySubKeyNames', 'GetBootTime', 'GetRegistryValue', 'SetRegistryValue') {
         Assert-True ($text -match ("\`$p\['" + $provider + "'\]")) "provider $provider bestaat"
     }
     Assert-True ($text -match "\`$script:ServiceNames = @\('wuauserv', 'bits', 'cryptsvc', 'usosvc'\)") 'wuauserv, bits en cryptsvc (en usosvc) blijven beschikbaar'
@@ -289,6 +310,7 @@ Invoke-ImageTest -Name 'Update-Windows: zonder -Apply zoekt het alleen en wijzig
     Assert-Equal 0 @(Get-Calls $world 'SetStartType*').Count 'geen dienst aangepast'
     Assert-True ($run.Text -match 'PLAN: dienst wuauserv staat uit \(Disabled\)') 'het plan noemt de dienst die uit staat'
     Assert-True ($run.Text -match 'PLAN: Store-autoupdate uitzetten: .*AutoDownload = 2 \(nu afwezig\)') 'het plan noemt de Store-autoupdate'
+    Assert-True ($run.Text -match 'PLAN: automatische updates uitzetten: .*NoAutoUpdate = 1 \(nu afwezig\)') 'het plan noemt de automatische updates'
     Assert-Equal 0 @(Get-Calls $world 'SetRegistryValue*').Count 'het plan schrijft niets in het register'
     Assert-True ($run.Text -match 'Gevonden: 7 update\(s\); uitgesloten \(titel of verborgen\): 3; open: 4; in deze pas: 2') ('de telling: ' + $run.Text)
     Assert-True ($run.Text -match 'PLAN: installeren 1/2: Cumulative Update for Windows 11 \(KB1000001\)') 'een update die het zou installeren'
@@ -315,7 +337,7 @@ Invoke-ImageTest -Name 'Update-Windows: een pas met -Apply: diensten, EULA allee
     Assert-Equal 'SetStartType usosvc Manual' @(Get-Calls $world 'SetStartType*')[0] 'een dienst die uit stond gaat op Manual'
     Assert-Equal 'StartService wuauserv,StartService usosvc' ((Get-Calls $world 'StartService*') -join ',') 'alleen de diensten die niet draaiden zijn gestart (bits draaide al)'
     Assert-Equal 'AcceptEula Update C met licentie (KB2000003)' ((Get-Calls $world 'AcceptEula*') -join ',') 'alleen de update met een EULA'
-    Assert-Equal 'SetRegistryValue AutoDownload=2' @(Get-Calls $world 'SetRegistryValue*')[0] 'de Store-autoupdate gaat uit'
+    Assert-Equal 'SetRegistryValue AutoDownload=2,SetRegistryValue NoAutoUpdate=1' ((Get-Calls $world 'SetRegistryValue*') -join ',') 'de Store-autoupdate en de automatische updates gaan uit'
     Assert-Equal 'Download 2' @(Get-Calls $world 'Download*')[0] 'alleen de twee die nog niet gedownload waren'
     Assert-Equal 'Install 3' @(Get-Calls $world 'Install*')[0] 'alle drie geinstalleerd'
     Assert-True ([bool] $world.InstallerSettings.Quiet) 'ForceQuiet staat aan'
@@ -517,7 +539,7 @@ Invoke-ImageTest -Name 'Update-Windows: de Store-autoupdate gaat uit voor het zo
     $world = New-World @{ StoreValue = 2; Updates = @((New-FakeUpdate 'Update (KB9100002)')) }
     $run = Invoke-Update -World $world -Parameters @{ Apply = $true }
     Assert-Counts $run 1 0 0 $false 'de waarde was al 2'
-    Assert-Equal 0 @(Get-Calls $world 'SetRegistryValue*').Count 'dan wordt er niets geschreven'
+    Assert-Equal 0 @(Get-Calls $world 'SetRegistryValue AutoDownload*').Count 'dan wordt er niets geschreven'
     Assert-True ($run.Text -match 'OK: Store-autoupdate staat al uit') 'de uitvoer zegt het'
 
     $world = New-World @{ StoreValue = 4; Updates = @((New-FakeUpdate 'Update (KB9100003)')) }
@@ -530,6 +552,88 @@ Invoke-ImageTest -Name 'Update-Windows: de Store-autoupdate gaat uit voor het zo
     $world = New-World @{ StoreIgnored = $true; Updates = @((New-FakeUpdate 'Update (KB9100005)')) }
     Assert-ErrorLine (Invoke-Update -World $world -Parameters @{ Apply = $true }) 'store-policy-failed' 'de waarde blijft niet staan'
     Assert-Equal 0 @(Get-Calls $world 'Search*').Count 'er is niet gezocht'
+}
+
+Invoke-ImageTest -Name 'Update-Windows: automatische updates gaan uit (NoAutoUpdate = 1) voor het zoeken; staat het al zo, dan wordt er niets geschreven, en lukt het niet, dan stopt het script' -Action {
+    $world = New-World @{ Updates = @((New-FakeUpdate 'Update (KB9200001)')) }
+    $run = Invoke-Update -World $world -Parameters @{ Apply = $true }
+    Assert-Equal 1 $world.RegistryValues['NoAutoUpdate'] 'NoAutoUpdate is 1'
+    $order = @($world.Calls | ForEach-Object { ($_ -split '=')[0] })
+    Assert-True ($order.IndexOf('SetRegistryValue NoAutoUpdate') -lt $order.IndexOf('Search IsInstalled')) 'voor het zoeken'
+
+    $world = New-World @{ RegistryValues = @{ NoAutoUpdate = 1 }; Updates = @((New-FakeUpdate 'Update (KB9200002)')) }
+    $run = Invoke-Update -World $world -Parameters @{ Apply = $true }
+    Assert-True ($run.Text -match 'OK: automatische updates staan al uit') 'de uitvoer zegt het'
+    Assert-Equal 0 @(Get-Calls $world 'SetRegistryValue NoAutoUpdate*').Count 'dan wordt er niets geschreven'
+
+    $world = New-World @{ Updates = @((New-FakeUpdate 'Update (KB9200003)')) }
+    $providers = New-Provider $world
+    $write = $providers['SetRegistryValue']
+    $providers['SetRegistryValue'] = { param($Key, $Name, $Value) if ($Name -eq 'NoAutoUpdate') { throw 'schrijven mislukt' }; & $write $Key $Name $Value }.GetNewClosure()
+    Assert-ErrorLine (Invoke-Update -World $world -Parameters @{ Apply = $true; Providers = $providers }) 'au-policy-failed' 'het schrijven mislukt'
+    Assert-Equal 0 @(Get-Calls $world 'Search*').Count 'er is niet gezocht'
+}
+
+Invoke-ImageTest -Name 'Update-Windows: met -AfterRestart blokkeert een herstart die blijft staan niet als WUA er zelf vooraf geen vraagt; vraagt de installer er wel een, of is hij niet te lezen, dan wel' -Action {
+    $world = New-World @{ CbsKey = $true; Updates = @((New-FakeUpdate 'Update (KB9300001)')) }
+    $run = Invoke-Update -World $world -Parameters @{ Apply = $true; AfterRestart = $true }
+    Assert-Counts $run 1 0 0 $true 'de update is geinstalleerd, de herstart staat er nog'
+    Assert-True ($run.Text -match 'WAARSCHUWING: na een herstart wacht er nog een herstart \(sleutel-cbs\)') 'met een waarschuwing'
+    Assert-True ($run.Text -match 'DIAGNOSE herstart: redenen sleutel-cbs; installer vraagt vooraf een herstart: nee') 'en de redenen'
+
+    foreach ($case in @(@{ Name = 'installer vraagt een herstart'; Answer = $true; Text = 'ja' }, @{ Name = 'installer niet te lezen'; Answer = 'onleesbaar'; Text = 'onbekend' })) {
+        $world = New-World @{ CbsKey = $true; InstallerRebootAnswer = $case.Answer; Updates = @((New-FakeUpdate 'Update (KB9300002)')) }
+        $run = Invoke-Update -World $world -Parameters @{ Apply = $true; AfterRestart = $true }
+        Assert-Counts $run 0 0 1 $true $case.Name
+        Assert-Equal 0 @(Get-Calls $world 'Install*').Count ($case.Name + ': niets geinstalleerd')
+        Assert-True ($run.Text -match ('HERSTART NODIG \(sleutel-cbs\)')) ($case.Name + ': herstart nodig')
+        Assert-True ($run.Text -match ('vraagt vooraf een herstart: ' + $case.Text)) ($case.Name + ': wat de installer zei')
+    }
+
+    $world = New-World @{ Updates = @((New-FakeUpdate 'Update (KB9300003)')) }
+    $run = Invoke-Update -World $world -Parameters @{ Apply = $true; AfterRestart = $true }
+    Assert-Counts $run 1 0 0 $false 'zonder wachtende herstart maakt -AfterRestart niets uit'
+    Assert-True ($run.Text -notmatch 'DIAGNOSE') 'en er is geen diagnose'
+}
+
+Invoke-ImageTest -Name 'Update-Windows: de diagnose noemt de wachtende pakketten, de bestandsacties zonder gebruikersnaam, het beleid en de geschiedenis; wat niet te lezen is, staat er zo en maakt de pas niet stuk' -Action {
+    $history = @(1..7 | ForEach-Object { [pscustomobject]@{ Date = ([datetime] '2026-12-30 09:00:00').AddMinutes(-$_); Operation = 1; ResultCode = 2; ClientApplicationID = 'UpdateOrchestrator'; Title = 'Update ' + $_ } })
+    # Het pad in delen: de hygienetoets weigert elk persoonlijk pad in een bestand van image/, ook een verzonnen pad.
+    $users = 'C:\' + 'Users'
+    $world = New-World @{
+        CbsKey = $true
+        CbsInProgress = $true
+        PendingPackages = @('Package_1', 'Package_2', 'Package_3', 'Package_4')
+        RegistryValues = @{ PendingFileRenameOperations = @(('\??\' + $users + '\jan.jansen\AppData\Local\Temp\x.dll'), '', '!\??\C:\Windows\Temp\y.dll', '\??\C:\Windows\z.dll') }
+        History = $history
+        Updates = @((New-FakeUpdate 'Update (KB9400001)'))
+    }
+    $run = Invoke-Update -World $world -Parameters @{ Apply = $true }
+    Assert-Counts $run 0 0 1 $true 'herstart eerst'
+    Assert-True ($run.Text -match 'DIAGNOSE herstart: .*opgestart 2026-12-30T10:00:00Z') 'de opstarttijd'
+    Assert-True ($run.Lines -contains 'DIAGNOSE cbs: RebootInProgress ja; PackagesPending 4: Package_1, Package_2, Package_3') 'de pakketten, hoogstens drie'
+    Assert-True ($run.Lines -contains ('DIAGNOSE bestandsacties bij herstart: 2: ' + $users + '\[naam]\AppData\Local\Temp\x.dll, C:\Windows\Temp\y.dll')) 'de bronnen zonder gebruikersnaam'
+    Assert-True ($run.Text -notmatch 'jansen') 'geen gebruikersnaam'
+    Assert-True ($run.Lines -contains 'DIAGNOSE beleid: NoAutoUpdate 1') 'het beleid dat dit script net zette'
+    $entries = @($run.Lines | Where-Object { $_.StartsWith('DIAGNOSE geschiedenis: ') })
+    Assert-Equal 5 $entries.Count 'de vijf nieuwste regels van de geschiedenis'
+    Assert-Equal 'DIAGNOSE geschiedenis: 2026-12-30T08:59Z code 2 installatie door UpdateOrchestrator: Update 1' $entries[0] 'de vorm'
+
+    $world = New-World @{ CbsKey = $true; Updates = @((New-FakeUpdate 'Update (KB9400002)')) }
+    $providers = New-Provider $world
+    $providers['GetRegistrySubKeyNames'] = { throw 'geen toegang' }
+    $providers['GetBootTime'] = { throw 'geen WMI' }
+    $providers['NewSession'] = {
+        $session = New-FakeSession
+        $searcher = $session.CreateUpdateSearcher()
+        Add-Member -InputObject $searcher -MemberType ScriptMethod -Name GetTotalHistoryCount -Value { throw 'geen geschiedenis' } -Force
+        return $session
+    }
+    $run = Invoke-Update -World $world -Parameters @{ Apply = $true; Providers = $providers }
+    Assert-Counts $run 0 0 1 $true 'de pas slaagt'
+    Assert-True ($run.Text -match 'opgestart niet te lezen') 'de opstarttijd'
+    Assert-True ($run.Lines -contains 'DIAGNOSE cbs: niet te lezen') 'cbs'
+    Assert-True ($run.Lines -contains 'DIAGNOSE geschiedenis: niet te lezen') 'de geschiedenis'
 }
 
 Invoke-ImageTest -Name 'Update-Windows: -Apply eist een beheerder en een plan niet' -Action {

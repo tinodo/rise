@@ -56,19 +56,23 @@ function Get-Snapshot {
     return $snapshot
 }
 
-# Het aantal gebeurtenissen per logboek (-1 als het logboek niet bestaat). Het loopt vanzelf op; leegmaken zou het laten dalen.
-function Get-LogCounts {
-    $counts = [ordered]@{}
+# Per logboek het aantal gebeurtenissen (-1 als het logboek niet bestaat) en de nieuwste gebeurtenis. Leegmaken haalt die nieuwste weg. Het
+# aantal bewijst niets: een vol, rondlopend logboek laat de oudste vallen en kan tijdens het plan dus ook dalen (gemeten op de runner).
+function Get-LogState {
+    $state = [ordered]@{}
     foreach ($name in (Get-Names $data.eventLogs.clear)) {
+        $count = [int64] -1
+        $newest = $null
         try {
-            $log = Get-WinEvent -ListLog $name -ErrorAction Stop
-            $counts[$name] = [int64] $log.RecordCount
+            $count = [int64] (Get-WinEvent -ListLog $name -ErrorAction Stop).RecordCount
+            $newest = Get-WinEvent -LogName $name -MaxEvents 1 -ErrorAction Stop
         }
         catch {
-            $counts[$name] = [int64] -1
+            $newest = $null
         }
+        $state[$name] = @{ Count = $count; Newest = $newest }
     }
-    return $counts
+    return $state
 }
 
 function Get-ListedNames {
@@ -86,7 +90,7 @@ Invoke-ImageTest -Name 'Live: Lockdown.ps1 -Plan leest de runner, meldt wat van 
     "Runner: $($os.Caption), build $($os.BuildNumber), Windows PowerShell $($PSVersionTable.PSVersion)" | Out-Host
 
     $before = Get-Snapshot
-    $logsBefore = Get-LogCounts
+    $logsBefore = Get-LogState
     $workspace = New-TestWorkspace
     try {
         $emptyTemp = Join-Path $workspace 'Temp'
@@ -144,11 +148,16 @@ Invoke-ImageTest -Name 'Live: Lockdown.ps1 -Plan leest de runner, meldt wat van 
     foreach ($key in $before.Keys) {
         Assert-Equal $before[$key] $after[$key] "het plan heeft niets veranderd aan: $key"
     }
-    $logsAfter = Get-LogCounts
+    $logsAfter = Get-LogState
     foreach ($name in $logsBefore.Keys) {
-        Assert-True ($logsAfter[$name] -ge $logsBefore[$name]) "het logboek $name is niet leeggemaakt (voor $($logsBefore[$name]), na $($logsAfter[$name]))"
+        $marker = $logsBefore[$name].Newest
+        Assert-True ($logsBefore[$name].Count -le 0 -or $null -ne $marker) "de nieuwste gebeurtenis van $name is voor het plan gelezen"
+        if ($null -eq $marker) { continue }
+        $still = @(Get-WinEvent -LogName $name -FilterXPath "*[System[EventRecordID=$($marker.RecordId)]]" -ErrorAction SilentlyContinue |
+                Where-Object { $_.TimeCreated -eq $marker.TimeCreated })
+        Assert-True ($still.Count -ge 1) "het logboek $name is niet leeggemaakt (gebeurtenis $($marker.RecordId) van voor het plan is weg)"
     }
-    "Runner, logboeken: voor en na het plan: $(@($logsBefore.Keys | ForEach-Object { $_ + '=' + $logsBefore[$_] + '>' + $logsAfter[$_] }) -join '; ')" | Out-Host
+    "Runner, logboeken: voor en na het plan: $(@($logsBefore.Keys | ForEach-Object { $_ + '=' + $logsBefore[$_].Count + '>' + $logsAfter[$_].Count }) -join '; ')" | Out-Host
 }
 
 Invoke-ImageTest -Name 'Live: deze toets roept geen enkele opdracht aan die de runner verandert' -Action {

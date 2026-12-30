@@ -79,6 +79,7 @@ function Get-FakeRunResult {
                 foreach ($item in @($report.items)) { $extra.Add('GEINSTALLEERD ' + $(if ($item.kb) { $item.kb } else { '-' }) + ' | ' + $item.title) }
             }
             if ($report.ContainsKey('more')) { $extra.Add('GEINSTALLEERD +' + $report.more + ' meer') }
+            if ($report.ContainsKey('lines')) { foreach ($line in @($report.lines)) { $extra.Add($line) } }
             $extra.Add(('RISE-WU {"installed":' + $report.installed + ',"failed":' + $report.failed + ',"remaining":' + $report.remaining + ',"rebootRequired":' + ([string] $report.reboot).ToLowerInvariant() + '}'))
             # Update-Windows.ps1 schrijft zelf ook EXIT=<code> achter de resultaatregel; het omhulsel zet er zijn eigen regels achter.
             $extra.Add('EXIT=0')
@@ -1361,6 +1362,8 @@ function Remove-Item {
         $script1 = @($script:Vm.ScriptTexts | Where-Object { $_ -match 'windows-update, pass 1' })[0]
         Assert-True ($script1 -match "-Apply -ExcludeTitle '\*Preview\*','\*Feature update\*' -Limit 100 -AcceptEula") 'de uitsluitingen en de limiet van het sjabloon van Image Builder, en -AcceptEula: zonder slaat Update-Windows.ps1 een update met een gebruiksrechtovereenkomst over en telt die als nog te doen'
         Assert-True ($script1 -match 'Get-FileHash' -and $script1 -match [regex]::Escape(('e' * 64))) 'het script wordt met een controlesom opgehaald'
+        $script2 = @($script:Vm.ScriptTexts | Where-Object { $_ -match 'windows-update, pass 2' })[0]
+        Assert-True ($script1 -notmatch '-AfterRestart' -and $script2 -match '-AcceptEula -AfterRestart') 'de pass na een herstart krijgt -AfterRestart, de eerste niet'
         Assert-True ($session.Notes -match 'Windows Update: 2 pass' -and $session.Warnings.Count -eq 0) 'de samenvatting krijgt een regel en er is geen waarschuwing'
 
         # Een pass die iets installeerde sluit de lus niet, ook niet als remaining 0 is: remaining is dan een aftrekking en geen nieuwe zoekactie.
@@ -1399,6 +1402,33 @@ function Remove-Item {
         $session = New-Session
         $session.BootTime = Get-VmBootTime -Session $session
         Assert-Failure -Action { Invoke-VmWindowsUpdate -Session $session -Step $updateStep } 'geen regel RISE-WU' 'zonder resultaatregel van Update-Windows.ps1'
+    }
+
+    Invoke-ImageTest -Name 'Windows Update: een pass die niets installeert meldt waarom (in het log en bij een mislukking in de stapfout); blijft na een herstart alleen nog een herstart open, dan stopt de lus met een waarschuwing' -Action {
+        $refused = @{ installed = 0; failed = 0; remaining = 3; reboot = $true; lines = @(
+                'HERSTART NODIG (sleutel-cbs): niets geinstalleerd. Herstart de VM en draai het script opnieuw.',
+                'DIAGNOSE cbs: RebootInProgress nee; PackagesPending 1: Package_00000000-0000-0000-0000-000000000123') }
+        New-VmFake -Options @{ WuPasses = @($refused) }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        $script:WuRecord = $null
+        $captured = Invoke-Capture -Action { try { Invoke-VmWindowsUpdate -Session $session -Step $updateStep } catch { $script:WuRecord = $_; throw } }
+        Assert-True ($captured.Error -match 'na 3 passes niet klaar') ('blijft de herstart wachten, dan mislukt de stap: ' + $captured.Error)
+        Assert-True ($captured.Output -match '(?m)^  vm: HERSTART NODIG \(sleutel-cbs\)' -and $captured.Output -match '(?m)^  vm: DIAGNOSE cbs: RebootInProgress nee') 'de redenen staan in het log'
+        $tail = @((Get-VmStepFailure -ErrorRecord $script:WuRecord).Tail)
+        Assert-True ($tail -contains 'DIAGNOSE cbs: RebootInProgress nee; PackagesPending 1: Package_<id>') ('en in de stapfout, zonder ID: ' + ($tail -join ' / '))
+        $passTexts = @($script:Vm.ScriptTexts | Where-Object { $_ -match 'RISE-STEP \{"name":"windows-update' })
+        Assert-True ($passTexts.Count -eq 3 -and $passTexts[1] -match '-AfterRestart' -and $passTexts[2] -match '-AfterRestart') 'na elke herstart met -AfterRestart'
+
+        New-VmFake -Options @{ WuPasses = @(@{ installed = 1; failed = 0; remaining = 0; reboot = $true }, @{ installed = 0; failed = 0; remaining = 0; reboot = $true }) }
+        Set-FakeAz
+        $session = New-Session
+        $session.BootTime = Get-VmBootTime -Session $session
+        $reports = @(Invoke-VmWindowsUpdate -Session $session -Step $updateStep)
+        Assert-Equal 2 $reports.Count 'na de herstart is er niets meer te doen: geen derde pass'
+        Assert-Equal 1 $script:Vm.Restarts 'en geen tweede herstart in de lus'
+        Assert-True (($session.Warnings -join ' ') -match 'na een herstart staat er nog een herstart open') 'met een waarschuwing'
     }
 
     Invoke-ImageTest -Name 'Windows Update: de samenvatting krijgt onder de regel van de passes per pass de lijst van geinstalleerde updates (KB-nummer en titel), zonder ID''s en zonder opmaaktekens' -Action {
