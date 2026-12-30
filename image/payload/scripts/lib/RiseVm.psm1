@@ -29,7 +29,41 @@ $script:RisePattern = @{
     StartPath    = '\A[^\\/:*?<>|"][^:*?<>|"]*\z'
     VersionText  = '\A[A-Za-z0-9._+-]{1,40}\z'
     TenantId     = '\A[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\z'
+    NetworkName  = '\A[a-z][a-z0-9-]{1,38}[a-z0-9]\z'
+    Fqdn         = '\A([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?\z'
+    Ipv4         = '\A(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}\z'
+    KeywordId    = '\A\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}\z'
 }
+
+# Het netwerk van een examen (profielveld network.endpoints): de protocollen, doelen en poorten. Dezelfde waarden staan in
+# profile.schema.json en in de C#-code van de shell; de poorten van het beheer en van het delen van bestanden zijn nooit toegestaan.
+$script:RiseNetworkProtocols = @('http', 'https', 'tcp', 'udp')
+$script:RiseNetworkPurposes = @('license', 'service')
+$script:RiseForbiddenNetworkPorts = @(22, 23, 25, 53, 135, 137, 138, 139, 445, 3389, 5985, 5986)
+$script:RiseMaxNetworkEndpoints = 20
+$script:RiseMaxNetworkRules = 100
+
+# Wat een IPv4-adres van een eindpunt met tcp of udp niet mag zijn: eerst het platform, dan de rest. Een adres in een van deze
+# bereiken is geen openbaar internet. De waarden volgen RisePolicy.psm1 ($script:RiseNonPublicRanges) en profile.schema.json.
+$script:RiseIpv4Classes = @(
+    @{ Class = 'platform'; Net = '168.63.129.16'; Bits = 32; Text = 'de WireServer van Azure' },
+    @{ Class = 'platform'; Net = '169.254.169.254'; Bits = 32; Text = 'de metadata-service van Azure' },
+    @{ Class = 'link-local'; Net = '169.254.0.0'; Bits = 16; Text = 'een link-local-adres' },
+    @{ Class = 'loopback'; Net = '127.0.0.0'; Bits = 8; Text = 'een loopback-adres' },
+    @{ Class = 'private'; Net = '10.0.0.0'; Bits = 8; Text = 'een adres van een privenetwerk' },
+    @{ Class = 'private'; Net = '172.16.0.0'; Bits = 12; Text = 'een adres van een privenetwerk' },
+    @{ Class = 'private'; Net = '192.168.0.0'; Bits = 16; Text = 'een adres van een privenetwerk' },
+    @{ Class = 'private'; Net = '100.64.0.0'; Bits = 10; Text = 'een adres uit het gedeelde bereik 100.64.0.0/10' },
+    @{ Class = 'multicast'; Net = '224.0.0.0'; Bits = 4; Text = 'een multicast-adres' },
+    @{ Class = 'reserved'; Net = '0.0.0.0'; Bits = 8; Text = 'een gereserveerd adres' },
+    @{ Class = 'reserved'; Net = '240.0.0.0'; Bits = 4; Text = 'een gereserveerd adres' },
+    @{ Class = 'reserved'; Net = '192.0.0.0'; Bits = 24; Text = 'een gereserveerd adres' },
+    @{ Class = 'reserved'; Net = '192.0.2.0'; Bits = 24; Text = 'een adres uit een documentatiebereik' },
+    @{ Class = 'reserved'; Net = '192.88.99.0'; Bits = 24; Text = 'een gereserveerd adres' },
+    @{ Class = 'reserved'; Net = '198.18.0.0'; Bits = 15; Text = 'een adres uit het testbereik 198.18.0.0/15' },
+    @{ Class = 'reserved'; Net = '198.51.100.0'; Bits = 24; Text = 'een adres uit een documentatiebereik' },
+    @{ Class = 'reserved'; Net = '203.0.113.0'; Bits = 24; Text = 'een adres uit een documentatiebereik' }
+)
 
 # De hulpmiddelen voor toegankelijkheid die een profiel kan aanzetten (profielveld accessibility, plafond accessibility). Dezelfde
 # namen staan in applocker.json (accessibilityId), in profile.schema.json en in ceiling.schema.json; een test houdt ze gelijk.
@@ -525,10 +559,27 @@ function Test-RiseCeiling {
         return (Complete-RiseValidation $v)
     }
     foreach ($name in (Get-RisePropertyNames $Ceiling)) {
-        if (@('schemaVersion', 'packs', 'sites', 'accessibility') -cnotcontains $name) { Add-RiseReason $v 'ceiling-unknown-property' $name }
+        if (@('schemaVersion', 'packs', 'sites', 'accessibility', 'examNetwork') -cnotcontains $name) { Add-RiseReason $v 'ceiling-unknown-property' $name }
     }
     $version = Get-RisePropertyValue $Ceiling 'schemaVersion'
     if (-not (($version -is [int] -or $version -is [long]) -and $version -eq 1)) { Add-RiseReason $v 'ceiling-schema-version' }
+
+    # Staat het plafond eindpunten in het netwerk van het profiel toe (optioneel; zonder de eigenschap geldt none)?
+    $examNetworkBox = Get-RisePropertyBox $Ceiling 'examNetwork'
+    if ($examNetworkBox.Exists) {
+        if (-not (Test-RiseObject $examNetworkBox.Value)) {
+            Add-RiseReason $v 'ceiling-exam-network'
+        }
+        else {
+            foreach ($examNetworkName in (Get-RisePropertyNames $examNetworkBox.Value)) {
+                if ($examNetworkName -cne 'profileEndpoints') { Add-RiseReason $v 'ceiling-exam-network' $examNetworkName }
+            }
+            $profileEndpointsMode = Get-RisePropertyValue $examNetworkBox.Value 'profileEndpoints'
+            if ($profileEndpointsMode -isnot [string] -or @('allow', 'none') -cnotcontains $profileEndpointsMode) {
+                Add-RiseReason $v 'ceiling-exam-network' 'profileEndpoints'
+            }
+        }
+    }
 
     # De hulpmiddelen voor toegankelijkheid die een profiel mag aanzetten (optioneel; zonder de eigenschap geen enkel).
     $accessibilityBox = Get-RisePropertyBox $Ceiling 'accessibility'
@@ -572,6 +623,158 @@ function Test-RiseCeiling {
             -MaxCount 50 -TypeCode 'ceiling-sites' -CountCode 'ceiling-sites' -ItemCode 'ceiling-sites' -DuplicateCode 'ceiling-sites')
     foreach ($code in $inner.Reasons) { Add-RiseReason $v $code }
     return (Complete-RiseValidation $v)
+}
+
+# Staat het plafond eindpunten in het netwerk van het profiel toe (examNetwork.profileEndpoints)? Zonder examNetwork (een plafond
+# van een oudere bouw) geldt none: de bouw schrijft de eigenschap altijd, dus een plafond zonder staat niets toe.
+function Get-RiseExamNetworkMode {
+    [CmdletBinding()]
+    param([AllowNull()] $Ceiling)
+    $box = Get-RisePropertyBox $Ceiling 'examNetwork'
+    if (-not $box.Exists -or -not (Test-RiseObject $box.Value)) { return 'none' }
+    $mode = Get-RisePropertyValue $box.Value 'profileEndpoints'
+    if ($mode -is [string] -and $mode -ceq 'allow') { return 'allow' }
+    return 'none'
+}
+
+# Het bereik van een IPv4-adres als {Class, Text}, of $null als het een gewoon openbaar adres is. De klasse is platform,
+# link-local, loopback, private, multicast of reserved; Text is een korte omschrijving in gewone woorden.
+function Get-RiseIpv4AddressClass {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string] $Address)
+    $octets = $Address.Split('.')
+    if ($octets.Count -ne 4) { return $null }
+    $value = [int64] 0
+    foreach ($octet in $octets) { $value = ($value * 256) + [int64] $octet }
+    foreach ($range in $script:RiseIpv4Classes) {
+        $parts = ([string] $range.Net).Split('.')
+        $base = [int64] 0
+        foreach ($part in $parts) { $base = ($base * 256) + [int64] $part }
+        $size = [int64] [math]::Pow(2, 32 - [int] $range.Bits)
+        if ($value -ge $base -and $value -lt ($base + $size)) {
+            return [pscustomobject]@{ Class = [string] $range.Class; Text = [string] $range.Text }
+        }
+    }
+    return $null
+}
+
+# Controleert network.endpoints van het profiel en zet de redenen in $Validation. De codes beginnen met network- en de details
+# zijn korte Nederlandse zinnen. Een eindpunt is een naam, een host (http en https: een openbare FQDN; tcp en udp: een enkel
+# openbaar IPv4-adres), een protocol, een lijst poorten, een doel (license of service) en de applicaties uit apps van het
+# profiel waarvan de programma's het mogen gebruiken. Geen jokertekens, geen prive-, loopback-, link-local-, multicast- of
+# platformadres, geen beheerpoorten. Een FQDN bij tcp of udp kan de centrale Azure Firewall Basic niet toestaan: dat vraagt Standard
+# (een besluit van de eigenaar), dus het profiel weigert het. Geeft het aantal eindpunten dat het profiel noemt.
+function Test-RiseNetworkSection {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $Validation,
+        [AllowNull()] $Network,
+        [AllowEmptyCollection()][string[]] $ProfileApps = @()
+    )
+    if (-not (Test-RiseObject $Network)) {
+        Add-RiseReason $Validation 'network-type'
+        return 0
+    }
+    foreach ($name in (Get-RisePropertyNames $Network)) {
+        if ($name -cne 'endpoints') { Add-RiseReason $Validation 'network-property' $name }
+    }
+    $listBox = Get-RisePropertyBox $Network 'endpoints'
+    if (-not $listBox.Exists -or -not (Test-RiseArray $listBox.Value)) {
+        Add-RiseReason $Validation 'network-endpoints-type'
+        return 0
+    }
+    $endpoints = $listBox.Value
+    if ($endpoints.Count -gt $script:RiseMaxNetworkEndpoints) {
+        Add-RiseReason $Validation 'network-endpoint-count' ('' + $endpoints.Count + ' eindpunten, hoogstens ' + $script:RiseMaxNetworkEndpoints)
+    }
+    $knownProperties = @('name', 'host', 'protocol', 'ports', 'purpose', 'apps')
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($endpoint in $endpoints) {
+        if (-not (Test-RiseObject $endpoint)) {
+            Add-RiseReason $Validation 'network-endpoint-type'
+            continue
+        }
+        foreach ($property in (Get-RisePropertyNames $endpoint)) {
+            if ($knownProperties -cnotcontains $property) { Add-RiseReason $Validation 'network-endpoint-property' $property }
+        }
+        $name = Get-RisePropertyValue $endpoint 'name'
+        $label = '?'
+        if (-not (Test-RiseMatch $name $script:RisePattern.NetworkName)) {
+            Add-RiseReason $Validation 'network-endpoint-name' ('' + $name)
+        }
+        else {
+            $label = [string] $name
+            if (-not $seen.Add($label)) { Add-RiseReason $Validation 'network-endpoint-duplicate' $label }
+        }
+
+        $protocol = Get-RisePropertyValue $endpoint 'protocol'
+        $protocolOk = ($protocol -is [string]) -and ($script:RiseNetworkProtocols -ccontains $protocol)
+        if (-not $protocolOk) { Add-RiseReason $Validation 'network-endpoint-protocol' ($label + ': het protocol is http, https, tcp of udp') }
+        $purpose = Get-RisePropertyValue $endpoint 'purpose'
+        if (($purpose -isnot [string]) -or ($script:RiseNetworkPurposes -cnotcontains $purpose)) {
+            Add-RiseReason $Validation 'network-endpoint-purpose' ($label + ': het doel is license of service')
+        }
+
+        $hostText = Get-RisePropertyValue $endpoint 'host'
+        if ($protocolOk -and ($protocol -ceq 'http' -or $protocol -ceq 'https')) {
+            if (($hostText -isnot [string]) -or $hostText.Length -gt 253 -or -not (Test-RiseMatch $hostText $script:RisePattern.Fqdn)) {
+                Add-RiseReason $Validation 'network-host-fqdn' ($label + ': http en https vragen een openbare hostnaam in kleine letters (geen jokerteken, geen IP-adres)')
+            }
+        }
+        elseif ($protocolOk) {
+            if (($hostText -isnot [string]) -or $hostText.Length -eq 0) {
+                Add-RiseReason $Validation 'network-host-ipv4' ($label + ': tcp en udp vragen een enkel openbaar IPv4-adres')
+            }
+            elseif (Test-RiseMatch $hostText $script:RisePattern.Fqdn) {
+                Add-RiseReason $Validation 'network-host-fqdn-tcp-udp' ($label + ': een hostnaam bij tcp of udp kan alleen met Azure Firewall Standard (besluit van de eigenaar)')
+            }
+            elseif (-not (Test-RiseMatch $hostText $script:RisePattern.Ipv4) -or (@($hostText.Split('.') | Where-Object { [int] $_ -gt 255 }).Count -gt 0)) {
+                Add-RiseReason $Validation 'network-host-ipv4' ($label + ': tcp en udp vragen een enkel openbaar IPv4-adres (geen blok, geen jokerteken)')
+            }
+            else {
+                $class = Get-RiseIpv4AddressClass -Address $hostText
+                if ($null -ne $class) {
+                    Add-RiseReason $Validation ('network-address-' + $class.Class) ($label + ': ' + $hostText + ' is ' + $class.Text)
+                }
+            }
+        }
+
+        $portBox = Get-RisePropertyBox $endpoint 'ports'
+        if (-not $portBox.Exists -or -not (Test-RiseArray $portBox.Value) -or $portBox.Value.Count -lt 1 -or $portBox.Value.Count -gt 8) {
+            Add-RiseReason $Validation 'network-endpoint-ports' ($label + ': een tot acht poorten')
+        }
+        else {
+            $seenPorts = New-Object 'System.Collections.Generic.HashSet[int64]'
+            foreach ($port in $portBox.Value) {
+                if ((($port -isnot [int]) -and ($port -isnot [long])) -or $port -lt 1 -or $port -gt 65535) {
+                    Add-RiseReason $Validation 'network-endpoint-ports' ($label + ': een poort is een getal van 1 tot en met 65535')
+                    continue
+                }
+                if (-not $seenPorts.Add([int64] $port)) { Add-RiseReason $Validation 'network-endpoint-ports' ($label + ': poort ' + $port + ' staat dubbel') }
+                if ($script:RiseForbiddenNetworkPorts -contains [int] $port) {
+                    Add-RiseReason $Validation 'network-endpoint-port-forbidden' ($label + ': poort ' + $port + ' is niet toegestaan')
+                }
+            }
+        }
+
+        $appBox = Get-RisePropertyBox $endpoint 'apps'
+        if (-not $appBox.Exists -or -not (Test-RiseArray $appBox.Value) -or $appBox.Value.Count -lt 1 -or $appBox.Value.Count -gt 8) {
+            Add-RiseReason $Validation 'network-endpoint-apps' ($label + ': een tot acht applicaties')
+        }
+        else {
+            $seenApps = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+            foreach ($appId in $appBox.Value) {
+                if (-not (Test-RiseMatch $appId $script:RisePattern.AppId) -or -not $seenApps.Add([string] $appId)) {
+                    Add-RiseReason $Validation 'network-endpoint-apps' ($label + ': een applicatie-id klopt niet of staat dubbel')
+                    continue
+                }
+                if ($ProfileApps -cnotcontains [string] $appId) {
+                    Add-RiseReason $Validation 'network-app-not-in-profile' ($label + ': ' + $appId + ' staat niet in apps van het profiel')
+                }
+            }
+        }
+    }
+    return $endpoints.Count
 }
 
 # De startpagina is een https-adres met de standaardpoort (de code van RisePolicy weigert een andere poort).
@@ -629,7 +832,7 @@ function Test-RiseProfile {
         Add-RiseReason $v 'profile-null'
         return (Complete-RiseValidation $v)
     }
-    $known = @('schemaVersion', 'profileId', 'packs', 'apps', 'sites', 'startPage', 'tenantId', 'accessibility')
+    $known = @('schemaVersion', 'profileId', 'packs', 'apps', 'sites', 'startPage', 'tenantId', 'accessibility', 'network')
     foreach ($name in (Get-RisePropertyNames $Profile)) {
         if ($known -cnotcontains $name) {
             if ($name -match '(?i)arg|command|cmdline|param|option|env|script') {
@@ -685,6 +888,14 @@ function Test-RiseProfile {
     if (-not $ceilingCheck.Valid) {
         Add-RiseReason $v 'ceiling-invalid' ($ceilingCheck.Reasons -join ',')
         return (Complete-RiseValidation $v)
+    }
+    # Het netwerk van het examen: de vorm eerst (de applicaties moeten in apps van het profiel staan), dan of het plafond eindpunten toestaat.
+    $networkBox = Get-RisePropertyBox $Profile 'network'
+    if ($networkBox.Exists) {
+        $declaredEndpoints = Test-RiseNetworkSection -Validation $v -Network $networkBox.Value -ProfileApps $apps
+        if ($declaredEndpoints -gt 0 -and (Get-RiseExamNetworkMode -Ceiling $Ceiling) -cne 'allow') {
+            Add-RiseReason $v 'network-not-allowed' 'het plafond van dit image staat geen eindpunten in het profiel toe'
+        }
     }
     $ceilingAccessibility = @((Get-RisePropertyBox $Ceiling 'accessibility').Value | ForEach-Object { [string] $_ })
     foreach ($accessibilityId in $accessibilityOn) {
@@ -1821,7 +2032,7 @@ function ConvertTo-RiseFirewallAddressKey {
 # Een lijst adressen of poorten als een vaste tekst, om twee lijsten te vergelijken. Leeg betekent 'any'.
 function ConvertTo-RiseFirewallSetKey {
     [CmdletBinding()]
-    param([AllowNull()] $Values, [Parameter(Mandatory)][ValidateSet('address', 'port')][string] $Kind)
+    param([AllowNull()] $Values, [Parameter(Mandatory)][ValidateSet('address', 'port', 'keyword')][string] $Kind)
     $keys = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::Ordinal)
     foreach ($item in (ConvertTo-RiseFlatList $Values)) {
         foreach ($part in ([string] $item).Split(',')) {
@@ -1909,7 +2120,24 @@ function Get-RiseFirewallRuleDifferences {
     if ($null -ne $enabled -and ([string] $enabled) -ine 'True') { [void] $differences.Add('enabled') }
     if ((ConvertTo-RiseFirewallProtocolKey (Get-RiseAnyProperty $Expected @('protocol'))) -cne (ConvertTo-RiseFirewallProtocolKey (Get-RiseAnyProperty $Actual @('protocol')))) { [void] $differences.Add('protocol') }
     if ((ConvertTo-RiseFirewallSetKey (Get-RiseAnyProperty $Expected @('remotePort')) -Kind port) -cne (ConvertTo-RiseFirewallSetKey (Get-RiseAnyProperty $Actual @('remotePort')) -Kind port)) { [void] $differences.Add('remote-port') }
-    if ((ConvertTo-RiseFirewallSetKey (Get-RiseAnyProperty $Expected @('remoteAddress')) -Kind address) -cne (ConvertTo-RiseFirewallSetKey (Get-RiseAnyProperty $Actual @('remoteAddress')) -Kind address)) { [void] $differences.Add('remote-address') }
+    # Een regel met trefwoorden: Windows vult de adressen van de trefwoorden zelf in (een DNS-antwoord) en zet ze bij elke herstart weer
+    # leeg. De adressen van zo'n regel zijn dus nooit gelijk aan de vaste adressen van het plan. Dan telt alleen dat elk vast adres er
+    # nog bij staat en dat de regel naar dezelfde trefwoorden verwijst. Of die trefwoorden adressen hebben, controleert
+    # firewallKeywordsResolved.
+    $expectedKeywords = ConvertTo-RiseFirewallSetKey (Get-RiseAnyProperty $Expected @('remoteKeyword')) -Kind keyword
+    $actualKeywords = ConvertTo-RiseFirewallSetKey (Get-RiseAnyProperty $Actual @('remoteKeyword')) -Kind keyword
+    if ($expectedKeywords -cne $actualKeywords) { [void] $differences.Add('remote-keyword') }
+    $expectedAddresses = ConvertTo-RiseFirewallSetKey (Get-RiseAnyProperty $Expected @('remoteAddress')) -Kind address
+    $actualAddresses = ConvertTo-RiseFirewallSetKey (Get-RiseAnyProperty $Actual @('remoteAddress')) -Kind address
+    if ($expectedKeywords -cne 'any') {
+        if ($expectedAddresses -cne 'any') {
+            $actualSet = @($actualAddresses.Split(','))
+            foreach ($expectedAddress in $expectedAddresses.Split(',')) {
+                if ($actualSet -cnotcontains $expectedAddress) { [void] $differences.Add('remote-address'); break }
+            }
+        }
+    }
+    elseif ($expectedAddresses -cne $actualAddresses) { [void] $differences.Add('remote-address') }
     if ((ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $Expected @('program')) -Path) -cne (ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $Actual @('program')) -Path)) { [void] $differences.Add('program') }
     if ((ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $Expected @('service'))) -cne (ConvertTo-RiseFirewallBindingKey (Get-RiseAnyProperty $Actual @('service')))) { [void] $differences.Add('service') }
     if ((ConvertTo-RiseFirewallUserKey (Get-RiseAnyProperty $Expected @('localUser'))) -cne (ConvertTo-RiseFirewallUserKey (Get-RiseAnyProperty $Actual @('localUser')))) { [void] $differences.Add('local-user') }
@@ -1953,12 +2181,24 @@ function Test-RiseFirewallDetails {
 # (Get-NetFirewallSecurityFilter): Any, of de SDDL van de regel.
 function ConvertTo-RiseFirewallDetail {
     [CmdletBinding()]
-    param([Parameter(Mandatory)] $Rule, [AllowNull()] $Port, [AllowNull()] $Address, [AllowNull()] $Application, [AllowNull()] $Service, [AllowNull()] $Security = $null)
+    param(
+        [Parameter(Mandatory)] $Rule, [AllowNull()] $Port, [AllowNull()] $Address, [AllowNull()] $Application, [AllowNull()] $Service, [AllowNull()] $Security = $null,
+        [AllowNull()] $KeywordNames = $null
+    )
     $list = {
         param($Value)
         $texts = New-Object System.Collections.Generic.List[string]
         foreach ($item in (ConvertTo-RiseFlatList $Value)) { [void] $texts.Add([string] $item) }
         return , ([string[]] $texts.ToArray())
+    }
+    # De trefwoorden waar de regel naar verwijst, als hostnaam (kleine letters): de regel noemt alleen ID's, de tabel van de trefwoorden
+    # (Get-RiseKeywordTable, als hashtable van ID in hoofdletters naar hostnaam) geeft de naam. Een ID dat niet in de tabel staat, wordt unknown:<id>.
+    $keywordHosts = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($keywordId in (& $list (Get-RiseAnyProperty $Rule @('RemoteDynamicKeywordAddresses')))) {
+        $key = $keywordId.Trim().ToUpperInvariant()
+        if ($key.Length -eq 0) { continue }
+        if ($null -ne $KeywordNames -and $KeywordNames.ContainsKey($key)) { [void] $keywordHosts.Add(([string] $KeywordNames[$key]).ToLowerInvariant()) }
+        else { [void] $keywordHosts.Add('unknown:' + $key.ToLowerInvariant()) }
     }
     return [pscustomobject]@{
         Name          = [string] (Get-RiseAnyProperty $Rule @('Name'))
@@ -1968,6 +2208,7 @@ function ConvertTo-RiseFirewallDetail {
         Protocol      = [string] (Get-RiseAnyProperty $Port @('Protocol'))
         RemotePort    = (& $list (Get-RiseAnyProperty $Port @('RemotePort')))
         RemoteAddress = (& $list (Get-RiseAnyProperty $Address @('RemoteAddress')))
+        RemoteKeyword = [string[]] @($keywordHosts)
         Program       = [string] (Get-RiseAnyProperty $Application @('Program'))
         Service       = [string] (Get-RiseAnyProperty $Service @('Service'))
         LocalUser     = [string] (Get-RiseAnyProperty $Security @('LocalUser'))
@@ -1976,9 +2217,15 @@ function ConvertTo-RiseFirewallDetail {
 
 # De regels met hun filters (poort, adres, programma, service en beveiliging) als lijst voor Get-RiseFirewallRuleDifferences.
 # De filters komen per regel terug in een andere volgorde dan de regels (gemeten); InstanceID is de naam van de regel.
+# Keywords: de tabel van de trefwoorden (Get-RiseKeywordTable) als lijst; een regel noemt alleen de ID's van haar trefwoorden.
 function Get-RiseFirewallRuleDetails {
     [CmdletBinding()]
-    param([AllowNull()] $Rules)
+    param([AllowNull()] $Rules, [AllowNull()] $Keywords = $null)
+    $keywordNames = @{}
+    foreach ($row in (ConvertTo-RiseFlatList $Keywords)) {
+        $keywordId = ([string] (Get-RiseAnyProperty $row @('Id'))).Trim().ToUpperInvariant()
+        if ($keywordId.Length -gt 0) { $keywordNames[$keywordId] = [string] (Get-RiseAnyProperty $row @('Keyword')) }
+    }
     $details = New-Object System.Collections.Generic.List[object]
     $ruleList = @($Rules | Where-Object { $null -ne $_ })
     if ($ruleList.Count -eq 0) { return , $details.ToArray() }
@@ -1994,9 +2241,104 @@ function Get-RiseFirewallRuleDetails {
     foreach ($filter in @($ruleList | Get-NetFirewallSecurityFilter -ErrorAction Stop)) { $security[([string] $filter.InstanceID).ToLowerInvariant()] = $filter }
     foreach ($rule in $ruleList) {
         $id = ([string] $rule.InstanceID).ToLowerInvariant()
-        [void] $details.Add((ConvertTo-RiseFirewallDetail -Rule $rule -Port $port[$id] -Address $address[$id] -Application $application[$id] -Service $service[$id] -Security $security[$id]))
+        [void] $details.Add((ConvertTo-RiseFirewallDetail -Rule $rule -Port $port[$id] -Address $address[$id] -Application $application[$id] -Service $service[$id] -Security $security[$id] -KeywordNames $keywordNames))
     }
     return , $details.ToArray()
+}
+
+#endregion
+
+#region De host doet geen updates
+
+# De vaste kern die de probe altijd controleert, ook als de lockdown van de build er niets over vastlegde: de dienst van Windows Update en de
+# twee diensten van Edge Update (die ook WebView2 bijwerken), en de geplande taken van Edge Update en de updates van Office (Click-to-Run).
+# Een dienst of taak die er niet is, telt niet. De lockdown zet er meer uit (UsoSvc, de taken van Windows Update, de Update Orchestrator en
+# WaaSMedic); wat hij als uitgezet of al uit vastlegde (state\lockdown.json) controleert de probe ook, wat hij overslaat (skipped) niet.
+# BITS en Delivery Optimization staan er bewust niet in: Learn zegt dat BITS niet op Disabled hoort te staan, en Delivery Optimization gaat uit via beleid.
+$script:RiseHostUpdateServices = @('wuauserv', 'edgeupdate', 'edgeupdatem')
+$script:RiseHostUpdateTaskPatterns = @('\MicrosoftEdgeUpdate*', '\Microsoft\Office\Office Automatic Updates*', '\Microsoft\Office\Office Feature Updates*')
+
+# Wat de probe nodig heeft om te zien of de updates van de host uit staan: de staat van de lockdown (state\lockdown.json), het opstarttype van
+# de diensten uit de kern en uit de lockdown, en de staat van de geplande taken die bij de kern passen of die de lockdown uitzette. Alleen
+# opdrachten (Get-Service, Get-ScheduledTask) en het lezen van een JSON-bestand; ServiceReader (param($Name): {Name, StartType} of $null) en
+# TaskReader ({Path, Name, State} voor alle taken) zijn providers voor de tests.
+function Get-RiseHostUpdateState {
+    [CmdletBinding()]
+    param([scriptblock] $ServiceReader, [scriptblock] $TaskReader)
+    if ($null -eq $ServiceReader) {
+        $ServiceReader = {
+            param([string] $Name)
+            $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
+            if ($null -eq $service) { return $null }
+            return [pscustomobject]@{ Name = [string] $service.Name; StartType = [string] $service.StartType }
+        }
+    }
+    if ($null -eq $TaskReader) {
+        $TaskReader = {
+            foreach ($task in @(Get-ScheduledTask -ErrorAction Stop)) {
+                [pscustomobject]@{ Path = [string] $task.TaskPath; Name = [string] $task.TaskName; State = [string] $task.State }
+            }
+        }
+    }
+    $lockdown = Read-RiseJsonSafe -Path ([System.IO.Path]::Combine((Get-RisePath -Name State), 'lockdown.json'))
+    $serviceNames = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $taskNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $script:RiseHostUpdateServices) { [void] $serviceNames.Add($name) }
+    if (Test-RiseObject $lockdown) {
+        $steps = (Get-RisePropertyBox $lockdown 'steps').Value
+        if (Test-RiseArray $steps) {
+            foreach ($step in $steps) {
+                $stepName = [string] (Get-RisePropertyValue $step 'name')
+                if ($stepName -cne 'services' -and $stepName -cne 'tasks') { continue }
+                foreach ($listName in 'changed', 'unchanged') {
+                    foreach ($entry in (ConvertTo-RiseFlatList (Get-RisePropertyBox $step $listName).Value)) {
+                        if ($stepName -ceq 'services') { [void] $serviceNames.Add([string] $entry) }
+                        else { [void] $taskNames.Add([string] $entry) }
+                    }
+                }
+            }
+        }
+    }
+    $services = New-Object System.Collections.Generic.List[object]
+    foreach ($name in $serviceNames) {
+        $service = & $ServiceReader $name
+        if ($null -eq $service) { continue }
+        [void] $services.Add([pscustomobject]@{ Name = [string] (Get-RiseAnyProperty $service @('Name')); StartType = [string] (Get-RiseAnyProperty $service @('StartType')) })
+    }
+    $tasks = New-Object System.Collections.Generic.List[object]
+    foreach ($task in (ConvertTo-RiseFlatList (& $TaskReader))) {
+        $full = ([string] (Get-RiseAnyProperty $task @('Path'))) + ([string] (Get-RiseAnyProperty $task @('Name')))
+        $selected = $taskNames.Contains($full)
+        foreach ($pattern in $script:RiseHostUpdateTaskPatterns) {
+            if ($full -like $pattern) { $selected = $true }
+        }
+        if ($selected) { [void] $tasks.Add([pscustomobject]@{ Name = $full; State = [string] (Get-RiseAnyProperty $task @('State')) }) }
+    }
+    return [pscustomobject]@{ Lockdown = $lockdown; Services = [object[]] $services.ToArray(); Tasks = [object[]] $tasks.ToArray() }
+}
+
+# De controle zelf, zonder machine: waar als de lockdown van de build er is (met de stap services), en elke dienst en taak in State
+# (Get-RiseHostUpdateState) op Disabled staat. Zonder staat of zonder lockdown is het onwaar (fail-closed).
+function Test-RiseHostUpdatesOff {
+    [CmdletBinding()]
+    param([AllowNull()] $State)
+    if (-not (Test-RiseObject $State)) { return $false }
+    $lockdown = Get-RisePropertyValue $State 'Lockdown'
+    if (-not (Test-RiseObject $lockdown)) { return $false }
+    $steps = (Get-RisePropertyBox $lockdown 'steps').Value
+    if (-not (Test-RiseArray $steps)) { return $false }
+    $stepNames = @($steps | ForEach-Object { [string] (Get-RisePropertyValue $_ 'name') })
+    if ($stepNames -cnotcontains 'services') { return $false }
+    $services = (Get-RisePropertyBox $State 'Services').Value
+    $tasks = (Get-RisePropertyBox $State 'Tasks').Value
+    if (-not (Test-RiseArray $services) -or -not (Test-RiseArray $tasks)) { return $false }
+    foreach ($service in $services) {
+        if (([string] (Get-RisePropertyValue $service 'StartType')) -ine 'Disabled') { return $false }
+    }
+    foreach ($task in $tasks) {
+        if (([string] (Get-RisePropertyValue $task 'State')) -ine 'Disabled') { return $false }
+    }
+    return $true
 }
 
 #endregion
@@ -2097,6 +2439,28 @@ $script:RiseChecks = @(
             return [bool] $details.Ok
         }
     },
+    # De hosts in de regels (Edge-websites, KMS, ctldl, eindpunten) zijn trefwoorden met AutoResolve: Windows vult de adressen zelf in na een DNS-antwoord en wist ze bij elke herstart. Een regel zonder enig adres
+    # geldt niet (standaard dicht), dus de VM is pas gereed als elk verwacht trefwoord bestaat, AutoResolve heeft, een adres heeft en geen adres dat niet mag (een platformadres; bij een eindpunt van het profiel ook geen
+    # prive-adres). Meteen na een herstart is dit nog onwaar: de taak 'RISE Firewall Prehydrate' vult de adressen na ongeveer een minuut. Staat er geen lijst keywords in state\firewall-expected.json, dan is het onwaar.
+    @{ Name = 'firewallKeywordsResolved'; Code = 'firewall-keywords-empty'; Test = {
+            param($d)
+            # Zonder bestand met verwachte regels meldt firewallRulesMatch het al. Zonder lijst keywords telt alleen of een regel een trefwoord verwacht (dan is het bestand onvolledig).
+            if (-not (Test-RiseObject $d.FirewallExpected)) { return $true }
+            $keywordBox = Get-RisePropertyBox $d.FirewallExpected 'keywords'
+            if (-not $keywordBox.Exists) {
+                foreach ($detail in (ConvertTo-RiseFlatList (Get-RisePropertyBox $d.FirewallExpected 'details').Value)) {
+                    if ((ConvertTo-RiseFlatList (Get-RiseAnyProperty $detail @('remoteKeyword'))).Count -gt 0) { return $false }
+                }
+                return $true
+            }
+            if (-not (Test-RiseArray $keywordBox.Value)) { return $false }
+            if ($keywordBox.Value.Count -eq 0) { return $true }
+            if ($null -eq $d.FirewallKeywords) { return $false }
+            $states = Get-RiseKeywordStates -Expected $keywordBox.Value -Rows $d.FirewallKeywords
+            if ($states.Count -ne $keywordBox.Value.Count) { return $false }
+            return (@($states | Where-Object { $_.State -cne 'ok' }).Count -eq 0)
+        }
+    },
     @{ Name = 'appLockerRunning'; Code = 'applocker-not-running'; Test = {
             param($d)
             return ((([string] $d.AppLockerService)) -ieq 'Running')
@@ -2154,6 +2518,14 @@ $script:RiseChecks = @(
             $files = $d.PolicyFiles
             if (-not (Test-RiseObject $files) -or $null -eq $d.MachineRegistry) { return $false }
             return [bool] (Test-RisePolicyValues -Expected (Get-RisePropertyValue $files 'MachineExpected') -Actual $d.MachineRegistry -Scope 'machine')
+        }
+    },
+    # De host doet geen updates: de diensten en geplande taken van Windows Update, Edge Update en Office die de lockdown van de build uitzette (state\lockdown.json, stappen services en tasks), plus een vaste kern
+    # ($script:RiseHostUpdateServices en $script:RiseHostUpdateTaskPatterns), staan nog uit. De beleidswaarden (NoAutoUpdate, een WUServer die niet bestaat, Defender zonder updates) controleren policyFilesMatch en
+    # machinePolicyEffective al. Bestaat state\lockdown.json niet, dan is het onwaar. Of Windows Update Medic een dienst weer aanzet, is NIET GEMETEN: de probe laat dat dan zien.
+    @{ Name = 'hostUpdatesOff'; Code = 'host-updates-on'; Test = {
+            param($d)
+            return (Test-RiseHostUpdatesOff -State $d.HostUpdates)
         }
     },
     @{ Name = 'shellPresent'; Code = 'shell-mismatch'; Test = {
@@ -2267,7 +2639,7 @@ function Get-RiseReadiness {
     $errors = @{}
     $d = @{}
     foreach ($name in 'FirstBoot', 'Profile', 'Ceiling', 'ProfileHash', 'Applied', 'DeviceGuard', 'Listeners',
-        'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'AppLockerAccessibility', 'Shell', 'ShellValidation', 'EnforcementState', 'BootTime',
+        'FirewallProfiles', 'FirewallRules', 'FirewallExpected', 'FirewallKeywords', 'HostUpdates', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'AppLockerAccessibility', 'Shell', 'ShellValidation', 'EnforcementState', 'BootTime',
         'CommandLineAudit', 'CaptureLeftovers', 'BuildMarker', 'WindowsRevision') {
         $d[$name] = Invoke-RiseProvider -Providers $Providers -Name $name -Errors $errors
     }
@@ -2612,9 +2984,17 @@ function New-RiseDefaultProviders {
         foreach ($name in @($Names)) { [void] $wanted.Add([string] $name) }
         $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop |
                 Where-Object { $wanted.Contains([string] $_.Name) -and ([string] $_.Enabled) -eq 'True' -and ([string] $_.PolicyStoreSourceType) -ne 'Dynamic' })
-        return , (Get-RiseFirewallRuleDetails -Rules $rules)
+        # De regels noemen alleen de ID's van hun trefwoorden; de tabel geeft de hostnamen. Een tabel die niet te lezen is, geeft een lege lijst: de regel
+        # lijkt dan op een andere trefwoorden te wijzen en de vergelijking mislukt (fail-closed).
+        $keywordTable = @()
+        try { $keywordTable = @(Get-RiseKeywordTable) } catch { $keywordTable = @() }
+        return , (Get-RiseFirewallRuleDetails -Rules $rules -Keywords $keywordTable)
     }
     $p['FirewallExpected'] = { Read-RiseJsonSafe -Path (Get-RisePath -Name FirewallExpectedFile) }
+    # De tabel met trefwoorden (met de adressen die Windows er nu bij heeft) voor firewallKeywordsResolved.
+    $p['FirewallKeywords'] = { Get-RiseKeywordTable }
+    # De diensten en geplande taken van de updates van de host voor hostUpdatesOff.
+    $p['HostUpdates'] = { Get-RiseHostUpdateState }
     $p['AppLockerService'] = { [string] (Get-Service -Name 'AppIDSvc' -ErrorAction Stop).Status }
     $p['AppLockerStartType'] = { [string] (Get-Service -Name 'AppIDSvc' -ErrorAction Stop).StartType }
     $p['AppLockerHash'] = {
@@ -3883,12 +4263,35 @@ function Get-RiseExpectedFirewallNames {
     return , ([string[]] @($names))
 }
 
+# De trefwoorden die het plan maakt (stap CreateKeyword): per host het ID, en of het een strikt trefwoord is (een eindpunt van het
+# profiel: een adres in een prive- of platformbereik is dan nooit toegestaan). Gesorteerd op hostnaam. Staat in
+# state\firewall-expected.json (keywords); de probe en de taak die bij het opstarten de adressen vult, lezen het daar.
+function Get-RiseExpectedFirewallKeywords {
+    [CmdletBinding()]
+    param([AllowNull()] $Plan)
+    $byHost = New-Object 'System.Collections.Generic.SortedDictionary[string,object]' ([System.StringComparer]::Ordinal)
+    foreach ($item in (ConvertTo-RiseFlatList $Plan)) {
+        if (([string] (Get-RiseAnyProperty $item @('Operation'))) -cne 'CreateKeyword') { continue }
+        $hostName = [string] (Get-RiseAnyProperty $item @('Keyword'))
+        $id = [string] (Get-RiseAnyProperty $item @('Id'))
+        if (-not (Test-RiseMatch $hostName $script:RisePattern.Site) -or -not (Test-RiseMatch $id $script:RisePattern.KeywordId)) { continue }
+        $strict = ((Get-RiseAnyProperty $item @('Strict')) -eq $true)
+        $byHost[$hostName] = [ordered]@{ host = $hostName; id = $id; strict = $strict }
+    }
+    return , @($byHost.Values)
+}
+
 # Per regel die het plan maakt (stap CreateRule) wat er na het toepassen moet staan: richting, actie, protocol, adressen,
-# poorten en de binding aan een service, programma of gebruiker (SYSTEM). De probe vergelijkt de actieve regels hiermee
-# (state\firewall-expected.json).
+# trefwoorden, poorten en de binding aan een service, programma of gebruiker (SYSTEM). De probe vergelijkt de actieve regels
+# hiermee (state\firewall-expected.json). remoteKeyword noemt de hosts van de trefwoorden waar de regel naar verwijst.
 function Get-RiseExpectedFirewallRules {
     [CmdletBinding()]
     param([AllowNull()] $Plan)
+    $hostById = @{}
+    foreach ($item in (ConvertTo-RiseFlatList $Plan)) {
+        if (([string] (Get-RiseAnyProperty $item @('Operation'))) -cne 'CreateKeyword') { continue }
+        $hostById[([string] (Get-RiseAnyProperty $item @('Id'))).ToUpperInvariant()] = [string] (Get-RiseAnyProperty $item @('Keyword'))
+    }
     $byName = New-Object 'System.Collections.Generic.SortedDictionary[string,object]' ([System.StringComparer]::Ordinal)
     foreach ($item in (ConvertTo-RiseFlatList $Plan)) {
         if (([string] (Get-RiseAnyProperty $item @('Operation'))) -cne 'CreateRule') { continue }
@@ -3896,6 +4299,12 @@ function Get-RiseExpectedFirewallRules {
         if (-not (Test-RiseMatch $name $script:RisePattern.FirewallRule)) { continue }
         $addresses = New-Object System.Collections.Generic.List[string]
         foreach ($address in (ConvertTo-RiseFlatList (Get-RiseAnyProperty $item @('RemoteAddress')))) { [void] $addresses.Add([string] $address) }
+        $keywordHosts = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($keywordId in (ConvertTo-RiseFlatList (Get-RiseAnyProperty $item @('RemoteKeywordId')))) {
+            $key = ([string] $keywordId).ToUpperInvariant()
+            if ($hostById.ContainsKey($key)) { [void] $keywordHosts.Add($hostById[$key].ToLowerInvariant()) }
+            else { [void] $keywordHosts.Add('unknown:' + $key.ToLowerInvariant()) }
+        }
         $ports = New-Object System.Collections.Generic.List[string]
         foreach ($port in (ConvertTo-RiseFlatList (Get-RiseAnyProperty $item @('RemotePort')))) { [void] $ports.Add([string] $port) }
         $program = [string] (Get-RiseAnyProperty $item @('Program'))
@@ -3907,6 +4316,7 @@ function Get-RiseExpectedFirewallRules {
             action        = [string] (Get-RiseAnyProperty $item @('Action'))
             protocol      = [string] (Get-RiseAnyProperty $item @('Protocol'))
             remoteAddress = [string[]] $addresses.ToArray()
+            remoteKeyword = [string[]] @($keywordHosts)
             remotePort    = [string[]] $ports.ToArray()
             program       = $(if ($program) { $program } else { $null })
             service       = $(if ($service) { $service } else { $null })
@@ -3917,8 +4327,64 @@ function Get-RiseExpectedFirewallRules {
     return , @($byName.Values)
 }
 
-# Alle firewallregels van het profiel: base, de eindpunten van de pakketten in het profiel en de websites van het profiel
-# (Edge). Een pakket met eindpunten in pack.json maar zonder regelbestand is een fout: de applicatie zou stil zonder
+# De firewallregels van de eindpunten in het netwerk van het profiel (network.endpoints). Per eindpunt en per programma een regel
+# rise-net-<naam>-<n>: toestaan, uitgaand, TCP (http, https en tcp) of UDP, naar de host (een FQDN wordt een trefwoord) of het
+# IPv4-adres, op de poorten van het eindpunt, gebonden aan het programma: het startbestand van elke genoemde applicatie en de
+# kindprocessen van het pakket van die applicatie. Nooit aan elk programma. De regels zijn strikt: zelfs als een host later naar een
+# prive- of platformadres wijst, hoort dat bij geen toestemming (RisePolicy.psm1, Get-RiseFirewallPlan). Een profiel kent hoogstens
+# 100 zulke regels.
+function Get-RiseProfileNetworkRules {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $Network,
+        [Parameter(Mandatory)] $Resolved
+    )
+    $rules = New-Object System.Collections.Generic.List[object]
+    if (-not (Test-RiseObject $Network)) { return , @() }
+    $listBox = Get-RisePropertyBox $Network 'endpoints'
+    if (-not $listBox.Exists -or -not (Test-RiseArray $listBox.Value)) { return , @() }
+    foreach ($endpoint in $listBox.Value) {
+        $name = [string] (Get-RisePropertyValue $endpoint 'name')
+        $protocol = [string] (Get-RisePropertyValue $endpoint 'protocol')
+        $hostText = [string] (Get-RisePropertyValue $endpoint 'host')
+        $purpose = [string] (Get-RisePropertyValue $endpoint 'purpose')
+        $ports = New-Object System.Collections.Generic.List[int]
+        foreach ($port in (Get-RisePropertyBox $endpoint 'ports').Value) { [void] $ports.Add([int] $port) }
+        $programs = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($appId in (Get-RisePropertyBox $endpoint 'apps').Value) {
+            $found = @($Resolved.Apps | Where-Object { [string] $_.id -ceq [string] $appId })
+            if ($found.Count -ne 1) { throw 'network-app-unresolved' }
+            [void] $programs.Add([string] $found[0].fullPath)
+            if ($found[0].pack) {
+                foreach ($child in (Get-RisePackChildren -Pack $Resolved.Packs[[string] $found[0].pack])) { [void] $programs.Add([string] $child) }
+            }
+        }
+        $ruleProtocol = 'TCP'
+        if ($protocol -ceq 'udp') { $ruleProtocol = 'UDP' }
+        $number = 0
+        foreach ($program in $programs) {
+            $number++
+            $rule = [ordered]@{
+                name        = ('rise-net-' + $name + '-' + $number)
+                description = (ConvertTo-RiseAscii -Text ('Eindpunt ' + $name + ' (' + $purpose + ') van het examenprofiel: ' + $protocol + ' naar ' + $hostText) -MaxLength 200)
+                action      = 'Allow'
+                direction   = 'Outbound'
+                protocol    = $ruleProtocol
+                remotePorts = [int[]] @($ports.ToArray() | Sort-Object)
+                program     = $program
+                strict      = $true
+            }
+            if ($protocol -ceq 'http' -or $protocol -ceq 'https') { $rule['hosts'] = [string[]] @($hostText) }
+            else { $rule['remoteAddresses'] = [string[]] @($hostText) }
+            [void] $rules.Add([pscustomobject] $rule)
+        }
+    }
+    if ($rules.Count -gt $script:RiseMaxNetworkRules) { throw 'network-too-many-rules' }
+    return , @($rules.ToArray())
+}
+
+# Alle firewallregels van het profiel: base, de eindpunten van de pakketten in het profiel, de websites van het profiel
+# (Edge) en de eindpunten in het netwerk van het profiel (Get-RiseProfileNetworkRules). Een pakket met eindpunten in pack.json maar zonder regelbestand is een fout: de applicatie zou stil zonder
 # netwerk draaien. Het regelbestand van een pakket maakt de build (policy\firewall\packs\<pakket>.json).
 function Get-RiseFirewallRulesForProfile {
     [CmdletBinding()]
@@ -3926,7 +4392,8 @@ function Get-RiseFirewallRulesForProfile {
         [Parameter(Mandatory)][string] $PolicyRoot,
         [Parameter(Mandatory)] $Resolved,
         [AllowEmptyCollection()][string[]] $Packs = @(),
-        [AllowEmptyCollection()][string[]] $Sites = @()
+        [AllowEmptyCollection()][string[]] $Sites = @(),
+        [AllowNull()] $Network = $null
     )
     $firewall = Join-Path $PolicyRoot 'firewall'
     $rules = New-Object System.Collections.Generic.List[object]
@@ -3944,6 +4411,7 @@ function Get-RiseFirewallRulesForProfile {
     if (@($Sites).Count -gt 0) {
         foreach ($rule in (ConvertTo-RiseFlatList (Get-RiseEdgeFirewallRules -Sites $Sites))) { [void] $rules.Add($rule) }
     }
+    foreach ($rule in (ConvertTo-RiseFlatList (Get-RiseProfileNetworkRules -Network $Network -Resolved $Resolved))) { [void] $rules.Add($rule) }
     return , @($rules.ToArray())
 }
 
@@ -3969,6 +4437,7 @@ $script:RiseApplyProfileFailureCodes = @{
     22 = 'firewall-dns-unreachable'
     23 = 'firewall-apply-failed'
     24 = 'firewall-rollback-failed'
+    25 = 'firewall-keyword-empty'
 }
 
 function Get-RiseApplyProfileFailureCode {
@@ -3985,6 +4454,398 @@ function Get-RiseApplyProfileExitCode {
         if ([string] $script:RiseApplyProfileFailureCodes[$key] -ceq [string] $Code) { return [int] $key }
     }
     return 1
+}
+
+#region Trefwoorden van de firewall (dynamic keywords)
+
+# De hosts in de regels van de firewall (Edge-websites, KMS, ctldl, de eindpunten van pakketten en van het profiel) zijn trefwoorden met
+# AutoResolve (Learn, 'Windows Firewall Dynamic Keywords'): Windows zet de adressen er zelf bij zodra het filterstuurprogramma van
+# netwerkbescherming een DNS-antwoord voor die naam ziet, en haalt ze bij een herstart weer weg. Een regel zonder enig adres geldt niet:
+# dan blijft standaard dicht gelden (fail-closed). Wat een host oplost, kan dus wisselen (een site achter een CDN) zonder dat de regel
+# verandert. Alles hieronder leest of vult die tabel met providers, zodat elke stap offline te testen is.
+
+# De tabel met trefwoorden zoals de firewall hem nu heeft (Get-NetFirewallDynamicKeywordAddress -All): per trefwoord Id (hoofdletters, met
+# accolades), Keyword (kleine letters), AutoResolve en Addresses (de adressen die Windows er tot nu toe bij zette, als lijst). Elke rij heeft
+# ook PlatformConflict en StrictConflict: de reden waarom een van de adressen niet mag (een platformadres, of bij Strict ook een
+# prive-adres), of $null. De conflicten komen van -ConflictTester (param($Address, $Strict) geeft de reden of $null); zonder tester
+# gebruikt de functie Get-RiseAddressConflict van RisePolicy.psm1 als die geladen is.
+function Get-RiseKeywordTable {
+    [CmdletBinding()]
+    param([scriptblock] $Reader, [scriptblock] $ConflictTester)
+    if ($null -eq $Reader) { $Reader = { Get-NetFirewallDynamicKeywordAddress -All -ErrorAction Stop } }
+    if ($null -eq $ConflictTester) {
+        $ConflictTester = {
+            param($Address, $Strict)
+            if ($null -eq (Get-Command -Name 'Get-RiseAddressConflict' -ErrorAction SilentlyContinue)) { return $null }
+            if ($Strict) { return (Get-RiseAddressConflict -Address $Address -Strict) }
+            return (Get-RiseAddressConflict -Address $Address)
+        }
+    }
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($item in (ConvertTo-RiseFlatList (& $Reader))) {
+        if ($null -eq $item) { continue }
+        $id = ([string] (Get-RiseAnyProperty $item @('Id'))).Trim().ToUpperInvariant()
+        if ($id.Length -eq 0) { continue }
+        $addresses = New-Object System.Collections.Generic.List[string]
+        foreach ($part in ([string] (Get-RiseAnyProperty $item @('Addresses'))) -split '[,;\s]+') {
+            if ($part.Trim().Length -gt 0) { [void] $addresses.Add($part.Trim()) }
+        }
+        $platformConflict = $null
+        $strictConflict = $null
+        foreach ($address in $addresses) {
+            if ($null -eq $platformConflict) {
+                $reason = & $ConflictTester $address $false
+                if ($reason) { $platformConflict = ([string] $address) + ': ' + [string] $reason }
+            }
+            if ($null -eq $strictConflict) {
+                $reason = & $ConflictTester $address $true
+                if ($reason) { $strictConflict = ([string] $address) + ': ' + [string] $reason }
+            }
+        }
+        [void] $rows.Add([pscustomobject]@{
+                Id               = $id
+                Keyword          = ([string] (Get-RiseAnyProperty $item @('Keyword'))).Trim().ToLowerInvariant()
+                AutoResolve      = (([string] (Get-RiseAnyProperty $item @('AutoResolve'))) -ieq 'True')
+                Addresses        = [string[]] $addresses.ToArray()
+                PlatformConflict = $platformConflict
+                StrictConflict   = $strictConflict
+            })
+    }
+    return , @($rows.ToArray())
+}
+
+# De toestand van elk verwacht trefwoord (Expected: host, id, strict uit state\firewall-expected.json) in de tabel Rows:
+# ok (er is minstens een adres en geen conflict), missing (het trefwoord bestaat niet), no-autoresolve, empty (nog geen adres:
+# er is nog geen DNS-antwoord gezien, of het is bij de herstart gewist) of conflict (een adres dat niet mag: een platformadres, bij een
+# strikt trefwoord ook een prive-adres; zo'n adres wordt nooit afgewacht). Detail is de reden in een korte zin.
+function Get-RiseKeywordStates {
+    [CmdletBinding()]
+    param([AllowNull()] $Expected, [AllowNull()] $Rows)
+    $byId = @{}
+    foreach ($row in (ConvertTo-RiseFlatList $Rows)) {
+        $key = ([string] (Get-RiseAnyProperty $row @('Id'))).ToUpperInvariant()
+        if ($key.Length -gt 0) { $byId[$key] = $row }
+    }
+    $states = New-Object System.Collections.Generic.List[object]
+    foreach ($item in (ConvertTo-RiseFlatList $Expected)) {
+        $hostName = [string] (Get-RiseAnyProperty $item @('host'))
+        $id = ([string] (Get-RiseAnyProperty $item @('id'))).ToUpperInvariant()
+        $strict = ((Get-RiseAnyProperty $item @('strict')) -eq $true)
+        $state = 'ok'
+        $detail = ''
+        if (-not $byId.ContainsKey($id)) {
+            $state = 'missing'
+            $detail = 'het trefwoord bestaat niet'
+        }
+        else {
+            $row = $byId[$id]
+            $addresses = ConvertTo-RiseFlatList (Get-RiseAnyProperty $row @('Addresses'))
+            $conflict = [string] $(if ($strict) { Get-RiseAnyProperty $row @('StrictConflict') } else { Get-RiseAnyProperty $row @('PlatformConflict') })
+            if ((Get-RiseAnyProperty $row @('AutoResolve')) -ne $true) {
+                $state = 'no-autoresolve'
+                $detail = 'AutoResolve staat uit'
+            }
+            elseif ($addresses.Count -gt 0 -and $conflict.Length -gt 0) {
+                $state = 'conflict'
+                $detail = $conflict
+            }
+            elseif ($addresses.Count -eq 0) {
+                $state = 'empty'
+                $detail = 'nog geen adres'
+            }
+        }
+        [void] $states.Add([pscustomobject]@{ Host = $hostName; Id = $id; State = $state; Detail = $detail })
+    }
+    return , @($states.ToArray())
+}
+
+# Vult de adressen van de trefwoorden: leeg de DNS-cache van Windows (zonder dat ziet het filterstuurprogramma geen antwoord, want
+# Resolve-DnsName heeft geen schakelaar om de cache over te slaan), vraag elke host op en lees de tabel tot alle trefwoorden een adres
+# hebben (hoogstens TimeoutSeconds; elke ResolveEverySeconds opnieuw voor wat nog leeg is, want het filterstuurprogramma houdt het
+# UDP-pakket niet vast en kan een antwoord missen). Een adres dat niet mag (Get-RiseKeywordStates: conflict) stopt het direct.
+# Geeft {Ok, Code, Detail, States, Seconds}; Code is firewall-keyword-empty bij een mislukking. Reader, Resolver, Flusher, Sleeper, Clock en
+# ConflictTester zijn providers voor de tests.
+function Invoke-RiseKeywordHydration {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $Keywords,
+        [ValidateRange(1, 600)][int] $TimeoutSeconds = 60,
+        [ValidateRange(1, 30)][int] $PollSeconds = 2,
+        [ValidateRange(1, 60)][int] $ResolveEverySeconds = 10,
+        [scriptblock] $Resolver,
+        [scriptblock] $Reader,
+        [scriptblock] $Flusher,
+        [scriptblock] $Sleeper,
+        [scriptblock] $Clock,
+        [scriptblock] $ConflictTester
+    )
+    $expected = New-Object System.Collections.Generic.List[object]
+    foreach ($item in (ConvertTo-RiseFlatList $Keywords)) {
+        $hostName = [string] (Get-RiseAnyProperty $item @('host'))
+        $id = ([string] (Get-RiseAnyProperty $item @('id'))).ToUpperInvariant()
+        if (-not (Test-RiseMatch $hostName $script:RisePattern.Site) -or -not (Test-RiseMatch $id $script:RisePattern.KeywordId)) { continue }
+        [void] $expected.Add([pscustomobject]@{ host = $hostName; id = $id; strict = ((Get-RiseAnyProperty $item @('strict')) -eq $true) })
+    }
+    if ($expected.Count -eq 0) {
+        return [pscustomobject]@{ Ok = $true; Code = $null; Detail = 'geen trefwoorden'; States = [object[]] @(); Seconds = 0 }
+    }
+    if ($null -eq $Resolver) { $Resolver = { param([string] $HostName) [void] (Resolve-DnsName -Name $HostName -DnsOnly -Type A_AAAA -ErrorAction Stop) } }
+    if ($null -eq $Flusher) { $Flusher = { Clear-DnsClientCache -ErrorAction Stop } }
+    if ($null -eq $Sleeper) { $Sleeper = { param([int] $Seconds) Start-Sleep -Seconds $Seconds } }
+    if ($null -eq $Clock) { $Clock = { [datetime]::UtcNow } }
+
+    $start = [datetime] (& $Clock)
+    $lastResolve = -1000.0
+    $resolveErrors = @{}
+    $states = @()
+    $seconds = 0
+    while ($true) {
+        $seconds = [int] ([datetime] (& $Clock) - $start).TotalSeconds
+        $rows = Get-RiseKeywordTable -Reader $Reader -ConflictTester $ConflictTester
+        $states = Get-RiseKeywordStates -Expected $expected -Rows $rows
+        $conflicts = @($states | Where-Object { $_.State -ceq 'conflict' })
+        $pending = @($states | Where-Object { $_.State -cne 'ok' })
+        if ($conflicts.Count -gt 0) {
+            $shown = @($conflicts | Select-Object -First 3 | ForEach-Object { $_.Host + ' wijst naar ' + $_.Detail })
+            $text = ConvertTo-RiseAscii -Text ('een trefwoord heeft een adres dat niet mag: ' + ($shown -join '; ')) -MaxLength 280
+            return [pscustomobject]@{ Ok = $false; Code = 'firewall-keyword-empty'; Detail = $text; States = [object[]] $states; Seconds = $seconds }
+        }
+        if ($pending.Count -eq 0) {
+            return [pscustomobject]@{ Ok = $true; Code = $null; Detail = ('' + $states.Count + ' trefwoorden hebben adressen (' + $seconds + ' s)'); States = [object[]] $states; Seconds = $seconds }
+        }
+        if ($seconds -ge $TimeoutSeconds) {
+            $shown = @($pending | Select-Object -First 4 | ForEach-Object {
+                    $reason = $_.State
+                    if ($resolveErrors.ContainsKey($_.Host)) { $reason = $reason + '; DNS: ' + $resolveErrors[$_.Host] }
+                    $_.Host + ' (' + $reason + ')'
+                })
+            $more = ''
+            if ($pending.Count -gt 4) { $more = ' en ' + ($pending.Count - 4) + ' andere' }
+            $text = ConvertTo-RiseAscii -Text ('' + $pending.Count + ' van ' + $states.Count + ' trefwoorden zonder adres na ' + $TimeoutSeconds + ' s: ' + ($shown -join ', ') + $more) -MaxLength 280
+            return [pscustomobject]@{ Ok = $false; Code = 'firewall-keyword-empty'; Detail = $text; States = [object[]] $states; Seconds = $seconds }
+        }
+        if (($seconds - $lastResolve) -ge $ResolveEverySeconds) {
+            try { & $Flusher } catch { Write-Verbose 'DNS-cache niet geleegd' }
+            foreach ($state in $pending) {
+                try { & $Resolver ([string] $state.Host) }
+                catch { $resolveErrors[[string] $state.Host] = ConvertTo-RiseAscii -Text ([string] $_.Exception.Message) -MaxLength 60 }
+            }
+            $lastResolve = $seconds
+        }
+        & $Sleeper $PollSeconds
+    }
+}
+
+# De instellingen waar FQDN-regels van afhangen, als een korte regel voor het logboek (Learn, 'Windows Firewall Dynamic Keywords' en 'Turn on
+# network protection'): netwerkbescherming (blokkeren of audit; Learn eist een van beide), real-time bescherming, gedragsbewaking, de
+# cloudbescherming (MAPS, Learn eist die voor netwerkbescherming), de platformversie van Defender Antivirus (minstens 4.18.2209.7) en het
+# beleid voor DNS over HTTPS (moet 1 zijn: uit). Alleen voor het logboek en de foutmelding; geen enkele controle hangt hiervan af.
+# Wat een lezer niet geeft, staat als onbekend.
+function Get-RiseNetworkProtectionFacts {
+    [CmdletBinding()]
+    param([scriptblock] $PreferenceReader, [scriptblock] $StatusReader, [scriptblock] $DohReader)
+    if ($null -eq $PreferenceReader) { $PreferenceReader = { Get-MpPreference -ErrorAction Stop } }
+    if ($null -eq $StatusReader) { $StatusReader = { Get-MpComputerStatus -ErrorAction Stop } }
+    if ($null -eq $DohReader) {
+        $DohReader = {
+            $item = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' -Name 'DoHPolicy' -ErrorAction SilentlyContinue
+            if ($null -eq $item) { return $null }
+            return $item.DoHPolicy
+        }
+    }
+    $preference = $null
+    $status = $null
+    $doh = $null
+    try { $preference = & $PreferenceReader } catch { $preference = $null }
+    try { $status = & $StatusReader } catch { $status = $null }
+    try { $doh = & $DohReader } catch { $doh = $null }
+    $protection = 'onbekend'
+    $value = Get-RiseAnyProperty $preference @('EnableNetworkProtection')
+    if ($null -ne $value) {
+        $protection = switch ([string] $value) { '0' { 'uit' } '1' { 'blokkeren' } '2' { 'audit' } default { 'onbekend' } }
+    }
+    $realtime = 'onbekend'
+    $value = Get-RiseAnyProperty $status @('RealTimeProtectionEnabled')
+    if ($null -ne $value) { $realtime = $(if ([bool] $value) { 'aan' } else { 'uit' }) }
+    $behavior = 'onbekend'
+    $value = Get-RiseAnyProperty $status @('BehaviorMonitorEnabled')
+    if ($null -ne $value) { $behavior = $(if ([bool] $value) { 'aan' } else { 'uit' }) }
+    $cloud = 'onbekend'
+    $value = Get-RiseAnyProperty $preference @('MAPSReporting')
+    if ($null -ne $value) {
+        $cloud = switch ([string] $value) { '0' { 'uit' } '1' { 'basis' } '2' { 'geavanceerd' } default { 'onbekend' } }
+    }
+    $platform = [string] (Get-RiseAnyProperty $status @('AMProductVersion'))
+    if (-not (Test-RiseMatch $platform '\A[0-9]{1,3}(\.[0-9]{1,6}){1,3}\z')) { $platform = 'onbekend' }
+    $dohText = 'niet gezet'
+    if ($null -ne $doh) { $dohText = ConvertTo-RiseAscii -Text ([string] $doh) -MaxLength 10 }
+    return ('netwerkbescherming=' + $protection + '; realtime=' + $realtime + '; gedragsbewaking=' + $behavior + '; cloud=' + $cloud + '; platform=' + $platform + '; doh-beleid=' + $dohText)
+}
+
+# Zet de trefwoorden terug die er niet (meer) zijn of die AutoResolve missen: Creator en Remover zijn providers
+# (param($Id, $Keyword) en param($Id)). De taak die bij het opstarten de adressen vult, doet dit eerst: wat een herstart met de
+# trefwoorden zelf doet (blijven ze staan, of alleen de adressen weg?) is NIET GEMETEN; zo maakt het niet uit. Geeft de lijst
+# {Id, Host, Action} van wat is gedaan (created of recreated).
+function Restore-RiseFirewallKeywords {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $Keywords,
+        [scriptblock] $Reader,
+        [scriptblock] $Creator,
+        [scriptblock] $Remover,
+        [scriptblock] $ConflictTester
+    )
+    if ($null -eq $Creator) {
+        $Creator = { param([string] $Id, [string] $Keyword) [void] (New-NetFirewallDynamicKeywordAddress -Id $Id -Keyword $Keyword -AutoResolve $true -ErrorAction Stop) }
+    }
+    if ($null -eq $Remover) { $Remover = { param([string] $Id) Remove-NetFirewallDynamicKeywordAddress -Id $Id -ErrorAction Stop } }
+    $rows = Get-RiseKeywordTable -Reader $Reader -ConflictTester $ConflictTester
+    $byId = @{}
+    foreach ($row in $rows) { $byId[[string] $row.Id] = $row }
+    $done = New-Object System.Collections.Generic.List[object]
+    foreach ($item in (ConvertTo-RiseFlatList $Keywords)) {
+        $hostName = [string] (Get-RiseAnyProperty $item @('host'))
+        $id = ([string] (Get-RiseAnyProperty $item @('id'))).ToUpperInvariant()
+        if (-not (Test-RiseMatch $hostName $script:RisePattern.Site) -or -not (Test-RiseMatch $id $script:RisePattern.KeywordId)) { continue }
+        if (-not $byId.ContainsKey($id)) {
+            & $Creator $id $hostName
+            [void] $done.Add([pscustomobject]@{ Id = $id; Host = $hostName; Action = 'created' })
+        }
+        elseif (-not [bool] $byId[$id].AutoResolve) {
+            & $Remover $id
+            & $Creator $id $hostName
+            [void] $done.Add([pscustomobject]@{ Id = $id; Host = $hostName; Action = 'recreated' })
+        }
+    }
+    return , @($done.ToArray())
+}
+
+# Wat de taak 'RISE Firewall Prehydrate' bij elke opstart doet (prehydrate-firewall.ps1): de trefwoorden uit state\firewall-expected.json
+# terugzetten waar nodig en de adressen vullen (Invoke-RiseKeywordHydration). Zonder -Apply is dit een plan: er wordt niets gelezen
+# van de firewall en niets veranderd. Geeft {Ok, Code, Detail, Restored, Result}; Ok is waar zonder trefwoorden.
+function Invoke-RiseFirewallPrehydrate {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $Expected,
+        [switch] $Apply,
+        [ValidateRange(1, 600)][int] $TimeoutSeconds = 90,
+        [hashtable] $Providers = @{}
+    )
+    $box = Get-RisePropertyBox $Expected 'keywords'
+    if (-not (Test-RiseObject $Expected) -or -not $box.Exists -or -not (Test-RiseArray $box.Value)) {
+        return [pscustomobject]@{ Ok = $false; Code = 'firewall-keyword-empty'; Detail = 'state\firewall-expected.json heeft geen lijst keywords'; Restored = @(); Result = $null }
+    }
+    $keywords = @($box.Value)
+    if (-not $Apply) {
+        return [pscustomobject]@{ Ok = $true; Code = $null; Detail = ('plan: ' + $keywords.Count + ' trefwoorden terugzetten waar nodig en hun adressen vullen'); Restored = @(); Result = $null }
+    }
+    $restoreArguments = @{ Keywords = $keywords }
+    foreach ($name in 'Reader', 'Creator', 'Remover', 'ConflictTester') {
+        if ($Providers.ContainsKey($name) -and $null -ne $Providers[$name]) { $restoreArguments[$name] = $Providers[$name] }
+    }
+    $restored = Restore-RiseFirewallKeywords @restoreArguments
+    $hydrationArguments = @{ Keywords = $keywords; TimeoutSeconds = $TimeoutSeconds }
+    foreach ($name in 'Resolver', 'Reader', 'Flusher', 'Sleeper', 'Clock', 'ConflictTester') {
+        if ($Providers.ContainsKey($name) -and $null -ne $Providers[$name]) { $hydrationArguments[$name] = $Providers[$name] }
+    }
+    $result = Invoke-RiseKeywordHydration @hydrationArguments
+    return [pscustomobject]@{ Ok = [bool] $result.Ok; Code = $result.Code; Detail = [string] $result.Detail; Restored = $restored; Result = $result }
+}
+
+# De taak 'RISE Firewall Prehydrate': bij elke opstart (30 seconden vertraagd, als SYSTEM) prehydrate-firewall.ps1 -Apply. Windows wist de
+# adressen van de trefwoorden bij een herstart; deze taak vraagt de hosts op zodat de regels voor de websites, KMS en de eindpunten
+# meteen werken (Learn noemt dit prehydration). Het script start met de call-operator (New-RiseScriptCommandLine), niet met -File.
+# Bij een fout probeert de taak het nog drie keer; de taak zet zichzelf nooit uit.
+function New-RiseFirewallPrehydrateTaskXml {
+    [CmdletBinding()]
+    param(
+        [string] $ScriptPath = 'C:\RISE\bin\prehydrate-firewall.ps1',
+        [string] $PowerShellPath
+    )
+    if (-not $PowerShellPath) {
+        $windows = $env:SystemRoot
+        if ([string]::IsNullOrEmpty($windows)) { $windows = 'C:\Windows' }
+        $PowerShellPath = Join-Path $windows 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    }
+    $arguments = New-RiseScriptCommandLine -ScriptPath $ScriptPath -ScriptArguments '-Apply'
+    $lines = @(
+        '<?xml version="1.0" encoding="UTF-16"?>',
+        '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+        '  <RegistrationInfo>',
+        '    <Description>RISE: zet bij elke opstart de trefwoorden van de firewall terug waar nodig en vul hun adressen (prehydration), zodat de regels voor hostnamen meteen werken. Het resultaat staat in C:\RISE\logs\prehydrate.log.</Description>',
+        '  </RegistrationInfo>',
+        '  <Triggers>',
+        '    <BootTrigger>',
+        '      <Enabled>true</Enabled>',
+        '      <Delay>PT30S</Delay>',
+        '    </BootTrigger>',
+        '  </Triggers>',
+        '  <Principals>',
+        '    <Principal id="Author">',
+        '      <UserId>S-1-5-18</UserId>',
+        '      <RunLevel>HighestAvailable</RunLevel>',
+        '    </Principal>',
+        '  </Principals>',
+        '  <Settings>',
+        '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>',
+        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>',
+        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>',
+        '    <AllowHardTerminate>true</AllowHardTerminate>',
+        '    <StartWhenAvailable>true</StartWhenAvailable>',
+        '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>',
+        '    <AllowStartOnDemand>true</AllowStartOnDemand>',
+        '    <Enabled>true</Enabled>',
+        '    <Hidden>false</Hidden>',
+        '    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>',
+        '    <Priority>7</Priority>',
+        '    <RestartOnFailure>',
+        '      <Interval>PT1M</Interval>',
+        '      <Count>3</Count>',
+        '    </RestartOnFailure>',
+        '  </Settings>',
+        '  <Actions Context="Author">',
+        '    <Exec>',
+        ('      <Command>' + [System.Security.SecurityElement]::Escape($PowerShellPath) + '</Command>'),
+        ('      <Arguments>' + [System.Security.SecurityElement]::Escape($arguments) + '</Arguments>'),
+        '    </Exec>',
+        '  </Actions>',
+        '</Task>'
+    )
+    return ($lines -join "`r`n")
+}
+
+#endregion
+
+# Een korte controle van de trefwoorden van de firewall, voor in de transactie van apply-profile.ps1: de adressen van elk trefwoord worden
+# gevuld (Invoke-RiseKeywordHydration: de DNS-cache leeg, elke host opvragen, de tabel lezen tot alle trefwoorden een adres hebben) en elk
+# adres mag er zijn. De uitkomst is {Ok, Code, Detail}; Code is firewall-keyword-empty (afsluitcode 25). Het logboek krijgt de toestand van
+# elk trefwoord en de instellingen waar het van afhangt (Get-RiseNetworkProtectionFacts). Hydrator is een provider voor de tests
+# (param($Keywords) geeft {Ok, Code, Detail, States}).
+function Invoke-RiseKeywordVerification {
+    [CmdletBinding()]
+    param(
+        [AllowNull()] $Keywords,
+        [scriptblock] $Hydrator,
+        [scriptblock] $FactsReader,
+        [ValidateRange(1, 600)][int] $TimeoutSeconds = 60
+    )
+    $list = ConvertTo-RiseFlatList $Keywords
+    if ($list.Count -eq 0) { return [pscustomobject]@{ Ok = $true; Code = $null; Detail = 'geen trefwoorden' } }
+    if ($null -eq $FactsReader) { $FactsReader = { Get-RiseNetworkProtectionFacts } }
+    try { Write-RiseLog -Message ('firewall: netwerkbescherming: ' + (& $FactsReader)) }
+    catch { Write-RiseLog -Message 'firewall: de instellingen van netwerkbescherming zijn niet te lezen' -Level WARN }
+    if ($null -ne $Hydrator) { $outcome = & $Hydrator $list }
+    else { $outcome = Invoke-RiseKeywordHydration -Keywords $list -TimeoutSeconds $TimeoutSeconds }
+    foreach ($state in (ConvertTo-RiseFlatList (Get-RiseAnyProperty $outcome @('States')))) {
+        $level = 'INFO'
+        if (([string] (Get-RiseAnyProperty $state @('State'))) -cne 'ok') { $level = 'WARN' }
+        Write-RiseLog -Message ('firewall: trefwoord ' + [string] (Get-RiseAnyProperty $state @('Host')) + ': ' + [string] (Get-RiseAnyProperty $state @('State'))) -Level $level
+    }
+    $ok = ((Get-RiseAnyProperty $outcome @('Ok')) -eq $true)
+    $detail = ConvertTo-RiseAscii -Text ([string] (Get-RiseAnyProperty $outcome @('Detail'))) -MaxLength 280
+    if ($ok) { return [pscustomobject]@{ Ok = $true; Code = $null; Detail = $detail } }
+    if ($detail.Length -eq 0) { $detail = 'de trefwoorden hebben geen adres' }
+    return [pscustomobject]@{ Ok = $false; Code = 'firewall-keyword-empty'; Detail = $detail }
 }
 
 # De controle na het dichtzetten van de firewall, als SYSTEM (net als de agent): kan dit proces de WireServer bereiken

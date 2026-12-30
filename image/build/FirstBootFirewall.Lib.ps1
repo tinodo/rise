@@ -2,8 +2,8 @@ Set-StrictMode -Version Latest
 
 # Wat de eerste start met de firewall deed, apart in de samenvatting. Aanleiding: de firewall sluit in apply-profile.ps1 als laatste stap en als transactie (momentopname, de
 # regels, standaard dicht, een zelfcontrole als SYSTEM en terugdraaien bij een fout; image/payload/README.md, stap 8 van apply-profile.ps1, en image/policy/firewall/README.md).
-# Een mislukte transactie laat de eerste start mislukken met een reden in first-boot.json (afsluitcode 21 tot en met 24 van apply-profile.ps1): firewall-agent-unreachable,
-# firewall-dns-unreachable, firewall-apply-failed of firewall-rollback-failed. De pipeline leest na de eerste start van elke test-VM (ook na een mislukte) met
+# Een mislukte transactie laat de eerste start mislukken met een reden in first-boot.json (afsluitcode 21 tot en met 25 van apply-profile.ps1): firewall-agent-unreachable,
+# firewall-dns-unreachable, firewall-apply-failed, firewall-rollback-failed of firewall-keyword-empty. De pipeline leest na de eerste start van elke test-VM (ook na een mislukte) met
 # runcommand\Read-FirstBootFirewall.ps1 first-boot.json, apply-profile.log en de twee bestanden van de transactie, en toont per test-VM: wat de firewall-stap deed (de code en de
 # reden), of de zelfcontrole van de transactie is gelopen en wat ze meldde. Alleen lezen; de uitvoer van de VM is vrije tekst en komt gemaskeerd, afgekapt en als ruwe regels in de
 # samenvatting. De pipeline beoordeelt hier niets: een mislukte firewall-stap maakt de eerste start al mislukt (de probe zegt first-boot-incomplete).
@@ -11,7 +11,7 @@ Set-StrictMode -Version Latest
 $script:FirstBootFirewallScriptName = 'Read-FirstBootFirewall.ps1'
 $script:FirstBootFirewallAttempts = 2
 $script:FirstBootFirewallRetrySeconds = 5
-$script:FirewallFailureCodes = @('firewall-agent-unreachable', 'firewall-dns-unreachable', 'firewall-apply-failed', 'firewall-rollback-failed')
+$script:FirewallFailureCodes = @('firewall-agent-unreachable', 'firewall-dns-unreachable', 'firewall-apply-failed', 'firewall-rollback-failed', 'firewall-keyword-empty')
 # De uitleg bij elke code. Bron: image/payload/README.md (apply-profile.ps1, stap 8) en image/policy/firewall/README.md; de afsluitcodes staan in RiseVm.psm1
 # ($script:RiseApplyProfileFailureCodes). De uitleg is die van de eigenaar van de payload, niet gemeten door de pipeline.
 $script:FirewallFailureExplanations = [ordered]@{
@@ -19,6 +19,7 @@ $script:FirewallFailureExplanations = [ordered]@{
     'firewall-dns-unreachable' = 'afsluitcode 22: na het dichtzetten kon de zelfcontrole als SYSTEM geen naam oplossen (DNS); apply-profile.ps1 heeft de firewall teruggedraaid'
     'firewall-apply-failed' = 'afsluitcode 23: een stap van de transactie (de momentopname of een stap van het plan) mislukte voordat de zelfcontrole kon draaien, of de zelfcontrole gaf geen uitkomst; apply-profile.ps1 heeft de firewall teruggedraaid'
     'firewall-rollback-failed' = 'afsluitcode 24: de transactie mislukte en het terugdraaien zelf ook; apply-profile.ps1 zette uitgaand open als laatste redding en de momentopname staat nog in state\firewall-before.wfw; de firewall kan in een tussentoestand zijn'
+    'firewall-keyword-empty' = 'afsluitcode 25: na het dichtzetten kreeg een trefwoord van een site (Windows Firewall dynamic keyword) binnen de tijd geen adres, of een adres dat niet mag (platformadres); zonder adres blijft de regel van die site uit en komt de student er niet; apply-profile.ps1 heeft de firewall teruggedraaid'
 }
 
 # De resultaatregel van het script en de ruwe regels ervoor. Geldig is een regel RISE-FIREWALLSTART met een JSON-object met de verwachte velden.

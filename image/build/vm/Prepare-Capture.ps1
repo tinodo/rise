@@ -4214,7 +4214,9 @@ function Invoke-Capture {
                 Stop-StartedProcess -P $P
                 $closeMark = $script:Lines.Count
                 Close-StartedProcess -P $P
-                $startReport = @($startReport) + @(Remove-LinesFrom -From $closeMark)
+                # Eerst toewijzen: @(Remove-LinesFrom ...) zou de regels als een element toevoegen, dat daarna als een regel in de uitvoer komt.
+                $closing = Remove-LinesFrom -From $closeMark
+                $startReport = @($startReport) + @($closing)
             }
             $cleanup = Remove-TempAccount -P $P
             if ($labScriptWritten) {

@@ -221,6 +221,25 @@
         }
       }
     },
+    "hostUpdates": {
+      "description": "Wat een host (een examen-VM uit dit image) zelf mag bijwerken. Standaard niets: de hosts doen geen updates, het image wordt als proces opnieuw gebouwd (elke maand). Windows Update, Delivery Optimization, Edge Update, Office en de Store staan altijd uit op de host; alleen de definities van Microsoft Defender Antivirus zijn een keuze. Zonder deze sectie geldt defenderDefinitions false.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "defenderDefinitions": {
+          "description": "false (standaard): het beleid zet het bijwerken van de definities en de engine van Microsoft Defender Antivirus uit op de host (geen planning, geen controle bij het opstarten, geen bronnen). De definities zijn dan zo oud als het image: de maandelijkse nieuwe bouw haalt ze op. true laat het bijwerken staan zoals Windows het heeft, met het verkeer dat daarbij hoort.",
+          "type": "boolean"
+        }
+      }
+    },
+    "examNetwork": {
+      "description": "Het netwerk per examen. profileEndpoints bepaalt of een profiel eigen eindpunten mag noemen (profielveld network.endpoints, bijvoorbeeld een licentieserver): allow (standaard) of none. De build schrijft de keuze in policy/ceiling.json (examNetwork.profileEndpoints). Let op: de sleutel network van deze configuratie is het bouwnetwerk van Image Builder en niets hiervan.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profileEndpoints": { "enum": ["allow", "none"] }
+      }
+    },
     "office": {
       "type": "object",
       "additionalProperties": false,

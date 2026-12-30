@@ -37,7 +37,7 @@ Invoke-ImageTest -Name 'Probe: alles in orde geeft ready true, een regel JSON, g
         Assert-Equal '2026.12.1' $probe.imageVersion 'imageVersion uit build-info.json'
         Assert-Equal '26200.1000' $probe.windowsBuild 'windowsBuild uit build-info.json'
         Assert-Equal 'exam-sample' $probe.profile 'profiel-id'
-        Assert-Equal 27 @($probe.checks.PSObject.Properties).Count 'zevenentwintig checks: de vijftien vaste, rebootDone, policyFilesMatch, machinePolicyEffective, platformAppsPresent, appControlNoForeignPacks, commandLineAuditingOff, shellValidates, captureLeftoverProfile, buildMarkerAbsent, xamlFixPresent, accessibilityMatches en enforcementProven'
+        Assert-Equal 29 @($probe.checks.PSObject.Properties).Count 'negenentwintig checks: de vijftien vaste, rebootDone, policyFilesMatch, machinePolicyEffective, platformAppsPresent, appControlNoForeignPacks, commandLineAuditingOff, shellValidates, captureLeftoverProfile, buildMarkerAbsent, xamlFixPresent, accessibilityMatches, enforcementProven, firewallKeywordsResolved en hostUpdatesOff'
         Assert-Equal 0 $LASTEXITCODE 'afsluitcode 0'
     }
     finally {
@@ -79,6 +79,8 @@ Invoke-ImageTest -Name 'Probe: een mislukte check geeft ready false met de juist
             @{ Name = 'CommandLineAudit'; Block = { , [string[]] @('cmdline-auditing-enabled') }; Check = 'commandLineAuditingOff'; Reason = 'cmdline-auditing-on' },
             @{ Name = 'FirewallDetails'; Block = { param($Names) $null }; Check = 'firewallRulesMatch'; Reason = 'firewall-rules-differ' },
             @{ Name = 'FirewallProfiles'; Block = { , @([pscustomobject]@{ Name = 'Domain'; Enabled = 'True'; DefaultInboundAction = 'Allow'; DefaultOutboundAction = 'Block' }, [pscustomobject]@{ Name = 'Private'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' }, [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultInboundAction = 'Block'; DefaultOutboundAction = 'Block' }) }; Check = 'firewallDefaultBlock'; Reason = 'firewall-not-default-block' },
+            @{ Name = 'FirewallKeywords'; Block = { , @([pscustomobject]@{ Id = '{00000000-0000-0000-0000-000000000011}'; Keyword = 'exam.example.nl'; AutoResolve = $true; Addresses = [string[]] @(); PlatformConflict = $null; StrictConflict = $null }) }; Check = 'firewallKeywordsResolved'; Reason = 'firewall-keywords-empty' },
+            @{ Name = 'HostUpdates'; Block = { $state = New-RuntimeHostUpdates; $state.Services = @([pscustomobject]@{ Name = 'wuauserv'; StartType = 'Manual' }, [pscustomobject]@{ Name = 'edgeupdate'; StartType = 'Disabled' }, [pscustomobject]@{ Name = 'edgeupdatem'; StartType = 'Disabled' }); $state }; Check = 'hostUpdatesOff'; Reason = 'host-updates-on' },
             @{ Name = 'PolicyFiles'; Block = { param($Profile) $noMachine }.GetNewClosure(); Check = 'policyFilesMatch'; Reason = 'policy-files-differ'; Also = @{ Name = 'MachineRegistry'; Block = { param($Keys) @{ 'k' = @{ 'n' = 1 } } } } },
             @{ Name = 'PolicyFiles'; Block = { param($Profile) $differentMachine }.GetNewClosure(); Check = 'policyFilesMatch'; Reason = 'policy-files-differ'; Also = @{ Name = 'MachineRegistry'; Block = { param($Keys) @{ 'k' = @{ 'n' = 1 } } } } },
             @{ Name = 'MachineRegistry'; Block = { param($Keys) @{} }; Check = 'machinePolicyEffective'; Reason = 'machine-policy-not-effective' },
@@ -259,7 +261,7 @@ Invoke-ImageTest -Name 'Probe: met de echte providers en zonder de andere module
         Assert-True (-not $probe.ready) 'een machine zonder eerste start is niet gereed'
         Assert-True (@($probe.reasons) -contains 'first-boot-incomplete') 'eerste start niet gedaan'
         Assert-True (@($probe.reasons) -contains 'probe-error') 'ontbrekende modules geven probe-error'
-        Assert-Equal 27 @($probe.checks.PSObject.Properties).Count 'alle checks aanwezig'
+        Assert-Equal 29 @($probe.checks.PSObject.Properties).Count 'alle checks aanwezig'
     }
     finally {
         Remove-RuntimeWorkspace -Path $workspace

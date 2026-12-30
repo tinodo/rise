@@ -155,15 +155,15 @@ Invoke-ImageTest -Name 'Firewall-foutcodes: apply-profile, first-boot en het ter
     Assert-True ($null -ne $policy -and $null -ne $vm) 'beide modules zijn geladen'
     $policyCodes = @(& $policy { $script:RiseFirewallFailureCodes })
     $vmCodes = @(& $vm { $script:RiseApplyProfileFailureCodes.GetEnumerator() | Sort-Object Name | ForEach-Object { $_.Value } })
-    Assert-Equal 4 $policyCodes.Count 'vier codes in het beleid'
+    Assert-Equal 5 $policyCodes.Count 'vijf codes in het beleid'
     Assert-Equal (($policyCodes | Sort-Object) -join ',') (($vmCodes | Sort-Object) -join ',') 'dezelfde codes in apply-profile en first-boot'
     foreach ($code in $policyCodes) {
         Assert-True ($code -cmatch '\A[a-z0-9-]{1,48}\z') "$code voldoet aan het patroon van de staat van de eerste start"
         $exit = Get-RiseApplyProfileExitCode -Code $code
-        Assert-True ($exit -ge 21 -and $exit -le 24) "$code heeft een eigen afsluitcode"
+        Assert-True ($exit -ge 21 -and $exit -le 25) "$code heeft een eigen afsluitcode"
         Assert-Equal $code (Get-RiseApplyProfileFailureCode -ExitCode $exit) "$code gaat heen en terug"
     }
-    Assert-Equal 4 @($policyCodes | ForEach-Object { Get-RiseApplyProfileExitCode -Code $_ } | Sort-Object -Unique).Count 'elke code een eigen afsluitcode'
+    Assert-Equal 5 @($policyCodes | ForEach-Object { Get-RiseApplyProfileExitCode -Code $_ } | Sort-Object -Unique).Count 'elke code een eigen afsluitcode'
     Assert-Equal 'apply-profile-failed' (Get-RiseApplyProfileFailureCode -ExitCode 1) 'afsluitcode 1'
     Assert-Equal 'apply-profile-failed' (Get-RiseApplyProfileFailureCode -ExitCode 0) 'afsluitcode 0 is geen firewallcode'
     Assert-Equal 1 (Get-RiseApplyProfileExitCode -Code 'onbekend') 'een onbekende code geeft afsluitcode 1'

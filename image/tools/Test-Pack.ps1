@@ -48,6 +48,9 @@ foreach ($directory in $directories) {
     $result = Test-RisePack -Pack (Get-Content -LiteralPath $packJson -Raw) -PackDirectory $directory
     if ($result.Valid) {
         Write-Output "OK: pakket $($result.Name)"
+        foreach ($warning in @($result.Warnings)) {
+            Write-Output "WAARSCHUWING [$($warning.Code)]: $($warning.Message)"
+        }
     }
     else {
         $failed = $true

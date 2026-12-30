@@ -9,8 +9,8 @@ De code die de bestanden laadt en `Registry.pol` schrijft staat in [`RisePolicy.
 | Bestand | Scope | Inhoud | Ontwerp |
 |---|---|---|---|
 | `rds.json` | machine | omleidingen uit, schermopnamebeveiliging, sessielimieten, watermerk | besluit 11, bijlage B |
-| `windows.json` | machine | AI, zoeken, consumentenfuncties, OneDrive, klembordgeschiedenis, updates uit, apps niet terug laten komen | besluit 8, 10, 11 en 14 |
-| `defender.json` | machine | ASR-regels in blokmodus, VBS, geheugenintegriteit, Credential Guard | besluit 3, 14 en 17, proef 9 |
+| `windows.json` | machine | AI, zoeken, consumentenfuncties, OneDrive, klembordgeschiedenis, updates uit (Windows Update, Delivery Optimization, Store; geen updateserver), DNS over HTTPS uit, apps niet terug laten komen | besluit 8, 10, 11 en 14 |
+| `defender.json` | machine | ASR-regels in blokmodus, VBS, geheugenintegriteit, Credential Guard, Network Protection in audit, geen bronnen voor handtekeningen (groep `defender-definitions-off`) | besluit 3, 14 en 17, proef 9 |
 | `edge.json` | machine | vaste Edge-beleidsregels | besluit 9 en 10 |
 | `office.json` | nonadmin | Office: cloud uit, macro's en ingebedde programma's, vertrouwde locaties, privacy en diagnosegegevens | besluit 8 |
 | `office-machine.json` | machine | Office: updatemeldingen en de knop Update-opties verbergen, VBA uit voor de computer (de updates zelf gaan uit in het pakket `rise-office`) | besluit 8 |
@@ -149,7 +149,9 @@ Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens 
 - Knipprogramma (`DisableSnippingTool`, `AllowScreenRecorder`): staat wel in de notities, maar niet in de lijst voor dit bestand. Niet gezet.
 - De dynamische lijst van `RemoveDefaultMicrosoftStorePackages` (`DynamicRemovalList`): niet gebruikt.
 - Blokkeerlijst voor kwetsbare drivers: volgens Learn standaard aan en afgedwongen zolang geheugenintegriteit (HVCI) actief is. Learn geeft geen registerwaarde, dus er is niets gezet. De ASR-regel tegen kwetsbare drivers staat wel aan.
-- PUA-bescherming en Network Protection: niet in de notities.
+- PUA-bescherming: niet in de notities. Network Protection staat in audit (`EnableNetworkProtection` 2): dat is de voorwaarde voor de trefwoorden van de firewall (zie `image/policy/firewall/README.md`); de werking op het image is NIET GEMETEN.
+- **Hosts doen geen updates (30 december 2026).** Windows Update: `NoAutoUpdate`, `UseWUServer` met een dummy-updateserver op een `.invalid`-naam (`WUServer`, `WUStatusServer`), `DoNotConnectToWindowsUpdateInternetLocations` en `SetDisableUXWUAccess` (waarden en betekenis uit de in-box ADMX `WindowsUpdate.admx`), en `DisableWindowsUpdateAccess` voor studenten (`shell.json`). Delivery Optimization: `DODownloadMode` 99. Defender: de groep `defender-definitions-off` in `defender.json` (waarden uit de in-box `WindowsDefender.admx`: geen dag en geen interval voor een update, niet bij het opstarten, geen bron buiten bestandsshares, geen levering in real time en geen update via Microsoft Update); `Build-Policy.ps1` laat de groep weg als `hostUpdates.defenderDefinitions` `true` is. Gevolg: de handtekeningen zijn zo oud als het image; de maandelijkse herbouw is het antwoord. De werking van geen van deze waarden is op een echte VM gemeten (NIET GEMETEN); het uitzetten van de diensten en taken staat in `image/policy/lockdown.md`.
+- DNS over HTTPS: `DoHPolicy` 1 (uit) in `windows.json`, omdat de trefwoorden van de firewall alleen met gewone DNS werken [BRON, Learn: *Windows Firewall Dynamic Keywords*]; Edge heeft `DnsOverHttpsMode` `off`. NIET GEMETEN.
 - USB via RemoteFX (`fUsbRedirectionEnableMode`): niet in de notities. `fDisablePNPRedir` staat aan.
 - Richting van het klembord: alleen `fDisableClip` (beide richtingen uit) is gezet.
 - Office: expliciete waarden voor Protected View, `macroruntimescanscope` en `forceruntimeavscan`.

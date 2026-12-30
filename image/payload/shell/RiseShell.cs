@@ -289,6 +289,51 @@ namespace Rise.Shell
         // De hulpmiddelen voor toegankelijkheid (profielveld en plafond accessibility): dezelfde lijst als $script:RiseAccessibilityIds in RiseVm.psm1. utilman en sethc bestaan hier niet.
         private static readonly string[] AccessibilityIds = new string[] { "magnifier", "narrator", "osk" };
         private static readonly Regex AccessibilityIdPattern = new Regex(@"\A[a-z]{1,16}\z", RegexOptions.CultureInvariant);
+        // Het netwerk van het profiel (network.endpoints): dezelfde patronen, lijsten en grenzen als Test-RiseNetworkSection in RiseVm.psm1 en profile.schema.json.
+        private static readonly Regex NetworkNamePattern = new Regex(@"\A[a-z][a-z0-9-]{1,38}[a-z0-9]\z", RegexOptions.CultureInvariant);
+        private static readonly Regex FqdnPattern = new Regex(@"\A([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?\z", RegexOptions.CultureInvariant);
+        private static readonly Regex Ipv4Pattern = new Regex(@"\A(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}\z", RegexOptions.CultureInvariant);
+        private static readonly string[] NetworkEndpointProperties = new string[] { "name", "host", "protocol", "ports", "purpose", "apps" };
+        private static readonly string[] NetworkProtocols = new string[] { "http", "https", "tcp", "udp" };
+        private static readonly string[] NetworkPurposes = new string[] { "license", "service" };
+        private static readonly long[] ForbiddenNetworkPorts = new long[] { 22, 23, 25, 53, 135, 137, 138, 139, 445, 3389, 5985, 5986 };
+        private const int MaxNetworkEndpoints = 20;
+
+        // Een bereik van IPv4-adressen dat geen openbaar internet is: het platform, link-local, loopback, privenetwerken, multicast en gereserveerd. Dezelfde lijst, in dezelfde volgorde, als $script:RiseIpv4Classes in RiseVm.psm1.
+        private sealed class AddressRange
+        {
+            public readonly string Class;
+            public readonly long Net;
+            public readonly long Size;
+
+            public AddressRange(string addressClass, string net, int bits)
+            {
+                Class = addressClass;
+                Net = ParseIpv4(net);
+                Size = 1L << (32 - bits);
+            }
+        }
+
+        private static readonly AddressRange[] AddressRanges = new AddressRange[]
+        {
+            new AddressRange("platform", "168.63.129.16", 32),
+            new AddressRange("platform", "169.254.169.254", 32),
+            new AddressRange("link-local", "169.254.0.0", 16),
+            new AddressRange("loopback", "127.0.0.0", 8),
+            new AddressRange("private", "10.0.0.0", 8),
+            new AddressRange("private", "172.16.0.0", 12),
+            new AddressRange("private", "192.168.0.0", 16),
+            new AddressRange("private", "100.64.0.0", 10),
+            new AddressRange("multicast", "224.0.0.0", 4),
+            new AddressRange("reserved", "0.0.0.0", 8),
+            new AddressRange("reserved", "240.0.0.0", 4),
+            new AddressRange("reserved", "192.0.0.0", 24),
+            new AddressRange("reserved", "192.0.2.0", 24),
+            new AddressRange("reserved", "192.88.99.0", 24),
+            new AddressRange("reserved", "198.18.0.0", 15),
+            new AddressRange("reserved", "198.51.100.0", 24),
+            new AddressRange("reserved", "203.0.113.0", 24)
+        };
 
         public static LoadResult Load(string root, bool checkFiles)
         {
@@ -304,14 +349,21 @@ namespace Rise.Shell
             List<string> apps = new List<string>();
             List<string> sites = new List<string>();
             List<string> accessibility = new List<string>();
-            ValidateProfile(profile, result, packs, apps, sites, accessibility);
+            int networkEndpoints;
+            ValidateProfile(profile, result, packs, apps, sites, accessibility, out networkEndpoints);
 
             Dictionary<string, List<string>> ceilingPacks = new Dictionary<string, List<string>>(StringComparer.Ordinal);
             List<string> ceilingSites = new List<string>();
             List<string> ceilingAccessibility = new List<string>();
-            if (!ValidateCeiling(ceiling, ceilingPacks, ceilingSites, ceilingAccessibility))
+            bool profileEndpointsAllowed;
+            if (!ValidateCeiling(ceiling, ceilingPacks, ceilingSites, ceilingAccessibility, out profileEndpointsAllowed))
             {
                 result.Fail("ceiling-invalid");
+            }
+            else if (networkEndpoints > 0 && !profileEndpointsAllowed)
+            {
+                // Het netwerk van het profiel mag alleen als het plafond van dit image het toestaat (examNetwork.profileEndpoints is allow).
+                result.Fail("network-not-allowed");
             }
             if (!result.Ok)
             {
@@ -470,9 +522,10 @@ namespace Rise.Shell
             return ok;
         }
 
-        private static void ValidateProfile(Dictionary<string, object> profile, LoadResult result, List<string> packs, List<string> apps, List<string> sites, List<string> accessibilityOn)
+        private static void ValidateProfile(Dictionary<string, object> profile, LoadResult result, List<string> packs, List<string> apps, List<string> sites, List<string> accessibilityOn, out int networkEndpoints)
         {
-            List<string> known = new List<string>(new string[] { "schemaVersion", "profileId", "packs", "apps", "sites", "startPage", "tenantId", "accessibility" });
+            networkEndpoints = 0;
+            List<string> known = new List<string>(new string[] { "schemaVersion", "profileId", "packs", "apps", "sites", "startPage", "tenantId", "accessibility", "network" });
             foreach (string name in profile.Keys)
             {
                 if (!known.Contains(name))
@@ -523,18 +576,154 @@ namespace Rise.Shell
                     }
                 }
             }
+            // network: het netwerk van het examen (zie ValidateNetwork); of het plafond het toestaat, beslist Load.
+            if (profile.TryGetValue("network", out value))
+            {
+                networkEndpoints = ValidateNetwork(value, apps, result);
+            }
         }
 
-        private static bool ValidateCeiling(Dictionary<string, object> ceiling, Dictionary<string, List<string>> packs, List<string> sites, List<string> accessibility)
+        private static long ParseIpv4(string text)
+        {
+            if (!Ipv4Pattern.IsMatch(text)) { return -1; }
+            long address = 0;
+            foreach (string octet in text.Split('.'))
+            {
+                long part = long.Parse(octet, CultureInfo.InvariantCulture);
+                if (part > 255) { return -1; }
+                address = (address * 256) + part;
+            }
+            return address;
+        }
+
+        private static string Ipv4Class(long address)
+        {
+            foreach (AddressRange range in AddressRanges)
+            {
+                if (address >= range.Net && address < range.Net + range.Size) { return range.Class; }
+            }
+            return null;
+        }
+
+        // network is een object met alleen endpoints: hoogstens 20 eindpunten, elk met een naam, een host (http en https: een openbare FQDN; tcp en udp: een enkel openbaar IPv4-adres), een protocol,
+        // een tot acht poorten (nooit de beheerpoorten), een doel en de applicaties uit apps van het profiel. De codes zijn die van Test-RiseNetworkSection in RiseVm.psm1. Geeft het aantal genoemde eindpunten.
+        private static int ValidateNetwork(object value, List<string> profileApps, LoadResult result)
+        {
+            Dictionary<string, object> network = value as Dictionary<string, object>;
+            if (network == null) { result.Fail("network-type"); return 0; }
+            foreach (string networkProperty in network.Keys)
+            {
+                if (networkProperty != "endpoints") { result.Fail("network-property"); }
+            }
+            object listValue;
+            List<object> endpoints = network.TryGetValue("endpoints", out listValue) ? listValue as List<object> : null;
+            if (endpoints == null) { result.Fail("network-endpoints-type"); return 0; }
+            if (endpoints.Count > MaxNetworkEndpoints) { result.Fail("network-endpoint-count"); }
+            List<string> seenNames = new List<string>();
+            foreach (object item in endpoints)
+            {
+                Dictionary<string, object> endpoint = item as Dictionary<string, object>;
+                if (endpoint == null) { result.Fail("network-endpoint-type"); continue; }
+                foreach (string property in endpoint.Keys)
+                {
+                    if (Array.IndexOf(NetworkEndpointProperties, property) < 0) { result.Fail("network-endpoint-property"); }
+                }
+                object field;
+                string endpointName = endpoint.TryGetValue("name", out field) ? field as string : null;
+                if (endpointName == null || !NetworkNamePattern.IsMatch(endpointName)) { result.Fail("network-endpoint-name"); }
+                else if (seenNames.Contains(endpointName)) { result.Fail("network-endpoint-duplicate"); }
+                else { seenNames.Add(endpointName); }
+
+                string protocol = endpoint.TryGetValue("protocol", out field) ? field as string : null;
+                bool protocolOk = protocol != null && Array.IndexOf(NetworkProtocols, protocol) >= 0;
+                if (!protocolOk) { result.Fail("network-endpoint-protocol"); }
+                string purpose = endpoint.TryGetValue("purpose", out field) ? field as string : null;
+                if (purpose == null || Array.IndexOf(NetworkPurposes, purpose) < 0) { result.Fail("network-endpoint-purpose"); }
+
+                string host = endpoint.TryGetValue("host", out field) ? field as string : null;
+                if (protocolOk && (protocol == "http" || protocol == "https"))
+                {
+                    if (host == null || host.Length > 253 || !FqdnPattern.IsMatch(host)) { result.Fail("network-host-fqdn"); }
+                }
+                else if (protocolOk)
+                {
+                    if (host == null || host.Length == 0) { result.Fail("network-host-ipv4"); }
+                    else if (FqdnPattern.IsMatch(host)) { result.Fail("network-host-fqdn-tcp-udp"); }
+                    else
+                    {
+                        long address = ParseIpv4(host);
+                        if (address < 0) { result.Fail("network-host-ipv4"); }
+                        else
+                        {
+                            string addressClass = Ipv4Class(address);
+                            if (addressClass != null) { result.Fail("network-address-" + addressClass); }
+                        }
+                    }
+                }
+
+                List<object> ports = endpoint.TryGetValue("ports", out field) ? field as List<object> : null;
+                if (ports == null || ports.Count < 1 || ports.Count > 8) { result.Fail("network-endpoint-ports"); }
+                else
+                {
+                    List<long> seenPorts = new List<long>();
+                    foreach (object port in ports)
+                    {
+                        if (!(port is long) || (long)port < 1 || (long)port > 65535) { result.Fail("network-endpoint-ports"); continue; }
+                        long number = (long)port;
+                        if (seenPorts.Contains(number)) { result.Fail("network-endpoint-ports"); }
+                        else { seenPorts.Add(number); }
+                        if (Array.IndexOf(ForbiddenNetworkPorts, number) >= 0) { result.Fail("network-endpoint-port-forbidden"); }
+                    }
+                }
+
+                List<object> appList = endpoint.TryGetValue("apps", out field) ? field as List<object> : null;
+                if (appList == null || appList.Count < 1 || appList.Count > 8) { result.Fail("network-endpoint-apps"); }
+                else
+                {
+                    List<string> seenApps = new List<string>();
+                    foreach (object appItem in appList)
+                    {
+                        string appId = appItem as string;
+                        if (appId == null || !AppIdPattern.IsMatch(appId) || seenApps.Contains(appId)) { result.Fail("network-endpoint-apps"); continue; }
+                        seenApps.Add(appId);
+                        if (!profileApps.Contains(appId)) { result.Fail("network-app-not-in-profile"); }
+                    }
+                }
+            }
+            return endpoints.Count;
+        }
+
+        private static bool ValidateCeiling(Dictionary<string, object> ceiling, Dictionary<string, List<string>> packs, List<string> sites, List<string> accessibility, out bool profileEndpointsAllowed)
         {
             bool ok = true;
-            List<string> known = new List<string>(new string[] { "schemaVersion", "packs", "sites", "accessibility" });
+            profileEndpointsAllowed = false;
+            List<string> known = new List<string>(new string[] { "schemaVersion", "packs", "sites", "accessibility", "examNetwork" });
             foreach (string name in ceiling.Keys)
             {
                 if (!known.Contains(name)) { ok = false; }
             }
             object value;
             if (!ceiling.TryGetValue("schemaVersion", out value) || !IsOne(value)) { ok = false; }
+            // examNetwork (optioneel): een object met alleen profileEndpoints, allow of none. Zonder examNetwork staat het plafond geen eindpunten in het profiel toe.
+            if (ceiling.TryGetValue("examNetwork", out value))
+            {
+                Dictionary<string, object> examNetwork = value as Dictionary<string, object>;
+                if (examNetwork == null)
+                {
+                    ok = false;
+                }
+                else
+                {
+                    foreach (string examNetworkName in examNetwork.Keys)
+                    {
+                        if (examNetworkName != "profileEndpoints") { ok = false; }
+                    }
+                    object modeValue;
+                    string mode = examNetwork.TryGetValue("profileEndpoints", out modeValue) ? modeValue as string : null;
+                    if (mode != "allow" && mode != "none") { ok = false; }
+                    else if (mode == "allow") { profileEndpointsAllowed = true; }
+                }
+            }
             List<object> packList = ceiling.TryGetValue("packs", out value) ? value as List<object> : null;
             if (packList == null || packList.Count > 40)
             {

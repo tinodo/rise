@@ -55,6 +55,72 @@
         "narrator": { "type": "boolean", "description": "Schermlezer (narrator.exe)." },
         "osk": { "type": "boolean", "description": "Schermtoetsenbord (osk.exe)." }
       }
+    },
+    "network": {
+      "description": "Optioneel: het netwerk van dit examen buiten de websites (sites) en de eindpunten van de pakketten, bijvoorbeeld een licentieserver. Elk eindpunt wordt een firewallregel op de VM die aan de programma's van de genoemde applicaties is gebonden (nooit aan elk programma), en dezelfde lijst voedt de centrale Azure Firewall. De code van de VM controleert meer dan dit schema kan: dat elke applicatie in apps van het profiel staat, dat er geen privé-, loopback-, link-local-, multicast- of platformadres bij is (ook niet als een FQDN daar naartoe wijst) en dat het plafond (examNetwork.profileEndpoints) eindpunten toestaat. Het profiel is userData van de VM (hoogstens 65.535 bytes) en bevat nooit een geheim.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["endpoints"],
+      "properties": {
+        "endpoints": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "host", "protocol", "ports", "purpose", "apps"],
+            "properties": {
+              "name": {
+                "description": "Korte naam, ook in de naam van de firewallregel (rise-net-<naam>-<n>).",
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{1,38}[a-z0-9]$"
+              },
+              "host": {
+                "description": "http en https: een openbare FQDN (zonder jokerteken, zonder IP-adres; hoogstens 253 tekens). tcp en udp: een enkel openbaar IPv4-adres (geen CIDR, geen FQDN; een FQDN bij tcp of udp kan de centrale Azure Firewall Basic niet toestaan: dat vraagt Azure Firewall Standard, een besluit van de eigenaar).",
+                "type": "string",
+                "maxLength": 253
+              },
+              "protocol": { "enum": ["http", "https", "tcp", "udp"] },
+              "ports": {
+                "description": "Een tot acht poorten. De poorten 22, 23, 25, 53, 135, 137, 138, 139, 445, 3389, 5985 en 5986 zijn geweigerd.",
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "uniqueItems": true,
+                "items": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535,
+                  "not": { "enum": [22, 23, 25, 53, 135, 137, 138, 139, 445, 3389, 5985, 5986] }
+                }
+              },
+              "purpose": { "enum": ["license", "service"] },
+              "apps": {
+                "description": "Id's van applicaties uit apps van dit profiel. De regels binden aan het startbestand van elke applicatie en aan de kindprocessen van het pakket.",
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "uniqueItems": true,
+                "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,38}[a-z0-9]$" }
+              }
+            },
+            "oneOf": [
+              {
+                "properties": {
+                  "protocol": { "enum": ["http", "https"] },
+                  "host": { "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$" }
+                }
+              },
+              {
+                "properties": {
+                  "protocol": { "enum": ["tcp", "udp"] },
+                  "host": { "pattern": "^(?!0\\.|10\\.|127\\.|169\\.254\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.|192\\.0\\.0\\.|192\\.0\\.2\\.|192\\.88\\.99\\.|198\\.(1[89])\\.|198\\.51\\.100\\.|203\\.0\\.113\\.|(22[4-9]|2[3-5][0-9])\\.|168\\.63\\.129\\.16$)(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$" }
+                }
+              }
+            ]
+          }
+        }
+      }
     }
   }
 }

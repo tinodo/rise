@@ -3,6 +3,77 @@
   "settings": [
     {
       "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Windows Defender Exploit Guard\\Network Protection",
+      "name": "EnableNetworkProtection",
+      "type": "DWord",
+      "value": 2,
+      "note": "Network Protection in auditmodus (2; 1 is blokkeren, 0 uit): de firewall vult FQDN-regels (dynamic keywords) alleen als Network Protection aan staat. Audit blokkeert niets. In-box ADMX WindowsDefender.admx; Learn: Windows Firewall Dynamic Keywords [BRON]. Werking NIET GEMETEN."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Signature Updates",
+      "name": "ScheduleDay",
+      "type": "DWord",
+      "value": 8,
+      "group": "defender-definitions-off",
+      "note": "Geen controle op nieuwe definities (8 is nooit). De host werkt zijn definities niet bij: ze zijn zo oud als het image en de maandelijkse nieuwe bouw haalt ze op. In-box ADMX en ADML WindowsDefender [BRON]; werking NIET GEMETEN."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Signature Updates",
+      "name": "SignatureUpdateInterval",
+      "type": "DWord",
+      "value": 0,
+      "group": "defender-definitions-off",
+      "note": "Interval van de controle op definities: 0 (de ADMX staat 0 tot 24 toe; de ADML noemt alleen 1 tot 24, dus het effect van 0 is NIET GEMETEN; ScheduleDay 8 beslist). In-box ADMX WindowsDefender [BRON]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Signature Updates",
+      "name": "UpdateOnStartUp",
+      "type": "DWord",
+      "value": 0,
+      "group": "defender-definitions-off",
+      "note": "Geen controle op definities na het opstarten van de dienst. In-box ADMX en ADML WindowsDefender [BRON]; werking NIET GEMETEN."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Signature Updates",
+      "name": "DisableUpdateOnStartupWithoutEngine",
+      "type": "DWord",
+      "value": 1,
+      "group": "defender-definitions-off",
+      "note": "Geen update bij het opstarten zonder engine (1 zet het uit). In-box ADMX en ADML WindowsDefender [BRON]; werking NIET GEMETEN."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Signature Updates",
+      "name": "FallbackOrder",
+      "type": "String",
+      "value": "FileShares",
+      "group": "defender-definitions-off",
+      "note": "Alleen de bron FileShares, en er is geen bestandsshare ingesteld: er is geen bron voor definities. In-box ADMX en ADML WindowsDefender (de waarden zijn InternalDefinitionUpdateServer, MicrosoftUpdateServer, MMPC en FileShares) [BRON]; werking NIET GEMETEN."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Signature Updates",
+      "name": "RealtimeSignatureDelivery",
+      "type": "DWord",
+      "value": 0,
+      "group": "defender-definitions-off",
+      "note": "Geen definities in realtime op basis van meldingen aan Microsoft MAPS. MAPS zelf (cloudbescherming) blijft aan: Network Protection vraagt dat. In-box ADMX en ADML WindowsDefender; Learn: Turn on network protection [BRON]."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Signature Updates",
+      "name": "ForceUpdateFromMU",
+      "type": "DWord",
+      "value": 0,
+      "group": "defender-definitions-off",
+      "note": "Geen download van definities uit Microsoft Update. In-box ADMX en ADML WindowsDefender [BRON]; werking NIET GEMETEN."
+    },
+    {
+      "scope": "machine",
       "key": "SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Windows Defender Exploit Guard\\ASR",
       "name": "ExploitGuard_ASR_Rules",
       "type": "DWord",

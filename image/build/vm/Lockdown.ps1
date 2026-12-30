@@ -340,6 +340,19 @@ function New-LockdownProvider {
         }
     }
 
+    # Geplande taken (Get-ScheduledTask en Disable-ScheduledTask): Path is het pad met een slotbackslash, Name de naam van de taak.
+    $provider.GetScheduledTasks = {
+        foreach ($task in @(Get-ScheduledTask -ErrorAction Stop)) {
+            [pscustomobject]@{ Path = [string] $task.TaskPath; Name = [string] $task.TaskName; State = [string] $task.State }
+        }
+    }
+    $provider.DisableScheduledTask = {
+        param([string] $Path, [string] $Name)
+        $null = Disable-ScheduledTask -TaskPath $Path -TaskName $Name -ErrorAction Stop
+        $after = Get-ScheduledTask -TaskPath $Path -TaskName $Name -ErrorAction Stop
+        return [string] $after.State
+    }
+
     $provider.GetFeatures = {
         foreach ($feature in @(Get-WindowsOptionalFeature -Online -ErrorAction Stop)) {
             [pscustomobject]@{ Name = [string] $feature.FeatureName; State = [string] $feature.State }
@@ -452,6 +465,11 @@ function Test-LockdownName {
     param([string] $Name, [string] $Kind, [bool] $AllowWildcard)
     $text = $Name
     if ($AllowWildcard) { $text = $Name.Replace('*', '') }
+    if ($Kind -eq 'task') {
+        # Een pad met de naam van de taak: begint met een backslash, jokertekens alleen als de lijst ze toestaat.
+        if (-not $Name.StartsWith('\')) { return $false }
+        return ($text -match '^[A-Za-z0-9 ._\\{}-]+$' -and $text.Length -ge 3)
+    }
     if ($text.Length -lt 3) { return $false }
     if ($Kind -eq 'eventlog') { return ($text -match '^[A-Za-z0-9 ._/-]+$') }
     if ($Kind -eq 'path') { return ($text -match '^[A-Za-z0-9 :._\\-]+$') }
@@ -472,6 +490,10 @@ function Assert-LockdownNames {
     foreach ($item in $Remove) {
         Assert-LockdownItem -Item $item -Where ($Where + '.remove')
         $name = [string] $item.name
+        $optionalProperty = $item.PSObject.Properties['optional']
+        if ($null -ne $optionalProperty -and $optionalProperty.Value -isnot [bool]) {
+            throw ('Het gegevensbestand is ongeldig: ' + $Where + ' ' + $name + ' heeft een optional die geen true of false is.')
+        }
         if (-not (Test-LockdownName -Name $name -Kind $Kind -AllowWildcard $RemoveHasWildcard)) {
             throw ('Het gegevensbestand is ongeldig: ' + $Where + ' heeft een ongeldige naam: ' + $name + '.')
         }
@@ -481,8 +503,9 @@ function Assert-LockdownNames {
         }
         $seen[$key] = $true
         foreach ($kept in $Keep) {
-            if ($name -like [string] $kept.name) {
-                throw ('Het gegevensbestand is ongeldig: ' + $name + ' wordt aangepakt in ' + $Where + ' en staat in de lijst niet aanraken (' + $kept.name + ').')
+            $keptName = [string] $kept.name
+            if (($name -like $keptName) -or ($RemoveHasWildcard -and ($keptName -like $name))) {
+                throw ('Het gegevensbestand is ongeldig: ' + $name + ' wordt aangepakt in ' + $Where + ' en staat in de lijst niet aanraken (' + $keptName + ').')
             }
         }
     }
@@ -500,6 +523,12 @@ function Assert-LockdownData {
 
     $services = Get-LockdownSection -Parent $Data -Name 'services' -Where 'het bestand'
     Assert-LockdownNames -Remove (Get-LockdownItems $services 'disable' 'services') -Keep (Get-LockdownItems $services 'keep' 'services') -Where 'services' -Kind 'service'
+
+    # Optioneel: geplande taken (alleen de bestanden van de bouw hebben ze; een gegevensbestand zonder de sectie slaat de stap over).
+    if ($null -ne $Data.PSObject.Properties['scheduledTasks']) {
+        $tasks = Get-LockdownSection -Parent $Data -Name 'scheduledTasks' -Where 'het bestand'
+        Assert-LockdownNames -Remove (Get-LockdownItems $tasks 'disable' 'scheduledTasks') -Keep (Get-LockdownItems $tasks 'keep' 'scheduledTasks') -Where 'scheduledTasks' -Kind 'task' -RemoveHasWildcard $true
+    }
 
     $features = Get-LockdownSection -Parent $Data -Name 'features' -Where 'het bestand'
     Assert-LockdownNames -Remove (Get-LockdownItems $features 'disable' 'features') -Keep (Get-LockdownItems $features 'keep' 'features') -Where 'features' -Kind 'feature'
@@ -845,6 +874,26 @@ function Invoke-LockdownOneDrive {
     }
 }
 
+function Test-LockdownOptional {
+    param($Item)
+    $property = $Item.PSObject.Properties['optional']
+    return ($null -ne $property -and $property.Value -eq $true)
+}
+
+# Een mislukking bij een punt met optional:true is een waarschuwing met een regel in skipped; anders is het een fout die de
+# lockdown stopt.
+function Add-LockdownProblem {
+    param([hashtable] $Context, $Step, [string] $Name, [bool] $Optional, [string] $Message)
+    if (-not $Optional) {
+        Add-LockdownFailure -Context $Context -Message $Message
+        return
+    }
+    $reason = ($Message -replace '\s+', ' ').Trim()
+    if ($reason.Length -gt 190) { $reason = $reason.Substring(0, 190) }
+    [void] $Step.skipped.Add([ordered]@{ name = $Name; reason = $reason })
+    Write-RiseLine ('WAARSCHUWING: ' + $Message + ' (optioneel: de lockdown gaat door)')
+}
+
 function Invoke-LockdownServices {
     param([hashtable] $Context)
     $p = $Context.P
@@ -853,11 +902,12 @@ function Invoke-LockdownServices {
     [void] $Context.Steps.Add($step)
     foreach ($item in @($Context.Data.services.disable)) {
         $name = [string] $item.name
+        $optional = Test-LockdownOptional -Item $item
         try {
             $service = & $p.GetService $name
         }
         catch {
-            Add-LockdownFailure -Context $Context -Message ('de dienst ' + $name + ' lezen mislukte: ' + (Get-LockdownErrorText $_))
+            Add-LockdownProblem -Context $Context -Step $step -Name $name -Optional $optional -Message ('de dienst ' + $name + ' lezen mislukte: ' + (Get-LockdownErrorText $_))
             continue
         }
         if ($null -eq $service) {
@@ -888,7 +938,60 @@ function Invoke-LockdownServices {
             }
         }
         catch {
-            Add-LockdownFailure -Context $Context -Message ('dienst ' + $name + ' uitzetten mislukte: ' + (Get-LockdownErrorText $_))
+            Add-LockdownProblem -Context $Context -Step $step -Name $name -Optional $optional -Message ('dienst ' + $name + ' uitzetten mislukte: ' + (Get-LockdownErrorText $_))
+        }
+    }
+}
+
+# Geplande taken uitzetten (de taken van Windows Update, Edge Update en Office). Een patroon met jokertekens vergelijkt met het
+# pad plus de naam van de taak (hoofdletters maken niet uit). De sectie is optioneel in het gegevensbestand.
+function Invoke-LockdownTasks {
+    param([hashtable] $Context)
+    $p = $Context.P
+    $section = $Context.Data.PSObject.Properties['scheduledTasks']
+    if ($null -eq $section) { return }
+    Write-RiseLine 'Stap 3b: geplande taken van updates uitzetten'
+    $step = New-LockdownStep -Name 'tasks'
+    [void] $Context.Steps.Add($step)
+    $tasks = Read-LockdownList -Context $Context -Reader $p.GetScheduledTasks -What 'de geplande taken'
+    if (-not $tasks.Ok) {
+        Write-RiseLine ('PLAN: de geplande taken zijn niet gelezen (' + $tasks.Error + ')')
+    }
+    foreach ($item in @($section.Value.disable)) {
+        $pattern = [string] $item.name
+        $optional = Test-LockdownOptional -Item $item
+        if (-not $tasks.Ok) {
+            Write-RiseLine ('PLAN: taken die passen bij ' + $pattern + ' uitzetten (de lijst is niet gelezen)')
+            continue
+        }
+        $hits = @($tasks.Items | Where-Object { (([string] $_.Path) + ([string] $_.Name)) -like $pattern })
+        if ($hits.Count -eq 0) {
+            Write-RiseLine ('AFWEZIG: ' + $pattern + ' (geen taak past)')
+            [void] $step.absent.Add($pattern)
+            continue
+        }
+        foreach ($hit in $hits) {
+            $full = ([string] $hit.Path) + ([string] $hit.Name)
+            if ([string] $hit.State -eq 'Disabled') {
+                Write-RiseLine ('AL KLAAR: ' + $full + ' (taak staat uit)')
+                [void] $step.unchanged.Add($full)
+                continue
+            }
+            if (-not $Context.Apply) {
+                Write-RiseLine ('PLAN: taak ' + $full + ' uitzetten (nu ' + $hit.State + ')')
+                continue
+            }
+            try {
+                $state = [string] (& $p.DisableScheduledTask ([string] $hit.Path) ([string] $hit.Name))
+                if ($state -ne 'Disabled') {
+                    throw ('de taak staat na het uitzetten op ' + $state)
+                }
+                [void] $step.changed.Add($full)
+                Write-RiseLine ('OK: taak ' + $full + ' staat uit')
+            }
+            catch {
+                Add-LockdownProblem -Context $Context -Step $step -Name $full -Optional $optional -Message ('taak ' + $full + ' uitzetten mislukte: ' + (Get-LockdownErrorText $_))
+            }
         }
     }
 }
@@ -1442,6 +1545,7 @@ if ($applyMode) {
 Invoke-LockdownAppx -Context $context
 Invoke-LockdownOneDrive -Context $context
 Invoke-LockdownServices -Context $context
+Invoke-LockdownTasks -Context $context
 Invoke-LockdownFeatures -Context $context
 Invoke-LockdownCapabilities -Context $context
 Invoke-LockdownAudit -Context $context

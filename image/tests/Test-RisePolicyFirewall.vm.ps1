@@ -269,30 +269,31 @@ Invoke-ImageTest -Name 'Firewallregels: een toestemming voor SYSTEM (localUser) 
 # Het plan
 # ---------------------------------------------------------------------------
 
-Invoke-ImageTest -Name 'Plan: eerst de eigen regels, dan de vreemde regels weg, en als laatste de profielen op Block' -Action {
+Invoke-ImageTest -Name 'Plan: eerst de eigen regels, dan de trefwoorden en de regels, de vreemde regels weg, en als laatste de profielen op Block' -Action {
     $calls = New-Object System.Collections.Generic.List[string]
     $plan = @(Get-RiseFirewallPlan -Rules $testRules -Resolver (New-Resolver -Map $testMap -Calls $calls))
-    Assert-Equal 7 $plan.Count 'twee verwijderstappen, twee regels en drie profielen'
-    Assert-Equal 'RemoveRiseRules,CreateRule,CreateRule,RemoveForeignRules,SetProfile,SetProfile,SetProfile' (($plan | ForEach-Object { $_.Operation }) -join ',') 'volgorde van de stappen: standaard dicht komt als laatste'
+    Assert-Equal 9 $plan.Count 'een verwijderstap, twee trefwoorden, twee regels, een verwijderstap en drie profielen'
+    Assert-Equal 'RemoveRiseRules,CreateKeyword,CreateKeyword,CreateRule,CreateRule,RemoveForeignRules,SetProfile,SetProfile,SetProfile' (($plan | ForEach-Object { $_.Operation }) -join ',') 'volgorde van de stappen: standaard dicht komt als laatste'
     Assert-Equal 'rise-*' $plan[0].Name 'eigen regels worden opnieuw gemaakt'
-    Assert-Equal 'rise-a-service,rise-b-hosts' (($plan[1..2] | ForEach-Object { $_.Name }) -join ',') 'regels op naam, ongeacht de volgorde van de invoer'
-    Assert-Equal 'rise-*' $plan[3].Except 'alleen regels met rise- blijven'
-    Assert-Equal '*' $plan[3].Name 'alle regels'
-    Assert-Equal 'Domain,Private,Public' (($plan[4..6] | ForEach-Object { $_.Name }) -join ',') 'alle drie de profielen'
-    foreach ($step in $plan[4..6]) {
+    Assert-Equal 'a.example.nl,b.example.nl' (($plan[1..2] | ForEach-Object { $_.Keyword }) -join ',') 'trefwoorden op hostnaam'
+    Assert-Equal 'rise-a-service,rise-b-hosts' (($plan[3..4] | ForEach-Object { $_.Name }) -join ',') 'regels op naam, ongeacht de volgorde van de invoer'
+    Assert-Equal 'rise-*' $plan[5].Except 'alleen regels met rise- blijven'
+    Assert-Equal '*' $plan[5].Name 'alle regels'
+    Assert-Equal 'Domain,Private,Public' (($plan[6..8] | ForEach-Object { $_.Name }) -join ',') 'alle drie de profielen'
+    foreach ($step in $plan[6..8]) {
         Assert-Equal 'Block' $step.DefaultOutboundAction "uitgaand Block ($($step.Name))"
         Assert-Equal 'Block' $step.DefaultInboundAction "inkomend Block ($($step.Name))"
         Assert-Equal 'True' $step.Enabled "profiel aan ($($step.Name))"
     }
 }
 
-Invoke-ImageTest -Name 'Plan: hosts worden omgezet met de resolver, adressen gesorteerd en uniek, poorten op getal' -Action {
+Invoke-ImageTest -Name 'Plan: een host wordt een trefwoord met AutoResolve; de regel krijgt alleen de vaste adressen en de ID''s van de trefwoorden' -Action {
     $calls = New-Object System.Collections.Generic.List[string]
     $plan = @(Get-RiseFirewallPlan -Rules $testRules -Resolver (New-Resolver -Map $testMap -Calls $calls))
     $byName = @{}
     foreach ($step in (Get-StepsOf $plan 'CreateRule')) { $byName[$step.Name] = $step }
     $hosts = $byName['rise-b-hosts']
-    Assert-Equal '192.0.2.10,192.0.2.2,2001:db8::1,203.0.113.0/24' (Join-Values $hosts.RemoteAddress) 'adressen van de hosts en de vaste adressen, gesorteerd'
+    Assert-Equal '203.0.113.0/24' (Join-Values $hosts.RemoteAddress) 'alleen het vaste adres: de adressen van de hosts zet Windows zelf in via het trefwoord'
     Assert-Equal '80,443' (Join-Values $hosts.RemotePort) 'poorten op getal'
     Assert-Equal 'a.example.nl,b.example.nl' (Join-Values $hosts.Hosts) 'hosts gesorteerd'
     Assert-Equal 'C:\Program Files\App\app.exe' $hosts.Program 'programma'
@@ -303,8 +304,22 @@ Invoke-ImageTest -Name 'Plan: hosts worden omgezet met de resolver, adressen ges
     Assert-Equal 'Dnscache' $service.Service 'service'
     Assert-True ($null -eq $service.Program) 'een regel met een service heeft geen programma'
     Assert-Equal '10.0.0.1' (Join-Values $service.RemoteAddress) 'letterlijk adres'
-    Assert-Equal 'a.example.nl,b.example.nl' (($calls | Sort-Object) -join ',') 'elke host wordt een keer opgevraagd'
+    Assert-Equal 0 @($service.RemoteKeywordId).Count 'een regel zonder hosts heeft geen trefwoorden'
+    Assert-Equal 'a.example.nl,b.example.nl' (($calls | Sort-Object) -join ',') 'elke host wordt een keer opgevraagd (controle vooraf)'
     Assert-Equal 2 $calls.Count 'de resolver wordt niet vaker aangeroepen'
+
+    $keywords = @(Get-StepsOf $plan 'CreateKeyword')
+    Assert-Equal 2 $keywords.Count 'een trefwoord per host'
+    foreach ($keyword in $keywords) {
+        Assert-Equal $keyword.Keyword $keyword.Name 'Name is de hostnaam'
+        Assert-Equal 'True' $keyword.AutoResolve 'AutoResolve aan'
+        Assert-Equal $false $keyword.Strict 'een regel van een pakket of Edge is niet strikt'
+        Assert-True ($keyword.Id -cmatch '^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$') "het ID is een GUID tussen accolades in hoofdletters ($($keyword.Keyword))"
+        Assert-Equal (Get-RiseKeywordId -HostName $keyword.Keyword) $keyword.Id 'het ID volgt uit de hostnaam'
+    }
+    Assert-Equal ((@($keywords | ForEach-Object { $_.Id }) | Sort-Object) -join ',') (Join-Values $hosts.RemoteKeywordId) 'de regel noemt de trefwoorden van haar hosts, op ID gesorteerd'
+    Assert-True ((Get-RiseKeywordId -HostName 'A.Example.NL') -ceq (Get-RiseKeywordId -HostName 'a.example.nl')) 'hoofdletters maken niet uit'
+    Assert-True ((Get-RiseKeywordId -HostName 'a.example.nl') -cne (Get-RiseKeywordId -HostName 'b.example.nl')) 'een andere host geeft een ander ID'
 }
 
 Invoke-ImageTest -Name 'Plan: dezelfde uitkomst bij een andere volgorde van de invoer en bij een andere cultuur' -Action {
@@ -351,17 +366,19 @@ Invoke-ImageTest -Name 'Plan: een host zonder adres geeft een fout, of met -Skip
     $calls = New-Object System.Collections.Generic.List[string]
     Assert-Throws -Action { Get-RiseFirewallPlan -Rules $rules -Resolver (New-Resolver -Map $map -Calls $calls) } -Pattern 'rise-half.*weg\.example\.nl' -Message 'zonder -SkipUnresolved'
     $plan = @(Get-RiseFirewallPlan -Rules $rules -Resolver (New-Resolver -Map $map -Calls $calls) -SkipUnresolved)
-    Assert-Equal 'Warning,CreateRule,Warning,Warning,SkipRule' (($plan[1..5] | ForEach-Object { $_.Operation }) -join ',') 'waarschuwingen en overgeslagen regel'
-    Assert-Equal 10 $plan.Count 'geen CreateRule voor de regel zonder adressen'
-    Assert-Equal 'rise-half' $plan[2].Name 'de regel met een bekend adres blijft'
-    Assert-Equal '192.0.2.1' (Join-Values $plan[2].RemoteAddress) 'alleen het bekende adres'
-    Assert-True ($plan[1].Message -match 'weg\.example\.nl') 'waarschuwing noemt de host'
-    Assert-True ($plan[3].Message -match 'DNS-fout voor de test') 'waarschuwing noemt de reden van de resolver'
-    Assert-True ($plan[4].Message -match 'nul\.example\.nl') '0.0.0.0 telt als geen adres'
-    Assert-Equal 'rise-none' $plan[5].Name 'de overgeslagen regel'
+    Assert-Equal 'CreateKeyword,Warning,CreateRule,Warning,Warning,SkipRule' (($plan[1..6] | ForEach-Object { $_.Operation }) -join ',') 'een trefwoord voor de host die wel een adres heeft, dan waarschuwingen en overgeslagen regel'
+    Assert-Equal 11 $plan.Count 'geen CreateRule voor de regel zonder adressen'
+    Assert-Equal 'ok.example.nl' $plan[1].Keyword 'alleen de host met een adres krijgt een trefwoord'
+    Assert-Equal 'rise-half' $plan[3].Name 'de regel met een bekende host blijft'
+    Assert-Equal 0 @($plan[3].RemoteAddress).Count 'zonder vaste adressen'
+    Assert-Equal $plan[1].Id (Join-Values $plan[3].RemoteKeywordId) 'alleen het trefwoord van de bekende host'
+    Assert-True ($plan[2].Message -match 'weg\.example\.nl') 'waarschuwing noemt de host'
+    Assert-True ($plan[4].Message -match 'DNS-fout voor de test') 'waarschuwing noemt de reden van de resolver'
+    Assert-True ($plan[5].Message -match 'nul\.example\.nl') '0.0.0.0 telt als geen adres'
+    Assert-Equal 'rise-none' $plan[6].Name 'de overgeslagen regel'
     $text = @(Invoke-RiseFirewallPlan -Plan $plan)
-    Assert-True ($text[1].StartsWith('plan: Waarschuwing bij regel rise-half')) 'tekst van de waarschuwing'
-    Assert-True ($text[5].StartsWith('plan: Sla regel rise-none over')) 'tekst van de overgeslagen regel'
+    Assert-True ($text[2].StartsWith('plan: Waarschuwing bij regel rise-half')) 'tekst van de waarschuwing'
+    Assert-True ($text[6].StartsWith('plan: Sla regel rise-none over')) 'tekst van de overgeslagen regel'
 }
 
 Invoke-ImageTest -Name 'Plan: een resolver zonder resultaat of met onzin wordt niet stil genegeerd' -Action {
@@ -517,7 +534,8 @@ Invoke-ImageTest -Name 'Platform: een host die naar het platform wordt omgezet, 
 
     $baseRule = [pscustomobject]@{ name = 'rise-base-x'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; hosts = @('licentie.example.nl'); service = 'sppsvc'; source = 'base.json'; pack = $null }
     $basePlan = @(Get-RiseFirewallPlan -Rules @($baseRule) -Resolver (New-Resolver -Map @{ 'licentie.example.nl' = @('168.63.129.16') } -Calls $calls))
-    Assert-Equal '168.63.129.16' (Join-Values (Get-StepsOf $basePlan 'CreateRule')[0].RemoteAddress) 'een regel uit base.json wordt hier niet gecontroleerd'
+    Assert-Equal 1 @(Get-StepsOf $basePlan 'CreateKeyword').Count 'een regel uit base.json wordt hier niet gecontroleerd: het plan maakt gewoon het trefwoord'
+    Assert-Equal 1 @((Get-StepsOf $basePlan 'CreateRule')[0].RemoteKeywordId).Count 'en de regel verwijst ernaar'
 }
 
 Invoke-ImageTest -Name 'Platform: een toestemming buiten base.json zonder hosts of adressen geldt voor elk adres en wordt geweigerd' -Action {
@@ -553,11 +571,12 @@ Invoke-ImageTest -Name 'Tonen: het plan geeft leesbare regels, per stap een rege
     $text = @(Invoke-RiseFirewallPlan -Plan $plan)
     Assert-Equal $plan.Count $text.Count 'een regel per stap'
     foreach ($line in $text) { Assert-True ($line.StartsWith('plan: ')) "regel begint met plan: ($line)" }
-    Assert-Equal 'plan: Profiel Domain: Enabled=True, DefaultInboundAction=Block, DefaultOutboundAction=Block' $text[4] 'profiel'
-    Assert-True ($text[3] -match "'rise-'") 'verwijder de vreemde regels'
+    Assert-Equal 'plan: Profiel Domain: Enabled=True, DefaultInboundAction=Block, DefaultOutboundAction=Block' $text[6] 'profiel'
+    Assert-True ($text[5] -match "'rise-'") 'verwijder de vreemde regels'
     Assert-True ($text[0] -match "'rise-'") 'verwijder de eigen regels'
-    Assert-Equal 'plan: Maak regel rise-a-service: Allow Outbound UDP naar 10.0.0.1 op poort 53 voor service Dnscache' $text[1] 'regel met service'
-    Assert-True ($text[2].EndsWith('voor programma C:\Program Files\App\app.exe')) 'regel met programma'
+    Assert-True ($text[1] -match '^plan: Maak trefwoord a\.example\.nl \(\{[0-9A-F-]{36}\}\): Windows zet de naam zelf om naar adressen \(AutoResolve\)$') 'trefwoord'
+    Assert-Equal 'plan: Maak regel rise-a-service: Allow Outbound UDP naar 10.0.0.1 op poort 53 voor service Dnscache' $text[3] 'regel met service'
+    Assert-Equal 'plan: Maak regel rise-b-hosts: Allow Outbound TCP naar 203.0.113.0/24 en trefwoord a.example.nl,b.example.nl op poort 80,443 voor programma C:\Program Files\App\app.exe' $text[4] 'regel met programma en trefwoorden'
     Assert-Equal 0 @(Invoke-RiseFirewallPlan -Plan @()).Count 'een leeg plan geeft niets'
 }
 
@@ -637,6 +656,7 @@ Invoke-ImageTest -Name 'Plan-only: zonder -Apply wordt geen enkele NetSecurity-c
 
 Invoke-ImageTest -Name 'Stappen: elke stap wordt vertaald naar de juiste aanroep van de backend (nepbackend)' -Action {
     $log = New-Object System.Collections.Generic.List[string]
+    $existingKeywordId = Get-RiseKeywordId -HostName 'nieuw.example.nl'
     $rules = @(
         [pscustomobject]@{ Name = 'rise-keep' },
         [pscustomobject]@{ Name = 'Core Networking - DNS' },
@@ -660,6 +680,9 @@ Invoke-ImageTest -Name 'Stappen: elke stap wordt vertaald naar de juiste aanroep
                             $_ + '=' + $value
                         }) -join ';'))
         }.GetNewClosure()
+        GetKeywords = { @([pscustomobject]@{ Id = $existingKeywordId; Keyword = 'nieuw.example.nl'; AutoResolve = $true }) }.GetNewClosure()
+        NewKeyword = { param($Id, $Keyword) $log.Add('NewKeyword ' + $Id + ' ' + $Keyword) }.GetNewClosure()
+        RemoveKeyword = { param($Id) $log.Add('RemoveKeyword ' + $Id) }.GetNewClosure()
     }
     $run = $module.NewBoundScriptBlock({ param($Step, $Backend) Invoke-RiseFirewallStep -Step $Step -Backend $Backend })
 
@@ -696,6 +719,129 @@ Invoke-ImageTest -Name 'Stappen: elke stap wordt vertaald naar de juiste aanroep
     & $run ([pscustomobject]@{ Operation = 'SkipRule'; Name = 'rise-s'; Reason = 'x' }) $backend
     & $run ([pscustomobject]@{ Operation = 'Warning'; Name = 'rise-s'; Message = 'x' }) $backend
     Assert-Equal 0 $log.Count 'SkipRule en Warning raken de backend niet aan'
+
+    # Een trefwoord: een bestaand trefwoord met hetzelfde ID gaat eerst weg (een tweede keer toepassen), dan komt het nieuwe.
+    $log.Clear()
+    & $run ([pscustomobject]@{ Operation = 'CreateKeyword'; Name = 'nieuw.example.nl'; Keyword = 'nieuw.example.nl'; Id = $existingKeywordId; AutoResolve = 'True'; Strict = $false }) $backend
+    Assert-Equal ('RemoveKeyword ' + $existingKeywordId + '|NewKeyword ' + $existingKeywordId + ' nieuw.example.nl') ($log -join '|') 'trefwoord: eerst het oude met hetzelfde ID weg, dan het nieuwe (met AutoResolve in de backend)'
+    $otherId = Get-RiseKeywordId -HostName 'ander.example.nl'
+    $log.Clear()
+    & $run ([pscustomobject]@{ Operation = 'CreateKeyword'; Name = 'ander.example.nl'; Keyword = 'ander.example.nl'; Id = $otherId; AutoResolve = 'True'; Strict = $true }) $backend
+    Assert-Equal ('NewKeyword ' + $otherId + ' ander.example.nl') ($log -join '|') 'een nieuw trefwoord wordt alleen gemaakt'
+
+    # Een regel met trefwoorden geeft hun ID''s door als RemoteDynamicKeywordAddresses, naast de vaste adressen.
+    $log.Clear()
+    $withKeywords = [pscustomobject]@{
+        Operation = 'CreateRule'; Name = 'rise-k'; DisplayName = 'rise-k'; Description = ''; Direction = 'Outbound'; Action = 'Allow'
+        Protocol = 'TCP'; RemoteAddress = @('203.0.113.0/24'); RemoteKeywordId = @($existingKeywordId, $otherId); RemotePort = @('443'); Service = $null; Program = 'C:\App\a.exe'
+        LocalUser = $null; Profile = 'Any'; Enabled = 'True'
+    }
+    & $run $withKeywords $backend
+    Assert-Equal ('New Action=Allow;Direction=Outbound;DisplayName=rise-k;Enabled=True;Name=rise-k;Profile=Any;Program=C:\App\a.exe;Protocol=TCP;RemoteAddress=203.0.113.0/24;RemoteDynamicKeywordAddresses=' + $existingKeywordId + '+' + $otherId + ';RemotePort=443') $log[0] 'regel met trefwoorden en een vast adres'
+}
+
+Invoke-ImageTest -Name 'Stappen: een ongeldig trefwoord of ID wordt geweigerd voordat iets wordt toegepast' -Action {
+    $id = Get-RiseKeywordId -HostName 'a.example.nl'
+    $good = [pscustomobject]@{ Operation = 'CreateKeyword'; Name = 'a.example.nl'; Keyword = 'a.example.nl'; Id = $id; AutoResolve = 'True'; Strict = $false }
+    Assert-Equal 1 @(Invoke-RiseFirewallPlan -Plan @($good)).Count 'een geldig trefwoord wordt getoond'
+    $cases = @(
+        @{ n = 'een jokerteken'; s = @{ Keyword = '*.example.nl'; Name = '*.example.nl' }; p = 'geen hostnaam zonder jokerteken' },
+        @{ n = 'hoofdletters'; s = @{ Keyword = 'A.example.nl'; Name = 'A.example.nl' }; p = 'geen hostnaam' },
+        @{ n = 'een ID zonder accolades'; s = @{ Id = $id.Trim('{', '}') }; p = 'geen GUID tussen accolades' },
+        @{ n = 'een ID in kleine letters'; s = @{ Id = $id.ToLowerInvariant() }; p = 'geen GUID tussen accolades' },
+        @{ n = 'Name wijkt af van het trefwoord'; s = @{ Name = 'b.example.nl' }; p = 'Name is het trefwoord zelf' },
+        @{ n = 'AutoResolve uit'; s = @{ AutoResolve = 'False' }; p = 'AutoResolve is True' },
+        @{ n = 'Strict is geen boolean'; s = @{ Strict = 'ja' }; p = 'Strict is true of false' }
+    )
+    foreach ($case in $cases) {
+        $step = [pscustomobject]@{ Operation = 'CreateKeyword'; Name = 'a.example.nl'; Keyword = 'a.example.nl'; Id = $id; AutoResolve = 'True'; Strict = $false }
+        foreach ($key in $case.s.Keys) { $step.$key = $case.s[$key] }
+        Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan @($step) } -Pattern $case.p -Message $case.n
+    }
+    $missing = [pscustomobject]@{ Operation = 'CreateKeyword'; Name = 'a.example.nl'; Keyword = 'a.example.nl'; Id = $id }
+    Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan @($missing) } -Pattern 'mist de eigenschap AutoResolve' -Message 'ontbrekende eigenschap'
+    $rule = [pscustomobject]@{
+        Operation = 'CreateRule'; Name = 'rise-k'; DisplayName = 'rise-k'; Description = ''; Direction = 'Outbound'; Action = 'Allow'
+        Protocol = 'TCP'; RemoteAddress = @(); RemoteKeywordId = @('geen-guid'); RemotePort = @(); Service = 'Dnscache'; Program = $null; LocalUser = $null; Profile = 'Any'; Enabled = 'True'
+    }
+    Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan @($rule) } -Pattern 'trefwoord-ID .geen-guid. is geen GUID' -Message 'een regel met een ongeldig trefwoord-ID'
+    $rule.RemoteKeywordId = @(1..51 | ForEach-Object { Get-RiseKeywordId -HostName ('h' + $_ + '.example.nl') })
+    Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan @($rule) } -Pattern 'hoogstens 50 trefwoorden' -Message 'te veel trefwoorden in een regel'
+    $oldStyle = [pscustomobject]@{
+        Operation = 'CreateRule'; Name = 'rise-o'; DisplayName = 'rise-o'; Description = ''; Direction = 'Outbound'; Action = 'Allow'
+        Protocol = 'TCP'; RemoteAddress = @('192.0.2.1'); RemotePort = @(); Service = 'Dnscache'; Program = $null; LocalUser = $null; Profile = 'Any'; Enabled = 'True'
+    }
+    Assert-Equal 1 @(Invoke-RiseFirewallPlan -Plan @($oldStyle)).Count 'een regel zonder RemoteKeywordId (een plan van een oudere aanroeper) blijft geldig'
+}
+
+Invoke-ImageTest -Name 'Strikt: een eindpunt van het profiel mag nooit een prive-, multicast-, platform- of gereserveerd adres bereiken, ook niet via een host' -Action {
+    $strict = {
+        param($Name, $Hosts, $Addresses)
+        $rule = @{ name = $Name; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; remotePorts = @(27000); program = 'C:\Program Files\App\app.exe'; strict = $true }
+        if ($Hosts) { $rule.hosts = $Hosts }
+        if ($Addresses) { $rule.remoteAddresses = $Addresses }
+        return $rule
+    }
+    $calls = New-Object System.Collections.Generic.List[string]
+    $refused = @(
+        @('10.1.2.3', 'privenetwerk 10.0.0.0/8'), @('172.16.0.1', 'privenetwerk 172.16.0.0/12'), @('172.31.255.255', 'privenetwerk 172.16.0.0/12'),
+        @('192.168.1.1', 'privenetwerk 192.168.0.0/16'), @('100.64.0.1', 'gedeelde bereik'), @('224.0.0.1', 'multicast'), @('239.255.255.250', 'multicast'),
+        @('240.0.0.1', 'gereserveerde bereik'), @('0.1.2.3', '0.0.0.0/8'), @('127.0.0.1', 'loopback'), @('169.254.1.1', 'link-local'),
+        @('169.254.169.254', 'metadata-service'), @('168.63.129.16', 'WireServer'), @('fc00::1', 'IPv6-privebereik'), @('ff02::1', 'IPv6-multicast'), @('::1', 'loopback'),
+        @('198.18.0.1', 'testbereik'), @('203.0.113.5', 'documentatiebereik'), @('192.0.2.5', 'documentatiebereik'), @('2001:db8::5', 'documentatiebereik')
+    )
+    foreach ($case in $refused) {
+        $address = $case[0]
+        Assert-Throws -Action { Get-RiseFirewallPlan -Rules @(& $strict 'rise-net-x-1' $null @($address)) } -Pattern ('rise-net-x-1.*' + [regex]::Escape($address) + '.*' + $case[1]) -Message "het adres $address in het profiel"
+        $resolver = New-Resolver -Map @{ 'licentie.example.nl' = @($address) } -Calls $calls
+        Assert-Throws -Action { Get-RiseFirewallPlan -Rules @(& $strict 'rise-net-x-1' @('licentie.example.nl') $null) -Resolver $resolver } -Pattern ('rise-net-x-1.*licentie\.example\.nl.*omgezet naar ' + [regex]::Escape($address) + '.*' + $case[1]) -Message "een host die naar $address wijst"
+    }
+    $public = @('93.184.216.34', '8.8.8.8', '172.15.255.255', '172.32.0.1', '100.63.255.255', '100.128.0.1', '2606:4700::1')
+    foreach ($address in $public) {
+        $plan = @(Get-RiseFirewallPlan -Rules @(& $strict 'rise-net-x-1' $null @($address)))
+        Assert-Equal 1 @(Get-StepsOf $plan 'CreateRule').Count "het publieke adres $address blijft mogelijk"
+    }
+    $okResolver = New-Resolver -Map @{ 'licentie.example.nl' = @('93.184.216.34') } -Calls $calls
+    $hostPlan = @(Get-RiseFirewallPlan -Rules @(& $strict 'rise-net-x-1' @('licentie.example.nl') $null) -Resolver $okResolver)
+    $keyword = @(Get-StepsOf $hostPlan 'CreateKeyword')
+    Assert-Equal 1 $keyword.Count 'een trefwoord voor de host van het eindpunt'
+    Assert-Equal $true $keyword[0].Strict 'het trefwoord van een eindpunt van het profiel is strikt'
+
+    # Een regel van een pakket (zonder strict) mag wel een prive-adres noemen: een examenserver op een privenetwerk blijft mogelijk.
+    $loose = @{ name = 'rise-pack-x'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; remoteAddresses = @('10.1.2.3'); remotePorts = @(443); program = 'C:\Program Files\App\app.exe' }
+    Assert-Equal 1 @(Get-StepsOf @(Get-RiseFirewallPlan -Rules @($loose)) 'CreateRule').Count 'een regel zonder strict mag een privenetwerk noemen'
+    $mixed = @(
+        (& $strict 'rise-net-a' @('gedeeld.example.nl') $null),
+        @{ name = 'rise-pack-b'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; hosts = @('gedeeld.example.nl'); remotePorts = @(443); program = 'C:\Program Files\App\b.exe' }
+    )
+    $mixedPlan = @(Get-RiseFirewallPlan -Rules $mixed -Resolver (New-Resolver -Map @{ 'gedeeld.example.nl' = @('93.184.216.34') } -Calls $calls))
+    $shared = @(Get-StepsOf $mixedPlan 'CreateKeyword')
+    Assert-Equal 1 $shared.Count 'een host in twee regels geeft een trefwoord'
+    Assert-Equal $true $shared[0].Strict 'strikt als een van de regels strikt is'
+    Assert-Equal 2 @(Get-StepsOf $mixedPlan 'CreateRule' | Where-Object { @($_.RemoteKeywordId).Count -eq 1 -and $_.RemoteKeywordId[0] -ceq $shared[0].Id }).Count 'beide regels verwijzen naar hetzelfde trefwoord'
+
+    $notBoolean = @{ name = 'rise-net-y-1'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; remoteAddresses = @('93.184.216.34'); program = 'C:\Program Files\App\app.exe'; strict = 'ja' }
+    Assert-Throws -Action { Get-RiseFirewallPlan -Rules @($notBoolean) } -Pattern 'strict is true of false' -Message 'strict is een boolean'
+
+    # Een regelbestand mag strict niet zetten: alleen RISE zelf maakt strikte regels uit het profiel.
+    $workspace = New-TestWorkspace
+    try {
+        $json = '{ "name": "rise-app-1", "action": "Allow", "direction": "Outbound", "protocol": "TCP", "remoteAddresses": ["93.184.216.34"], "remotePorts": [80], "program": "C:\\Program Files\\App\\app.exe", "strict": true }'
+        Write-RuleFile $workspace 'app.json' (New-RuleDocument @($json))
+        Assert-Throws -Action { Get-RiseFirewallRules -Directory $workspace } -Pattern "onbekende eigenschap 'strict'" -Message 'een bestand kent strict niet'
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
+}
+
+Invoke-ImageTest -Name 'Adressen: Get-RiseAddressConflict noemt de reden, met en zonder -Strict, en weigert een adres dat niet te lezen is' -Action {
+    Assert-True ($null -eq (Get-RiseAddressConflict -Address '93.184.216.34')) 'een publiek adres'
+    Assert-True ($null -eq (Get-RiseAddressConflict -Address '10.0.0.1')) 'een privenetwerk is zonder -Strict geen conflict'
+    Assert-True ((Get-RiseAddressConflict -Address '10.0.0.1' -Strict) -match '10\.0\.0\.0/8') 'met -Strict wel'
+    Assert-True ((Get-RiseAddressConflict -Address '168.63.129.16') -match 'WireServer') 'het platform is altijd een conflict'
+    Assert-True ((Get-RiseAddressConflict -Address '10.0.0.0/7' -Strict) -match 'privenetwerk') 'een blok dat een privenetwerk raakt'
+    Assert-True ((Get-RiseAddressConflict -Address 'geen-adres') -match 'niet te lezen') 'een adres dat niet te lezen is'
+    Assert-True ((Get-RiseAddressConflict -Address '::ffff:10.0.0.1' -Strict) -match 'IPv4-adres in IPv6') 'IPv4 in IPv6'
+    Assert-True ($null -eq (Get-RiseAddressConflict -Address '2606:4700::1111' -Strict)) 'een publiek IPv6-adres'
 }
 
 Invoke-ImageTest -Name 'Stappen: als een vreemde regel niet te verwijderen en niet uit te zetten is, stopt het met een fout' -Action {
@@ -719,12 +865,19 @@ Invoke-ImageTest -Name 'Stappen: de namen en waarden die het plan aan de NetSecu
         return
     }
     $captured = New-Object System.Collections.Generic.List[object]
+    $keywordCommands = @('New-NetFirewallDynamicKeywordAddress', 'Remove-NetFirewallDynamicKeywordAddress', 'Get-NetFirewallDynamicKeywordAddress')
+    $hasKeywords = (@($keywordCommands | Where-Object { $null -ne (Get-Command -Name $_ -ErrorAction SilentlyContinue) }).Count -eq 3)
+    if (-not $hasKeywords) { 'SKIP de cmdlets voor dynamic keywords ontbreken op deze machine: die stappen worden niet getoetst' | Out-Host }
+    $keywordId = Get-RiseKeywordId -HostName 'k.example.nl'
     $backend = @{
         SetProfile = { param($Parameters) $captured.Add(@('Set-NetFirewallProfile', $Parameters)) }.GetNewClosure()
         GetRules = { @() }
         RemoveRule = { param($Rule) }
         DisableRule = { param($Rule) }
         NewRule = { param($Parameters) $captured.Add(@('New-NetFirewallRule', $Parameters)) }.GetNewClosure()
+        GetKeywords = { @([pscustomobject]@{ Id = $keywordId; Keyword = 'k.example.nl'; AutoResolve = $true }) }.GetNewClosure()
+        NewKeyword = { param($Id, $Keyword) $captured.Add(@('New-NetFirewallDynamicKeywordAddress', @{ Id = $Id; Keyword = $Keyword; AutoResolve = $true })) }.GetNewClosure()
+        RemoveKeyword = { param($Id) $captured.Add(@('Remove-NetFirewallDynamicKeywordAddress', @{ Id = $Id })) }.GetNewClosure()
     }
     $run = $module.NewBoundScriptBlock({ param($Step, $Backend) Invoke-RiseFirewallStep -Step $Step -Backend $Backend })
     $steps = @(
@@ -738,8 +891,17 @@ Invoke-ImageTest -Name 'Stappen: de namen en waarden die het plan aan de NetSecu
             Protocol = 'UDP'; RemoteAddress = @(); RemotePort = @(); Service = $null; Program = 'C:\App\a.exe'; LocalUser = 'D:(A;;CC;;;WD)'; Profile = 'Any'; Enabled = 'True'
         }
     )
+    $expectedCalls = 3
+    if ($hasKeywords) {
+        $steps += [pscustomobject]@{ Operation = 'CreateKeyword'; Name = 'k.example.nl'; Keyword = 'k.example.nl'; Id = $keywordId; AutoResolve = 'True'; Strict = $false }
+        $steps += [pscustomobject]@{
+            Operation = 'CreateRule'; Name = 'rise-k'; DisplayName = 'rise-k'; Description = 'tekst'; Direction = 'Outbound'; Action = 'Allow'
+            Protocol = 'TCP'; RemoteAddress = @(); RemoteKeywordId = @($keywordId); RemotePort = @('443'); Service = $null; Program = 'C:\App\a.exe'; LocalUser = $null; Profile = 'Any'; Enabled = 'True'
+        }
+        $expectedCalls = 6
+    }
     foreach ($step in $steps) { & $run $step $backend }
-    Assert-Equal 3 $captured.Count 'drie aanroepen vastgelegd'
+    Assert-Equal $expectedCalls $captured.Count 'alle aanroepen vastgelegd'
     $keysSeen = New-Object 'System.Collections.Generic.HashSet[string]'
     foreach ($call in $captured) {
         $command = Get-Command -Name $call[0]
@@ -755,6 +917,13 @@ Invoke-ImageTest -Name 'Stappen: de namen en waarden die het plan aan de NetSecu
     }
     foreach ($expected in @('New-NetFirewallRule Service', 'New-NetFirewallRule Program', 'New-NetFirewallRule LocalUser', 'New-NetFirewallRule RemotePort', 'Set-NetFirewallProfile DefaultOutboundAction')) {
         Assert-True $keysSeen.Contains($expected) "de test dekt $expected"
+    }
+    if ($hasKeywords) {
+        foreach ($expected in @('New-NetFirewallRule RemoteDynamicKeywordAddresses', 'New-NetFirewallDynamicKeywordAddress Id', 'New-NetFirewallDynamicKeywordAddress Keyword', 'New-NetFirewallDynamicKeywordAddress AutoResolve', 'Remove-NetFirewallDynamicKeywordAddress Id')) {
+            Assert-True $keysSeen.Contains($expected) "de test dekt $expected"
+        }
+        $get = Get-Command -Name 'Get-NetFirewallDynamicKeywordAddress'
+        Assert-True $get.Parameters.ContainsKey('All') 'Get-NetFirewallDynamicKeywordAddress kent -All'
     }
 }
 
@@ -774,6 +943,7 @@ function New-FakeFirewall {
     $state = [pscustomobject]@{
         Profiles = $profiles
         Rules = (New-Object System.Collections.Generic.List[string])
+        Keywords = (New-Object System.Collections.Generic.List[string])
         Log = (New-Object System.Collections.Generic.List[string])
         Saved = $null
         FailOn = @{}
@@ -821,6 +991,18 @@ function New-FakeBackend {
             $s.Log.Add('New ' + $Parameters.Name)
             if ($s.FailOn.ContainsKey('NewRule:' + $Parameters.Name)) { throw 'regel maken kan niet' }
             $s.Rules.Add([string] $Parameters.Name)
+        }.GetNewClosure()
+        GetKeywords = { @($s.Keywords | ForEach-Object { [pscustomobject]@{ Id = $_; Keyword = 'nep'; AutoResolve = $true } }) }.GetNewClosure()
+        NewKeyword = {
+            param($Id, $Keyword)
+            $s.Log.Add('NewKeyword ' + $Keyword)
+            if ($s.FailOn.ContainsKey('NewKeyword:' + $Keyword)) { throw 'trefwoord maken kan niet' }
+            $s.Keywords.Add([string] $Id)
+        }.GetNewClosure()
+        RemoveKeyword = {
+            param($Id)
+            $s.Log.Add('RemoveKeyword ' + $Id)
+            [void] $s.Keywords.Remove([string] $Id)
         }.GetNewClosure()
         Export = {
             param($Path)
@@ -1013,10 +1195,51 @@ Invoke-ImageTest -Name 'Transactie: de momentopname mislukt voordat er iets vera
     finally { Remove-TestWorkspace -Path $workspace }
 }
 
+Invoke-ImageTest -Name 'Transactie: de trefwoorden komen voor de regels; bij een fout gaan alleen de trefwoorden weg die dit plan maakte' -Action {
+    $workspace = New-TestWorkspace
+    try {
+        $path = Join-Path $workspace 'before.wfw'
+        $rules = @(
+            [pscustomobject]@{ name = 'rise-h-sites'; action = 'Allow'; direction = 'Outbound'; protocol = 'TCP'; hosts = @('a.example.nl', 'b.example.nl'); remotePorts = @(443); program = 'C:\Program Files\App\app.exe' }
+        )
+        $resolver = New-Resolver -Map @{ 'a.example.nl' = @('93.184.216.34'); 'b.example.nl' = @('93.184.216.35') } -Calls (New-Object System.Collections.Generic.List[string])
+        $plan = @(Get-RiseFirewallPlan -Rules $rules -Resolver $resolver)
+        $idA = Get-RiseKeywordId -HostName 'a.example.nl'
+        $idB = Get-RiseKeywordId -HostName 'b.example.nl'
+
+        $state = New-FakeFirewall
+        $lines = Invoke-FakeTransaction -State $state -Plan $plan -Verify $verifyOk -Path $path
+        Assert-Equal 'Export|NewKeyword a.example.nl|NewKeyword b.example.nl|New rise-h-sites|Remove Core Networking - DNS|Remove Remote Desktop (TCP-In)|Remove vast-1|SetProfile Domain uitgaand=Block|SetProfile Private uitgaand=Block|SetProfile Public uitgaand=Block|Discard' ($state.Log -join '|') 'volgorde: momentopname, trefwoorden, regels, vreemde regels weg, profielen dicht'
+        Assert-Equal (($idA, $idB | Sort-Object) -join ',') (($state.Keywords | Sort-Object) -join ',') 'de trefwoorden staan er na een geslaagde transactie'
+        Assert-True (@($lines | Where-Object { $_ -like 'gedaan: Maak trefwoord *' }).Count -eq 2) 'twee trefwoorden staan als gedaan in de uitvoer'
+
+        # Een fout bij het dichtzetten: de twee nieuwe trefwoorden gaan weg; een trefwoord dat er voor de transactie al was, blijft.
+        $state = New-FakeFirewall
+        $state.Keywords.Add($idA)
+        $state.FailOn = @{ 'SetProfile:Private' = $true }
+        $thrown = $null
+        try { [void] (Invoke-FakeTransaction -State $state -Plan $plan -Verify $verifyOk -Path $path) } catch { $thrown = $_.Exception.Message }
+        Assert-True ($null -ne $thrown -and $thrown.StartsWith('firewall-apply-failed: ') -and $thrown.EndsWith('(de firewall is teruggedraaid)')) "teruggedraaid (kreeg: $thrown)"
+        Assert-Equal $idA (($state.Keywords | Sort-Object) -join ',') 'alleen het trefwoord dat er al was blijft; het nieuwe trefwoord van dit plan is weg'
+        Assert-Equal 2 @($state.Log | Where-Object { $_ -like 'RemoveKeyword *' }).Count 'het trefwoord dat er al was is vervangen (zelfde ID) en het nieuwe trefwoord van dit plan is opgeruimd'
+
+        # Een trefwoord dat niet te maken is, stopt het plan met de code van de firewall en zet alles terug.
+        $state = New-FakeFirewall
+        $state.FailOn = @{ 'NewKeyword:b.example.nl' = $true }
+        $before = Get-FakeState $state
+        $thrown = $null
+        try { [void] (Invoke-FakeTransaction -State $state -Plan $plan -Verify $verifyOk -Path $path) } catch { $thrown = $_.Exception.Message }
+        Assert-True ($null -ne $thrown -and $thrown.StartsWith('firewall-apply-failed: ') -and $thrown -match 'trefwoord maken kan niet') "de fout van het trefwoord (kreeg: $thrown)"
+        Assert-Equal $before (Get-FakeState $state) 'de regels en de profielen zijn zoals voor de transactie'
+        Assert-Equal 0 $state.Keywords.Count 'het trefwoord dat wel lukte is opgeruimd'
+    }
+    finally { Remove-TestWorkspace -Path $workspace }
+}
+
 Invoke-ImageTest -Name 'Transactie: de codes van een mislukte firewall zijn een vaste lijst die RiseVm en apply-profile delen' -Action {
     $codes = $module.NewBoundScriptBlock({ $script:RiseFirewallFailureCodes })
     $known = @(& $codes)
-    Assert-Equal 'firewall-agent-unreachable,firewall-apply-failed,firewall-dns-unreachable,firewall-rollback-failed' (($known | Sort-Object) -join ',') 'de vier codes'
+    Assert-Equal 'firewall-agent-unreachable,firewall-apply-failed,firewall-dns-unreachable,firewall-keyword-empty,firewall-rollback-failed' (($known | Sort-Object) -join ',') 'de vijf codes'
     foreach ($code in $known) { Assert-True ($code -cmatch '^[a-z0-9-]{1,48}$') "de code $code past in de staat van de eerste start" }
     $codeOf = $module.NewBoundScriptBlock({ param($Message) Get-RiseFirewallFailureCode -Message $Message })
     Assert-Equal 'firewall-agent-unreachable' (& $codeOf 'firewall-agent-unreachable: wireserver-80=blocked') 'een code met uitleg'
