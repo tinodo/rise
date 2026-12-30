@@ -22,6 +22,12 @@ public static class Paden
     public const string Muur = "regie/muur";
     public const string Zak = "regie/zak";
     public const string Examenmap = "regie/map";
+    public const string Atelier = "atelier";
+    public const string AtelierApps = "atelier/apps";
+    public const string AtelierVersies = "atelier/versies";
+    public const string AtelierAanvragen = "atelier/aanvragen";
+    public const string AtelierProefzitting = "atelier/proefzitting";
+    public const string MijnExamen = "mijnexamen";
 
     /// <summary>Waar de Regiekamer begint: de regie ziet het overzicht, de servicedesk zoekt, de surveillant zijn groep.</summary>
     public static string RegieStart(GebruikerInfo gebruiker)
@@ -51,6 +57,8 @@ public static class Paden
             "rooster" => RiseApp.Rooster,
             "capaciteit" or "agenda" => RiseApp.Capaciteit,
             "regie" => RiseApp.Regiekamer,
+            "atelier" => RiseApp.Atelier,
+            "mijnexamen" => RiseApp.MijnExamen,
             _ => null,
         };
     }

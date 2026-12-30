@@ -7,7 +7,8 @@ internal sealed record Momentopname(
     IReadOnlyList<Logregel> Logboek,
     IReadOnlyDictionary<string, DateTimeOffset> Aanwijzingen,
     IReadOnlyList<Netwerkverzoek> Netwerkverzoeken,
-    RegieStaat Regie);
+    RegieStaat Regie,
+    AtelierStaat Atelier);
 
 /// <summary>De wereld zelf; alleen aanpassen binnen <see cref="DemoWereld.Wijzig{T}"/>.</summary>
 internal sealed class Wereldstaat
@@ -30,7 +31,9 @@ internal sealed class Wereldstaat
 
     public List<Netwerkverzoek> Netwerkverzoeken { get; } = [];
 
-    public Regieboek Regie { get; } = new();
+    public Regieboek Regie { get; } = Beginregie();
+
+    public Atelierboek Atelier { get; } = new();
 
     public string NieuwExamenId() => $"c-{++_examen}";
 
@@ -46,7 +49,22 @@ internal sealed class Wereldstaat
         [.. Logboek],
         new Dictionary<string, DateTimeOffset>(Aanwijzingen, StringComparer.Ordinal),
         [.. Netwerkverzoeken],
-        Regie.Kopie());
+        Regie.Kopie(),
+        Atelier.Kopie());
+
+    // Donderdagochtend wordt één bureaublad vervangen: de plek die Mijn examen als voorbeeldstudent volgt.
+    private static Regieboek Beginregie()
+    {
+        var regie = new Regieboek();
+        regie.Vervangingen.Add(new(
+            "r-0",
+            IncidentDonderdag.ExamenId,
+            DemoMijnExamen.Plek,
+            null,
+            Voorbeeldinstelling.Begeleider,
+            Demotijd.Op(IncidentDonderdag.Dag, new(9, 19))));
+        return regie;
+    }
 }
 
 /// <summary>De geheugenstaat van de voorbeeldomgeving: het rooster plus wat je er zelf aan toevoegt.</summary>

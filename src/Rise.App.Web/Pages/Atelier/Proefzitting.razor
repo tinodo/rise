@@ -1,0 +1,113 @@
+@page "/atelier/proefzitting"
+@inherits RisePagina<ProefzittingDto>
+@inject NavigationManager Navigatie
+
+<PageTitle>@T["Atelier_Proef_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Atelier_Proef_Titel"]</h1>
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } proef)
+    {
+        var alles = proef.Punten.All(p => p.Afgevinkt);
+        <div class="rise-kolom rise-smal" @key="proef.ProfielId">
+            <label class="rise-veld">
+                <span>@T["Veld_Profiel"]</span>
+                <select value="@proef.ProfielId" @onchange="Kies">
+                    @foreach (var profiel in proef.Profielen)
+                    {
+                        <option value="@profiel.Id">@profiel.Naam</option>
+                    }
+                </select>
+            </label>
+            <div class="rise-kopregel">
+                <h2>@T["Atelier_Proef_Onderwerp", proef.ProfielNaam, proef.ImageVersie]</h2>
+                @if (proef.Vriesdatum is { } vries)
+                {
+                    <span class="rise-badge">@(proef.Bevroren ? T["Atelier_Bevroren", O.DagMaand(vries)] : T["Atelier_Vriesdatum", O.Datum(vries)])</span>
+                }
+            </div>
+
+            <FluentCard Class="rise-paneel">
+                <h3>@T["Atelier_Proef_Start"]</h3>
+                <p>@T["Atelier_Proef_Uitleg", proef.DuurMinuten, O.Euro(proef.KostenRaming)]</p>
+                @if (proef.NogMinuten is { } nog && proef.Gestart is { } gestart)
+                {
+                    <p role="status">@T["Atelier_Proef_Loopt", O.TijdKort(gestart), nog]</p>
+                }
+                else
+                {
+                    @if (proef.Gestart is { } eerder)
+                    {
+                        <p class="rise-zacht">@T["Atelier_Proef_Laatst", O.DatumKort(DateOnly.FromDateTime(eerder.DateTime)), O.TijdKort(eerder)]</p>
+                    }
+                    @if (Gebruiker.Mag(RolToegang.Proefzitting))
+                    {
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="Opdracht" OnClick="() => StartAsync(proef.ProfielId)">@T["Atelier_Proef_Starten"]</FluentButton>
+                    }
+                }
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <h3>@T["Atelier_Proef_Controlelijst"]</h3>
+                @if (proef.Gestart is null)
+                {
+                    <p class="rise-zacht">@T["Atelier_Proef_EerstStarten"]</p>
+                }
+                <fieldset class="rise-keuzes rise-keuzes--onder" disabled="@(proef.Gestart is null || Opdracht || !Gebruiker.Mag(RolToegang.Proefzitting))">
+                    <legend class="rise-visueel-verborgen">@T["Atelier_Proef_Controlelijst"]</legend>
+                    @foreach (var punt in proef.Punten)
+                    {
+                        <label class="rise-keuze" @key="@($"{punt.Punt} {punt.Onderwerp}")">
+                            <input type="checkbox" checked="@punt.Afgevinkt" @onchange="@(e => VinkAsync(proef.ProfielId, punt, e.Value is true))" />
+                            <span>
+                                @PuntTekst(punt)
+                                @if (punt is { Afgevinkt: true, Door: { } door, Moment: { } moment })
+                                {
+                                    <span class="rise-zacht rise-keuze__door">@T["Atelier_Proef_AfgevinktDoor", door, O.TijdKort(moment)]</span>
+                                }
+                            </span>
+                        </label>
+                    }
+                </fieldset>
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <h3>@T["Atelier_Goedkeuringen"]</h3>
+                <Akkoorden Lijst="proef.Akkoorden" Profiel="@proef.ProfielId" ToonDoel="false" Bezig="Opdracht" NogNietGoed="@(alles ? null : T["Atelier_Proef_NietAlles"])" Besluit="BesluitAsync" />
+                @if (proef.Vriesdatum is { } bevriest && !proef.Bevroren)
+                {
+                    <p class="rise-toelichting">@T["Atelier_Proef_Daarna", O.Datum(bevriest)]</p>
+                }
+            </FluentCard>
+        </div>
+    }
+</Paginakader>
+
+@code {
+    [SupplyParameterFromQuery(Name = "profiel")]
+    public string? Profiel { get; set; }
+
+    protected override string Pad =>
+        string.IsNullOrEmpty(Profiel) ? "api/atelier/proefzitting" : $"api/atelier/proefzitting?profiel={Uri.EscapeDataString(Profiel)}";
+
+    private string PuntTekst(ProefPuntDto punt) =>
+        punt.Onderwerp is { } onderwerp ? T.Woord(punt.Punt, onderwerp) : T.Woord(punt.Punt);
+
+    private void Kies(ChangeEventArgs e)
+    {
+        if (e.Value is string id && id.Length > 0)
+        {
+            Navigatie.NavigateTo(Navigatie.GetUriWithQueryParameter("profiel", id));
+        }
+    }
+
+    private Task StartAsync(string profielId) => DoeAsync("api/atelier/proefzitting/start", new ProefStartDto(profielId));
+
+    private Task VinkAsync(string profielId, ProefPuntDto punt, bool afgevinkt) =>
+        DoeAsync("api/atelier/proefzitting/vink", new ProefVinkDto(profielId, punt.Punt, punt.Onderwerp, afgevinkt));
+
+    private Task BesluitAsync(AkkoordOpdrachtDto opdracht) => DoeAsync("api/atelier/akkoord", opdracht);
+}

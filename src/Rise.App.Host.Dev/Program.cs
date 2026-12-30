@@ -35,7 +35,9 @@ builder.Services.AddSingleton(diensten =>
         new DemoRooster(wereld),
         new DemoSchil(wereld),
         new DemoCapaciteit(wereld),
-        new DemoRegie(wereld));
+        new DemoRegie(wereld),
+        new DemoAtelier(wereld),
+        new DemoMijnExamen(wereld));
 });
 
 var app = builder.Build();

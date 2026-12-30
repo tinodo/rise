@@ -7,6 +7,8 @@ public enum BerichtSoort
     TekortZonderGpu,
     GpuBufferTeKlein,
     LicentieNietOpgegeven,
+    LicentieTeWeinig,
+    ImageNietGoedgekeurd,
     TeGroot,
     SchakelNetwerk,
     SchakelGpu,
@@ -84,6 +86,7 @@ public enum BerichtSoort
     ImportAantal,
     ImportProfiel,
     ImportLicentie,
+    ImportLicentieTeWeinig,
 
     // Prijs per doel.
     PrijsMinimum,
@@ -93,6 +96,7 @@ public enum BerichtSoort
     // Meldingen in de balk.
     NotificatieOnderDoel,
     NotificatieVoorwaarde,
+    NotificatieImage,
     NotificatieStartcontrole,
 
     // Netwerken (app Capaciteit).
@@ -161,9 +165,41 @@ public enum BerichtSoort
     RegelZoekwaarde,
     RegelNietGevonden,
 
+    // Atelier: uitkomsten.
+    GedaanVersieAangevraagd,
+    GedaanAkkoord,
+    GedaanAfgewezen,
+    GedaanIngetrokken,
+    GedaanVersieGekozen,
+    GedaanAppAangevraagd,
+    GedaanLicentieAantal,
+    GedaanProefGestart,
+    GedaanProefPunt,
+
+    // Atelier: regels en meldingen.
+    RegelVersieBezig,
+    RegelNietKlaarVoorAkkoord,
+    RegelAlBesloten,
+    RegelOpmerking,
+    RegelAndereRol,
+    RegelProefNietGestart,
+    RegelProefLoopt,
+    RegelProefOnvolledig,
+    RegelVersieNietKiesbaar,
+    RegelProfielBevroren,
+    RegelAlIngetrokken,
+    RegelIntrekReden,
+    RegelAppVelden,
+    RegelAppBestaat,
+    RegelPoort,
+    RegelAantal,
+    MeldingIncidentHardware,
+
     // Alleen in de voorbeeldomgeving.
     RegieVoorbeeldStudent,
     VoorbeeldRustig,
     VoorbeeldBesluit,
     VoorbeeldIncident,
+    VoorbeeldStudentKlaar,
+    VoorbeeldStudentVervangen,
 }

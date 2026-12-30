@@ -1,0 +1,257 @@
+@page "/atelier/versies"
+@inherits RisePagina<AtelierVersiesDto>
+
+<PageTitle>@T["Atelier_Versies_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Atelier_Versies_Titel"]</h1>
+    @if (Gebruiker.Mag(RolToegang.AtelierBeheren))
+    {
+        <span class="rise-paginakop__acties">
+            <FluentButton Appearance="ButtonAppearance.Primary" OnClick="() => _nieuw = !_nieuw" aria-expanded="@(_nieuw ? "true" : "false")">@T["Atelier_NieuweVersie"]</FluentButton>
+        </span>
+    }
+</div>
+<p class="rise-toelichting">@T["Atelier_Versies_Uitleg"]</p>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        <div class="rise-kolom">
+            @if (_nieuw)
+            {
+                <FluentCard Class="rise-paneel">
+                    <label class="rise-veld rise-veld--tekst">
+                        <span>@T["Veld_Wijziging"]</span>
+                        <textarea rows="3" maxlength="@Grenzen.MaxToelichting" value="@_wijziging" @oninput="@(e => _wijziging = e.Value as string ?? string.Empty)"></textarea>
+                    </label>
+                    <div class="rise-stapknoppen">
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Opdracht || string.IsNullOrWhiteSpace(_wijziging))" OnClick="AanvragenAsync">@T["Atelier_Aanvragen"]</FluentButton>
+                        <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="() => _nieuw = false">@T["Akkoord_TochNiet"]</FluentButton>
+                    </div>
+                </FluentCard>
+            }
+
+            @foreach (var versie in gegevens.Versies.Where(Onderweg))
+            {
+                <FluentCard Class="rise-paneel" @key="versie.Versie">
+                    <h2>@versie.Versie · @T.Woord(versie.Status)</h2>
+                    @if (versie.Door is { } door)
+                    {
+                        <p class="rise-zacht">@T["Atelier_AangevraagdDoor", door, Moment(versie.Aangevraagd)]</p>
+                    }
+                    @if (versie.Wijziging is { Length: > 0 } wijziging)
+                    {
+                        <p>@T["Atelier_Wijziging", wijziging]</p>
+                    }
+                    <ol class="rise-tijdlijn">
+                        @foreach (var stap in versie.Keten)
+                        {
+                            <li class="rise-tijdlijn__stap" data-stand="@stap.Stand" aria-current="@(stap.Stand == StapStand.Nu ? "step" : null)" @key="stap.Stap">
+                                <span class="rise-tijdlijn__naam">@T.Woord(stap.Stap)</span>
+                                <span class="rise-tijdlijn__moment">@StapMoment(stap)</span>
+                                <span class="rise-tijdlijn__stand">@T.Woord(stap.Stand)</span>
+                            </li>
+                        }
+                    </ol>
+                    @if (versie.Status == VersieStatus.WachtOpAkkoord)
+                    {
+                        <h3>@T["Atelier_Goedkeuringen"]</h3>
+                        <Akkoorden Lijst="versie.Akkoorden" Versie="@versie.Versie" ToonDoel="false" Bezig="Opdracht" Besluit="BesluitAsync" />
+                    }
+                </FluentCard>
+            }
+
+            @if (_intrekken is { } weg)
+            {
+                <FluentCard Class="rise-paneel rise-paneel--aandacht">
+                    <h2>@T["Atelier_IntrekkenTitel", weg]</h2>
+                    <p class="rise-toelichting">@T["Atelier_IntrekkenUitleg"]</p>
+                    <label class="rise-veld rise-veld--tekst">
+                        <span>@T["Veld_IntrekReden"]</span>
+                        <textarea rows="2" maxlength="@Grenzen.MaxToelichting" value="@_reden" @oninput="@(e => _reden = e.Value as string ?? string.Empty)"></textarea>
+                    </label>
+                    <div class="rise-stapknoppen">
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Opdracht || string.IsNullOrWhiteSpace(_reden))" OnClick="IntrekkenAsync">@T["Atelier_IntrekkenBevestig"]</FluentButton>
+                        <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="() => _intrekken = null">@T["Akkoord_TochNiet"]</FluentButton>
+                    </div>
+                </FluentCard>
+            }
+
+            <FluentCard Class="rise-paneel">
+                <Schuifvlak Naam="@T["Atelier_Versies_Titel"]">
+                    <table class="rise-tabel">
+                        <caption class="rise-visueel-verborgen">@T["Atelier_Versies_Titel"]</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@T["Kolom_Versie"]</th>
+                                <th scope="col">@T["Kolom_Status"]</th>
+                                <th scope="col">@T["Kolom_GoedgekeurdDoor"]</th>
+                                <th scope="col" class="rise-tabel__getal">@T["Kolom_Replicas"]</th>
+                                <th scope="col">@T["Kolom_GetestOp"]</th>
+                                <th scope="col">@T["Kolom_Profielen"]</th>
+                                <th scope="col"><span class="rise-visueel-verborgen">@T["Kolom_Acties"]</span></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var versie in gegevens.Versies)
+                            {
+                                <tr @key="versie.Versie">
+                                    <th scope="row">@versie.Versie</th>
+                                    <td>
+                                        <span class="@StatusKlasse(versie.Status)">@T.Woord(versie.Status)</span>
+                                        @if (versie.Bevroren)
+                                        {
+                                            <span class="rise-badge">@T["Atelier_BevrorenKort"]</span>
+                                        }
+                                        @if (versie.Melding is { } melding)
+                                        {
+                                            <div class="rise-zacht">@T.Bericht(melding)</div>
+                                        }
+                                        @if (versie.Reden is { } reden)
+                                        {
+                                            <div class="rise-zacht">@T["Atelier_Reden", reden]</div>
+                                        }
+                                    </td>
+                                    <td>@Goedkeurders(versie)</td>
+                                    <td class="rise-tabel__getal">@versie.Replicas</td>
+                                    <td>
+                                        @foreach (var klasse in versie.GetestOp)
+                                        {
+                                            <div>@T.Woord(klasse)</div>
+                                        }
+                                        @if (versie.GetestOp.Count == 0)
+                                        {
+                                            <span class="rise-zacht">@T["Atelier_NogNietGetest"]</span>
+                                        }
+                                        @if (versie.Uitzondering is { } uitzondering)
+                                        {
+                                            <div class="rise-zacht">@T["Atelier_Uitzondering", T.Woord(uitzondering.Klasse), uitzondering.Persoon, O.DatumKort(uitzondering.Dag)]</div>
+                                        }
+                                    </td>
+                                    <td>@T.Lijst(versie.Profielen)</td>
+                                    <td>
+                                        @if (Gebruiker.Mag(RolToegang.AtelierIntrekken) && versie.Status != VersieStatus.Ingetrokken)
+                                        {
+                                            <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="() => BeginIntrekken(versie.Versie)" aria-label="@T["Atelier_IntrekkenLabel", versie.Versie]">@T["Atelier_Intrekken"]</FluentButton>
+                                        }
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </Schuifvlak>
+                <p class="rise-toelichting">@T["Atelier_Versies_Voetnoot"]</p>
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Atelier_ProfielVersies"]</h2>
+                <p class="rise-toelichting">@T["Atelier_OmzettenUitleg"]</p>
+                <ul class="rise-lijst rise-actielijst">
+                    @foreach (var profiel in gegevens.Profielen)
+                    {
+                        <li class="rise-actie" @key="profiel.Id">
+                            <div class="rise-actie__tekst">
+                                <span class="rise-actie__naam">@profiel.Naam</span>
+                                <span class="rise-zacht">@T["Atelier_OpVersie", profiel.Versie]</span>
+                                @if (profiel.Bevroren)
+                                {
+                                    <span class="rise-badge">@T["Atelier_BevrorenKort"]</span>
+                                }
+                            </div>
+                            @if (Gebruiker.Mag(RolToegang.AtelierIntrekken) && profiel.Kiesbaar.Count > 0)
+                            {
+                                <div class="rise-actie__knop">
+                                    <label class="rise-veld">
+                                        <span class="rise-visueel-verborgen">@T["Veld_AndereVersie", profiel.Naam]</span>
+                                        <select value="@Keuze(profiel)" @onchange="@(e => _keuzes[profiel.Id] = e.Value as string ?? string.Empty)">
+                                            <option value="">@T["Atelier_KiesVersie"]</option>
+                                            @foreach (var versie in profiel.Kiesbaar)
+                                            {
+                                                <option value="@versie">@versie</option>
+                                            }
+                                        </select>
+                                    </label>
+                                    <FluentButton Appearance="ButtonAppearance.Outline" Disabled="@(Opdracht || Keuze(profiel).Length == 0)" OnClick="() => ZetOmAsync(profiel)" aria-label="@T["Atelier_ZetOmLabel", profiel.Naam]">@T["Atelier_ZetOm"]</FluentButton>
+                                </div>
+                            }
+                        </li>
+                    }
+                </ul>
+            </FluentCard>
+        </div>
+    }
+</Paginakader>
+
+@code {
+    private readonly Dictionary<string, string> _keuzes = new(StringComparer.Ordinal);
+    private bool _nieuw;
+    private string _wijziging = string.Empty;
+    private string? _intrekken;
+    private string _reden = string.Empty;
+
+    protected override string Pad => "api/atelier/versies";
+
+    private static bool Onderweg(VersieDto versie) =>
+        versie.Status is VersieStatus.InOpbouw or VersieStatus.WachtOpAkkoord or VersieStatus.Repliceren;
+
+    private static string StatusKlasse(VersieStatus status) => status switch
+    {
+        VersieStatus.Ingetrokken or VersieStatus.Afgewezen => "rise-badge rise-badge--aandacht",
+        _ => "rise-badge",
+    };
+
+    private string Moment(DateTimeOffset moment) => T["Atelier_Moment", O.DatumKort(DateOnly.FromDateTime(moment.DateTime)), O.TijdKort(moment)];
+
+    private string StapMoment(VersieStapDto stap)
+    {
+        if (stap is { Gedaan: { } gedaan, Totaal: { } totaal } && gedaan < totaal)
+        {
+            return stap.Stap == VersieStap.Gerepliceerd ? T["Atelier_Regios", gedaan, totaal] : T["Atelier_VanTotaal", gedaan, totaal];
+        }
+
+        if (stap.Moment is { } moment)
+        {
+            return stap.Personen.Count == 0 ? Moment(moment) : T["Atelier_MomentDoor", Moment(moment), T.Lijst(stap.Personen)];
+        }
+
+        return stap.Stap == VersieStap.Bevroren ? T["Atelier_VoorHetExamen"] : string.Empty;
+    }
+
+    private string Goedkeurders(VersieDto versie)
+    {
+        var namen = versie.Akkoorden.Where(a => a.Stand == AkkoordStand.Akkoord && a.Persoon is not null).Select(a => a.Persoon!).ToList();
+        return namen.Count == 0 ? T["Atelier_NogNiemand"] : T.Lijst(namen);
+    }
+
+    // Niets staat vooraf gekozen: anders draait één klik een profiel terug naar een oudere versie.
+    private string Keuze(ProfielVersieDto profiel) =>
+        _keuzes.TryGetValue(profiel.Id, out var keuze) && profiel.Kiesbaar.Contains(keuze) ? keuze : string.Empty;
+
+    private void BeginIntrekken(string versie)
+    {
+        _intrekken = versie;
+        _reden = string.Empty;
+    }
+
+    private async Task AanvragenAsync()
+    {
+        if (await DoeAsync("api/atelier/versies", new NieuweVersieDto(_wijziging.Trim())) is not null)
+        {
+            _nieuw = false;
+            _wijziging = string.Empty;
+        }
+    }
+
+    private async Task IntrekkenAsync()
+    {
+        if (_intrekken is { } versie && await DoeAsync("api/atelier/versies/intrekken", new IntrekkenDto(versie, _reden.Trim())) is not null)
+        {
+            _intrekken = null;
+        }
+    }
+
+    private Task ZetOmAsync(ProfielVersieDto profiel) => DoeAsync("api/atelier/profielen/versie", new KiesVersieDto(profiel.Id, Keuze(profiel)));
+
+    private Task BesluitAsync(AkkoordOpdrachtDto opdracht) => DoeAsync("api/atelier/akkoord", opdracht);
+}

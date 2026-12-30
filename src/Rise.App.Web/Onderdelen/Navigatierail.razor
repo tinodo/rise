@@ -1,6 +1,7 @@
 @inherits SchilOnderdeel
 
-@if (HuidigeApp is { } app)
+@* Mijn examen is één scherm; een student krijgt geen menu. *@
+@if (HuidigeApp is { } app && app != RiseApp.MijnExamen)
 {
     <nav class="rise-rail" aria-label="@T["Shell_Rail_Label"]">
         @if (app == RiseApp.Rooster)
@@ -31,6 +32,24 @@
             </NavLink>
             <NavLink href="@Paden.Quotum">
                 <FluentIcon Value="@(new Icons.Regular.Size20.Gauge())" /><span>@T["Nav_Quotum"]</span>
+            </NavLink>
+        }
+        else if (app == RiseApp.Atelier)
+        {
+            <NavLink href="@Paden.Atelier" Match="NavLinkMatch.All">
+                <FluentIcon Value="@(new Icons.Regular.Size20.Certificate())" /><span>@T["Nav_Profielen"]</span>
+            </NavLink>
+            <NavLink href="@Paden.AtelierApps">
+                <FluentIcon Value="@(new Icons.Regular.Size20.Apps())" /><span>@T["Nav_Apps"]</span>
+            </NavLink>
+            <NavLink href="@Paden.AtelierVersies">
+                <FluentIcon Value="@(new Icons.Regular.Size20.Layer())" /><span>@T["Nav_Versies"]</span>
+            </NavLink>
+            <NavLink href="@Paden.AtelierAanvragen">
+                <FluentIcon Value="@(new Icons.Regular.Size20.ClipboardTask())" /><span>@T["Nav_Aanvragen"]</span>
+            </NavLink>
+            <NavLink href="@Paden.AtelierProefzitting">
+                <FluentIcon Value="@(new Icons.Regular.Size20.Beaker())" /><span>@T["Nav_Proefzitting"]</span>
             </NavLink>
         }
         else if (app == RiseApp.Regiekamer)

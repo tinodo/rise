@@ -44,7 +44,7 @@ public static class RolToegang
         [RiseApp.Rooster] = [Rollen.Toetscoordinator, Rollen.Examenleider, Rollen.Studentbegeleider, Rollen.Examinator, Rollen.Platformbeheerder],
         [RiseApp.Regiekamer] = [Rollen.Examenregisseur, Rollen.Examenleider, Rollen.Surveillant, Rollen.Servicedesk, Rollen.Platformbeheerder],
         [RiseApp.Capaciteit] = [Rollen.Platformbeheerder, Rollen.Toetscoordinator, Rollen.Netwerkteam],
-        [RiseApp.Atelier] = [Rollen.ApplicatieBeheerder, Rollen.Examinator, Rollen.Platformbeheerder],
+        [RiseApp.Atelier] = [Rollen.ApplicatieBeheerder, Rollen.Examinator, Rollen.SecurityPrivacy, Rollen.Platformbeheerder],
         [RiseApp.Inzicht] = [Rollen.Platformbeheerder, Rollen.Commissie, Rollen.SecurityPrivacy, Rollen.Toetscoordinator],
         [RiseApp.Beheer] = [Rollen.Platformbeheerder, Rollen.SecurityPrivacy],
         [RiseApp.MijnExamen] = [Rollen.Student, Rollen.Platformbeheerder],
@@ -88,6 +88,26 @@ public static class RolToegang
 
     /// <summary>Wie bij een besluit of incident een optie kiest.</summary>
     public static readonly IReadOnlyList<string> Beslissen = [Rollen.Examenregisseur, Rollen.Examenleider, Rollen.Platformbeheerder];
+
+    /// <summary>Wie in het Atelier een imageversie of app aanvraagt en licentieaantallen vastlegt.</summary>
+    public static readonly IReadOnlyList<string> AtelierBeheren = [Rollen.ApplicatieBeheerder, Rollen.Platformbeheerder];
+
+    /// <summary>Wie een licentieaantal opgeeft; een aantal is een verklaring van de instelling, geen meting.</summary>
+    public static readonly IReadOnlyList<string> AtelierLicentie =
+        [Rollen.ApplicatieBeheerder, Rollen.Examinator, Rollen.Platformbeheerder];
+
+    /// <summary>Wie een imageversie intrekt of een profiel op een andere versie zet.</summary>
+    public static readonly IReadOnlyList<string> AtelierIntrekken =
+        [Rollen.ApplicatieBeheerder, Rollen.SecurityPrivacy, Rollen.Platformbeheerder];
+
+    /// <summary>
+    /// Wie goedkeurt. Per soort goedkeuring telt alleen de rol die erbij hoort; de platformbeheerder keurt niet goed.
+    /// </summary>
+    public static readonly IReadOnlyList<string> AtelierGoedkeuren =
+        [Rollen.ApplicatieBeheerder, Rollen.SecurityPrivacy, Rollen.Examinator];
+
+    /// <summary>Wie een proefzitting start en de controlelijst invult.</summary>
+    public static readonly IReadOnlyList<string> Proefzitting = [Rollen.Examinator, Rollen.Platformbeheerder];
 
     public static IReadOnlyList<string> VoorApp(RiseApp app) => PerApp[app];
 

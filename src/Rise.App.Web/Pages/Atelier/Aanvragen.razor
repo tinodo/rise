@@ -1,0 +1,121 @@
+@page "/atelier/aanvragen"
+@inherits RisePagina<AtelierAanvragenDto>
+
+<PageTitle>@T["Atelier_Aanvragen_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Atelier_Aanvragen_Titel"]</h1>
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        var eigen = gegevens.Akkoorden.Where(a => Gebruiker.Mag([AppRol(a.Rol)])).ToList();
+        var anderen = gegevens.Akkoorden.Where(a => !Gebruiker.Mag([AppRol(a.Rol)])).ToList();
+        <div class="rise-kolom rise-smal">
+            @if (gegevens is { Akkoorden.Count: 0, InOpbouw: null, Apps.Count: 0, Voorwaarden.Count: 0 })
+            {
+                <p role="status">@T["Atelier_NietsOpen"]</p>
+            }
+
+            @if (gegevens.Voorwaarden.Count > 0)
+            {
+                <FluentCard Class="rise-paneel rise-paneel--aandacht">
+                    <h2>@T["Atelier_Open_Voorwaarden"]</h2>
+                    <ul class="rise-lijst rise-regels">
+                        @foreach (var item in gegevens.Voorwaarden)
+                        {
+                            <li @key="item.ProfielId">
+                                <span>@item.ProfielNaam</span>
+                                <span class="rise-zacht">@T["Atelier_VoorwaardeRegel", item.Ontbreekt.Licentie, O.DatumKort(item.Ontbreekt.UiterlijkOp), item.Ontbreekt.Eigenaar]</span>
+                                <a href="@($"{Paden.Atelier}?profiel={Uri.EscapeDataString(item.ProfielId)}")" aria-label="@T["Atelier_OpenenLabel", item.ProfielNaam]">@T["Atelier_Openen"]</a>
+                            </li>
+                        }
+                    </ul>
+                </FluentCard>
+            }
+
+            @if (eigen.Count > 0)
+            {
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Atelier_Open_Jij"]</h2>
+                    @Lijst(eigen)
+                </FluentCard>
+            }
+
+            @if (anderen.Count > 0)
+            {
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Atelier_Open_Anderen"]</h2>
+                    @Lijst(anderen)
+                </FluentCard>
+            }
+
+            @if (gegevens.InOpbouw is { } versie)
+            {
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Atelier_Open_Versie"]</h2>
+                    <p>@versie · <a href="@Paden.AtelierVersies">@T["Atelier_Versies_Link"]</a></p>
+                </FluentCard>
+            }
+
+            @if (gegevens.Apps.Count > 0)
+            {
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Atelier_Open_Apps"]</h2>
+                    <ul class="rise-lijst rise-regels">
+                        @foreach (var app in gegevens.Apps)
+                        {
+                            <li @key="@($"{app.Naam} {app.Versie}")">
+                                <span>@($"{app.Naam} {app.Versie}".Trim())</span>
+                                @if (app.Methode is { } methode)
+                                {
+                                    <span class="rise-zacht">@T.Woord(methode)</span>
+                                }
+                            </li>
+                        }
+                    </ul>
+                </FluentCard>
+            }
+        </div>
+    }
+</Paginakader>
+
+@code {
+    protected override string Pad => "api/atelier/aanvragen";
+
+    private static string AppRol(GoedkeurRol rol) => rol switch
+    {
+        GoedkeurRol.ApplicatieBeheerder => Rollen.ApplicatieBeheerder,
+        GoedkeurRol.Security => Rollen.SecurityPrivacy,
+        _ => Rollen.Examinator,
+    };
+
+    private static string Doelpad(OpenAkkoordDto open) => open.Doel switch
+    {
+        GoedkeurDoel.Imageversie => Paden.AtelierVersies,
+        GoedkeurDoel.Profiel => $"{Paden.Atelier}?profiel={Uri.EscapeDataString(open.Onderwerp)}",
+        _ => $"{Paden.AtelierProefzitting}?profiel={Uri.EscapeDataString(open.Onderwerp)}",
+    };
+
+    private RenderFragment Lijst(IReadOnlyList<OpenAkkoordDto> items) =>
+        @<ul class="rise-lijst rise-regels">
+            @foreach (var open in items)
+            {
+                <li @key="open">
+                    <span>@T["Akkoord_Naam", T.Woord(open.Doel), open.Naam]</span>
+                    <span class="rise-zacht">
+                        @if (open.Vriesdatum is { } vries)
+                        {
+                            @T["Atelier_RolVoor", T.Woord(open.Rol), O.DatumKort(vries)]
+                        }
+                        else
+                        {
+                            @T.Woord(open.Rol)
+                        }
+                    </span>
+                    <a href="@Doelpad(open)" aria-label="@T["Atelier_OpenenLabel", open.Naam]">@T["Atelier_Openen"]</a>
+                </li>
+            }
+        </ul>;
+}

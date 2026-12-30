@@ -1,0 +1,90 @@
+@page "/mijnexamen"
+@inherits RisePagina<MijnExamenDto>
+
+<PageTitle>@T["Mijn_Titel"]</PageTitle>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        var binnen = gegevens.Stand is StudentStand.Klaar or StudentStand.Bezig;
+        <div class="rise-zak">
+            <div class="rise-paginakop">
+                <h1>@Kop(gegevens)</h1>
+            </div>
+
+            @if (gegevens.Stand == StudentStand.GeenExamen)
+            {
+                <FluentCard Class="rise-paneel">
+                    @if (gegevens is { ExamenNaam: { } naam, Dag: { } dag, Start: { } start })
+                    {
+                        <p>@T["Mijn_Volgende", naam, O.Datum(dag), O.Tijd(start)]</p>
+                    }
+                    else
+                    {
+                        <p>@T["Mijn_Geen"]</p>
+                    }
+                </FluentCard>
+            }
+            else
+            {
+                <FluentCard Class="rise-paneel">
+                    <h2 role="status">@T.Woord(gegevens.Stand)</h2>
+                    @if (gegevens.Stand == StudentStand.WordtVervangen)
+                    {
+                        @if (gegevens.NieuwePlek is { } duur)
+                        {
+                            <p>@T["Mijn_NieuwePlek", duur.MinMinuten, duur.MaxMinuten, gegevens.Groep ?? string.Empty]</p>
+                        }
+                        <p>@(gegevens.WerkBevestigd ? T["Mijn_WerkBevestigd"] : T["Mijn_WerkOnbevestigd"])</p>
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="true">@T["Mijn_Wachten"]</FluentButton>
+                        <p class="rise-zacht">@T["Mijn_Eindtijd"]</p>
+                    }
+                    else if (gegevens.Stand == StudentStand.Voorbij)
+                    {
+                        <p>@T["Mijn_Voorbij"]</p>
+                    }
+                    else
+                    {
+                        <p>@T["Mijn_Plek", gegevens.Plek ?? string.Empty, gegevens.Groep ?? string.Empty, gegevens.Einde is { } einde ? O.Tijd(einde) : string.Empty]</p>
+                        @if (gegevens.Start is { } begin)
+                        {
+                            <p>@(gegevens.Stand == StudentStand.Bezig ? T["Mijn_Bezig", O.Tijd(begin)] : T["Mijn_Start", O.Tijd(begin)])</p>
+                        }
+                        @if (binnen && gegevens.VerbindLink is { } link)
+                        {
+                            <FluentAnchorButton Href="@link" Target="LinkTarget.Blank" Rel="noopener"
+                                                Appearance="ButtonAppearance.Primary">@T["Mijn_Verbinden"]</FluentAnchorButton>
+                        }
+                    }
+                </FluentCard>
+
+                @if (gegevens.Stand is StudentStand.Straks or StudentStand.Klaar or StudentStand.Bezig)
+                {
+                    <FluentCard Class="rise-paneel">
+                        <h2>@T["Mijn_ZoWerktHet"]</h2>
+                        <ol class="rise-lijst">
+                            <li>@T["Mijn_Stap_App"]</li>
+                            <li>@T["Mijn_Stap_Aanmelden"]</li>
+                            <li>@T["Mijn_Stap_Antwoorden"]</li>
+                        </ol>
+                    </FluentCard>
+                    <p class="rise-zacht">@T["Mijn_Help", gegevens.Plek ?? string.Empty]</p>
+                }
+            }
+
+            <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+        </div>
+    }
+</Paginakader>
+
+@code {
+    protected override string Pad => "api/mijnexamen";
+
+    private string Kop(MijnExamenDto gegevens) => gegevens switch
+    {
+        { Stand: StudentStand.GeenExamen } or { ExamenNaam: null } or { Start: null } => T["Mijn_Titel"],
+        { Stand: StudentStand.Straks or StudentStand.Klaar, ExamenNaam: var naam, Start: { } start } =>
+            T["Mijn_Kop", naam, O.Tijd(start)],
+        _ => T["Mijn_Kop_Bezig", gegevens.ExamenNaam],
+    };
+}

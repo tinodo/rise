@@ -9,6 +9,9 @@ public static class Grenzen
     public const int MaxNaam = 80;
     public const int MaxHulpmiddel = 60;
     public const int MaxVerschuiving = 120;
+    public const int MaxToelichting = 200;
+    public const int MaxVersie = 40;
+    public const int MaxLicentieAantal = 100_000;
 }
 
 /// <summary>De fase van een examen, van concept tot afgerond; de laatste vier zijn zijpaden.</summary>

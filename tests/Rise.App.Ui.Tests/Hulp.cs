@@ -96,7 +96,10 @@ internal sealed class DemoGegevens : IRiseGegevens
         var wereld = new DemoWereld();
         var klok = new DemoKlok(tijd);
         var opties = new ApiOpties { TijdreizenToegestaan = true, Voorbeeldgegevens = true, VerzoekenPerMinuut = 100_000 };
-        _api = new RiseApi(new DemoFeedBron(wereld, klok, tijd), tijd, opties, klok, new DemoRooster(wereld), new DemoSchil(wereld), new DemoCapaciteit(wereld), new DemoRegie(wereld));
+        _api = new RiseApi(
+            new DemoFeedBron(wereld, klok, tijd), tijd, opties, klok,
+            new DemoRooster(wereld), new DemoSchil(wereld), new DemoCapaciteit(wereld), new DemoRegie(wereld),
+            new DemoAtelier(wereld), new DemoMijnExamen(wereld));
         _tijdkeuze = tijdkeuze;
         _rollen = new HashSet<string>(rollen.Length > 0 ? rollen : [Rollen.Platformbeheerder], StringComparer.Ordinal);
     }

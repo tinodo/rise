@@ -627,6 +627,8 @@
   <data name="BerichtSoort_TekortZonderGpu" xml:space="preserve"><value>Op {0} om {1} zijn er {2} bureaubladen zonder GPU nodig; het aanbod op bewezen netwerken is {3}.</value></data>
   <data name="BerichtSoort_GpuBufferTeKlein" xml:space="preserve"><value>GPU: {0} bureaubladen nodig, {1} beschikbaar. Te weinig buffer voor het doel.</value></data>
   <data name="BerichtSoort_LicentieNietOpgegeven" xml:space="preserve"><value>Het aantal {0}-licenties is niet opgegeven. Zonder dat is er geen kans te berekenen.</value></data>
+  <data name="BerichtSoort_LicentieTeWeinig" xml:space="preserve"><value>Er zijn {0} {1}-licenties opgegeven; tijdens dit examen zijn er {2} tegelijk nodig.</value></data>
+  <data name="BerichtSoort_ImageNietGoedgekeurd" xml:space="preserve"><value>Imageversie {0} is niet goedgekeurd.</value></data>
   <data name="BerichtSoort_TeGroot" xml:space="preserve"><value>Dit examen vraagt meer plekken dan alle netwerken samen kunnen leveren.</value></data>
   <data name="BerichtSoort_SchakelNetwerk" xml:space="preserve"><value>Netwerk {0} levert {1} van de {2} plekken zonder GPU.</value></data>
   <data name="BerichtSoort_SchakelGpu" xml:space="preserve"><value>GPU-plekken komen uit de GPU-pool; het quotum bepaalt hoeveel er zijn.</value></data>
@@ -708,6 +710,7 @@
   <data name="BerichtSoort_ImportAantal" xml:space="preserve"><value>aantal moet 1 tot 1000 zijn</value></data>
   <data name="BerichtSoort_ImportProfiel" xml:space="preserve"><value>profiel "{0}" bestaat niet</value></data>
   <data name="BerichtSoort_ImportLicentie" xml:space="preserve"><value>{0}-aantal ontbreekt</value></data>
+  <data name="BerichtSoort_ImportLicentieTeWeinig" xml:space="preserve"><value>te weinig {0}-licenties</value></data>
 
   <!-- Berichten: prijs per doel en meldingen -->
   <data name="BerichtSoort_PrijsMinimum" xml:space="preserve"><value>laagste doel van de instelling</value></data>
@@ -715,6 +718,7 @@
   <data name="BerichtSoort_PrijsNetwerkMist" xml:space="preserve"><value>netwerk {0} mist {1} plekken</value></data>
   <data name="BerichtSoort_NotificatieOnderDoel" xml:space="preserve"><value>{0} haalt het doel niet.</value></data>
   <data name="BerichtSoort_NotificatieVoorwaarde" xml:space="preserve"><value>{0}: een voorwaarde ontbreekt ({1}).</value></data>
+  <data name="BerichtSoort_NotificatieImage" xml:space="preserve"><value>{0}: imageversie {1} is niet goedgekeurd.</value></data>
   <data name="BerichtSoort_NotificatieStartcontrole" xml:space="preserve"><value>Startcontrole op {0} om {1}.</value></data>
 
   <!-- Ontwerp -->
@@ -1000,7 +1004,259 @@
   <data name="BerichtSoort_RegelZoekwaarde" xml:space="preserve"><value>Vul een geldig zoekkenmerk in.</value></data>
   <data name="BerichtSoort_RegelNietGevonden" xml:space="preserve"><value>Geen plek gevonden.</value></data>
 
+  <!-- Atelier en Mijn examen: navigatie -->
+  <data name="Nav_Profielen" xml:space="preserve"><value>Examenprofielen</value></data>
+  <data name="Nav_Apps" xml:space="preserve"><value>Apps</value></data>
+  <data name="Nav_Versies" xml:space="preserve"><value>Imageversies</value></data>
+  <data name="Nav_Aanvragen" xml:space="preserve"><value>Aanvragen</value></data>
+  <data name="Nav_Proefzitting" xml:space="preserve"><value>Proefzitting</value></data>
+  <data name="AppVraag_Atelier" xml:space="preserve"><value>Wat staat er op het examenprofiel?</value></data>
+  <data name="AppVraag_MijnExamen" xml:space="preserve"><value>Is mijn bureaublad klaar?</value></data>
+
+  <!-- Atelier: akkoorden -->
+  <data name="Akkoord_Naam" xml:space="preserve"><value>{0} · {1}</value></data>
+  <data name="Akkoord_Door" xml:space="preserve"><value>{0} · {1} {2}</value></data>
+  <data name="Akkoord_Opmerking" xml:space="preserve"><value>Opmerking: {0}</value></data>
+  <data name="Veld_Afwijsreden" xml:space="preserve"><value>Waarom keur je af?</value></data>
+  <data name="Akkoord_AfwijzenBevestig" xml:space="preserve"><value>Afwijzen met deze opmerking</value></data>
+  <data name="Akkoord_TochNiet" xml:space="preserve"><value>Toch niet</value></data>
+  <data name="Akkoord_Keur" xml:space="preserve"><value>Keur goed</value></data>
+  <data name="Akkoord_Wijs" xml:space="preserve"><value>Wijs af</value></data>
+  <data name="Akkoord_KeurLabel" xml:space="preserve"><value>Keur goed: {0}</value></data>
+  <data name="Akkoord_WijsLabel" xml:space="preserve"><value>Wijs af: {0}</value></data>
+
+  <!-- Atelier: examenprofielen -->
+  <data name="Atelier_Titel" xml:space="preserve"><value>Examenprofielen</value></data>
+  <data name="Atelier_VriesdatumVandaag" xml:space="preserve"><value>Vriesdatum vandaag: versie en profiel worden bevroren.</value></data>
+  <data name="Atelier_AantalExamens" xml:space="preserve"><value>{0} examens</value></data>
+  <data name="Atelier_AantalExamens_Een" xml:space="preserve"><value>1 examen</value></data>
+  <data name="Atelier_VoorwaardeKort" xml:space="preserve"><value>Voorwaarde ontbreekt</value></data>
+  <data name="Atelier_Bevroren" xml:space="preserve"><value>Bevroren sinds {0}</value></data>
+  <data name="Atelier_BevriestOp" xml:space="preserve"><value>Bevriest op {0}</value></data>
+  <data name="Atelier_Voorwaarde" xml:space="preserve"><value>Voorwaarde ontbreekt voor {0} · {1} {2}</value></data>
+  <data name="Atelier_UiterlijkOp" xml:space="preserve"><value>Uiterste datum: {0}.</value></data>
+  <data name="Atelier_Gevraagd" xml:space="preserve"><value>Gevraagd aan {0}.</value></data>
+  <data name="Atelier_Vraag" xml:space="preserve"><value>Vraag {0}</value></data>
+  <data name="Veld_Licentieaantal" xml:space="preserve"><value>Gelijktijdig aantal {0}-licenties</value></data>
+  <data name="Atelier_Vastleggen" xml:space="preserve"><value>Aantal vastleggen</value></data>
+  <data name="Atelier_WatStaatErop" xml:space="preserve"><value>Wat er op staat</value></data>
+  <data name="Atelier_Basis" xml:space="preserve"><value>Windows 11 examenbasis {0}</value></data>
+  <data name="Atelier_CodeUit" xml:space="preserve"><value>voert code uit</value></data>
+  <data name="Atelier_AppLicentie" xml:space="preserve"><value>licentie: {0}</value></data>
+  <data name="Atelier_Hardware" xml:space="preserve"><value>{0} vCPU · {1} GB · {2} · schijf {3} GB</value></data>
+  <data name="Atelier_MetGpu" xml:space="preserve"><value>met GPU</value></data>
+  <data name="Atelier_ZonderGpu" xml:space="preserve"><value>geen GPU</value></data>
+  <data name="Atelier_Licentieserver" xml:space="preserve"><value>Een licentieserver moet bereikbaar zijn.</value></data>
+  <data name="Atelier_Student" xml:space="preserve"><value>Wat kan een student?</value></data>
+  <data name="Atelier_StudentTekst" xml:space="preserve"><value>Een student werkt met {0}. Verder geldt: {1}.</value></data>
+  <data name="Atelier_Goedkeuringen" xml:space="preserve"><value>Goedkeuringen</value></data>
+  <data name="Atelier_NaarProef" xml:space="preserve"><value>Naar de proefzitting</value></data>
+  <data name="Atelier_Maat" xml:space="preserve"><value>{0} vCPU, {1} GB</value></data>
+  <data name="Atelier_MaatGpu" xml:space="preserve"><value>{0} vCPU, {1} GB · GPU</value></data>
+  <data name="Atelier_TeWeinig" xml:space="preserve"><value>Wat ontbreekt: er zijn {0} {1}-licenties opgegeven; dat is te weinig voor dit examen en wat tegelijk draait.</value></data>
+  <data name="Atelier_NietOpgegeven" xml:space="preserve"><value>Wat ontbreekt: het aantal {0}-licenties is niet opgegeven. Zonder die voorwaarde is er geen kans te berekenen.</value></data>
+  <data name="Atelier_Opgegeven" xml:space="preserve"><value>{0}: {1} gelijktijdig, opgegeven door {2} op {3}</value></data>
+  <data name="Atelier_OpgaveOntbreekt" xml:space="preserve"><value>{0}: gelijktijdig aantal niet opgegeven</value></data>
+
+  <!-- Atelier: imageversies -->
+  <data name="Atelier_Versies_Titel" xml:space="preserve"><value>Imageversies</value></data>
+  <data name="Atelier_Versies_Link" xml:space="preserve"><value>Alle imageversies</value></data>
+  <data name="Atelier_NieuweVersie" xml:space="preserve"><value>Nieuwe versie aanvragen</value></data>
+  <data name="Atelier_Versies_Uitleg" xml:space="preserve"><value>Een nieuwe versie raakt geen examen dat al is bevroren.</value></data>
+  <data name="Veld_Wijziging" xml:space="preserve"><value>Wat moet er anders?</value></data>
+  <data name="Atelier_Aanvragen" xml:space="preserve"><value>Aanvragen</value></data>
+  <data name="Atelier_AangevraagdDoor" xml:space="preserve"><value>Aangevraagd door {0} op {1}</value></data>
+  <data name="Atelier_Wijziging" xml:space="preserve"><value>Wijziging: {0}</value></data>
+  <data name="Atelier_IntrekkenTitel" xml:space="preserve"><value>Versie {0} intrekken</value></data>
+  <data name="Atelier_IntrekkenUitleg" xml:space="preserve"><value>Intrekken verwijdert de versie uit alle regio's en blokkeert nieuwe sessies. Lopende sessies blijven draaien tot hun einde.</value></data>
+  <data name="Veld_IntrekReden" xml:space="preserve"><value>Waarom trek je de versie in?</value></data>
+  <data name="Atelier_IntrekkenBevestig" xml:space="preserve"><value>Versie intrekken</value></data>
+  <data name="Kolom_Versie" xml:space="preserve"><value>Versie</value></data>
+  <data name="Kolom_GoedgekeurdDoor" xml:space="preserve"><value>Goedgekeurd door</value></data>
+  <data name="Kolom_Replicas" xml:space="preserve"><value>Replica's</value></data>
+  <data name="Kolom_GetestOp" xml:space="preserve"><value>Getest op</value></data>
+  <data name="Kolom_Profielen" xml:space="preserve"><value>Profielen</value></data>
+  <data name="Atelier_BevrorenKort" xml:space="preserve"><value>bevroren</value></data>
+  <data name="Atelier_Reden" xml:space="preserve"><value>Reden: {0}</value></data>
+  <data name="Atelier_NogNietGetest" xml:space="preserve"><value>nog niet getest</value></data>
+  <data name="Atelier_Uitzondering" xml:space="preserve"><value>{0}: niet getest, uitzondering van {1} op {2}</value></data>
+  <data name="Atelier_IntrekkenLabel" xml:space="preserve"><value>Versie {0} intrekken</value></data>
+  <data name="Atelier_Intrekken" xml:space="preserve"><value>Intrekken</value></data>
+  <data name="Atelier_Versies_Voetnoot" xml:space="preserve"><value>Intrekken verwijdert een versie uit alle regio's en blokkeert nieuwe sessies; lopende sessies blijven draaien tot hun einde. Terugdraaien kiest de vorige goedgekeurde versie voor één profiel. Een hardwareklasse zonder test telt nooit stilzwijgend mee: ze mag alleen als uitzondering met naam en datum.</value></data>
+  <data name="Atelier_ProfielVersies" xml:space="preserve"><value>Welke versie gebruikt welk profiel</value></data>
+  <data name="Atelier_OmzettenUitleg" xml:space="preserve"><value>Omzetten of terugdraaien vraagt opnieuw goedkeuring en een proefzitting.</value></data>
+  <data name="Atelier_OpVersie" xml:space="preserve"><value>nu op {0}</value></data>
+  <data name="Veld_AndereVersie" xml:space="preserve"><value>Andere versie voor {0}</value></data>
+  <data name="Atelier_ZetOmLabel" xml:space="preserve"><value>Zet {0} om</value></data>
+  <data name="Atelier_ZetOm" xml:space="preserve"><value>Zet om</value></data>
+  <data name="Atelier_KiesVersie" xml:space="preserve"><value>Kies een versie</value></data>
+  <data name="Atelier_Moment" xml:space="preserve"><value>{0} {1}</value></data>
+  <data name="Atelier_Regios" xml:space="preserve"><value>{0} van {1} regio's</value></data>
+  <data name="Atelier_VanTotaal" xml:space="preserve"><value>bezig · {0} van {1}</value></data>
+  <data name="Atelier_MomentDoor" xml:space="preserve"><value>{0} door {1}</value></data>
+  <data name="Atelier_VoorHetExamen" xml:space="preserve"><value>7 dagen voor examen</value></data>
+  <data name="Atelier_NogNiemand" xml:space="preserve"><value>nog niemand</value></data>
+
+  <!-- Atelier: apps -->
+  <data name="Atelier_Apps_Titel" xml:space="preserve"><value>Apps</value></data>
+  <data name="Kolom_App" xml:space="preserve"><value>App</value></data>
+  <data name="Kolom_Licentie" xml:space="preserve"><value>Licentie</value></data>
+  <data name="Kolom_Code" xml:space="preserve"><value>Code</value></data>
+  <data name="Atelier_AccountsBevestigen" xml:space="preserve"><value>accounts bevestigen</value></data>
+  <data name="Atelier_Geen" xml:space="preserve"><value>geen</value></data>
+  <data name="Atelier_Apps_Voetnoot" xml:space="preserve"><value>ArcGIS Pro 3.7 en nieuwer accepteert geen concurrent-use-licenties meer en vraagt named users buiten RISE. Een profiel met named-user licenties staat op 'Voorwaarde ontbreekt' tot de instelling de accounts bevestigt.</value></data>
+  <data name="Atelier_Licenties" xml:space="preserve"><value>Licenties</value></data>
+  <data name="Atelier_LicentiesUitleg" xml:space="preserve"><value>De instelling geeft het aantal op; RISE meet het niet.</value></data>
+  <data name="Atelier_VastleggenLabel" xml:space="preserve"><value>Aantal vastleggen voor {0}</value></data>
+  <data name="Atelier_AppToevoegen" xml:space="preserve"><value>App toevoegen</value></data>
+  <data name="Veld_Appnaam" xml:space="preserve"><value>Naam</value></data>
+  <data name="Veld_Appversie" xml:space="preserve"><value>Versie</value></data>
+  <data name="Veld_Installatiemethode" xml:space="preserve"><value>Installatiemethode</value></data>
+  <data name="Veld_Licentievorm" xml:space="preserve"><value>Licentievorm</value></data>
+  <data name="Atelier_Netwerkeisen" xml:space="preserve"><value>Netwerkeisen</value></data>
+  <data name="Atelier_HeeftLicentieserver" xml:space="preserve"><value>Heeft een licentieserver nodig</value></data>
+  <data name="Veld_Poort" xml:space="preserve"><value>Poort van de licentieserver</value></data>
+  <data name="Atelier_Netwerkverzoek" xml:space="preserve"><value>Het netwerkteam krijgt dit later in een netwerkverzoek.</value></data>
+  <data name="Atelier_VoertCodeUit" xml:space="preserve"><value>Voert code uit (extra controle bij goedkeuren)</value></data>
+  <data name="Atelier_AanvragenVoorTesten" xml:space="preserve"><value>Aanvragen voor testen</value></data>
+  <data name="Atelier_NieuweApp" xml:space="preserve"><value>Een nieuwe app komt via een nieuwe imageversie: aanvragen, bouwen, testen, goedkeuren. Hij raakt geen bevroren examen.</value></data>
+  <data name="Atelier_LicentieserverPoort" xml:space="preserve"><value>licentieserver · poort {0}</value></data>
+  <data name="Atelier_LicentieserverKort" xml:space="preserve"><value>licentieserver</value></data>
+
+  <!-- Atelier: proefzitting -->
+  <data name="Atelier_Proef_Titel" xml:space="preserve"><value>Proefzitting</value></data>
+  <data name="Atelier_Proef_Onderwerp" xml:space="preserve"><value>{0} — imageversie {1}</value></data>
+  <data name="Atelier_Vriesdatum" xml:space="preserve"><value>Vriesdatum: {0}</value></data>
+  <data name="Atelier_Proef_Start" xml:space="preserve"><value>Start één bureaublad als student</value></data>
+  <data name="Atelier_Proef_Uitleg" xml:space="preserve"><value>Je test het bureaublad dat studenten krijgen, met timer. Het verdwijnt na {0} minuten vanzelf en kost een raming van ongeveer {1}.</value></data>
+  <data name="Atelier_Proef_Loopt" xml:space="preserve"><value>Bezig sinds {0} · nog {1} minuten</value></data>
+  <data name="Atelier_Proef_Laatst" xml:space="preserve"><value>Laatste proefzitting: {0} om {1}.</value></data>
+  <data name="Atelier_Proef_Starten" xml:space="preserve"><value>Proefzitting starten</value></data>
+  <data name="Atelier_Proef_Controlelijst" xml:space="preserve"><value>Controlelijst</value></data>
+  <data name="Atelier_Proef_EerstStarten" xml:space="preserve"><value>Start eerst de proefzitting; daarna kun je afvinken.</value></data>
+  <data name="Atelier_Proef_AfgevinktDoor" xml:space="preserve"><value>{0} · {1}</value></data>
+  <data name="Atelier_Proef_NietAlles" xml:space="preserve"><value>Vink eerst alle punten af.</value></data>
+  <data name="Atelier_Proef_Daarna" xml:space="preserve"><value>Na de goedkeuringen bevriezen versie en profiel op {0}. Wijzigen daarna betekent opnieuw testen en opnieuw goedkeuren, met naam en tijd.</value></data>
+
+  <!-- Atelier: aanvragen -->
+  <data name="Atelier_Aanvragen_Titel" xml:space="preserve"><value>Aanvragen</value></data>
+  <data name="Atelier_NietsOpen" xml:space="preserve"><value>Er staat niets open.</value></data>
+  <data name="Atelier_Open_Voorwaarden" xml:space="preserve"><value>Voorwaarde ontbreekt</value></data>
+  <data name="Atelier_VoorwaardeRegel" xml:space="preserve"><value>{0}-licenties · uiterlijk {1} · {2}</value></data>
+  <data name="Atelier_OpenenLabel" xml:space="preserve"><value>Openen: {0}</value></data>
+  <data name="Atelier_Openen" xml:space="preserve"><value>Openen</value></data>
+  <data name="Atelier_Open_Jij" xml:space="preserve"><value>Wacht op jouw akkoord</value></data>
+  <data name="Atelier_Open_Anderen" xml:space="preserve"><value>Wacht op anderen</value></data>
+  <data name="Atelier_Open_Versie" xml:space="preserve"><value>Versie in behandeling</value></data>
+  <data name="Atelier_Open_Apps" xml:space="preserve"><value>Aangevraagde apps</value></data>
+  <data name="Atelier_RolVoor" xml:space="preserve"><value>{0} · vóór {1}</value></data>
+
+  <!-- Mijn examen -->
+  <data name="Mijn_Titel" xml:space="preserve"><value>Mijn examen</value></data>
+  <data name="Mijn_Kop" xml:space="preserve"><value>{0} · {1}</value></data>
+  <data name="Mijn_Kop_Bezig" xml:space="preserve"><value>{0} · bezig</value></data>
+  <data name="Mijn_Volgende" xml:space="preserve"><value>Je volgende examen: {0} op {1} om {2}. Op de dag zelf zie je hier of je bureaublad klaarstaat.</value></data>
+  <data name="Mijn_Geen" xml:space="preserve"><value>Er staat geen examen voor jou klaar.</value></data>
+  <data name="Mijn_NieuwePlek" xml:space="preserve"><value>Nieuwe plek over {0} tot {1} min · groep {2}</value></data>
+  <data name="Mijn_WerkBevestigd" xml:space="preserve"><value>Er ging iets mis met je bureaublad. Je werk is veilig bevestigd door het toetssysteem. Je meldt je opnieuw aan zodra de knop hieronder beschikbaar is.</value></data>
+  <data name="Mijn_WerkOnbevestigd" xml:space="preserve"><value>Er ging iets mis met je bureaublad. Of je werk is opgeslagen, is niet bevestigd: meld het meteen bij je surveillant.</value></data>
+  <data name="Mijn_Wachten" xml:space="preserve"><value>Opnieuw verbinden · nog even wachten</value></data>
+  <data name="Mijn_Eindtijd" xml:space="preserve"><value>De surveillant en de regie weten het. De eindtijd van je examen wordt door de regie bepaald; je hoeft er niets voor te doen.</value></data>
+  <data name="Mijn_Voorbij" xml:space="preserve"><value>Je hoeft niets meer te doen. Je antwoorden bewaart het toetssysteem, niet dit bureaublad.</value></data>
+  <data name="Mijn_Plek" xml:space="preserve"><value>Jouw plek {0} · groep {1} · jouw eindtijd {2}</value></data>
+  <data name="Mijn_Start" xml:space="preserve"><value>Start om {0} in je zaal. Verbinden kan zodra de regie je groep toelaat; je surveillant zegt wanneer je begint.</value></data>
+  <data name="Mijn_Bezig" xml:space="preserve"><value>Gestart om {0}. Valt je verbinding weg, maak dan opnieuw verbinding en meld het bij je surveillant.</value></data>
+  <data name="Mijn_Verbinden" xml:space="preserve"><value>Verbinden met de Windows-app</value></data>
+  <data name="Mijn_ZoWerktHet" xml:space="preserve"><value>Zo werkt het</value></data>
+  <data name="Mijn_Stap_App" xml:space="preserve"><value>Open de Windows-app op de laptop in je zaal.</value></data>
+  <data name="Mijn_Stap_Aanmelden" xml:space="preserve"><value>Kies „Examenbureaublad” en meld je aan met je studentaccount.</value></data>
+  <data name="Mijn_Stap_Antwoorden" xml:space="preserve"><value>Je antwoorden bewaart het toetssysteem, niet dit bureaublad. Valt je verbinding weg, meld het dan meteen bij je surveillant.</value></data>
+  <data name="Mijn_Help" xml:space="preserve"><value>Werkt iets niet? Steek je hand op: de surveillant ziet jouw plekcode {0}.</value></data>
+
+  <!-- Atelier en Mijn examen: woorden bij de opsommingen -->
+  <data name="GoedkeurDoel_Imageversie" xml:space="preserve"><value>Imageversie</value></data>
+  <data name="GoedkeurDoel_Profiel" xml:space="preserve"><value>Profiel</value></data>
+  <data name="GoedkeurDoel_Proefzitting" xml:space="preserve"><value>Proefzitting</value></data>
+  <data name="GoedkeurRol_ApplicatieBeheerder" xml:space="preserve"><value>applicatiebeheer</value></data>
+  <data name="GoedkeurRol_Security" xml:space="preserve"><value>security</value></data>
+  <data name="GoedkeurRol_Examinator" xml:space="preserve"><value>examinator</value></data>
+  <data name="AkkoordStand_Open" xml:space="preserve"><value>open</value></data>
+  <data name="AkkoordStand_Akkoord" xml:space="preserve"><value>akkoord</value></data>
+  <data name="AkkoordStand_Afgewezen" xml:space="preserve"><value>afgewezen</value></data>
+  <data name="ProfielRegel_AlleenDezeApps" xml:space="preserve"><value>alleen deze apps</value></data>
+  <data name="ProfielRegel_GeenInternet" xml:space="preserve"><value>geen internet</value></data>
+  <data name="ProfielRegel_GeenDownloads" xml:space="preserve"><value>geen downloads</value></data>
+  <data name="ProfielRegel_AlleenToetssysteem" xml:space="preserve"><value>opslaan alleen naar het toetssysteem</value></data>
+  <data name="LicentieVorm_Geen" xml:space="preserve"><value>geen</value></data>
+  <data name="LicentieVorm_Netwerk" xml:space="preserve"><value>netwerk</value></data>
+  <data name="LicentieVorm_NamedUser" xml:space="preserve"><value>named user</value></data>
+  <data name="LicentieVorm_Offline" xml:space="preserve"><value>offline</value></data>
+  <data name="Installatiemethode_Winget" xml:space="preserve"><value>Winget</value></data>
+  <data name="Installatiemethode_Msi" xml:space="preserve"><value>MSI</value></data>
+  <data name="Installatiemethode_Msix" xml:space="preserve"><value>MSIX</value></data>
+  <data name="Installatiemethode_Script" xml:space="preserve"><value>Eigen script</value></data>
+  <data name="AppStatus_Beschikbaar" xml:space="preserve"><value>beschikbaar</value></data>
+  <data name="AppStatus_Aangevraagd" xml:space="preserve"><value>aangevraagd</value></data>
+  <data name="HardwareKlasse_IntelScsi" xml:space="preserve"><value>Intel + SCSI</value></data>
+  <data name="HardwareKlasse_AmdNvme" xml:space="preserve"><value>AMD + NVMe</value></data>
+  <data name="VersieStap_Aangevraagd" xml:space="preserve"><value>Aangevraagd</value></data>
+  <data name="VersieStap_Gebouwd" xml:space="preserve"><value>Gebouwd</value></data>
+  <data name="VersieStap_Getest" xml:space="preserve"><value>Getest</value></data>
+  <data name="VersieStap_Goedgekeurd" xml:space="preserve"><value>Goedgekeurd</value></data>
+  <data name="VersieStap_Gerepliceerd" xml:space="preserve"><value>Gerepliceerd</value></data>
+  <data name="VersieStap_Bevroren" xml:space="preserve"><value>Bevroren</value></data>
+  <data name="VersieStatus_InOpbouw" xml:space="preserve"><value>in opbouw</value></data>
+  <data name="VersieStatus_WachtOpAkkoord" xml:space="preserve"><value>wacht op akkoord</value></data>
+  <data name="VersieStatus_Repliceren" xml:space="preserve"><value>repliceren</value></data>
+  <data name="VersieStatus_Goedgekeurd" xml:space="preserve"><value>goedgekeurd</value></data>
+  <data name="VersieStatus_InGebruik" xml:space="preserve"><value>in gebruik</value></data>
+  <data name="VersieStatus_Ingetrokken" xml:space="preserve"><value>ingetrokken</value></data>
+  <data name="VersieStatus_Afgewezen" xml:space="preserve"><value>afgewezen</value></data>
+  <data name="ProefPunt_Aanmelden" xml:space="preserve"><value>Aanmelden werkt met een testaccount</value></data>
+  <data name="ProefPunt_ProgrammaStart" xml:space="preserve"><value>{0} start</value></data>
+  <data name="ProefPunt_ProgrammaStartMetLicentie" xml:space="preserve"><value>{0} start en de licentie wordt gevonden</value></data>
+  <data name="ProefPunt_Onderdelen" xml:space="preserve"><value>{0} is beschikbaar</value></data>
+  <data name="ProefPunt_Voorbeeldopgave" xml:space="preserve"><value>De voorbeeldopgave opent en rekent</value></data>
+  <data name="ProefPunt_GeenInternet" xml:space="preserve"><value>Geen toegang tot internet of e-mail</value></data>
+  <data name="ProefPunt_Opslaan" xml:space="preserve"><value>Opslaan naar het toetssysteem werkt</value></data>
+  <data name="StudentStand_GeenExamen" xml:space="preserve"><value>Geen examen</value></data>
+  <data name="StudentStand_Straks" xml:space="preserve"><value>Je bureaublad wordt klaargezet</value></data>
+  <data name="StudentStand_Klaar" xml:space="preserve"><value>Je bureaublad staat klaar</value></data>
+  <data name="StudentStand_Bezig" xml:space="preserve"><value>Je examen is bezig</value></data>
+  <data name="StudentStand_WordtVervangen" xml:space="preserve"><value>Je plek wordt vervangen</value></data>
+  <data name="StudentStand_Voorbij" xml:space="preserve"><value>Je examen is voorbij</value></data>
+
+  <!-- Berichten van het Atelier: uitkomsten en regels -->
+  <data name="BerichtSoort_GedaanVersieAangevraagd" xml:space="preserve"><value>Versie {0} is aangevraagd.</value></data>
+  <data name="BerichtSoort_GedaanAkkoord" xml:space="preserve"><value>Je akkoord voor {0} is vastgelegd.</value></data>
+  <data name="BerichtSoort_GedaanAfgewezen" xml:space="preserve"><value>{0} is afgewezen; je opmerking is vastgelegd.</value></data>
+  <data name="BerichtSoort_GedaanIngetrokken" xml:space="preserve"><value>Versie {0} is ingetrokken.</value></data>
+  <data name="BerichtSoort_GedaanVersieGekozen" xml:space="preserve"><value>{0} gebruikt nu versie {1}. Goedkeuren en een proefzitting moeten opnieuw.</value></data>
+  <data name="BerichtSoort_GedaanAppAangevraagd" xml:space="preserve"><value>{0} is aangevraagd voor testen.</value></data>
+  <data name="BerichtSoort_GedaanLicentieAantal" xml:space="preserve"><value>{0}-licenties: {1} vastgelegd.</value></data>
+  <data name="BerichtSoort_GedaanProefGestart" xml:space="preserve"><value>De proefzitting met versie {0} is gestart.</value></data>
+  <data name="BerichtSoort_GedaanProefPunt" xml:space="preserve"><value>Het punt is vastgelegd.</value></data>
+  <data name="BerichtSoort_RegelVersieBezig" xml:space="preserve"><value>Versie {0} is nog in behandeling. Vraag daarna pas een nieuwe aan.</value></data>
+  <data name="BerichtSoort_RegelNietKlaarVoorAkkoord" xml:space="preserve"><value>De imageversie is nog niet getest of is ingetrokken; akkoord kan nog niet.</value></data>
+  <data name="BerichtSoort_RegelAlBesloten" xml:space="preserve"><value>Hierover is al besloten.</value></data>
+  <data name="BerichtSoort_RegelOpmerking" xml:space="preserve"><value>Schrijf een toelichting van hoogstens 200 tekens.</value></data>
+  <data name="BerichtSoort_RegelAndereRol" xml:space="preserve"><value>Dit akkoord hoort bij een andere rol.</value></data>
+  <data name="BerichtSoort_RegelProefNietGestart" xml:space="preserve"><value>Start eerst de proefzitting.</value></data>
+  <data name="BerichtSoort_RegelProefLoopt" xml:space="preserve"><value>De proefzitting loopt al.</value></data>
+  <data name="BerichtSoort_RegelProefOnvolledig" xml:space="preserve"><value>Nog niet alle punten van de proefzitting zijn afgevinkt.</value></data>
+  <data name="BerichtSoort_RegelVersieNietKiesbaar" xml:space="preserve"><value>Kies een andere versie die in alle regio's staat.</value></data>
+  <data name="BerichtSoort_RegelProfielBevroren" xml:space="preserve"><value>Het profiel is voor {0} bevroren sinds {1}; alleen teruggaan naar een oudere versie kan nog.</value></data>
+  <data name="BerichtSoort_RegelAlIngetrokken" xml:space="preserve"><value>Deze versie is al ingetrokken.</value></data>
+  <data name="BerichtSoort_RegelIntrekReden" xml:space="preserve"><value>Schrijf in hoogstens 200 tekens waarom je de versie intrekt.</value></data>
+  <data name="BerichtSoort_RegelAppVelden" xml:space="preserve"><value>Vul een naam in; naam en versie mogen niet te lang zijn.</value></data>
+  <data name="BerichtSoort_RegelAppBestaat" xml:space="preserve"><value>{0} staat al in de lijst.</value></data>
+  <data name="BerichtSoort_RegelPoort" xml:space="preserve"><value>Kies een poort van 1 tot en met 65535.</value></data>
+  <data name="BerichtSoort_RegelAantal" xml:space="preserve"><value>Kies een aantal van 1 tot en met 100.000.</value></data>
+  <data name="BerichtSoort_MeldingIncidentHardware" xml:space="preserve"><value>Incident {0}: {1} start niet op een van de hardwareklassen van deze versie.</value></data>
+
   <!-- Alleen in de voorbeeldomgeving -->
+  <data name="BerichtSoort_VoorbeeldStudentKlaar" xml:space="preserve"><value>Bureaublad staat klaar</value></data>
+  <data name="BerichtSoort_VoorbeeldStudentVervangen" xml:space="preserve"><value>Plek wordt vervangen</value></data>
   <data name="BerichtSoort_RegieVoorbeeldStudent" xml:space="preserve"><value>Voorbeeldomgeving: bij plek {0} hoort geen echte student.</value></data>
   <data name="BerichtSoort_VoorbeeldRustig" xml:space="preserve"><value>Rustige ochtend</value></data>
   <data name="BerichtSoort_VoorbeeldBesluit" xml:space="preserve"><value>Massale uitval</value></data>

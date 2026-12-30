@@ -20,6 +20,11 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
 
     public IReadOnlyList<Examen> Gepubliceerd { get; } = [.. beeld.Examens.Where(e => e.Gepubliceerd)];
 
+    private Atelierstand? _atelier;
+
+    /// <summary>Versies, goedkeuringen en licenties uit het Atelier op dit moment.</summary>
+    public Atelierstand Atelier => _atelier ??= new(Beeld.Atelier, Gepubliceerd, Nu);
+
     /// <summary>De netwerken zoals ze nu zijn: met wat de instelling intussen heeft aangewezen.</summary>
     public IReadOnlyList<Netwerk> Netwerken { get; } =
         [.. Voorbeeldinstelling.Netwerken.Select(n => n with { Aangewezen = beeld.Aanwijzingen.ContainsKey(n.Id) })];
@@ -83,12 +88,14 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
                 netwerk.Naam));
         }
 
-        voorwaarden.Add(new(VoorwaardeSoort.ImageGoedgekeurd, FeedVoorwaardeToestand.InOrde));
-        if (profiel.Licentie is { } licentie)
+        voorwaarden.Add(Atelier.ImageInOrde(profiel)
+            ? new(VoorwaardeSoort.ImageGoedgekeurd, FeedVoorwaardeToestand.InOrde)
+            : new(VoorwaardeSoort.ImageGoedgekeurd, FeedVoorwaardeToestand.Ontbreekt, Atelier.VersieVan(profiel)));
+        foreach (var licentie in Atelier.Licenties(profiel))
         {
             voorwaarden.Add(new(
                 VoorwaardeSoort.LicentieOpgegeven,
-                Voorbeeldinstelling.OpgegevenLicenties.Contains(licentie)
+                Atelier.Opgave(licentie) is { } opgave && opgave.Aantal >= Atelier.Nodig(licentie, examen, wereld)
                     ? FeedVoorwaardeToestand.InOrde
                     : FeedVoorwaardeToestand.Ontbreekt,
                 licentie));
@@ -109,12 +116,6 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
 
         return voorwaarden;
     }
-
-    public static string? OntbrekendeLicentie(Examen examen) =>
-        Voorbeeldinstelling.Profiel(examen.ProfielId).Licentie is { } licentie
-        && !Voorbeeldinstelling.OpgegevenLicenties.Contains(licentie)
-            ? licentie
-            : null;
 
     public static IReadOnlyList<ClaimDto> Claims(Examen examen)
     {

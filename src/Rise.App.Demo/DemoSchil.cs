@@ -72,7 +72,9 @@ public sealed partial class DemoSchil(DemoWereld wereld) : ISchilBron
                 meldingen.Add(new(
                     $"voorwaarde-{examen.Id}",
                     moment,
-                    BerichtDto.Van(BerichtSoort.NotificatieVoorwaarde, examen.Naam, ontbreekt.Onderwerp ?? string.Empty),
+                    ontbreekt.Soort == VoorwaardeSoort.ImageGoedgekeurd
+                        ? BerichtDto.Van(BerichtSoort.NotificatieImage, examen.Naam, ontbreekt.Onderwerp ?? string.Empty)
+                        : BerichtDto.Van(BerichtSoort.NotificatieVoorwaarde, examen.Naam, ontbreekt.Onderwerp ?? string.Empty),
                     $"/rooster/examen/{examen.Id}"));
             }
         }

@@ -294,8 +294,16 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
                 return (
                     BerichtDto.Van(BerichtSoort.TekortZonderGpu, examen.Dag, examen.Start, vraag, Examenstand.GewoonAanbod),
                     new(ActieSoort.WatKanIk, examen.Id));
-            case StatusTaal.NietGekwalificeerd when Examenstand.OntbrekendeLicentie(examen) is { } licentie:
-                return (BerichtDto.Van(BerichtSoort.LicentieNietOpgegeven, licentie), new(ActieSoort.VraagLicentieAantal, examen.Eigenaar));
+            case StatusTaal.NietGekwalificeerd when stand.Atelier.OntbrekendeLicentie(examen) is { } tekort:
+                return (
+                    tekort.Aantal is { } aantal
+                        ? BerichtDto.Van(BerichtSoort.LicentieTeWeinig, aantal, tekort.Naam, tekort.Nodig)
+                        : BerichtDto.Van(BerichtSoort.LicentieNietOpgegeven, tekort.Naam),
+                    new(ActieSoort.VraagLicentieAantal, examen.Eigenaar));
+            case StatusTaal.NietGekwalificeerd when !stand.Atelier.ImageInOrde(Voorbeeldinstelling.Profiel(examen.ProfielId)):
+                return (
+                    BerichtDto.Van(BerichtSoort.ImageNietGoedgekeurd, stand.Atelier.VersieVan(Voorbeeldinstelling.Profiel(examen.ProfielId))),
+                    new(ActieSoort.Openen, examen.Id));
             case StatusTaal.NietGekwalificeerd:
                 var netwerk = examen.Netwerken.Select(stand.Netwerk).FirstOrDefault(n => !n.Aangewezen);
                 return netwerk is null
@@ -373,10 +381,10 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
     private static List<OptieDto> Opties(Examenstand stand, Examen examen)
     {
         var opties = new List<OptieDto>();
-        if (Examenstand.OntbrekendeLicentie(examen) is { } licentie)
+        if (stand.Atelier.OntbrekendeLicentie(examen) is { } licentie)
         {
             opties.Add(new(
-                BerichtDto.Van(BerichtSoort.OptieLicentie, licentie),
+                BerichtDto.Van(BerichtSoort.OptieLicentie, licentie.Naam),
                 BerichtDto.Van(BerichtSoort.EffectLicentie),
                 BerichtDto.Van(BerichtSoort.DuurDirect),
                 null,
@@ -490,20 +498,28 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
     private static ProfielStapelDto Stapel(Examenstand stand, Examen examen)
     {
         var profiel = Voorbeeldinstelling.Profiel(examen.ProfielId);
-        var vriesdatum = examen.Dag.AddDays(-7);
+        var atelier = stand.Atelier;
+        var versie = atelier.VersieVan(profiel);
+        var vriesdatum = examen.Dag.AddDays(-Atelierstand.BevriesDagen);
         return new(
             profiel.Naam,
-            profiel.ImageVersie,
+            versie,
             profiel.Apps,
             true,
             profiel.Vcpu,
             profiel.GeheugenGb,
             profiel.Gpu,
             [
-                new(GoedkeuringSoort.Image, Voorbeeldinstelling.AppBeheerder, new(2026, 12, 18), true),
-                new(GoedkeuringSoort.Security, Voorbeeldinstelling.Security, new(2026, 12, 19), true),
-                new(GoedkeuringSoort.Profiel, null, vriesdatum, stand.Vandaag >= vriesdatum),
+                Goedkeuring(GoedkeuringSoort.Image, atelier.Akkoord(GoedkeurDoel.Imageversie, versie, GoedkeurRol.ApplicatieBeheerder)),
+                Goedkeuring(GoedkeuringSoort.Security, atelier.Akkoord(GoedkeurDoel.Imageversie, versie, GoedkeurRol.Security)),
+                Goedkeuring(
+                    GoedkeuringSoort.Profiel,
+                    atelier.Akkoord(GoedkeurDoel.Profiel, profiel.Id, GoedkeurRol.Examinator, vanaf: atelier.Gewisseld(profiel.Id))),
             ]);
+
+        GoedkeuringDto Goedkeuring(GoedkeuringSoort soort, Akkoordregel? regel) => regel is { Gegeven: true }
+            ? new(soort, regel.Persoon, Demotijd.Dag(regel.Tijdstip), true)
+            : new(soort, null, vriesdatum, false);
     }
 
     private static VoorzieningRegelDto Regel(Examen examen, Voorziening v) => new(
@@ -721,8 +737,8 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
         BerichtSoort gedaan;
         switch (actie.Actie)
         {
-            case ActieSoort.VraagLicentieAantal when Examenstand.OntbrekendeLicentie(examen) is { } licentie:
-                log = BerichtDto.Van(BerichtSoort.LogLicentieGevraagd, licentie, examen.Eigenaar);
+            case ActieSoort.VraagLicentieAantal when new Examenstand(staat.Kopie(), nu).Atelier.OntbrekendeLicentie(examen) is { } licentie:
+                log = BerichtDto.Van(BerichtSoort.LogLicentieGevraagd, licentie.Naam, examen.Eigenaar);
                 gedaan = BerichtSoort.GedaanLicentieGevraagd;
                 break;
             case ActieSoort.VerzoekNetwerk:
