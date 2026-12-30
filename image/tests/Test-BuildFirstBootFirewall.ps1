@@ -89,13 +89,14 @@ try {
         Assert-True (-not (ConvertFrom-FirstBootFirewallOutput -Text $null).Valid) 'geen tekst'
     }
 
-    Invoke-ImageTest -Name 'De uitkomst van de firewall-stap: geslaagd, de vier codes van apply-profile.ps1, een andere mislukking, een eerste start die er niet kwam en een die nog liep' -Action {
+    Invoke-ImageTest -Name 'De uitkomst van de firewall-stap: geslaagd, de vijf codes van apply-profile.ps1, een andere mislukking, een eerste start die er niet kwam en een die nog liep' -Action {
         $cases = @(
             @{ Name = 'geslaagd'; Override = @{}; State = 'geslaagd'; Code = ''; Text = 'de firewall-stap is GESLAAGD (stap apply-profile: applied)' },
             @{ Name = 'agent'; Override = @{ result = 'failed'; failure = 'firewall-agent-unreachable'; applyStatus = 'failed'; applyCode = 'firewall-agent-unreachable' }; State = 'mislukt'; Code = 'firewall-agent-unreachable'; Text = 'de firewall-stap MISLUKTE met de reden firewall-agent-unreachable' },
             @{ Name = 'dns'; Override = @{ result = 'failed'; failure = 'firewall-dns-unreachable'; applyStatus = 'failed'; applyCode = 'firewall-dns-unreachable' }; State = 'mislukt'; Code = 'firewall-dns-unreachable'; Text = 'de firewall-stap MISLUKTE met de reden firewall-dns-unreachable' },
             @{ Name = 'apply'; Override = @{ result = 'failed'; failure = 'firewall-apply-failed'; applyStatus = 'failed'; applyCode = 'firewall-apply-failed' }; State = 'mislukt'; Code = 'firewall-apply-failed'; Text = 'de firewall-stap MISLUKTE met de reden firewall-apply-failed' },
             @{ Name = 'rollback'; Override = @{ result = 'failed'; failure = 'firewall-rollback-failed'; applyStatus = 'failed'; applyCode = 'firewall-rollback-failed' }; State = 'mislukt'; Code = 'firewall-rollback-failed'; Text = 'de firewall-stap MISLUKTE met de reden firewall-rollback-failed' },
+            @{ Name = 'trefwoord'; Override = @{ result = 'failed'; failure = 'firewall-keyword-empty'; applyStatus = 'failed'; applyCode = 'firewall-keyword-empty' }; State = 'mislukt'; Code = 'firewall-keyword-empty'; Text = 'de firewall-stap MISLUKTE met de reden firewall-keyword-empty' },
             @{ Name = 'andere code, firewall-stap'; Override = @{ result = 'failed'; failure = 'apply-profile-failed'; applyStatus = 'failed'; applyCode = 'apply-profile-failed'; stepFailed = $true }; State = 'mislukt'; Code = 'apply-profile-failed'; Text = 'de stap firewall van apply-profile.ps1 mislukte zonder een code die de pipeline kent' },
             @{ Name = 'andere stap van apply-profile'; Override = @{ result = 'failed'; failure = 'apply-profile-failed'; applyStatus = 'failed'; applyCode = 'apply-profile-failed'; stepFailed = $false }; State = 'mislukt'; Code = 'apply-profile-failed'; Text = 'apply-profile.ps1 mislukte in een andere stap dan de firewall' },
             @{ Name = 'apply failed zonder failure'; Override = @{ result = 'running'; failure = ''; applyStatus = 'failed'; applyCode = 'apply-error' }; State = 'mislukt'; Code = 'apply-error'; Text = '(reden in first-boot.json: apply-error)' },

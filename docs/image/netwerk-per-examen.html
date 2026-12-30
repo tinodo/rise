@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Netwerk per examen en updates op de host – RISE</title>
+<link rel="stylesheet" href="../stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="../index.html">Start</a>
+<a href="../probleem.html">Probleem en doel</a>
+<a href="../werking.html">Hoe het werkt</a>
+<a href="../keuzes.html">Keuzes</a>
+<a href="../kosten.html">Kosten</a>
+<a href="../metingen.html">Metingen</a>
+<a href="../installeren.html">Installeren</a>
+<a href="index.html" aria-current="page">Examenimage</a>
+<a href="../begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<h1>Netwerk per examen en updates op de host</h1>
+<p class="lead">Een examen kan buiten de websites en de eindpunten van de pakketten iets op het netwerk nodig hebben, bijvoorbeeld een licentieserver. Dat staat per examen in het profiel van de VM. De firewall op de VM laat dan precies dat door, voor precies de programma’s van de genoemde applicaties, en dezelfde lijst voedt de centrale Azure Firewall. Daarnaast doet een host nooit zelf updates: een proces bouwt het image opnieuw en werkt het bij. Dit is gebouwd en getest met nepproviders en op een Windows-computer van GitHub; op een VM in Azure is het nog niet gemeten, en dat staat bij elk onderdeel.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></p>
+
+<h2 id="toevoegen">Een licentieserver of dienst per examen toevoegen</h2>
+<p>De instelling zet een lijst <code>network.endpoints</code> in het profiel van het examen. Het profiel is klein en niet geheim (het komt als userData bij de VM) en bevat nooit een wachtwoord of een sleutel.</p>
+<pre><code>{
+  "schemaVersion": 1,
+  "profileId": "tentamen-wiskunde",
+  "packs": ["rise-matlab"],
+  "apps": ["matlab"],
+  "sites": [],
+  "network": {
+    "endpoints": [
+      { "name": "licentie", "host": "93.184.216.34", "protocol": "tcp",
+        "ports": [27000], "purpose": "license", "apps": ["matlab"] },
+      { "name": "dienst", "host": "api.voorbeeld.nl", "protocol": "https",
+        "ports": [443], "purpose": "service", "apps": ["matlab"] }
+    ]
+  }
+}</code></pre>
+<p class="klein">Het adres en de hostnaam in dit voorbeeld zijn voorbeelden: vervang ze door het vaste openbare adres van de licentieserver en de hostnaam van de dienst. De documentatiebereiken (192.0.2.0/24, 198.51.100.0/24 en 203.0.113.0/24) worden geweigerd.</p>
+<div class="tabel">
+<table>
+<tr><th>Veld</th><th>Wat het is</th></tr>
+<tr><td><code>name</code></td><td>Een korte naam in kleine letters; hij komt in de naam van de firewallregel (<code>rise-net-&lt;naam&gt;-&lt;n&gt;</code>).</td></tr>
+<tr><td><code>protocol</code></td><td><code>http</code> of <code>https</code>: de host is een openbare hostnaam (FQDN), zonder jokerteken en zonder IP-adres. <code>tcp</code> of <code>udp</code>: de host is één openbaar IPv4-adres, geen blok en geen hostnaam.</td></tr>
+<tr><td><code>host</code></td><td>Zie <code>protocol</code>. Een hostnaam bij <code>tcp</code> of <code>udp</code> wordt geweigerd: de centrale Azure Firewall Basic kan daar geen netwerkregel voor maken, dat vraagt Azure Firewall Standard en dat is een besluit van de eigenaar.<sup class="ref"><a href="#b14">[14]</a></sup></td></tr>
+<tr><td><code>ports</code></td><td>Een tot acht poorten. De poorten 22, 23, 25, 53, 135, 137, 138, 139, 445, 3389, 5985 en 5986 zijn geweigerd.</td></tr>
+<tr><td><code>purpose</code></td><td><code>license</code> of <code>service</code>: waarvoor het eindpunt dient (de centrale firewall neemt het over als doel).</td></tr>
+<tr><td><code>apps</code></td><td>De applicaties (uit <code>apps</code> van hetzelfde profiel) die het eindpunt mogen gebruiken. De regel is gebonden aan het startbestand van elke genoemde applicatie en aan de kindprocessen van haar pakket, nooit aan elk programma.</td></tr>
+</table>
+</div>
+<p>Grenzen: hoogstens 20 eindpunten per profiel, en 100 regels in totaal. Een adres in een privé-, loopback-, link-local-, multicast- of gereserveerd bereik, of van het platform (de WireServer 168.63.129.16 en de metadata-service 169.254.169.254), is nooit toegestaan, ook niet als een hostnaam daar later naar wijst. De RISE-shell en de controle van het profiel op de VM geven hetzelfde oordeel; een profiel dat niet klopt, komt nooit klaar.</p>
+<p>Het image kan dit verbieden: de bouw zet in het plafond <code>examNetwork.profileEndpoints</code> op <code>allow</code> (standaard) of <code>none</code>. Zonder toestemming is een profiel met een eindpunt ongeldig.</p>
+
+<h2 id="centraal">Wat het centrale netwerk daarmee doet</h2>
+<p>De firewall van de VM is de tweede laag; de netwerkbeheerder blijft de eerste grens. Dezelfde lijst moet ook in de centrale Azure Firewall komen, anders komt het verkeer de VM niet uit. De centrale firewall is Azure Firewall Basic: die kent geen hostnamen in netwerkregels en heeft geen DNS-proxy.<sup class="ref"><a href="#b14">[14]</a></sup> Daarom:</p>
+<ul>
+<li><code>http</code> en <code>https</code> met een hostnaam en poort worden applicatieregels op de centrale firewall. De websites van Edge (hostnamen over https) zijn daarvoor ook applicatieregels.</li>
+<li><code>tcp</code> en <code>udp</code> met één IPv4-adres worden netwerkregels.</li>
+<li>Een eindpunt in een pakket (<code>pack.json</code>) volgt dezelfde regels en heeft een optioneel veld <code>category</code> (<code>license</code> of <code>service</code>, standaard <code>service</code>). Een pakket met een hostnaam bij <code>tcp</code> of <code>udp</code> blijft geldig, maar de pakkettoets waarschuwt: de centrale firewall kan het niet toestaan zonder Azure Firewall Standard.</li>
+</ul>
+
+<h2 id="adressen">Hoe de VM aan de adressen komt</h2>
+<p>Een hostnaam wordt op de VM een trefwoord van Windows Firewall met automatisch omzetten: Windows vult de adressen zelf zodra een DNS-antwoord voorbijkomt, ook als een site achter een CDN van adres wisselt, en wist ze bij een herstart. Een taak bij elke opstart vult ze opnieuw. Een regel zonder adressen geldt niet: tot de adressen er zijn, is de VM dicht voor die host. De eisen (platform van Defender Antivirus 4.18.2209.7 of hoger, Network Protection in audit of blokmodus, DNS over HTTPS uit) staan bij <a href="index.html#grenzen">Waar de bescherming ophoudt</a>.<sup class="ref"><a href="#b13">[13]</a></sup></p>
+<p><strong>Niet gemeten:</strong> het vullen op een VM met Windows 11 in Azure; het vullen als de centrale firewall de cloud van Defender blokkeert (de cloud is dicht volgens het ontwerp, en Network Protection vraagt cloudbescherming aan, maar of het vullen verbinding met die cloud nodig heeft, is niet vastgesteld); wat Windows na een herstart met de trefwoorden zelf doet; en of een oud adres blijft staan. Een live-test meet dat op de runner van GitHub (Windows Server 2025, geen Windows 11) en toont de uitkomst in de uitvoer van de workflow; een uitkomst daar is geen uitkomst voor het image. Werkt het vullen op het image niet, dan mislukt de eerste start veilig met <code>firewall-keyword-empty</code>: dat blijkt dan al op de test-VM van de pipeline en niet pas bij een student.</p>
+
+<h2 id="updates">Een host doet nooit zelf updates</h2>
+<p>De eigenaar wil geen updates op de hosts: een proces bouwt het image elke maand opnieuw (met de bijgewerkte Windows, Office en Edge), en een host draait zo’n versie tot hij wordt vervangen. Wat daarvoor in het image staat:</p>
+<ul>
+<li>Windows Update: automatische updates uit, geen verbinding met openbare updatelocaties (een dummy-updateserver die nooit oplost), geen toegang tot de scanfuncties, Delivery Optimization uit, en de diensten en geplande taken van Windows Update uit. De Store downloadt niets zelf.</li>
+<li>Edge en WebView2: de beleidsinstellingen van Edge Update staan in de documentatie als alleen voor een AD-domein; of ze op een Entra-VM werken, is niet gemeten. Daarom gaan ook de diensten <code>edgeupdate</code> en <code>edgeupdatem</code> en de geplande taken van Edge Update uit.</li>
+<li>Office: updates uit in de configuratie van het pakket, en de geplande taken van Office-updates uit. De dienst Click-to-Run blijft draaien.</li>
+<li>Defender: standaard geen handtekeningen en geen engine-updates op de host (geen bron voor updates). De prijs: de handtekeningen zijn zo oud als het image, dus hooguit een maand. Een instelling in de configuratie van de bouw (<code>hostUpdates.defenderDefinitions</code>) laat Defender zichzelf wel bijwerken; dat staat standaard uit.</li>
+<li>Bewust niet uitgezet: BITS (Microsoft raadt Disabled af) en Delivery Optimization als dienst (het beleid zet het uit).</li>
+</ul>
+<p>De bouw-VM mag wel updaten, voor de lockdown en het vastleggen. De controle van het image (<code>hostUpdatesOff</code>) eist dat de diensten en taken van de updates uit staan. Niet gemeten op een VM in Azure: of de lockdown met deze diensten en taken slaagt, of Windows de diensten zelf weer aanzet (WaaSMedic is beschermd en wordt alleen geprobeerd), en de werking van elk beleid. Een bouw moet beginnen bij een image uit de Marketplace, niet bij een eerder RISE-image, omdat de lockdown de updatediensten uitzet [AFGELEID].</p>
+
+<h2 id="bronnen">Bronnen</h2>
+<ol class="bronnen">
+<li id="b13"><a href="https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/dynamic-keywords">Windows Firewall Dynamic Keywords</a> (Microsoft Learn, bekeken op 30 december 2026): de eisen aan de functie en de beperkingen.</li>
+<li id="b14"><a href="https://learn.microsoft.com/en-us/azure/firewall/features-by-sku">Azure Firewall features by SKU</a> (Microsoft Learn): Basic heeft geen FQDN in netwerkregels en geen DNS-proxy.</li>
+<li id="b-code-image">Code en tests van het examenimage: de map <code>image</code> in de repository van RISE (<code>image/policy/firewall/README.md</code>, <code>image/policy/lockdown.md</code>, <code>image/payload/README.md</code>).</li>
+</ol>
+<p><a href="index.html">Terug naar het examenimage</a></p>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 30 december 2026.</p>
+</footer>
+</body>
+</html>

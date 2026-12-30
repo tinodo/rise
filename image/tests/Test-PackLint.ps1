@@ -183,6 +183,46 @@ Invoke-ImageTest -Name 'Pakkettoets: een eindpunt dat het platform adresseert wo
     }
 }
 
+Invoke-ImageTest -Name 'Pakkettoets: http en https vragen een FQDN, tcp en udp een IPv4-adres; een naam bij tcp of udp is een waarschuwing (geen fout) en een IPv4-adres bij http of https is een fout' -Action {
+    foreach ($protocol in @('http', 'https')) {
+        $pack = New-CleanPack
+        $pack.endpoints[0].protocol = $protocol
+        $pack.endpoints[0].ports = @(80, 443)
+        $result = Test-RisePack -Pack $pack
+        Assert-True $result.Valid "$protocol met een FQDN mag: $(@($result.Violations | ForEach-Object { $_.Code }) -join ', ')"
+        Assert-Equal 0 @($result.Warnings).Count "$protocol met een FQDN geeft geen waarschuwing"
+        $pack.endpoints[0].host = '93.184.216.34'
+        Assert-Refused -Pack $pack -Code 'eindpunt-http-fqdn' -MessagePattern 'FQDN' -Reason "$protocol met een IPv4-adres"
+    }
+    foreach ($protocol in @('tcp', 'udp')) {
+        $pack = New-CleanPack
+        $pack.endpoints[0].protocol = $protocol
+        $pack.endpoints[0].host = '93.184.216.34'
+        $result = Test-RisePack -Pack $pack
+        Assert-True $result.Valid "$protocol met een IPv4-adres mag: $(@($result.Violations | ForEach-Object { $_.Code }) -join ', ')"
+        Assert-Equal 0 @($result.Warnings).Count "$protocol met een IPv4-adres geeft geen waarschuwing"
+
+        $pack = New-CleanPack
+        $pack.endpoints[0].protocol = $protocol
+        $result = Test-RisePack -Pack $pack
+        Assert-True $result.Valid "$protocol met een naam blijft geldig (alleen een waarschuwing): $(@($result.Violations | ForEach-Object { $_.Code }) -join ', ')"
+        Assert-Equal 'eindpunt-naam-tcp-udp' (@($result.Warnings | ForEach-Object { $_.Code }) -join ',') "$protocol met een naam geeft de waarschuwing"
+        Assert-True ($result.Warnings[0].Message -match 'Azure Firewall Basic' -and $result.Warnings[0].Message -match 'Standard' -and $result.Warnings[0].Message -match 'eigenaar') 'de waarschuwing noemt Basic, Standard en de eigenaar'
+    }
+    # Het doel van een eindpunt (category): license of service, anders niets.
+    foreach ($category in @('license', 'service')) {
+        $pack = New-CleanPack
+        $pack.endpoints[0] | Add-Member -NotePropertyName category -NotePropertyValue $category
+        Assert-True (Test-RisePack -Pack $pack).Valid "category $category mag"
+    }
+    $pack = New-CleanPack
+    $pack.endpoints[0] | Add-Member -NotePropertyName category -NotePropertyValue 'overig'
+    Assert-Refused -Pack $pack -Code 'schema' -Reason 'een onbekende category'
+    $pack = New-CleanPack
+    $pack.endpoints[0].protocol = 'ftp'
+    Assert-Refused -Pack $pack -Code 'schema' -Reason 'een onbekend protocol'
+}
+
 Invoke-ImageTest -Name 'Pakkettoets: een bestand of download zonder controlesom, over http of met een geheim wordt geweigerd' -Action {
     $pack = New-CleanPack
     $pack.files[0].PSObject.Properties.Remove('sha256')

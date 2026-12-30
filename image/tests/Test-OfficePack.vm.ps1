@@ -34,18 +34,29 @@ try {
     }
 
     Invoke-ImageTest -Name 'Office-pakket: eindpunten (alleen licentie, aanmelden en certificaten; geen OneDrive, SharePoint, Bing, AI, telemetrie of CDN)' -Action {
-        $hosts = @($realPack.endpoints | ForEach-Object { $_.host })
+        $hosts = @($realPack.endpoints | ForEach-Object { $_.host } | Select-Object -Unique)
         foreach ($required in 'activation.sls.microsoft.com', 'officeclient.microsoft.com', 'login.microsoftonline.com') { Assert-True ($hosts -contains $required) "eindpunt $required staat erin" }
-        Assert-True ($hosts.Count -le 20) 'hoogstens 20 eindpunten'
+        Assert-True (@($realPack.endpoints).Count -le 20) 'hoogstens 20 eindpunten'
         $forbidden = '(?i)onedrive|sharepoint|officeapps|office\.com|office365|office\.net|\.live\.com|bing|officecdn|azureedge|aria\.microsoft|events\.data|cloud\.microsoft|microsoft365|msauth|msftauth|copilot'
+        $license = @('activation.sls.microsoft.com', 'officeclient.microsoft.com', 'office15client.microsoft.com', 'login.microsoftonline.com')
         foreach ($endpoint in $realPack.endpoints) {
             Assert-True ($endpoint.host -notmatch '[*?]') "geen jokerteken: $($endpoint.host)"
             Assert-True ($endpoint.host -notmatch $forbidden) "een host die dicht moet blijven: $($endpoint.host)"
-            Assert-Equal 'tcp' $endpoint.protocol "tcp: $($endpoint.host)"
-            foreach ($port in $endpoint.ports) { Assert-True (@(80, 443) -contains [int] $port) "alleen poort 80 en 443: $($endpoint.host)" }
+            # http en https zijn voor de VM-firewall TCP met een FQDN; een FQDN bij tcp of udp kan de centrale Azure Firewall Basic niet toestaan.
+            Assert-True (@('http', 'https') -ccontains [string] $endpoint.protocol) "http of https, geen tcp of udp met een naam: $($endpoint.host)"
+            $expectedPort = 80
+            if ($endpoint.protocol -ceq 'https') { $expectedPort = 443 }
+            Assert-Equal "$expectedPort" (@($endpoint.ports) -join ',') "poort $expectedPort bij $($endpoint.protocol): $($endpoint.host)"
             Assert-True ([string] $endpoint.purpose -ne '') "een doel bij $($endpoint.host)"
+            $category = 'service'
+            if ($null -ne $endpoint.PSObject.Properties['category']) { $category = [string] $endpoint.category }
+            $expectedCategory = 'service'
+            if ($license -contains [string] $endpoint.host) { $expectedCategory = 'license' }
+            Assert-Equal $expectedCategory $category "category van $($endpoint.host): licentie en aanmelden zijn license, de certificaatlijsten service"
         }
-        Assert-Equal @($hosts | Select-Object -Unique).Count $hosts.Count 'elke host een keer'
+        Assert-Equal 12 @($realPack.endpoints).Count 'twaalf eindpunten: crl.microsoft.com staat twee keer (http 80 en https 443)'
+        $keys = @($realPack.endpoints | ForEach-Object { $_.host + '|' + $_.protocol })
+        Assert-Equal @($keys | Select-Object -Unique).Count $keys.Count 'elke combinatie van host en protocol een keer'
     }
 
     Invoke-ImageTest -Name 'Office-pakket: declares noemt de dienst, de twaalf taken van Click-to-Run, het ene programma onder ProgramData en de zes bestanden van de Visual C++ Redistributable in de Package Cache, zonder jokertekens' -Action {

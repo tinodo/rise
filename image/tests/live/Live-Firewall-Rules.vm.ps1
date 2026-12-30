@@ -4,9 +4,10 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'LiveGuard.ps1')
 Assert-LiveEnvironment
 . (Join-Path $PSScriptRoot '..\TestHelpers.ps1')
+. (Join-Path $PSScriptRoot 'LiveFirewallPlan.ps1')
 
 # Meet of de firewallregels van RISE echt zo worden aangemaakt als het plan zegt. Alleen de
-# regelstappen (RemoveRiseRules en CreateRule) worden toegepast, via -OnlySteps. Het dichtzetten
+# regelstappen (RemoveRiseRules, CreateKeyword en CreateRule) worden toegepast, via -OnlySteps. Het dichtzetten
 # van de profielen en het weghalen van vreemde regels draait hier nooit: dat breekt de runner.
 Import-Module (Join-Path (Get-ImageRoot) 'payload\scripts\lib\RisePolicy.psm1') -Force
 Import-Module (Join-Path (Get-ImageRoot) 'payload\scripts\lib\RiseVm.psm1') -Force -DisableNameChecking
@@ -76,6 +77,9 @@ function Test-LiveRule {
     $port = $rule | Get-NetFirewallPortFilter
     $address = $rule | Get-NetFirewallAddressFilter
     $security = $rule | Get-NetFirewallSecurityFilter
+    $keywordProperty = $Step.PSObject.Properties['RemoteKeywordId']
+    $stepKeywords = @()
+    if ($null -ne $keywordProperty) { $stepKeywords = @($keywordProperty.Value) }
 
     $same = {
         param([string] $What, $Expected, $Actual)
@@ -92,7 +96,13 @@ function Test-LiveRule {
     & $same 'Action' $Step.Action $rule.Action
     & $same 'Enabled' $Step.Enabled $rule.Enabled
     & $same 'Profile' $Step.Profile $rule.Profile
-    & $same 'PrimaryStatus' 'OK' $rule.PrimaryStatus
+    # Een regel met trefwoorden zonder adressen wordt niet afgedwongen: wat Windows daarover meldt (PrimaryStatus, EnforcementStatus) is gemeten, geen eis.
+    if ($stepKeywords.Count -gt 0) {
+        Write-Measurement ("regel {0}: PrimaryStatus='{1}' EnforcementStatus='{2}'" -f $name, $rule.PrimaryStatus, (@($rule.PSObject.Properties['EnforcementStatus'] | ForEach-Object { $_.Value }) -join ','))
+    }
+    else {
+        & $same 'PrimaryStatus' 'OK' $rule.PrimaryStatus
+    }
     & $same 'Service' $expectedService $service.Service
     & $same 'Program' $expectedProgram $application.Program
     & $same 'Protocol' $Step.Protocol $port.Protocol
@@ -114,7 +124,14 @@ function Test-LiveRule {
     & $same 'RemotePort' $expectedPorts $actualPorts
     $expectedAddresses = (@(ConvertTo-LiveAddress $Step.RemoteAddress) -join ',')
     $actualAddresses = (@(ConvertTo-LiveAddress $address.RemoteAddress) -join ',')
-    & $same 'RemoteAddress' $expectedAddresses $actualAddresses
+    # Een regel met trefwoorden heeft in het plan alleen de vaste adressen (de adressen van de trefwoorden vult Windows zelf): wat de
+    # adresfilter van zo'n regel laat zien is gemeten, geen eis (Live-FirewallKeywords meet de rest).
+    if ($stepKeywords.Count -gt 0) {
+        Write-Measurement ("regel {0}: trefwoorden in het plan {1}; de adresfilter geeft RemoteAddress='{2}'" -f $name, ($stepKeywords -join ','), $actualAddresses)
+    }
+    else {
+        & $same 'RemoteAddress' $expectedAddresses $actualAddresses
+    }
 
     $active = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name $name -ErrorAction SilentlyContinue)
     if ($active.Count -ne 1) { $problems.Add("${name}: de actieve opslag heeft $($active.Count) regels met deze naam") }
@@ -134,8 +151,14 @@ foreach ($hostName in @($rules | ForEach-Object { $_.hosts } | Sort-Object -Uniq
 $resolver = { param($HostName) return $fakeAddresses[$HostName] }.GetNewClosure()
 
 $plan = @(Get-RiseFirewallPlan -Rules $rules -Resolver $resolver)
-$ruleSteps = @($plan | Where-Object { @('RemoveRiseRules', 'CreateRule') -ccontains $_.Operation })
+# De trefwoorden van de firewall (dynamic keywords) zijn op een runner (Windows Server) niet vanzelfsprekend: zijn ze er niet, dan krijgen de regels met een host
+# hier de nepadressen als vaste adressen en zijn de regels met trefwoorden NIET GEMETEN (Live-FirewallKeywords meet ze apart).
+$keywordSupport = Test-LiveKeywordSupport
+Write-Measurement ('trefwoorden van de firewall beschikbaar op deze runner: ' + $keywordSupport)
+$ruleSteps = @($plan | Where-Object { @('RemoveRiseRules', 'CreateKeyword', 'CreateRule') -ccontains $_.Operation })
+if (-not $keywordSupport) { $ruleSteps = ConvertTo-LiveLiteralPlan -Plan $ruleSteps -Addresses $fakeAddresses }
 $createSteps = @($ruleSteps | Where-Object { $_.Operation -ceq 'CreateRule' })
+$keywordSteps = @($ruleSteps | Where-Object { $_.Operation -ceq 'CreateKeyword' })
 $removeStep = @($ruleSteps | Where-Object { $_.Operation -ceq 'RemoveRiseRules' })
 
 $profilesBefore = @(Get-LiveProfileSnapshot)
@@ -156,16 +179,16 @@ try {
         Assert-True ($createSteps.Count -ge 13) 'de regels van base.json en de Edge-regel'
         Assert-Equal 1 $removeStep.Count 'een stap die de regels van RISE weghaalt'
         Assert-Equal 0 $riseBefore.Count 'er zijn nog geen regels van RISE'
-        $text = @(Invoke-RiseFirewallPlan -Plan $ruleSteps -OnlySteps 'RemoveRiseRules', 'CreateRule')
+        $text = @(Invoke-RiseFirewallPlan -Plan $ruleSteps -OnlySteps 'RemoveRiseRules', 'CreateKeyword', 'CreateRule')
         Assert-Equal $ruleSteps.Count $text.Count 'het plan wordt eerst alleen getoond'
         foreach ($line in $text) { ('plan: ' + $line) | Out-Host }
     }
 
     Invoke-ImageTest -Name 'Live: -OnlySteps past de regelstappen toe en weigert het dichtzetten, ook op de runner' -Action {
-        Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan $plan -OnlySteps 'RemoveRiseRules', 'CreateRule' } -Pattern 'Er is niets toegepast' -Message 'het volledige plan wordt geweigerd'
+        Assert-Throws -Action { Invoke-RiseFirewallPlan -Plan $plan -OnlySteps 'RemoveRiseRules', 'CreateKeyword', 'CreateRule' } -Pattern 'Er is niets toegepast' -Message 'het volledige plan wordt geweigerd'
         Assert-Equal 0 @(Get-LiveRiseRuleName).Count 'na de weigering is er niets aangemaakt'
 
-        $lines = @(Invoke-RiseFirewallPlan -Plan $ruleSteps -Apply -OnlySteps 'RemoveRiseRules', 'CreateRule')
+        $lines = @(Invoke-RiseFirewallPlan -Plan $ruleSteps -Apply -OnlySteps 'RemoveRiseRules', 'CreateKeyword', 'CreateRule')
         Assert-Equal $ruleSteps.Count $lines.Count 'een regel per stap'
         foreach ($line in $lines) { Assert-True ($line.StartsWith('gedaan: ')) "stap is gedaan: $line" }
         Assert-Equal $createSteps.Count @(Get-LiveRiseRuleName).Count 'er zijn precies zoveel regels als regelstappen'
@@ -200,7 +223,7 @@ try {
 
     Invoke-ImageTest -Name 'Live: een tweede toepassing geeft dezelfde regels, zonder dubbelen' -Action {
         $before = @(Get-LiveRiseRuleName)
-        $lines = @(Invoke-RiseFirewallPlan -Plan $ruleSteps -Apply -OnlySteps 'RemoveRiseRules', 'CreateRule')
+        $lines = @(Invoke-RiseFirewallPlan -Plan $ruleSteps -Apply -OnlySteps 'RemoveRiseRules', 'CreateKeyword', 'CreateRule')
         Assert-Equal $ruleSteps.Count $lines.Count 'een regel per stap'
         $after = @(Get-LiveRiseRuleName)
         Assert-Equal ($before -join ',') ($after -join ',') 'dezelfde regels na een tweede toepassing'
@@ -218,7 +241,7 @@ try {
     }
 
     Invoke-ImageTest -Name 'Live: met -WhatIf wordt niets aangemaakt' -Action {
-        $lines = @(Invoke-RiseFirewallPlan -Plan $ruleSteps -Apply -WhatIf -OnlySteps 'RemoveRiseRules', 'CreateRule')
+        $lines = @(Invoke-RiseFirewallPlan -Plan $ruleSteps -Apply -WhatIf -OnlySteps 'RemoveRiseRules', 'CreateKeyword', 'CreateRule')
         Assert-Equal $ruleSteps.Count $lines.Count 'een regel per stap'
         foreach ($line in $lines) { Assert-True ($line.StartsWith('overgeslagen: ')) "stap is overgeslagen: $line" }
         Assert-Equal 0 @(Get-LiveRiseRuleName).Count 'er is niets aangemaakt'
@@ -226,11 +249,21 @@ try {
 }
 finally {
     Get-NetFirewallRule -Name 'rise-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    foreach ($keywordStep in @($keywordSteps)) {
+        try { Remove-NetFirewallDynamicKeywordAddress -Id ([string] $keywordStep.Id) -ErrorAction Stop } catch { Write-Verbose 'trefwoord was er niet meer' }
+    }
 }
 
 Invoke-ImageTest -Name 'Live: na het opruimen is er geen regel van RISE meer en zijn de profielen gelijk' -Action {
     Assert-Equal 0 @(Get-LiveRiseRuleName).Count 'geen regels van RISE'
     Assert-Equal ($profilesBefore -join ' | ') (@(Get-LiveProfileSnapshot) -join ' | ') 'de profielen'
+    if ($keywordSupport) {
+        $table = Get-RiseKeywordTable
+        $ids = @($keywordSteps | ForEach-Object { ([string] $_.Id).ToUpperInvariant() })
+        $left = New-Object System.Collections.Generic.List[string]
+        foreach ($row in $table) { if ($ids -ccontains ([string] $row.Id)) { [void] $left.Add([string] $row.Keyword) } }
+        Assert-Equal 0 $left.Count ('geen trefwoorden van RISE meer: ' + ($left -join ','))
+    }
 }
 
 Write-TestSummary

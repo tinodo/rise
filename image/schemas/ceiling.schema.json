@@ -40,6 +40,15 @@
       "maxItems": 3,
       "uniqueItems": true,
       "items": { "enum": ["magnifier", "narrator", "osk"] }
+    },
+    "examNetwork": {
+      "description": "Optioneel: of een profiel eigen netwerkeindpunten (profielveld network.endpoints) mag noemen. De build schrijft dit uit examNetwork.profileEndpoints van de configuratie (standaard allow). Zonder deze eigenschap geldt none: een profiel met eindpunten is dan ongeldig.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profileEndpoints"],
+      "properties": {
+        "profileEndpoints": { "enum": ["allow", "none"] }
+      }
     }
   }
 }

@@ -8,8 +8,8 @@ Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseVm.psm1')
 $sampleProfileJson = [IO.File]::ReadAllText((Join-Path $script:RuntimeExamples 'profile.sample.json'))
 $ceilingJson = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]}'
 $fixedCheckNames = @('firstBootCompleted', 'rebootDone', 'profileValid', 'profileApplied', 'appControlAllowEnforced', 'appControlDenyEnforced',
-    'appControlNoForeignPacks', 'commandLineAuditingOff', 'vbsRunning', 'hvciRunning', 'winrmClosed', 'firewallDefaultBlock', 'firewallRulesMatch', 'appLockerRunning',
-    'appLockerRulesMatch', 'packsPresent', 'platformAppsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'machinePolicyEffective', 'shellPresent', 'shellValidates', 'captureLeftoverProfile', 'buildMarkerAbsent', 'xamlFixPresent',
+    'appControlNoForeignPacks', 'commandLineAuditingOff', 'vbsRunning', 'hvciRunning', 'winrmClosed', 'firewallDefaultBlock', 'firewallRulesMatch', 'firewallKeywordsResolved', 'appLockerRunning',
+    'appLockerRulesMatch', 'packsPresent', 'platformAppsPresent', 'edgePolicyPresent', 'policyFilesMatch', 'machinePolicyEffective', 'hostUpdatesOff', 'shellPresent', 'shellValidates', 'captureLeftoverProfile', 'buildMarkerAbsent', 'xamlFixPresent',
     'accessibilityMatches', 'enforcementProven')
 
 # Providers waarbij alles klopt. Een test verandert een provider om een fout na te bootsen.
@@ -29,7 +29,7 @@ Invoke-ImageTest -Name 'Gereed: alle checks waar, in de vaste volgorde en met de
     $readiness = Get-RiseReadiness -Providers (New-GoodProviders)
     Assert-True $readiness.Ready ('gereed: ' + ($readiness.Reasons -join ','))
     Assert-Equal 0 $readiness.Reasons.Count 'geen redenen'
-    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 27 checks'
+    Assert-Equal ($fixedCheckNames -join ',') (@($readiness.Checks.Keys) -join ',') 'namen en volgorde van de 29 checks'
     foreach ($name in $fixedCheckNames) { Assert-True ($readiness.Checks[$name] -eq $true) "$name is waar" }
     Assert-Equal 'exam-sample' $readiness.ProfileId 'profiel-id'
     Assert-Equal 0 $readiness.Errors.Count 'geen providerfouten'
@@ -331,7 +331,7 @@ Invoke-ImageTest -Name 'Firewall: de probe vergelijkt per regel richting, actie,
         @{ Rule = 'rise-testapp-license'; Field = 'RemotePort'; Value = @('Any'); Name = 'elke poort' },
         @{ Rule = 'rise-testapp-license'; Field = 'RemoteAddress'; Value = @('Any'); Name = 'elk adres' },
         @{ Rule = 'rise-testapp-license'; Field = 'RemoteAddress'; Value = @('192.0.2.10', '198.51.100.7'); Name = 'een extra adres' },
-        @{ Rule = 'rise-edge-sites-1'; Field = 'RemoteAddress'; Value = @('192.0.2.10', '192.0.2.0/255.255.0.0'); Name = 'een breder blok' },
+        @{ Rule = 'rise-testapp-license'; Field = 'RemoteAddress'; Value = @('192.0.2.10', '192.0.2.0/255.255.0.0'); Name = 'een breder blok' },
         @{ Rule = 'rise-testapp-license'; Field = 'Program'; Value = 'Any'; Name = 'niet meer aan het programma gebonden' },
         @{ Rule = 'rise-testapp-license'; Field = 'Program'; Value = 'C:\Windows\System32\cmd.exe'; Name = 'een ander programma' },
         @{ Rule = 'rise-azure-wireserver'; Field = 'Service'; Value = 'Any'; Name = 'niet meer aan de service gebonden' },
@@ -680,7 +680,8 @@ Invoke-ImageTest -Name 'Gereed: als alles onwaar is, zijn alle redenen unieke ko
         'FirewallRules', 'FirewallExpected', 'AppLockerService', 'AppLockerHash', 'AppLockerExpected', 'Shell', 'BootTime') { $p[$name] = { $null } }
     $readiness = Get-RiseReadiness -Providers $p
     Assert-True (-not $readiness.Ready) 'niet gereed'
-    Assert-Equal ($fixedCheckNames.Count - 1) @($readiness.Reasons | Where-Object { $_ -ne 'probe-error' }).Count 'een reden per check; rebootDone hoort er niet bij zolang de eerste start niet is geslaagd'
+    Assert-Equal ($fixedCheckNames.Count - 2) @($readiness.Reasons | Where-Object { $_ -ne 'probe-error' }).Count 'een reden per check; rebootDone hoort er niet bij zolang de eerste start niet is geslaagd, en firewallKeywordsResolved niet zonder bestand met verwachte regels (firewallRulesMatch meldt dat al)'
+    Assert-True (-not ($readiness.Reasons -contains 'firewall-keywords-empty') -and $readiness.Reasons -contains 'firewall-rules-differ') 'zonder bestand met verwachte regels meldt alleen firewallRulesMatch'
     Assert-True (-not ($readiness.Reasons -contains 'reboot-pending')) 'zonder geslaagde eerste start is een herstart niet aan de orde'
     Assert-Equal $readiness.Reasons.Count @($readiness.Reasons | Select-Object -Unique).Count 'unieke redenen'
     foreach ($code in $readiness.Reasons) { Assert-True ($code -cmatch '^[a-z0-9-]{1,48}$') "geldige code: $code" }
@@ -700,7 +701,7 @@ Invoke-ImageTest -Name 'Probe-resultaat: geldig volgens het schema, compact, ASC
     Assert-Equal '2026.12.1' $parsed.imageVersion 'imageVersion'
     Assert-Equal '26200.1000' $parsed.windowsBuild 'windowsBuild'
     Assert-Equal 'exam-sample' $parsed.profile 'profiel'
-    Assert-Equal 27 @($parsed.checks.PSObject.Properties).Count 'zevenentwintig checks'
+    Assert-Equal 29 @($parsed.checks.PSObject.Properties).Count 'negenentwintig checks'
 
     $p = New-GoodProviders; $p.Listeners = { , @(5986) }
     $json = New-RiseProbeResult -Readiness (Get-RiseReadiness -Providers $p) -ImageInfo $info -ProfileId 'exam-sample'
@@ -836,7 +837,16 @@ Invoke-ImageTest -Name 'Providers: de machinegegevens zijn lezers zonder nevenef
     Assert-True ($windows.Build -is [string] -and $windows.Build -match '\A[0-9]{4,6}\z') ('de build van deze machine: ' + $windows.Build)
     Assert-True ($windows.Revision -is [int] -and $windows.Revision -ge 0) ('de revisie van deze machine: ' + $windows.Revision)
     Assert-True ((Test-RiseXamlFix -Windows $windows) -is [bool]) 'Test-RiseXamlFix geeft een bool'
-    foreach ($name in 'AppLockerStartType', 'PolicyFiles', 'BootTime', 'AppControl', 'WindowsRevision') { Assert-True $p.ContainsKey($name) "de provider $name bestaat" }
+    foreach ($name in 'AppLockerStartType', 'PolicyFiles', 'BootTime', 'AppControl', 'WindowsRevision', 'FirewallKeywords', 'HostUpdates') { Assert-True $p.ContainsKey($name) "de provider $name bestaat" }
+    $keywordRows = & $p.FirewallKeywords
+    Assert-True ($keywordRows -is [array]) 'de tabel met trefwoorden is een lijst (op deze machine meestal leeg)'
+    foreach ($row in $keywordRows) {
+        Assert-True ($row.Id -cmatch '^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}$' -and $row.Addresses -is [string[]] -and $row.AutoResolve -is [bool]) 'een rij heeft een ID, een lijst adressen en AutoResolve'
+    }
+    $updates = & $p.HostUpdates
+    Assert-True ($updates.Services -is [array] -and $updates.Tasks -is [array]) 'de diensten en taken van de updates zijn lijsten'
+    Assert-True (@($updates.Services | Where-Object { $_.Name -eq 'wuauserv' }).Count -le 1) 'wuauserv komt hoogstens een keer voor'
+    Assert-True (-not (Test-RiseHostUpdatesOff -State $updates)) 'zonder lockdown van de build (state\lockdown.json) is de host niet gereed'
 }
 
 Invoke-ImageTest -Name 'Windows-revisie: de lezer geeft build en revisie, en een waarde die ontbreekt of vreemd is, is een fout' -Action {
@@ -978,6 +988,430 @@ Invoke-ImageTest -Name 'Manifest: de hash van de shell uit verschillende vormen 
     finally {
         Remove-RuntimeWorkspace -Path $workspace
     }
+}
+
+Invoke-ImageTest -Name 'Trefwoorden: een regel met trefwoorden wordt vergeleken op hosts en vaste adressen, niet op de adressen die Windows zelf invult' -Action {
+    $idEdge = $script:RuntimeKeywordIds['exam.example.nl']
+    $detail = ConvertTo-RiseFirewallDetail -Rule ([pscustomobject]@{ Name = 'rise-x'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; RemoteDynamicKeywordAddresses = [string[]] @($idEdge.ToLowerInvariant(), '{00000000-0000-0000-0000-000000000066}') }) `
+        -Port $null -Address $null -Application $null -Service $null -KeywordNames @{ $idEdge = 'EXAM.example.nl' }
+    Assert-Equal 'exam.example.nl,unknown:{00000000-0000-0000-0000-000000000066}' ($detail.RemoteKeyword -join ',') 'ID naar hostnaam (kleine letters, ook als Windows het ID anders schrijft); een onbekend ID blijft zichtbaar'
+    Assert-Equal 0 @((ConvertTo-RiseFirewallDetail -Rule ([pscustomobject]@{ Name = 'rise-x'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True' }) -Port $null -Address $null -Application $null -Service $null).RemoteKeyword).Count 'een regel zonder trefwoorden heeft een lege lijst'
+
+    $expected = { param($Addresses, $Keywords) [pscustomobject]@{ name = 'rise-edge-sites-1'; direction = 'Outbound'; action = 'Allow'; protocol = 'TCP'; remoteAddress = $Addresses; remoteKeyword = $Keywords; remotePort = @('443'); program = 'C:\x\msedge.exe'; service = $null } }
+    $actual = { param($Addresses, $Keywords) [pscustomobject]@{ Name = 'rise-edge-sites-1'; Direction = 'Outbound'; Action = 'Allow'; Enabled = 'True'; Protocol = 'TCP'; RemotePort = @('443'); RemoteAddress = $Addresses; RemoteKeyword = $Keywords; Program = 'C:\x\msedge.exe'; Service = 'Any' } }
+    $keywordOnly = & $expected @() @('exam.example.nl')
+    Assert-Equal 0 (Get-RiseFirewallRuleDifferences -Expected $keywordOnly -Actual (& $actual @('192.0.2.10', '192.0.2.0/255.255.255.0') @('exam.example.nl'))).Count 'de adressen die Windows invult maken geen verschil'
+    Assert-Equal 0 (Get-RiseFirewallRuleDifferences -Expected $keywordOnly -Actual (& $actual @() @('exam.example.nl'))).Count 'ook zolang er nog geen adres is (dat controleert firewallKeywordsResolved)'
+    Assert-Equal 'remote-keyword' ((Get-RiseFirewallRuleDifferences -Expected $keywordOnly -Actual (& $actual @('192.0.2.10') @())) -join ',') 'een regel zonder het trefwoord (alleen adressen) wijkt af'
+    Assert-Equal 'remote-keyword' ((Get-RiseFirewallRuleDifferences -Expected $keywordOnly -Actual (& $actual @('192.0.2.10') @('ander.example.nl'))) -join ',') 'een ander trefwoord wijkt af'
+    Assert-Equal 'remote-keyword' ((Get-RiseFirewallRuleDifferences -Expected $keywordOnly -Actual (& $actual @('192.0.2.10') @('exam.example.nl', 'extra.example.nl'))) -join ',') 'een extra trefwoord wijkt af'
+    Assert-Equal 'remote-keyword' ((Get-RiseFirewallRuleDifferences -Expected $keywordOnly -Actual (& $actual @() @('unknown:{x}'))) -join ',') 'een trefwoord dat niet in de tabel staat wijkt af'
+    $both = & $expected @('203.0.113.0/24') @('exam.example.nl')
+    Assert-Equal 0 (Get-RiseFirewallRuleDifferences -Expected $both -Actual (& $actual @('203.0.113.0/24', '192.0.2.10') @('exam.example.nl'))).Count 'vaste adressen blijven, met de adressen van Windows erbij'
+    Assert-Equal 'remote-address' ((Get-RiseFirewallRuleDifferences -Expected $both -Actual (& $actual @('192.0.2.10') @('exam.example.nl'))) -join ',') 'een vast adres dat ontbreekt wijkt af'
+    $staticOnly = & $expected @('203.0.113.0/24') @()
+    Assert-Equal 'remote-address' ((Get-RiseFirewallRuleDifferences -Expected $staticOnly -Actual (& $actual @('203.0.113.0/24', '192.0.2.10') @())) -join ',') 'zonder trefwoorden blijft de vergelijking van adressen exact'
+    Assert-Equal 'remote-keyword' ((Get-RiseFirewallRuleDifferences -Expected $staticOnly -Actual (& $actual @('203.0.113.0/24') @('exam.example.nl'))) -join ',') 'een trefwoord dat het plan niet wilde wijkt af'
+
+    # Het plan legt de trefwoorden en de verwijzingen vast (state\firewall-expected.json).
+    $plan = @(
+        [pscustomobject]@{ Operation = 'CreateKeyword'; Name = 'b.example.nl'; Keyword = 'b.example.nl'; Id = '{00000000-0000-0000-0000-000000000022}'; AutoResolve = 'True'; Strict = $true },
+        [pscustomobject]@{ Operation = 'CreateKeyword'; Name = 'a.example.nl'; Keyword = 'a.example.nl'; Id = '{00000000-0000-0000-0000-000000000021}'; AutoResolve = 'True'; Strict = $false },
+        [pscustomobject]@{ Operation = 'CreateKeyword'; Name = 'slecht'; Keyword = 'Geen Host'; Id = 'geen-id'; AutoResolve = 'True'; Strict = $false },
+        [pscustomobject]@{ Operation = 'CreateRule'; Name = 'rise-h'; DisplayName = 'rise-h'; Description = ''; Direction = 'Outbound'; Action = 'Allow'; Protocol = 'TCP'; RemoteAddress = [string[]] @('203.0.113.0/24'); RemoteKeywordId = [string[]] @('{00000000-0000-0000-0000-000000000022}', '{00000000-0000-0000-0000-000000000021}'); RemotePort = [string[]] @('443'); Service = $null; Program = 'C:\Program Files\A\a.exe'; LocalUser = $null; Hosts = @('a.example.nl', 'b.example.nl'); Profile = 'Any'; Enabled = 'True' },
+        [pscustomobject]@{ Operation = 'CreateRule'; Name = 'rise-v'; DisplayName = 'rise-v'; Description = ''; Direction = 'Outbound'; Action = 'Allow'; Protocol = 'TCP'; RemoteAddress = [string[]] @(); RemoteKeywordId = [string[]] @('{00000000-0000-0000-0000-000000000066}'); RemotePort = [string[]] @('443'); Service = $null; Program = 'C:\Program Files\A\a.exe'; LocalUser = $null; Hosts = @(); Profile = 'Any'; Enabled = 'True' }
+    )
+    $keywords = Get-RiseExpectedFirewallKeywords -Plan $plan
+    Assert-Equal 'a.example.nl,b.example.nl' (($keywords | ForEach-Object { $_.host }) -join ',') 'de trefwoorden, op hostnaam gesorteerd; een ongeldig trefwoord telt niet'
+    Assert-Equal '{00000000-0000-0000-0000-000000000021}|False,{00000000-0000-0000-0000-000000000022}|True' (($keywords | ForEach-Object { $_.id + '|' + $_.strict }) -join ',') 'ID en strikt per trefwoord'
+    $rules = Get-RiseExpectedFirewallRules -Plan $plan
+    Assert-Equal 'a.example.nl,b.example.nl' ($rules[0].remoteKeyword -join ',') 'de regel verwijst naar de hosts van haar trefwoorden, gesorteerd'
+    Assert-Equal '203.0.113.0/24' ($rules[0].remoteAddress -join ',') 'en houdt haar vaste adressen'
+    Assert-Equal 'unknown:{00000000-0000-0000-0000-000000000066}' ($rules[1].remoteKeyword -join ',') 'een verwijzing naar een ID zonder trefwoord in het plan blijft zichtbaar'
+    Assert-Equal 0 (Get-RiseExpectedFirewallKeywords -Plan $null).Count 'zonder plan geen trefwoorden'
+}
+
+Invoke-ImageTest -Name 'Trefwoorden: Get-RiseKeywordTable leest ID, host, AutoResolve en de adressen in elke schrijfwijze, met de reden van een adres dat niet mag' -Action {
+    $reader = {
+        @(
+            [pscustomobject]@{ Id = '{00000000-0000-0000-0000-000000000031}'; Keyword = 'A.Example.NL'; AutoResolve = $true; Addresses = '192.0.2.1,192.0.2.2' },
+            [pscustomobject]@{ Id = '{00000000-0000-0000-0000-000000000032}'; Keyword = 'b.example.nl'; AutoResolve = $false; Addresses = '192.0.2.3; 192.0.2.4  192.0.2.5' },
+            [pscustomobject]@{ Id = '{00000000-0000-0000-0000-000000000033}'; Keyword = 'c.example.nl'; AutoResolve = $true; Addresses = '' },
+            [pscustomobject]@{ Id = '{00000000-0000-0000-0000-000000000034}'; Keyword = 'd.example.nl'; AutoResolve = 'True'; Addresses = '10.1.2.3,168.63.129.16' },
+            [pscustomobject]@{ Id = ''; Keyword = 'zonder-id'; AutoResolve = $true; Addresses = '' }
+        )
+    }
+    $seen = New-Object System.Collections.Generic.List[string]
+    $tester = {
+        param($Address, $Strict)
+        $seen.Add($Address + '|' + $Strict)
+        if ($Address -eq '168.63.129.16') { return 'de WireServer van Azure' }
+        if ($Strict -and $Address -like '10.*') { return 'het privenetwerk 10.0.0.0/8' }
+        return $null
+    }.GetNewClosure()
+    $rows = Get-RiseKeywordTable -Reader $reader -ConflictTester $tester
+    Assert-Equal 4 $rows.Count 'een rij zonder ID telt niet'
+    Assert-Equal '{00000000-0000-0000-0000-000000000031}|a.example.nl|True|192.0.2.1,192.0.2.2' ($rows[0].Id + '|' + $rows[0].Keyword + '|' + $rows[0].AutoResolve + '|' + ($rows[0].Addresses -join ',')) 'ID in hoofdletters, host in kleine letters'
+    Assert-Equal '192.0.2.3,192.0.2.4,192.0.2.5' ($rows[1].Addresses -join ',') 'adressen gescheiden door een puntkomma of spaties'
+    Assert-Equal $false $rows[1].AutoResolve 'AutoResolve uit'
+    Assert-Equal 0 $rows[2].Addresses.Count 'een lege tekst is een lege lijst'
+    Assert-True ($rows[3].AutoResolve -eq $true) 'AutoResolve als tekst True'
+    Assert-True ($null -eq $rows[0].PlatformConflict -and $null -eq $rows[0].StrictConflict) 'gewone adressen zonder conflict'
+    Assert-True ($rows[3].PlatformConflict -match '168\.63\.129\.16: de WireServer van Azure') 'een platformadres is altijd een conflict'
+    Assert-Equal '10.1.2.3: het privenetwerk 10.0.0.0/8' $rows[3].StrictConflict 'een privenetwerk alleen bij strikt (het eerste conflict telt)'
+    Assert-True ($seen -contains '192.0.2.1|False' -and $seen -contains '192.0.2.1|True') 'elk adres wordt met en zonder strikt getoetst'
+
+    # Zonder tester: Get-RiseAddressConflict van RisePolicy als die geladen is, anders geen conflicten.
+    $plain = Get-RiseKeywordTable -Reader { @([pscustomobject]@{ Id = '{00000000-0000-0000-0000-000000000035}'; Keyword = 'e.example.nl'; AutoResolve = $true; Addresses = '168.63.129.16' }) }
+    if ($null -eq (Get-Command -Name 'Get-RiseAddressConflict' -ErrorAction SilentlyContinue)) {
+        Assert-True ($null -eq $plain[0].PlatformConflict) 'zonder RisePolicy geen conflicten'
+    }
+    else {
+        Assert-True ($plain[0].PlatformConflict -match 'WireServer') 'met RisePolicy het platform'
+    }
+    $empty = Get-RiseKeywordTable -Reader { @() }
+    Assert-Equal 0 $empty.Count 'geen trefwoorden'
+    Assert-Throws { Get-RiseKeywordTable -Reader { throw 'cmdlet ontbreekt' } } 'cmdlet ontbreekt' 'een lezer die faalt, geeft zijn fout door'
+}
+
+Invoke-ImageTest -Name 'Trefwoorden: firewallKeywordsResolved eist per verwacht trefwoord een bestaand trefwoord met AutoResolve, een adres en geen adres dat niet mag' -Action {
+    $idEdge = $script:RuntimeKeywordIds['exam.example.nl']
+    $withKeywords = {
+        param($Keywords)
+        $details = New-RuntimeFirewallExpectedDetails
+        { [pscustomobject]@{ schemaVersion = 1; time = 'x'; rules = @('rise-testapp-license', 'rise-azure-wireserver', 'rise-edge-sites-1'); details = $details; keywords = $Keywords } }.GetNewClosure()
+    }
+    $row = { param($Addresses, $Auto, $Platform, $Strict) , @([pscustomobject]@{ Id = $idEdge; Keyword = 'exam.example.nl'; AutoResolve = $Auto; Addresses = [string[]] $Addresses; PlatformConflict = $Platform; StrictConflict = $Strict }) }
+    Assert-True (Get-RiseReadiness -Providers (New-GoodProviders)).Ready 'de goede stand: het trefwoord heeft een adres'
+
+    $p = New-GoodProviders; $rows = & $row @() $true $null $null; $p.FirewallKeywords = { , $rows }.GetNewClosure()
+    Assert-OnlyFails $p 'firewallKeywordsResolved' 'firewall-keywords-empty' 'een trefwoord zonder adres (bijvoorbeeld meteen na een herstart)'
+    $p = New-GoodProviders; $p.FirewallKeywords = { , @() }
+    Assert-OnlyFails $p 'firewallKeywordsResolved' 'firewall-keywords-empty' 'het trefwoord bestaat niet'
+    $p = New-GoodProviders; $p.FirewallKeywords = { $null }
+    Assert-OnlyFails $p 'firewallKeywordsResolved' 'firewall-keywords-empty' 'geen tabel'
+    $p = New-GoodProviders; $rows = & $row @('192.0.2.10') $false $null $null; $p.FirewallKeywords = { , $rows }.GetNewClosure()
+    Assert-OnlyFails $p 'firewallKeywordsResolved' 'firewall-keywords-empty' 'AutoResolve staat uit'
+    $p = New-GoodProviders; $rows = & $row @('168.63.129.16') $true '168.63.129.16: de WireServer van Azure' '168.63.129.16: de WireServer van Azure'; $p.FirewallKeywords = { , $rows }.GetNewClosure()
+    Assert-OnlyFails $p 'firewallKeywordsResolved' 'firewall-keywords-empty' 'een platformadres in een trefwoord'
+    $p = New-GoodProviders; $rows = & $row @('10.0.0.5') $true $null '10.0.0.5: het privenetwerk 10.0.0.0/8'; $p.FirewallKeywords = { , $rows }.GetNewClosure()
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'een privenetwerk is bij een gewoon trefwoord (Edge, pakket) toegestaan'
+    $strictKeywords = @([pscustomobject]@{ host = 'exam.example.nl'; id = $idEdge; strict = $true })
+    $p.FirewallExpected = & $withKeywords $strictKeywords
+    Assert-OnlyFails $p 'firewallKeywordsResolved' 'firewall-keywords-empty' 'een privenetwerk is bij een strikt trefwoord (eindpunt van het profiel) niet toegestaan'
+
+    $p = New-GoodProviders; $p.FirewallExpected = & $withKeywords @()
+    $p.FirewallKeywords = { $null }
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'zonder verwachte trefwoorden is er niets om te vullen'
+    $p = New-GoodProviders; $details = New-RuntimeFirewallExpectedDetails
+    $p.FirewallExpected = { [pscustomobject]@{ schemaVersion = 1; time = 'x'; rules = @('rise-testapp-license', 'rise-azure-wireserver', 'rise-edge-sites-1'); details = $details } }.GetNewClosure()
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-True ($readiness.Checks['firewallKeywordsResolved'] -eq $false -and $readiness.Reasons -contains 'firewall-keywords-empty') 'een bestand zonder lijst keywords kan niet worden gecontroleerd'
+    $p = New-GoodProviders; $p.FirewallKeywords = { throw 'cmdlet ontbreekt' }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-Equal 'firewall-keywords-empty,probe-error' ($readiness.Reasons -join ',') 'een tabel die niet te lezen is geeft ook probe-error'
+}
+
+Invoke-ImageTest -Name 'Updates: hostUpdatesOff eist de lockdown van de build en dat elke dienst en taak van de updates uit staat' -Action {
+    Assert-True (Get-RiseReadiness -Providers (New-GoodProviders)).Ready 'de goede stand'
+    $good = New-RuntimeHostUpdates
+    $mutate = {
+        param([scriptblock] $Change)
+        $state = New-RuntimeHostUpdates
+        & $Change $state
+        return { $state }.GetNewClosure()
+    }
+    $p = New-GoodProviders; $p.HostUpdates = & $mutate { param($s) $s.Services[0].StartType = 'Manual' }
+    Assert-OnlyFails $p 'hostUpdatesOff' 'host-updates-on' 'wuauserv staat op Manual (Windows Update Medic kan dat herstellen)'
+    $p = New-GoodProviders; $p.HostUpdates = & $mutate { param($s) $s.Services[1].StartType = 'Automatic' }
+    Assert-OnlyFails $p 'hostUpdatesOff' 'host-updates-on' 'een dienst die de lockdown uitzette staat weer aan'
+    $p = New-GoodProviders; $p.HostUpdates = & $mutate { param($s) $s.Tasks[0].State = 'Ready' }
+    Assert-OnlyFails $p 'hostUpdatesOff' 'host-updates-on' 'een taak van Edge Update staat weer aan'
+    $p = New-GoodProviders; $p.HostUpdates = & $mutate { param($s) $s.Services[0].StartType = 'disabled' }
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'Disabled zonder hoofdletter telt ook'
+    $p = New-GoodProviders; $p.HostUpdates = & $mutate { param($s) $s.Lockdown = $null }
+    Assert-OnlyFails $p 'hostUpdatesOff' 'host-updates-on' 'er is geen lockdown van de build (state\lockdown.json ontbreekt)'
+    $p = New-GoodProviders; $p.HostUpdates = & $mutate { param($s) $s.Lockdown.steps = @($s.Lockdown.steps | Where-Object { $_.name -ne 'services' }) }
+    Assert-OnlyFails $p 'hostUpdatesOff' 'host-updates-on' 'de lockdown draaide zonder de stap services'
+    $p = New-GoodProviders; $p.HostUpdates = & $mutate { param($s) $s.Services = $null }
+    Assert-OnlyFails $p 'hostUpdatesOff' 'host-updates-on' 'geen lijst met diensten'
+    $p = New-GoodProviders; $p.HostUpdates = { $null }
+    Assert-OnlyFails $p 'hostUpdatesOff' 'host-updates-on' 'geen gegevens'
+    $p = New-GoodProviders; $p.HostUpdates = { throw 'taken niet te lezen' }
+    $readiness = Get-RiseReadiness -Providers $p
+    Assert-Equal 'host-updates-on,probe-error' ($readiness.Reasons -join ',') 'een provider die faalt geeft ook probe-error'
+    $p = New-GoodProviders; $p.HostUpdates = & $mutate { param($s) $s.Services = @(); $s.Tasks = @() }
+    Assert-True (Get-RiseReadiness -Providers $p).Ready 'een image zonder een van die diensten (Edge Update ontbreekt) is gereed'
+    Assert-True (-not (Test-RiseHostUpdatesOff -State $null)) 'zonder gegevens'
+    Assert-True (-not (Test-RiseHostUpdatesOff -State ([pscustomobject]@{ Lockdown = 'tekst'; Services = @(); Tasks = @() }))) 'een lockdown die geen object is'
+}
+
+Invoke-ImageTest -Name 'Updates: Get-RiseHostUpdateState leest de kern en wat de lockdown uitzette; wat de lockdown overslaat, BITS en andere taken niet' -Action {
+    $workspace = New-RuntimeWorkspace
+    try {
+        New-Item -ItemType Directory -Path (Join-Path $workspace 'state') | Out-Null
+        Set-RiseRoot -Path $workspace
+        $asked = New-Object System.Collections.Generic.List[string]
+        $serviceReader = {
+            param([string] $Name)
+            $asked.Add($Name)
+            if ($Name -eq 'edgeupdatem') { return $null }
+            return [pscustomobject]@{ Name = $Name; StartType = 'Disabled' }
+        }.GetNewClosure()
+        $tasks = @(
+            [pscustomobject]@{ Path = '\'; Name = 'MicrosoftEdgeUpdateTaskMachineCoreVoorbeeld'; State = 'Disabled' },
+            [pscustomobject]@{ Path = '\Microsoft\Office\'; Name = 'Office Automatic Updates 2.0'; State = 'Ready' },
+            [pscustomobject]@{ Path = '\Microsoft\Office\'; Name = 'Office Feature Updates Logon'; State = 'Disabled' },
+            [pscustomobject]@{ Path = '\Microsoft\Office\'; Name = 'Office ClickToRun Service Monitor'; State = 'Ready' },
+            [pscustomobject]@{ Path = '\Microsoft\Windows\WindowsUpdate\'; Name = 'Scheduled Start'; State = 'Disabled' },
+            [pscustomobject]@{ Path = '\Microsoft\Windows\WaaSMedic\'; Name = 'PerformRemediation'; State = 'Ready' },
+            [pscustomobject]@{ Path = '\Microsoft\Windows\Defrag\'; Name = 'ScheduledDefrag'; State = 'Ready' }
+        )
+        $taskReader = { $tasks }.GetNewClosure()
+
+        $none = Get-RiseHostUpdateState -ServiceReader $serviceReader -TaskReader $taskReader
+        Assert-True ($null -eq $none.Lockdown) 'zonder state\lockdown.json is Lockdown $null'
+        Assert-Equal 'edgeupdate,edgeupdatem,wuauserv' (($asked | Sort-Object) -join ',') 'alleen de kern van drie diensten'
+        Assert-Equal 'edgeupdate,wuauserv' (($none.Services | ForEach-Object { $_.Name } | Sort-Object) -join ',') 'een dienst die er niet is telt niet'
+        $selected = @($none.Tasks | ForEach-Object { $_.Name })
+        Assert-Equal 3 $selected.Count 'drie taken: die van Edge Update en van Office; de monitor van ClickToRun en andere taken niet'
+        foreach ($name in '\MicrosoftEdgeUpdateTaskMachineCoreVoorbeeld', '\Microsoft\Office\Office Automatic Updates 2.0', '\Microsoft\Office\Office Feature Updates Logon') {
+            Assert-True ($selected -contains $name) "de taak $name hoort bij de kern"
+        }
+        Assert-True (-not (Test-RiseHostUpdatesOff -State $none)) 'zonder lockdown niet gereed'
+
+        $lockdown = '{"schemaVersion":1,"mode":"apply","dataSha256":"' + ('a' * 64) + '","steps":[{"name":"services","changed":["UsoSvc"],"unchanged":["edgeupdatem"],"absent":[],"skipped":[{"name":"WaaSMedicSvc","reason":"toegang geweigerd"}],"notes":[]},{"name":"tasks","changed":["\\Microsoft\\Windows\\WindowsUpdate\\Scheduled Start"],"unchanged":[],"absent":[],"skipped":[{"name":"\\Microsoft\\Windows\\WaaSMedic\\PerformRemediation","reason":"toegang geweigerd"}],"notes":[]}]}'
+        [IO.File]::WriteAllText((Join-Path $workspace 'state\lockdown.json'), $lockdown)
+        $asked.Clear()
+        $state = Get-RiseHostUpdateState -ServiceReader $serviceReader -TaskReader $taskReader
+        Assert-Equal 'UsoSvc' ($state.Lockdown.steps[0].changed -join ',') 'de lockdown is gelezen'
+        Assert-Equal 'edgeupdate,edgeupdatem,usosvc,wuauserv' ((($asked | ForEach-Object { $_.ToLowerInvariant() }) | Sort-Object) -join ',') 'de kern plus wat de lockdown uitzette of al uit vond; niet wat hij oversloeg (WaaSMedicSvc) en niet BITS'
+        Assert-True ((@($state.Tasks | ForEach-Object { $_.Name }) -contains '\Microsoft\Windows\WindowsUpdate\Scheduled Start')) 'een taak die de lockdown uitzette telt mee'
+        Assert-True (-not (@($state.Tasks | ForEach-Object { $_.Name }) -contains '\Microsoft\Windows\WaaSMedic\PerformRemediation')) 'een taak die de lockdown oversloeg telt niet'
+        Assert-True (-not (Test-RiseHostUpdatesOff -State $state)) 'de taak Office Automatic Updates staat nog aan: niet gereed'
+        $tasks[1].State = 'Disabled'
+        $state = Get-RiseHostUpdateState -ServiceReader $serviceReader -TaskReader $taskReader
+        Assert-True (Test-RiseHostUpdatesOff -State $state) 'alles uit: gereed'
+        $failing = { throw 'geen toegang tot de taakplanner' }
+        Assert-Throws { Get-RiseHostUpdateState -ServiceReader $serviceReader -TaskReader $failing } 'geen toegang tot de taakplanner' 'een lezer die faalt, geeft zijn fout door'
+    }
+    finally {
+        Set-RiseRoot -Path 'C:\RISE'
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
+# Een nepwereld voor de trefwoorden: een tabel die Windows nabootst. De resolver vult het adres van een host pas als een DNS-antwoord is gezien,
+# en alleen als de DNS-cache eerst is geleegd; de klok loopt op met elke slaap.
+function New-KeywordWorld {
+    param([string[]] $Hosts, [hashtable] $Options = @{})
+    $world = @{
+        Table     = @{}
+        Calls     = (New-Object System.Collections.Generic.List[string])
+        Now       = [datetime]::new(2026, 12, 21, 12, 0, 0, [DateTimeKind]::Utc)
+        Cached    = $false
+        Addresses = @{}
+        Drop      = @{}
+        Failing   = @{}
+        Options   = $Options
+    }
+    $index = 0
+    foreach ($hostName in $Hosts) {
+        $index++
+        $id = '{00000000-0000-0000-0000-0000000001' + $index.ToString('X2') + '}'
+        $world.Table[$id] = @{ Id = $id; Keyword = $hostName; AutoResolve = $true; Addresses = '' }
+        $world.Addresses[$hostName] = '192.0.2.' + $index
+    }
+    return $world
+}
+
+function New-KeywordProviders {
+    param([hashtable] $World)
+    $w = $World
+    return @{
+        Reader         = { $w.Calls.Add('read'); @($w.Table.Values | ForEach-Object { [pscustomobject]$_ }) }.GetNewClosure()
+        Flusher        = { $w.Calls.Add('flush'); $w.Cached = $false }.GetNewClosure()
+        Resolver       = {
+            param([string] $HostName)
+            $w.Calls.Add('resolve ' + $HostName)
+            if ($w.Failing.ContainsKey($HostName)) { throw $w.Failing[$HostName] }
+            if ($w.Drop.ContainsKey($HostName) -and $w.Drop[$HostName] -gt 0) { $w.Drop[$HostName] = $w.Drop[$HostName] - 1; return }
+            foreach ($entry in $w.Table.Values) {
+                if ($entry.Keyword -eq $HostName) { $entry.Addresses = [string] $w.Addresses[$HostName] }
+            }
+        }.GetNewClosure()
+        Sleeper        = { param($Seconds) $w.Calls.Add('sleep ' + $Seconds); $w.Now = $w.Now.AddSeconds($Seconds) }.GetNewClosure()
+        Clock          = { $w.Now }.GetNewClosure()
+        ConflictTester = {
+            param($Address, $Strict)
+            if ($Address -eq '168.63.129.16') { return 'de WireServer van Azure' }
+            if ($Strict -and $Address -like '10.*') { return 'het privenetwerk 10.0.0.0/8' }
+            return $null
+        }
+    }
+}
+
+Invoke-ImageTest -Name 'Trefwoorden: Invoke-RiseKeywordHydration leegt de DNS-cache, vraagt elke host op en wacht tot alle trefwoorden een adres hebben' -Action {
+    $hosts = @('a.example.nl', 'b.example.nl')
+    $world = New-KeywordWorld -Hosts $hosts
+    $providers = New-KeywordProviders -World $world
+    $expected = @($world.Table.Values | ForEach-Object { [pscustomobject]@{ host = $_.Keyword; id = $_.Id; strict = $false } })
+    $result = Invoke-RiseKeywordHydration -Keywords $expected @providers
+    Assert-True ($result.Ok -eq $true -and $null -eq $result.Code) ('gelukt: ' + $result.Detail)
+    Assert-True ($result.Detail -match '^2 trefwoorden hebben adressen') 'de uitkomst noemt het aantal'
+    $order = $world.Calls -join '|'
+    Assert-True ($order -match '^read\|flush\|resolve a\.example\.nl\|resolve b\.example\.nl\|sleep 2\|read$') "eerst de tabel, dan de cache leeg, dan elke host, dan wachten en opnieuw lezen ($order)"
+
+    # Windows mist een antwoord: de tweede ronde (na 10 seconden) vraagt de host opnieuw op en dan lukt het.
+    $world = New-KeywordWorld -Hosts $hosts
+    $world.Drop['b.example.nl'] = 1
+    $providers = New-KeywordProviders -World $world
+    $result = Invoke-RiseKeywordHydration -Keywords $expected @providers
+    Assert-True ($result.Ok -eq $true) 'een gemist antwoord wordt opnieuw geprobeerd'
+    Assert-Equal 2 @($world.Calls | Where-Object { $_ -eq 'resolve b.example.nl' }).Count 'b is twee keer opgevraagd'
+    Assert-Equal 1 @($world.Calls | Where-Object { $_ -eq 'resolve a.example.nl' }).Count 'a maar een keer: die was al gevuld'
+    Assert-Equal 2 @($world.Calls | Where-Object { $_ -eq 'flush' }).Count 'de cache is voor elke ronde geleegd'
+
+    # Het adres komt nooit: na de tijd een fout met de code, de host en de reden.
+    $world = New-KeywordWorld -Hosts $hosts
+    $world.Drop['b.example.nl'] = 99
+    $world.Failing['a.example.nl'] = 'DNS name does not exist'
+    $providers = New-KeywordProviders -World $world
+    $result = Invoke-RiseKeywordHydration -Keywords $expected -TimeoutSeconds 25 @providers
+    Assert-True ($result.Ok -eq $false -and $result.Code -ceq 'firewall-keyword-empty') 'mislukt met de code firewall-keyword-empty'
+    Assert-True ($result.Detail -match '^2 van 2 trefwoorden zonder adres na 25 s: ' -and $result.Detail -match 'a\.example\.nl \(empty; DNS: DNS name does not exist\)' -and $result.Detail -match 'b\.example\.nl \(empty\)') ('de melding noemt hosts en reden: ' + $result.Detail)
+    Assert-True ($result.Seconds -ge 25) 'er is tot de grens gewacht'
+    Assert-True ($result.Detail.Length -le 300 -and $result.Detail -cmatch '^[\x20-\x7E]+$') 'korte ASCII-tekst'
+
+    # Een trefwoord dat niet bestaat (de tabel kent het niet) komt ook niet vanzelf.
+    $world = New-KeywordWorld -Hosts @('a.example.nl')
+    $providers = New-KeywordProviders -World $world
+    $result = Invoke-RiseKeywordHydration -Keywords @([pscustomobject]@{ host = 'weg.example.nl'; id = '{00000000-0000-0000-0000-000000000966}'; strict = $false }) -TimeoutSeconds 5 @providers
+    Assert-True ($result.Ok -eq $false -and $result.Detail -match 'weg\.example\.nl \(missing\)') 'een trefwoord dat ontbreekt'
+
+    # Een adres dat niet mag stopt meteen, zonder te wachten.
+    $world = New-KeywordWorld -Hosts @('a.example.nl', 'b.example.nl')
+    $world.Addresses['a.example.nl'] = '168.63.129.16'
+    $providers = New-KeywordProviders -World $world
+    $result = Invoke-RiseKeywordHydration -Keywords $expected @providers
+    Assert-True ($result.Ok -eq $false -and $result.Detail -match 'a\.example\.nl wijst naar 168\.63\.129\.16: de WireServer van Azure') 'een platformadres is direct een fout'
+    Assert-True ($result.Seconds -le 2) 'zonder tijdslimiet af te wachten'
+
+    # Een prive-adres: alleen een fout bij een strikt trefwoord.
+    $world = New-KeywordWorld -Hosts @('a.example.nl')
+    $world.Addresses['a.example.nl'] = '10.20.30.40'
+    $providers = New-KeywordProviders -World $world
+    $loose = @([pscustomobject]@{ host = 'a.example.nl'; id = (@($world.Table.Keys)[0]); strict = $false })
+    Assert-True ((Invoke-RiseKeywordHydration -Keywords $loose @providers).Ok -eq $true) 'een privenetwerk mag bij een gewoon trefwoord'
+    $world = New-KeywordWorld -Hosts @('a.example.nl')
+    $world.Addresses['a.example.nl'] = '10.20.30.40'
+    $providers = New-KeywordProviders -World $world
+    $strict = @([pscustomobject]@{ host = 'a.example.nl'; id = (@($world.Table.Keys)[0]); strict = $true })
+    $result = Invoke-RiseKeywordHydration -Keywords $strict @providers
+    Assert-True ($result.Ok -eq $false -and $result.Detail -match 'a\.example\.nl wijst naar 10\.20\.30\.40: het privenetwerk') 'maar niet bij een strikt trefwoord (eindpunt van het profiel)'
+
+    # Zonder trefwoorden is er niets te doen en wordt geen provider aangeraakt.
+    $world = New-KeywordWorld -Hosts @()
+    $providers = New-KeywordProviders -World $world
+    $result = Invoke-RiseKeywordHydration -Keywords @() @providers
+    Assert-True ($result.Ok -eq $true -and $world.Calls.Count -eq 0) 'geen trefwoorden, geen aanroepen'
+    $result = Invoke-RiseKeywordHydration -Keywords @([pscustomobject]@{ host = 'Geen Host'; id = 'x'; strict = $false }) @providers
+    Assert-True ($result.Ok -eq $true -and $world.Calls.Count -eq 0) 'een ongeldig trefwoord wordt overgeslagen'
+}
+
+Invoke-ImageTest -Name 'Trefwoorden: Restore-RiseFirewallKeywords zet terug wat ontbreekt of AutoResolve mist; Invoke-RiseFirewallPrehydrate plant zonder -Apply en vult met -Apply' -Action {
+    $table = @(
+        [pscustomobject]@{ Id = '{00000000-0000-0000-0000-000000000211}'; Keyword = 'a.example.nl'; AutoResolve = $true; Addresses = '' },
+        [pscustomobject]@{ Id = '{00000000-0000-0000-0000-000000000212}'; Keyword = 'b.example.nl'; AutoResolve = $false; Addresses = '192.0.2.2' }
+    )
+    $keywords = @(
+        [pscustomobject]@{ host = 'a.example.nl'; id = '{00000000-0000-0000-0000-000000000211}'; strict = $false },
+        [pscustomobject]@{ host = 'b.example.nl'; id = '{00000000-0000-0000-0000-000000000212}'; strict = $false },
+        [pscustomobject]@{ host = 'c.example.nl'; id = '{00000000-0000-0000-0000-000000000213}'; strict = $true }
+    )
+    $log = New-Object System.Collections.Generic.List[string]
+    $reader = { , $table }.GetNewClosure()
+    $creator = { param($Id, $Keyword) $log.Add('create ' + $Id + ' ' + $Keyword) }.GetNewClosure()
+    $remover = { param($Id) $log.Add('remove ' + $Id) }.GetNewClosure()
+    $done = Restore-RiseFirewallKeywords -Keywords $keywords -Reader $reader -Creator $creator -Remover $remover -ConflictTester { $null }
+    Assert-Equal 'remove {00000000-0000-0000-0000-000000000212}|create {00000000-0000-0000-0000-000000000212} b.example.nl|create {00000000-0000-0000-0000-000000000213} c.example.nl' ($log -join '|') 'b zonder AutoResolve wordt opnieuw gemaakt, c ontbreekt, a blijft'
+    Assert-Equal 'b.example.nl:recreated,c.example.nl:created' (($done | ForEach-Object { $_.Host + ':' + $_.Action }) -join ',') 'de uitkomst noemt wat is gedaan'
+    $log.Clear()
+    Assert-Equal 0 (Restore-RiseFirewallKeywords -Keywords @() -Reader $reader -Creator $creator -Remover $remover -ConflictTester { $null }).Count 'zonder trefwoorden niets terugzetten'
+
+    $expectedFile = [pscustomobject]@{ schemaVersion = 1; rules = @('rise-x'); details = @(); keywords = $keywords }
+    $plan = Invoke-RiseFirewallPrehydrate -Expected $expectedFile
+    Assert-True ($plan.Ok -eq $true -and $plan.Detail -match '^plan: 3 trefwoorden') 'zonder -Apply een plan'
+    $broken = Invoke-RiseFirewallPrehydrate -Expected ([pscustomobject]@{ schemaVersion = 1; rules = @() }) -Apply
+    Assert-True ($broken.Ok -eq $false -and $broken.Code -ceq 'firewall-keyword-empty' -and $broken.Detail -match 'geen lijst keywords') 'een bestand zonder lijst keywords is een fout'
+    Assert-True ((Invoke-RiseFirewallPrehydrate -Expected $null -Apply).Ok -eq $false) 'geen bestand is een fout'
+
+    $world = New-KeywordWorld -Hosts @('a.example.nl', 'b.example.nl')
+    $providers = New-KeywordProviders -World $world
+    $logCreator = { param($Id, $Keyword) $world.Calls.Add('create ' + $Keyword); $world.Table[$Id] = @{ Id = $Id; Keyword = $Keyword; AutoResolve = $true; Addresses = '' }; $world.Addresses[$Keyword] = '192.0.2.99' }.GetNewClosure()
+    $providers['Creator'] = $logCreator
+    $providers['Remover'] = { param($Id) $world.Calls.Add('remove') }.GetNewClosure()
+    $ids = @($world.Table.Keys | Sort-Object)
+    $withMissing = [pscustomobject]@{ schemaVersion = 1; rules = @('rise-x'); keywords = @(
+            [pscustomobject]@{ host = 'a.example.nl'; id = $ids[0]; strict = $false },
+            [pscustomobject]@{ host = 'b.example.nl'; id = $ids[1]; strict = $false },
+            [pscustomobject]@{ host = 'nieuw.example.nl'; id = '{00000000-0000-0000-0000-000000000219}'; strict = $false }) }
+    $outcome = Invoke-RiseFirewallPrehydrate -Expected $withMissing -Apply -TimeoutSeconds 20 -Providers $providers
+    Assert-True ($outcome.Ok -eq $true) ('met -Apply: een trefwoord dat ontbrak is teruggezet en alle adressen zijn gevuld: ' + $outcome.Detail)
+    Assert-Equal 'nieuw.example.nl:created' (($outcome.Restored | ForEach-Object { $_.Host + ':' + $_.Action }) -join ',') 'het ontbrekende trefwoord is gemaakt'
+    Assert-True ($world.Calls.IndexOf('create nieuw.example.nl') -lt $world.Calls.IndexOf('flush')) 'eerst terugzetten, dan de cache leeg en opvragen'
+}
+
+Invoke-ImageTest -Name 'Trefwoorden: Invoke-RiseKeywordVerification (de controle in de transactie van apply-profile) geeft de code firewall-keyword-empty en logt per trefwoord' -Action {
+    $good = Invoke-RiseKeywordVerification -FactsReader { 'netwerkbescherming=test' } -Keywords @([pscustomobject]@{ host = 'a.example.nl'; id = '{00000000-0000-0000-0000-000000000311}'; strict = $false }) -Hydrator {
+        param($Keywords)
+        [pscustomobject]@{ Ok = $true; Code = $null; Detail = '1 trefwoorden hebben adressen (3 s)'; States = @([pscustomobject]@{ Host = 'a.example.nl'; Id = 'x'; State = 'ok'; Detail = '' }) }
+    }
+    Assert-True ($good.Ok -eq $true -and $good.Detail -match 'hebben adressen') 'gelukt'
+    $bad = Invoke-RiseKeywordVerification -FactsReader { throw 'Defender niet te lezen' } -Keywords @([pscustomobject]@{ host = 'a.example.nl'; id = '{00000000-0000-0000-0000-000000000311}'; strict = $false }) -Hydrator {
+        param($Keywords)
+        [pscustomobject]@{ Ok = $false; Code = 'wat-dan-ook'; Detail = '1 van 1 trefwoorden zonder adres na 60 s: a.example.nl (empty)'; States = @([pscustomobject]@{ Host = 'a.example.nl'; Id = 'x'; State = 'empty'; Detail = 'nog geen adres' }) }
+    }
+    Assert-True ($bad.Ok -eq $false -and $bad.Code -ceq 'firewall-keyword-empty' -and $bad.Detail -match 'a\.example\.nl') 'mislukt: altijd de code firewall-keyword-empty'
+    $none = Invoke-RiseKeywordVerification -Keywords @() -Hydrator { throw 'niet nodig' }
+    Assert-True ($none.Ok -eq $true -and $none.Detail -eq 'geen trefwoorden') 'zonder trefwoorden is er niets te doen'
+    Assert-Equal 25 (Get-RiseApplyProfileExitCode -Code 'firewall-keyword-empty') 'afsluitcode 25'
+    Assert-Equal 'firewall-keyword-empty' (Get-RiseApplyProfileFailureCode -ExitCode 25) 'en terug naar de code'
+}
+
+Invoke-ImageTest -Name 'Trefwoorden: Get-RiseNetworkProtectionFacts noemt de instellingen waar FQDN-regels van afhangen, en onbekend wat niet te lezen is' -Action {
+    $text = Get-RiseNetworkProtectionFacts `
+        -PreferenceReader { [pscustomobject]@{ EnableNetworkProtection = 2; MAPSReporting = 2 } } `
+        -StatusReader { [pscustomobject]@{ RealTimeProtectionEnabled = $true; BehaviorMonitorEnabled = $false; AMProductVersion = '4.18.26110.10' } } `
+        -DohReader { 1 }
+    Assert-Equal 'netwerkbescherming=audit; realtime=aan; gedragsbewaking=uit; cloud=geavanceerd; platform=4.18.26110.10; doh-beleid=1' $text 'alle waarden'
+    $unknown = Get-RiseNetworkProtectionFacts -PreferenceReader { throw 'geen toegang' } -StatusReader { $null } -DohReader { $null }
+    Assert-Equal 'netwerkbescherming=onbekend; realtime=onbekend; gedragsbewaking=onbekend; cloud=onbekend; platform=onbekend; doh-beleid=niet gezet' $unknown 'onbekend, zonder fout'
+    $blocking = Get-RiseNetworkProtectionFacts -PreferenceReader { [pscustomobject]@{ EnableNetworkProtection = 1; MAPSReporting = 0 } } -StatusReader { [pscustomobject]@{ AMProductVersion = 'geen versie' } } -DohReader { 0 }
+    Assert-True ($blocking -match 'netwerkbescherming=blokkeren; ' -and $blocking -match 'cloud=uit' -and $blocking -match 'platform=onbekend' -and $blocking -match 'doh-beleid=0') 'blokkeren, cloud uit, een versie die geen versie is'
+    Assert-True ($text -cmatch '^[\x20-\x7E]+$') 'ASCII'
+}
+
+Invoke-ImageTest -Name 'Trefwoorden: de taak RISE Firewall Prehydrate draait bij elke opstart als SYSTEM met de call-operator en probeert het opnieuw bij een fout' -Action {
+    $xml = New-RiseFirewallPrehydrateTaskXml -ScriptPath 'C:\RISE\bin\prehydrate-firewall.ps1' -PowerShellPath 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+    $document = New-Object System.Xml.XmlDocument
+    $document.LoadXml($xml)
+    $ns = New-Object System.Xml.XmlNamespaceManager($document.NameTable)
+    $ns.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+    Assert-Equal 'PT30S' $document.SelectSingleNode('//t:BootTrigger/t:Delay', $ns).InnerText 'bij het opstarten, 30 seconden vertraagd'
+    Assert-Equal 'S-1-5-18' $document.SelectSingleNode('//t:Principal/t:UserId', $ns).InnerText 'als SYSTEM'
+    Assert-Equal 'HighestAvailable' $document.SelectSingleNode('//t:Principal/t:RunLevel', $ns).InnerText 'met alle rechten'
+    $arguments = $document.SelectSingleNode('//t:Exec/t:Arguments', $ns).InnerText
+    Assert-True ($arguments -match '-Command' -and $arguments -match 'prehydrate-firewall\.ps1' -and $arguments -match '-Apply') 'de opdracht roept het script aan met -Apply'
+    Assert-True ($arguments -notmatch '(^|\s)-File(\s|$)') 'niet met -File: de call-operator (zie New-RiseScriptCommandLine)'
+    Assert-Equal 'IgnoreNew' $document.SelectSingleNode('//t:MultipleInstancesPolicy', $ns).InnerText 'nooit twee tegelijk'
+    Assert-Equal '3' $document.SelectSingleNode('//t:RestartOnFailure/t:Count', $ns).InnerText 'drie nieuwe pogingen bij een fout'
+    Assert-Equal 'PT10M' $document.SelectSingleNode('//t:ExecutionTimeLimit', $ns).InnerText 'een tijdslimiet'
+    Assert-True ($xml -cmatch '^[\x20-\x7E\r\n]+$') 'ASCII'
+    Assert-True ($null -ne $document.SelectSingleNode('//t:Settings/t:Enabled[text()="true"]', $ns)) 'de taak staat aan en zet zichzelf nooit uit'
+    $log = New-Object System.Collections.Generic.List[string]
+    $registered = Register-RiseFirstBootTask -TaskName 'RISE Firewall Prehydrate' -Xml $xml -Apply -Registrar { param($Name, $TaskXml) $log.Add($Name + '|' + ($TaskXml -like '*prehydrate-firewall.ps1*')) }.GetNewClosure()
+    Assert-True ($registered -and $log[0] -ceq 'RISE Firewall Prehydrate|True') 'dezelfde registratie als de andere taken'
 }
 
 Write-TestSummary

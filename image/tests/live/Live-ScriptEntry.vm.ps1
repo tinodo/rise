@@ -17,7 +17,7 @@ Assert-LiveEnvironment
 #
 # Deze toets start elk script dat zo kan starten ZOALS DE TAAK DAT DOET, zonder -Apply (een plan: alleen lezen, er wordt niets gewijzigd) en zonder -LibPath, zodat de standaardwaarden werken,
 # en legt de afsluitcode en de uitvoer vast (regels METING). Hij eist dat de parameters binden (geen 'Cannot bind argument') en dat het script zijn eigen eerste regel schrijft. Een plan van
-# first-boot.ps1 eindigt met afsluitcode 0. Het plan van apply-profile.ps1 en register-host.ps1 eindigt op de runner terecht met een eigen FOUT (er is geen profiel en geen eerste start):
+# first-boot.ps1 eindigt met afsluitcode 0. Het plan van apply-profile.ps1, prehydrate-firewall.ps1 en register-host.ps1 eindigt op de runner terecht met een eigen FOUT (er is geen profiel en geen eerste start):
 # dat bewijst dat het lichaam draait. Voor first-boot.ps1 start hij ook de actie van de taak zelf (de Arguments uit de XML van New-RiseFirstBootTaskXml, zonder -Apply). Controles laten zien dat
 # een script met de oude vorm onder -File faalt en met de call-operator werkt, en dat de afsluitcode van het script (7, een uitzondering, een syntaxfout) de afsluitcode van het proces wordt.
 $imageRoot = Get-ImageRoot
@@ -77,6 +77,7 @@ $targets = @(
     @{ Name = 'Install-BootCanaryTask.ps1'; Path = 'payload\scripts\Install-BootCanaryTask.ps1'; Arguments = ''; Header = '^Plan \(er wordt niets gewijzigd\)\. Met -Apply registreert dit script de taak'; Exit = @(0) },
     @{ Name = 'acceptance.ps1'; Path = 'payload\scripts\acceptance.ps1'; Arguments = ''; Header = '^Plan voor acceptance\.ps1 \('; Exit = @(0) },
     @{ Name = 'apply-profile.ps1'; Path = 'payload\scripts\apply-profile.ps1'; Arguments = ''; Header = '^apply-profile\.ps1 \(plan\)'; Exit = @(0, 1) },
+    @{ Name = 'prehydrate-firewall.ps1'; Path = 'payload\scripts\prehydrate-firewall.ps1'; Arguments = ''; Header = '^prehydrate-firewall\.ps1 \(plan\)'; Exit = @(0, 1) },
     @{ Name = 'register-host.ps1'; Path = 'payload\scripts\register-host.ps1'; Arguments = '-RegistrationToken plan-token'; Header = '^register-host\.ps1 \(plan\)'; Exit = @(0, 1) },
     @{ Name = 'build-shell.ps1'; Path = 'payload\shell\build-shell.ps1'; Arguments = ''; Header = '^Plan \(er wordt niets gebouwd\)'; Exit = @(0) },
     @{ Name = 'probe.ps1'; Path = 'payload\probe.ps1'; Arguments = ''; Header = '^\{"schema":1,'; Exit = @(0) })

@@ -94,7 +94,7 @@ Invoke-ImageTest -Name 'Live: Lockdown.ps1 -Plan leest de runner, meldt wat van 
         $refuse = { throw 'SCHRIJVEN OP DE RUNNER' }
         $provider = @{
             RemoveProvisionedApp = $refuse; RemoveInstalledApp = $refuse; RunProgram = $refuse
-            TestDefaultUserValue = $refuse; RemoveDefaultUserValue = $refuse; DisableService = $refuse
+            TestDefaultUserValue = $refuse; RemoveDefaultUserValue = $refuse; DisableService = $refuse; DisableScheduledTask = $refuse
             DisableFeature = $refuse; RemoveCapability = $refuse; ClearEventLog = $refuse; ProtectDirectory = $refuse
             SetUserRights = $refuse
         }

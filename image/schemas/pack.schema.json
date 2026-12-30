@@ -96,7 +96,7 @@
       }
     },
     "endpoints": {
-      "description": "Eindpunten die de applicatie mag bereiken. Geen jokertekens en geen heel netwerk.",
+      "description": "Eindpunten die de applicatie mag bereiken. Geen jokertekens en geen heel netwerk. protocol: http en https (host is een openbare FQDN; de VM-firewall maakt er een TCP-regel van, op de poorten van ports) of tcp en udp (host is een enkel openbaar IPv4-adres; een naam bij tcp of udp mag nog, bijvoorbeeld voor een licentieserver, maar de centrale Azure Firewall Basic kan daar geen netwerkregel voor maken: de pakkettoets waarschuwt, het is een besluit van de eigenaar of dat kan, met Azure Firewall Standard). category zegt waarvoor het eindpunt dient (license of service, standaard service); de egress-lijst van de pipeline neemt het over als doel.",
       "type": "array",
       "maxItems": 20,
       "items": {
@@ -106,7 +106,7 @@
         "properties": {
           "host": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$"
+            "maxLength": 253
           },
           "ports": {
             "type": "array",
@@ -114,9 +114,29 @@
             "maxItems": 10,
             "items": { "type": "integer", "minimum": 1, "maximum": 65535 }
           },
-          "protocol": { "enum": ["tcp", "udp"] },
+          "protocol": { "enum": ["http", "https", "tcp", "udp"] },
+          "category": { "enum": ["license", "service"] },
           "purpose": { "type": "string", "minLength": 1, "maxLength": 200 }
-        }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "protocol": { "enum": ["http", "https"] },
+              "host": { "pattern": "^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$" }
+            }
+          },
+          {
+            "properties": {
+              "protocol": { "enum": ["tcp", "udp"] },
+              "host": {
+                "anyOf": [
+                  { "pattern": "^(?!0\\.|10\\.|127\\.|169\\.254\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.|192\\.0\\.0\\.|198\\.(1[89])\\.|(22[4-9]|2[3-5][0-9])\\.|168\\.63\\.129\\.16$)(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$" },
+                  { "pattern": "^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)*[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$" }
+                ]
+              }
+            }
+          }
+        ]
       }
     },
     "license": {

@@ -42,6 +42,31 @@ $script:RisePlatformRanges = @(
     @{ Cidr = '::ffff:0:0/96'; Reason = 'een IPv4-adres in IPv6-schrijfwijze (::ffff:0:0/96)' }
 )
 $script:RisePlatformRangeCache = $null
+# Bereiken die geen publiek internet zijn. De eindpunten van het profiel (rise-net-*) mogen er nooit naartoe wijzen, ook niet
+# via een host die later naar zo'n adres wijst; de regels van base.json, van pakketten en van Edge kennen alleen de
+# platformbereiken hierboven (een pakket of een examensite op een privenetwerk blijft mogelijk).
+$script:RiseNonPublicRanges = @(
+    @{ Cidr = '0.0.0.0/8'; Reason = 'het bereik 0.0.0.0/8' },
+    @{ Cidr = '10.0.0.0/8'; Reason = 'het privenetwerk 10.0.0.0/8' },
+    @{ Cidr = '100.64.0.0/10'; Reason = 'het gedeelde bereik 100.64.0.0/10' },
+    @{ Cidr = '172.16.0.0/12'; Reason = 'het privenetwerk 172.16.0.0/12' },
+    @{ Cidr = '192.0.0.0/24'; Reason = 'het bereik 192.0.0.0/24' },
+    @{ Cidr = '192.0.2.0/24'; Reason = 'het documentatiebereik 192.0.2.0/24' },
+    @{ Cidr = '192.88.99.0/24'; Reason = 'het bereik 192.88.99.0/24' },
+    @{ Cidr = '192.168.0.0/16'; Reason = 'het privenetwerk 192.168.0.0/16' },
+    @{ Cidr = '198.18.0.0/15'; Reason = 'het testbereik 198.18.0.0/15' },
+    @{ Cidr = '198.51.100.0/24'; Reason = 'het documentatiebereik 198.51.100.0/24' },
+    @{ Cidr = '203.0.113.0/24'; Reason = 'het documentatiebereik 203.0.113.0/24' },
+    @{ Cidr = '224.0.0.0/4'; Reason = 'het multicastbereik 224.0.0.0/4' },
+    @{ Cidr = '240.0.0.0/4'; Reason = 'het gereserveerde bereik 240.0.0.0/4' },
+    @{ Cidr = '::/128'; Reason = 'het IPv6-adres :: (niet gespecificeerd)' },
+    @{ Cidr = 'fc00::/7'; Reason = 'het IPv6-privebereik fc00::/7' },
+    @{ Cidr = 'ff00::/8'; Reason = 'het IPv6-multicastbereik ff00::/8' },
+    @{ Cidr = '2001:db8::/32'; Reason = 'het IPv6-documentatiebereik 2001:db8::/32' }
+)
+$script:RiseNonPublicRangeCache = $null
+# Het ID van een trefwoord: een GUID tussen accolades, in hoofdletters (zie Get-RiseKeywordId).
+$script:RiseKeywordIdPattern = '^\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}\z'
 
 # ---------------------------------------------------------------------------
 # Hulpfuncties: eigenschappen van objecten en hashtables
@@ -199,7 +224,7 @@ function ConvertTo-RiseSetting {
     $names = @(Get-RiseMemberName -InputObject $InputObject)
     if ($Strict) {
         foreach ($member in $names) {
-            if (@('scope', 'key', 'name', 'type', 'value', 'note') -cnotcontains $member) {
+            if (@('scope', 'key', 'name', 'type', 'value', 'note', 'group') -cnotcontains $member) {
                 throw "${Context}: onbekende eigenschap '$member'."
             }
         }
@@ -271,6 +296,15 @@ function ConvertTo-RiseSetting {
         }
     }
 
+    $group = $null
+    if ($names -ccontains 'group') {
+        $groupValue = Get-RiseMemberValue -InputObject $InputObject -Name 'group'
+        if ($null -ne $groupValue) {
+            if ($groupValue -isnot [string] -or $groupValue -cnotmatch '^[a-z][a-z0-9-]{1,40}\z') { throw "${Context}: group is een korte naam met kleine letters, cijfers en streepjes." }
+            $group = $groupValue
+        }
+    }
+
     return [pscustomobject]@{
         scope = $scope
         key = $key
@@ -278,6 +312,7 @@ function ConvertTo-RiseSetting {
         type = $type
         value = $value
         note = $note
+        group = $group
     }
 }
 
@@ -919,7 +954,11 @@ function Get-RiseJsonFileList {
 
 function Get-RiseRegistrySettings {
     [CmdletBinding()]
-    param([Parameter(Mandatory)] [string] $Directory)
+    param(
+        [Parameter(Mandatory)] [string] $Directory,
+        # Groepen instellingen (eigenschap group) die worden weggelaten, bijvoorbeeld defender-definitions-off.
+        [string[]] $SkipGroup = @()
+    )
 
     $all = New-Object System.Collections.Generic.List[object]
     foreach ($file in (Get-RiseJsonFileList -Directory $Directory)) {
@@ -946,6 +985,7 @@ function Get-RiseRegistrySettings {
         foreach ($item in $settings) {
             $index++
             $setting = ConvertTo-RiseSetting -InputObject $item -Context "${fileName}, instelling $index" -Strict
+            if ($null -ne $setting.group -and @($SkipGroup) -ccontains [string] $setting.group) { continue }
             Add-Member -InputObject $setting -NotePropertyName source -NotePropertyValue $fileName
             $all.Add($setting)
         }
@@ -1185,6 +1225,56 @@ function Get-RisePlatformConflict {
     return $null
 }
 
+# Geeft de reden als het adres (of blok) een bereik van het platform raakt, of -Strict: ook een bereik dat geen publiek
+# internet is (prive, gedeeld, multicast, documentatie). Een adres dat niet te lezen is, telt als conflict. Zonder conflict $null.
+function Get-RiseAddressConflict {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string] $Address,
+        [switch] $Strict
+    )
+
+    $text = ConvertTo-RiseAddressText -Text $Address -AllowPrefix
+    if ($null -eq $text) { return "het adres '$Address' is niet te lezen" }
+    $reason = Get-RisePlatformConflict -Address $text
+    if ($null -ne $reason) { return $reason }
+    if (-not $Strict) { return $null }
+
+    if ($null -eq $script:RiseNonPublicRangeCache) {
+        $cache = New-Object System.Collections.Generic.List[object]
+        foreach ($entry in $script:RiseNonPublicRanges) {
+            $range = Get-RiseAddressRange -Text $entry.Cidr
+            $cache.Add([pscustomobject]@{ Length = $range.Length; Start = $range.Start; End = $range.End; Reason = $entry.Reason })
+        }
+        $script:RiseNonPublicRangeCache = $cache.ToArray()
+    }
+    $candidate = Get-RiseAddressRange -Text $text
+    foreach ($range in $script:RiseNonPublicRangeCache) {
+        if ($range.Length -ne $candidate.Length) { continue }
+        if ((Compare-RiseAddressBytes -Left $candidate.Start -Right $range.End) -le 0 -and
+            (Compare-RiseAddressBytes -Left $range.Start -Right $candidate.End) -le 0) {
+            return $range.Reason
+        }
+    }
+    return $null
+}
+
+# Het ID van het trefwoord van een host: een vaste GUID tussen accolades (de cmdlet eist accolades), afgeleid van de
+# hostnaam. Dezelfde host geeft altijd hetzelfde ID, dus een tweede keer toepassen maakt geen tweede trefwoord en de probe
+# kan het ID uit state\firewall-expected.json terugvinden. Het ID is geen geheim en geen echt GUID-versienummer.
+function Get-RiseKeywordId {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $HostName)
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $hash = $sha.ComputeHash([System.Text.Encoding]::ASCII.GetBytes('rise-keyword:' + $HostName.ToLowerInvariant())) }
+    finally { $sha.Dispose() }
+    $bytes = New-Object 'byte[]' 16
+    [System.Array]::Copy($hash, 0, $bytes, 0, 16)
+    $guid = New-Object System.Guid -ArgumentList (, $bytes)
+    return ('{' + $guid.ToString('D').ToUpperInvariant() + '}')
+}
+
 # base.json is het enige bestand dat het platform mag noemen. Een bestand met die naam in een map packs telt niet mee.
 function Test-RiseBaseFirewallRule {
     param([Parameter(Mandatory)] [object] $Rule)
@@ -1326,6 +1416,14 @@ function ConvertTo-RiseFirewallRule {
     $sourceName = $null
     if ($names -ccontains 'pack') { $packName = Get-RiseMemberValue -InputObject $InputObject -Name 'pack' }
     if ($names -ccontains 'source') { $sourceName = Get-RiseMemberValue -InputObject $InputObject -Name 'source' }
+    # strict: alleen voor de regels die RISE zelf maakt uit het profiel (rise-net-*); een regelbestand kent het niet (-Strict
+    # weigert het als onbekende eigenschap). Het adres van zo'n regel mag nooit een prive- of platformadres zijn.
+    $isStrict = $false
+    if ($names -ccontains 'strict') {
+        $strictValue = Get-RiseMemberValue -InputObject $InputObject -Name 'strict'
+        if ($strictValue -isnot [bool]) { throw "${where}: strict is true of false." }
+        $isStrict = [bool] $strictValue
+    }
     $descriptionText = ''
     if ($null -ne $description) { $descriptionText = $description }
 
@@ -1343,6 +1441,7 @@ function ConvertTo-RiseFirewallRule {
         localUser = $localUser
         pack = $packName
         source = $sourceName
+        strict = $isStrict
     }
 }
 
@@ -1517,42 +1616,66 @@ function Get-RiseFirewallPlan {
 
     $cache = @{}
     $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+    # Een host wordt een trefwoord (Windows Firewall dynamic keyword met AutoResolve): Windows zet de naam zelf om naar de adressen
+    # die het DNS-antwoord geeft, ook als die later wisselen (een site achter een CDN). De omzetting hierboven (Resolver) blijft
+    # alleen een controle vooraf: een host zonder adres of met een adres dat niet mag, stopt het plan.
+    $keywordHosts = New-Object 'System.Collections.Generic.SortedDictionary[string,bool]' ([System.StringComparer]::Ordinal)
+    $ruleSteps = New-Object System.Collections.Generic.List[object]
     foreach ($rule in $sorted.Values) {
         $addresses = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::Ordinal)
-        foreach ($literal in $rule.remoteAddresses) { [void] $addresses.Add($literal) }
+        foreach ($literal in $rule.remoteAddresses) {
+            if ($rule.strict) {
+                $reason = Get-RiseAddressConflict -Address $literal -Strict
+                if ($null -ne $reason) {
+                    throw "Regel $($rule.name): het adres $literal is $reason. Een eindpunt van het profiel mag geen prive- of platformadres bereiken. Er is niets toegepast."
+                }
+            }
+            [void] $addresses.Add($literal)
+        }
         $problems = New-Object System.Collections.Generic.List[string]
+        $usableHosts = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::Ordinal)
         if ($rule.hosts.Count -gt 0) {
             if ($null -eq $Resolver) { throw "Regel $($rule.name) heeft hosts, maar er is geen resolver opgegeven." }
             foreach ($hostName in $rule.hosts) {
                 $resolved = Resolve-RiseHostForPlan -HostName $hostName -Resolver $Resolver -Cache $cache
-                if (-not (Test-RiseBaseFirewallRule -Rule $rule)) {
-                    foreach ($address in $resolved.Addresses) {
+                foreach ($address in $resolved.Addresses) {
+                    if (-not (Test-RiseBaseFirewallRule -Rule $rule)) {
                         $reason = Get-RisePlatformConflict -Address $address
                         if ($null -ne $reason) {
                             throw "Regel $($rule.name): de host $hostName is omgezet naar $address en dat raakt $reason. Een regel van een pakket of van Edge mag het platform nooit noemen. Er is niets toegepast."
                         }
                     }
+                    if ($rule.strict) {
+                        $reason = Get-RiseAddressConflict -Address $address -Strict
+                        if ($null -ne $reason) {
+                            throw "Regel $($rule.name): de host $hostName is omgezet naar $address en dat is $reason. Een eindpunt van het profiel mag geen prive- of platformadres bereiken. Er is niets toegepast."
+                        }
+                    }
                 }
-                foreach ($address in $resolved.Addresses) { [void] $addresses.Add($address) }
                 if ($resolved.Addresses.Count -eq 0) { $problems.Add("host $hostName ($($resolved.Reason))") }
+                else { [void] $usableHosts.Add($hostName) }
             }
         }
         if ($problems.Count -gt 0 -and -not $SkipUnresolved) {
             throw "Regel $($rule.name): geen adres voor $($problems -join ', '). Gebruik -SkipUnresolved om zulke hosts over te slaan."
         }
         foreach ($problem in $problems) {
-            $plan.Add([pscustomobject]@{ Operation = 'Warning'; Name = $rule.name; Message = "Geen adres voor $problem." })
+            $ruleSteps.Add([pscustomobject]@{ Operation = 'Warning'; Name = $rule.name; Message = "Geen adres voor $problem." })
         }
-        if ($rule.hosts.Count -gt 0 -and $addresses.Count -eq 0) {
-            $plan.Add([pscustomobject]@{ Operation = 'SkipRule'; Name = $rule.name; Reason = 'geen adres voor de hosts' })
+        if ($rule.hosts.Count -gt 0 -and $usableHosts.Count -eq 0 -and $addresses.Count -eq 0) {
+            $ruleSteps.Add([pscustomobject]@{ Operation = 'SkipRule'; Name = $rule.name; Reason = 'geen adres voor de hosts' })
             continue
         }
 
         $ports = New-Object System.Collections.Generic.List[string]
         foreach ($port in @($rule.remotePorts | Sort-Object)) { $ports.Add(([int] $port).ToString($invariant)) }
-        $hostSet = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::Ordinal)
-        foreach ($hostName in $rule.hosts) { [void] $hostSet.Add($hostName) }
-        $plan.Add([pscustomobject]@{
+        $keywordIds = New-Object 'System.Collections.Generic.SortedSet[string]' ([System.StringComparer]::Ordinal)
+        foreach ($hostName in $usableHosts) {
+            [void] $keywordIds.Add((Get-RiseKeywordId -HostName $hostName))
+            if (-not $keywordHosts.ContainsKey($hostName)) { $keywordHosts[$hostName] = $false }
+            if ($rule.strict) { $keywordHosts[$hostName] = $true }
+        }
+        $ruleSteps.Add([pscustomobject]@{
                 Operation = 'CreateRule'
                 Name = $rule.name
                 DisplayName = $rule.name
@@ -1561,15 +1684,27 @@ function Get-RiseFirewallPlan {
                 Action = $rule.action
                 Protocol = $rule.protocol
                 RemoteAddress = [string[]] @($addresses)
+                RemoteKeywordId = [string[]] @($keywordIds)
                 RemotePort = $ports.ToArray()
                 Service = $rule.service
                 Program = $rule.program
                 LocalUser = $rule.localUser
-                Hosts = [string[]] @($hostSet)
+                Hosts = [string[]] @($usableHosts)
                 Profile = 'Any'
                 Enabled = 'True'
             })
     }
+    foreach ($keywordHost in $keywordHosts.Keys) {
+        $plan.Add([pscustomobject]@{
+                Operation = 'CreateKeyword'
+                Name = $keywordHost
+                Keyword = $keywordHost
+                Id = (Get-RiseKeywordId -HostName $keywordHost)
+                AutoResolve = 'True'
+                Strict = [bool] $keywordHosts[$keywordHost]
+            })
+    }
+    foreach ($ruleStep in $ruleSteps) { $plan.Add($ruleStep) }
     $plan.Add([pscustomobject]@{ Operation = 'RemoveForeignRules'; Name = '*'; Except = 'rise-*' })
     foreach ($profileName in @('Domain', 'Private', 'Public')) {
         $plan.Add([pscustomobject]@{
@@ -1587,6 +1722,26 @@ function Get-RiseFirewallPlan {
 # Een plan tonen of toepassen
 # ---------------------------------------------------------------------------
 
+# Een eigenschap van een stap als lijst met teksten; leeg als de stap haar niet heeft (een plan van een oudere aanroeper kent
+# RemoteKeywordId niet).
+function Get-RiseStepList {
+    param(
+        [Parameter(Mandatory)] [object] $Step,
+        [Parameter(Mandatory)] [string] $Name
+    )
+
+    $items = New-Object System.Collections.Generic.List[string]
+    if (@(Get-RiseMemberName -InputObject $Step) -ccontains $Name) {
+        $value = Get-RiseMemberValue -InputObject $Step -Name $Name
+        if ($null -ne $value) {
+            foreach ($item in @($value)) {
+                if ($null -ne $item) { $items.Add([string] $item) }
+            }
+        }
+    }
+    return , $items.ToArray()
+}
+
 function Test-RiseFirewallStep {
     param([Parameter(Mandatory)] [AllowNull()] [object] $Step)
 
@@ -1599,6 +1754,7 @@ function Test-RiseFirewallStep {
         'SetProfile' { $needed = @('Name', 'Enabled', 'DefaultInboundAction', 'DefaultOutboundAction') }
         'RemoveForeignRules' { $needed = @('Name', 'Except') }
         'RemoveRiseRules' { $needed = @('Name') }
+        'CreateKeyword' { $needed = @('Name', 'Keyword', 'Id', 'AutoResolve', 'Strict') }
         'CreateRule' {
             $needed = @('Name', 'DisplayName', 'Description', 'Direction', 'Action', 'Protocol',
                 'RemoteAddress', 'RemotePort', 'Service', 'Program', 'LocalUser', 'Profile', 'Enabled')
@@ -1611,6 +1767,20 @@ function Test-RiseFirewallStep {
         if ($names -cnotcontains $member) { throw "De stap $operation mist de eigenschap $member." }
     }
 
+    if ($operation -ceq 'CreateKeyword') {
+        if ([string] $Step.Id -cnotmatch $script:RiseKeywordIdPattern) { throw "CreateKeyword: het ID '$($Step.Id)' is geen GUID tussen accolades." }
+        if ([string] $Step.Keyword -cnotmatch '^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?\z') { throw "CreateKeyword: het trefwoord '$($Step.Keyword)' is geen hostnaam zonder jokerteken." }
+        if ([string] $Step.Name -cne [string] $Step.Keyword) { throw 'CreateKeyword: Name is het trefwoord zelf.' }
+        if ([string] $Step.AutoResolve -cne 'True') { throw 'CreateKeyword: AutoResolve is True (een host is een naam die Windows zelf omzet).' }
+        if ($Step.Strict -isnot [bool]) { throw 'CreateKeyword: Strict is true of false.' }
+    }
+    if ($operation -ceq 'CreateRule' -and $names -ccontains 'RemoteKeywordId') {
+        $keywordIds = @($Step.RemoteKeywordId)
+        if ($keywordIds.Count -gt 50) { throw 'CreateRule: een regel noemt hoogstens 50 trefwoorden.' }
+        foreach ($keywordId in $keywordIds) {
+            if ([string] $keywordId -cnotmatch $script:RiseKeywordIdPattern) { throw "CreateRule: het trefwoord-ID '$keywordId' is geen GUID tussen accolades." }
+        }
+    }
     if ($operation -ceq 'SetProfile') {
         if (@('Domain', 'Private', 'Public') -cnotcontains [string] $Step.Name) { throw 'SetProfile: Name is Domain, Private of Public.' }
         if (@('True', 'False') -cnotcontains [string] $Step.Enabled) { throw 'SetProfile: Enabled is True of False.' }
@@ -1662,9 +1832,20 @@ function Get-RiseFirewallStepText {
         'RemoveRiseRules' {
             return "Verwijder bestaande regels die met 'rise-' beginnen, zodat ze opnieuw worden gemaakt"
         }
+        'CreateKeyword' {
+            return "Maak trefwoord $($Step.Keyword) ($($Step.Id)): Windows zet de naam zelf om naar adressen (AutoResolve)"
+        }
         'CreateRule' {
             $remote = 'naar elk adres'
-            if (@($Step.RemoteAddress).Count -gt 0) { $remote = 'naar ' + (@($Step.RemoteAddress) -join ',') }
+            $remoteParts = New-Object System.Collections.Generic.List[string]
+            if (@($Step.RemoteAddress).Count -gt 0) { $remoteParts.Add((@($Step.RemoteAddress) -join ',')) }
+            $hostNames = Get-RiseStepList -Step $Step -Name 'Hosts'
+            if ((Get-RiseStepList -Step $Step -Name 'RemoteKeywordId').Count -gt 0) {
+                $keywordText = 'trefwoord'
+                if ($hostNames.Count -gt 0) { $keywordText = 'trefwoord ' + ($hostNames -join ',') }
+                $remoteParts.Add($keywordText)
+            }
+            if ($remoteParts.Count -gt 0) { $remote = 'naar ' + ($remoteParts -join ' en ') }
             $ports = 'op elke poort'
             if (@($Step.RemotePort).Count -gt 0) { $ports = 'op poort ' + (@($Step.RemotePort) -join ',') }
             $binding = 'voor elk programma'
@@ -1698,6 +1879,16 @@ function New-RiseFirewallBackend {
         RemoveRule = { param($Rule) $Rule | Remove-NetFirewallRule -ErrorAction Stop }
         DisableRule = { param($Rule) $Rule | Disable-NetFirewallRule -ErrorAction Stop }
         NewRule = { param([hashtable] $Parameters) New-NetFirewallRule @Parameters -ErrorAction Stop | Out-Null }
+        GetKeywords = {
+            Get-NetFirewallDynamicKeywordAddress -All -ErrorAction Stop | ForEach-Object {
+                [pscustomobject]@{ Id = [string] $_.Id; Keyword = [string] $_.Keyword; AutoResolve = [bool] $_.AutoResolve }
+            }
+        }
+        NewKeyword = {
+            param([string] $Id, [string] $Keyword)
+            New-NetFirewallDynamicKeywordAddress -Id $Id -Keyword $Keyword -AutoResolve $true -ErrorAction Stop | Out-Null
+        }
+        RemoveKeyword = { param([string] $Id) Remove-NetFirewallDynamicKeywordAddress -Id $Id -ErrorAction Stop }
         Export = { param([string] $Path) Invoke-RiseNetsh -Arguments @('advfirewall', 'export', $Path) }
         Import = { param([string] $Path) Invoke-RiseNetsh -Arguments @('advfirewall', 'import', $Path) }
         Discard = { param([string] $Path) if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop } }
@@ -1764,6 +1955,12 @@ function Invoke-RiseFirewallStep {
                 if ($rule.Name -like 'rise-*') { & $Backend.RemoveRule $rule }
             }
         }
+        'CreateKeyword' {
+            # Idempotent: een trefwoord met hetzelfde ID (een tweede keer toepassen) wordt eerst weggehaald.
+            $existing = @(& $Backend.GetKeywords | Where-Object { [string] $_.Id -ieq [string] $Step.Id })
+            foreach ($keyword in $existing) { & $Backend.RemoveKeyword ([string] $keyword.Id) }
+            & $Backend.NewKeyword ([string] $Step.Id) ([string] $Step.Keyword)
+        }
         'CreateRule' {
             $parameters = @{
                 Name = [string] $Step.Name
@@ -1776,6 +1973,8 @@ function Invoke-RiseFirewallStep {
             }
             if (-not [string]::IsNullOrEmpty([string] $Step.Description)) { $parameters.Description = [string] $Step.Description }
             if (@($Step.RemoteAddress).Count -gt 0) { $parameters.RemoteAddress = [string[]] @($Step.RemoteAddress) }
+            $keywordIds = Get-RiseStepList -Step $Step -Name 'RemoteKeywordId'
+            if ($keywordIds.Count -gt 0) { $parameters.RemoteDynamicKeywordAddresses = [string[]] $keywordIds }
             if (@($Step.RemotePort).Count -gt 0) { $parameters.RemotePort = [string[]] @($Step.RemotePort) }
             if (-not [string]::IsNullOrEmpty([string] $Step.Service)) { $parameters.Service = [string] $Step.Service }
             if (-not [string]::IsNullOrEmpty([string] $Step.Program)) { $parameters.Program = [string] $Step.Program }
@@ -1788,7 +1987,7 @@ function Invoke-RiseFirewallStep {
 
 # De codes van een mislukt toepassen van het plan. Ze komen als begin van de foutmelding terug ('code: uitleg'), zodat
 # apply-profile.ps1 er een afsluitcode van maakt en first-boot.ps1 een duidelijke reden in de staat zet.
-$script:RiseFirewallFailureCodes = @('firewall-agent-unreachable', 'firewall-dns-unreachable', 'firewall-apply-failed', 'firewall-rollback-failed')
+$script:RiseFirewallFailureCodes = @('firewall-agent-unreachable', 'firewall-dns-unreachable', 'firewall-apply-failed', 'firewall-rollback-failed', 'firewall-keyword-empty')
 
 function Get-RiseFirewallFailureCode {
     param([AllowNull()] [string] $Message)
@@ -1849,7 +2048,9 @@ function Restore-RiseFirewallSnapshot {
         [Parameter(Mandatory)] [hashtable] $Backend,
         [Parameter(Mandatory)] [string] $SnapshotPath,
         [Parameter(Mandatory)] [AllowEmptyCollection()] [string[]] $NamesBefore,
-        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $ProfilesBefore
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $ProfilesBefore,
+        [AllowEmptyCollection()] [string[]] $CreatedKeywordIds = @(),
+        [AllowEmptyCollection()] [string[]] $KeywordIdsBefore = @()
     )
 
     $problems = New-Object System.Collections.Generic.List[string]
@@ -1862,6 +2063,17 @@ function Restore-RiseFirewallSnapshot {
         }
     }
     catch { $problems.Add('opruimen: ' + (ConvertTo-RiseFirewallShortText -Text $_.Exception.Message -MaxLength 120)) }
+    # De trefwoorden die dit plan maakte en er voor de momentopname niet waren. Een trefwoord dat blijft staan is onschadelijk
+    # (geen regel verwijst er nog naar), dus een mislukte opruiming telt niet als een mislukt terugdraaien.
+    if ($CreatedKeywordIds.Count -gt 0 -and $Backend.ContainsKey('GetKeywords') -and $Backend.ContainsKey('RemoveKeyword')) {
+        try {
+            foreach ($keyword in @(& $Backend.GetKeywords)) {
+                $keywordId = ([string] $keyword.Id).ToUpperInvariant()
+                if ($CreatedKeywordIds -contains $keywordId -and $KeywordIdsBefore -notcontains $keywordId) { & $Backend.RemoveKeyword ([string] $keyword.Id) }
+            }
+        }
+        catch { Write-Verbose 'trefwoorden niet opgeruimd' }
+    }
     try {
         $now = @(& $Backend.GetProfiles)
         foreach ($before in $ProfilesBefore) {
@@ -1914,9 +2126,14 @@ function Invoke-RiseFirewallTransaction {
     $lines = New-Object System.Collections.Generic.List[string]
     $profilesBefore = @()
     $namesBefore = @()
+    $keywordIdsBefore = @()
+    $createdKeywordIds = @(@($Plan | Where-Object { [string] $_.Operation -ceq 'CreateKeyword' }) | ForEach-Object { ([string] $_.Id).ToUpperInvariant() })
     try {
         $profilesBefore = @(& $Backend.GetProfiles)
         $namesBefore = @(@(& $Backend.GetRules) | ForEach-Object { [string] $_.Name })
+        if ($createdKeywordIds.Count -gt 0 -and $Backend.ContainsKey('GetKeywords')) {
+            $keywordIdsBefore = @(@(& $Backend.GetKeywords) | ForEach-Object { ([string] $_.Id).ToUpperInvariant() })
+        }
         & $Backend.Export $SnapshotPath
     }
     catch {
@@ -1954,7 +2171,7 @@ function Invoke-RiseFirewallTransaction {
         return $lines.ToArray()
     }
 
-    $problems = @(Restore-RiseFirewallSnapshot -Backend $Backend -SnapshotPath $SnapshotPath -NamesBefore $namesBefore -ProfilesBefore $profilesBefore)
+    $problems = @(Restore-RiseFirewallSnapshot -Backend $Backend -SnapshotPath $SnapshotPath -NamesBefore $namesBefore -ProfilesBefore $profilesBefore -CreatedKeywordIds $createdKeywordIds -KeywordIdsBefore $keywordIdsBefore)
     if ($problems.Count -gt 0) {
         $failedProfiles = Open-RiseFirewallOutbound -Backend $Backend
         $reopened = 'uitgaand weer open'
@@ -1978,8 +2195,8 @@ function Invoke-RiseFirewallPlan {
     param(
         [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Plan,
         [switch] $Apply,
-        [ValidateSet('RemoveRiseRules', 'CreateRule', 'SkipRule', 'Warning')]
-        [ValidateCount(1, 4)]
+        [ValidateSet('RemoveRiseRules', 'CreateKeyword', 'CreateRule', 'SkipRule', 'Warning')]
+        [ValidateCount(1, 5)]
         [string[]] $OnlySteps,
         [scriptblock] $Verify,
         [string] $SnapshotPath
@@ -2034,5 +2251,7 @@ Export-ModuleMember -Function @(
     'Get-RiseEdgeFirewallRules',
     'Get-RiseFirewallPlan',
     'Invoke-RiseFirewallPlan',
+    'Get-RiseKeywordId',
+    'Get-RiseAddressConflict',
     'Resolve-RiseHostAddress'
 )

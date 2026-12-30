@@ -236,6 +236,11 @@ function Test-RisePack {
         param([string] $Code, [string] $Message)
         $violations.Add([pscustomobject]@{ Code = $Code; Message = $Message })
     }
+    $warnings = [System.Collections.Generic.List[object]]::new()
+    $warn = {
+        param([string] $Code, [string] $Message)
+        $warnings.Add([pscustomobject]@{ Code = $Code; Message = $Message })
+    }
 
     $json = if ($Pack -is [string]) { $Pack } else { $Pack | ConvertTo-Json -Depth 20 }
     try {
@@ -359,6 +364,17 @@ function Test-RisePack {
         }
         if ($ports.Count -eq 0) {
             & $add 'eindpunt-poorten' "Eindpunt '$hostName' noemt geen poorten."
+        }
+        # http en https zijn voor de VM-firewall TCP met een FQDN; tcp en udp vragen een enkel IPv4-adres. Een naam bij tcp of udp
+        # (bijvoorbeeld een licentieserver) blijft mogelijk, maar de centrale Azure Firewall Basic kan daar geen netwerkregel voor
+        # maken: FQDN in netwerkregels vraagt Azure Firewall Standard, een besluit van de eigenaar. Dat is een waarschuwing, geen fout.
+        $protocolName = ([string] (Get-RiseOptionalProperty -InputObject $endpoint -Name 'protocol' -Default '')).ToLowerInvariant()
+        $isIpv4Text = ($hostName -match '^[0-9]{1,3}(\.[0-9]{1,3}){3}$')
+        if (($protocolName -eq 'http' -or $protocolName -eq 'https') -and $isIpv4Text) {
+            & $add 'eindpunt-http-fqdn' "Eindpunt '$hostName' is een IPv4-adres bij $protocolName. http en https vragen een FQDN; het adres hoort bij tcp of udp."
+        }
+        if (($protocolName -eq 'tcp' -or $protocolName -eq 'udp') -and -not $isIpv4Text -and $hostName -notmatch '[*?]') {
+            & $warn 'eindpunt-naam-tcp-udp' "Eindpunt '$hostName' is een naam bij $protocolName. De VM-firewall staat het toe, maar de centrale Azure Firewall Basic kan er geen netwerkregel voor maken (een FQDN bij tcp of udp vraagt Azure Firewall Standard, een besluit van de eigenaar)."
         }
         foreach ($port in $ports) {
             if ($port -isnot [int] -and $port -isnot [long] -or $port -lt 1 -or $port -gt 65535) {
@@ -485,5 +501,6 @@ function Test-RisePack {
         Name = $name
         Valid = ($violations.Count -eq 0)
         Violations = @($violations)
+        Warnings = @($warnings)
     }
 }

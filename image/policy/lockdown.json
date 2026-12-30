@@ -323,6 +323,41 @@
         "reason": "WebDAV-dienst. De verbodslijst van applicatiecontrole weigert davsvc.dll en webclnt.dll; Microsoft raadt dan aan de dienst ook uit te zetten.",
         "source": "Learn windows/security/application-security/application-control/app-control-for-business/design/applications-that-can-bypass-appcontrol (voetnoot 3); image/policy/appcontrol/README.md",
         "evidence": "BRON"
+      },
+      {
+        "name": "wuauserv",
+        "reason": "Windows Update. De host doet geen updates: de build werkt Windows bij voor deze stap (de lus van Update-Windows.ps1) en het image wordt maandelijks opnieuw gebouwd. De dienst staat uit; het beleid (NoAutoUpdate, een dummy WUServer) blokkeert de rest.",
+        "source": "opdracht van de eigenaar (30 december 2026); windows.json (NoAutoUpdate, WUServer)",
+        "evidence": "AFGELEID",
+        "optional": true
+      },
+      {
+        "name": "UsoSvc",
+        "reason": "Update Orchestrator: start de scans en de herstarten van Windows Update. De host doet geen updates; de dienst staat uit. Microsoft beschrijft deze dienst niet voor dit gebruik.",
+        "source": "opdracht van de eigenaar (30 december 2026); notitie i3 par. 1.6 [OPEN]",
+        "evidence": "AANNAME",
+        "optional": true
+      },
+      {
+        "name": "WaaSMedicSvc",
+        "reason": "Windows Update Medic: kan de diensten van Windows Update herstellen als ze uitstaan. Het opstarttype is beschermd (alleen TrustedInstaller): lukt uitzetten niet, dan is dat een waarschuwing en geen fout. Of de dienst wuauserv of UsoSvc daarna weer aanzet, is NIET GEMETEN.",
+        "source": "opdracht van de eigenaar (30 december 2026); notitie i3 par. 1.6 [OPEN]",
+        "evidence": "AANNAME",
+        "optional": true
+      },
+      {
+        "name": "edgeupdate",
+        "reason": "Microsoft Edge Update (en de updates van WebView2). De beleidsregels van Edge Update gelden volgens de documentatie alleen voor een computer in een AD-domein en werken dus niet op een Entra-VM: daarom gaat de dienst uit.",
+        "source": "opdracht van de eigenaar (30 december 2026); Learn: Microsoft Edge Update policies",
+        "evidence": "BRON",
+        "optional": true
+      },
+      {
+        "name": "edgeupdatem",
+        "reason": "Microsoft Edge Update, de dienst voor onderhoud (medic). Zie edgeupdate.",
+        "source": "opdracht van de eigenaar (30 december 2026); Learn: Microsoft Edge Update policies",
+        "evidence": "BRON",
+        "optional": true
       }
     ],
     "keep": [
@@ -418,27 +453,15 @@
       },
       {
         "name": "BITS",
-        "reason": "Windows Update gebruikt hem tijdens de build. Updates tijdens het examen staan al uit via beleid.",
-        "source": "opdracht A2; windows.json (NoAutoUpdate)",
-        "evidence": "AFGELEID"
+        "reason": "Learn: het starttype van BITS hoort niet op Disabled te staan, want dat kan programma's breken die ermee bestanden overdragen. De dienst start alleen als er een taak is; zonder Windows Update, Edge Update en updates van Office maakt niets op de host er een. Hij blijft dus staan; de updates gaan uit bij de bron (beleid, diensten en taken).",
+        "source": "Learn: BITS Startup Type (win32/bits/bits-startup-type, bijgewerkt 11 maart 2025)",
+        "evidence": "BRON"
       },
       {
-        "name": "wuauserv",
-        "reason": "Windows Update tijdens de build. Updates tijdens het examen staan al uit via beleid.",
-        "source": "opdracht A2; windows.json (NoAutoUpdate)",
-        "evidence": "AFGELEID"
-      },
-      {
-        "name": "UsoSvc",
-        "reason": "Windows Update tijdens de build; Microsoft beschrijft deze dienst niet voor dit gebruik.",
-        "source": "notitie i3 par. 1.6 [OPEN]",
-        "evidence": "AANNAME"
-      },
-      {
-        "name": "WaaSMedicSvc",
-        "reason": "Windows Update tijdens de build; Microsoft beschrijft deze dienst niet voor dit gebruik.",
-        "source": "notitie i3 par. 1.6 [OPEN]",
-        "evidence": "AANNAME"
+        "name": "DoSvc",
+        "reason": "Delivery Optimization: het beleid DODownloadMode 99 (windows.json) zet peering en de cloudservice uit; de dienst zelf starten alleen de downloaders. Uitzetten van de dienst is niet nodig en niet gemeten, dus de dienst blijft staan.",
+        "source": "in-box ADMX DeliveryOptimization (DODownloadMode); windows.json",
+        "evidence": "BRON"
       },
       {
         "name": "Schedule",
@@ -465,6 +488,53 @@
         "evidence": "AANNAME"
       }
     ]
+  },
+  "scheduledTasks": {
+    "disable": [
+      {
+        "name": "\\MicrosoftEdgeUpdate*",
+        "reason": "De taken van Microsoft Edge Update (MicrosoftEdgeUpdateTaskMachineCore en MicrosoftEdgeUpdateTaskMachineUA). De host doet geen updates van Edge en WebView2: de beleidsregels van Edge Update werken niet op een Entra-VM, dus de taken gaan uit (en de diensten edgeupdate en edgeupdatem).",
+        "source": "opdracht van de eigenaar (30 december 2026); Learn: Microsoft Edge Update policies",
+        "evidence": "AFGELEID",
+        "optional": true
+      },
+      {
+        "name": "\\Microsoft\\Office\\Office Automatic Updates*",
+        "reason": "De taak 'Office Automatic Updates 2.0' van Click-to-Run. De updates staan al uit in de configuratie van de ODT (Updates Enabled FALSE); de taak gaat ook uit. De dienst ClickToRunSvc blijft staan.",
+        "source": "opdracht van de eigenaar (30 december 2026); image/packs/rise-office/pack.json (declares.scheduledTasks)",
+        "evidence": "AFGELEID",
+        "optional": true
+      },
+      {
+        "name": "\\Microsoft\\Office\\Office Feature Updates*",
+        "reason": "De taken 'Office Feature Updates' van Click-to-Run (ook de varianten voor de C2R-client en bij het aanmelden). Zie Office Automatic Updates.",
+        "source": "opdracht van de eigenaar (30 december 2026); image/packs/rise-office/pack.json (declares.scheduledTasks)",
+        "evidence": "AFGELEID",
+        "optional": true
+      },
+      {
+        "name": "\\Microsoft\\Windows\\WindowsUpdate\\*",
+        "reason": "De taken van Windows Update (Scheduled Start, sih en andere). De host doet geen updates. Een taak die beschermd is, geeft een waarschuwing en geen fout.",
+        "source": "opdracht van de eigenaar (30 december 2026)",
+        "evidence": "AANNAME",
+        "optional": true
+      },
+      {
+        "name": "\\Microsoft\\Windows\\UpdateOrchestrator\\*",
+        "reason": "De taken van de Update Orchestrator (Schedule Scan, Reboot, USO_UxBroker en andere). De host doet geen updates. Een taak die beschermd is, geeft een waarschuwing en geen fout.",
+        "source": "opdracht van de eigenaar (30 december 2026)",
+        "evidence": "AANNAME",
+        "optional": true
+      },
+      {
+        "name": "\\Microsoft\\Windows\\WaaSMedic\\*",
+        "reason": "De taken van Windows Update Medic (PerformRemediation). Ze zijn beschermd (TrustedInstaller): een waarschuwing en geen fout als het uitzetten niet lukt. Of Medic de diensten van Windows Update toch weer aanzet, is NIET GEMETEN.",
+        "source": "opdracht van de eigenaar (30 december 2026)",
+        "evidence": "AANNAME",
+        "optional": true
+      }
+    ],
+    "keep": []
   },
   "features": {
     "disable": [

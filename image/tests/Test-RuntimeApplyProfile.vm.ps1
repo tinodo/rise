@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
 . (Join-Path $PSScriptRoot 'Test-RuntimeContract.vm.ps1')
 Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseVm.psm1')
+Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RisePolicy.psm1')
 
 $applyScript = Join-Path $script:RuntimePayload 'scripts\apply-profile.ps1'
 $machinePol = 'Machine\Registry.pol'
@@ -27,7 +28,7 @@ function New-ApplyEnvironment {
         Active    = (Join-Path $workspace 'CiActive')
         Shell     = (Join-Path $root 'shell\RiseShell.exe')
         ShellHash = $shellHash
-        Seen      = @{ AppLocker = (New-Object System.Collections.Generic.List[string]); Xml = $null; Plans = (New-Object System.Collections.Generic.List[object]); Refresh = 0; Protected = (New-Object System.Collections.Generic.List[string]) }
+        Seen      = @{ AppLocker = (New-Object System.Collections.Generic.List[string]); Xml = $null; Plans = (New-Object System.Collections.Generic.List[object]); Refresh = 0; Protected = (New-Object System.Collections.Generic.List[string]); Tasks = (New-Object System.Collections.Generic.List[object]) }
     }
 }
 
@@ -48,11 +49,14 @@ function Invoke-Apply {
         [scriptblock] $Resolver,
         [scriptblock] $AppLockerRunner,
         [scriptblock] $FirewallApplier,
-        [scriptblock] $FirewallVerifier
+        [scriptblock] $FirewallVerifier,
+        [scriptblock] $KeywordHydrator,
+        [scriptblock] $TaskRegistrar
     )
     $seen = $Environment.Seen
     $seen.AppLocker.Clear()
     $seen.Plans.Clear()
+    $seen.Tasks.Clear()
     $seen.Protected = (New-Object System.Collections.Generic.List[string])
     if ($null -eq $Resolver) { $Resolver = { param($HostName) return '192.0.2.10' } }
     if ($null -eq $PathTester) { $PathTester = { param($Path, $Type) $true } }
@@ -69,6 +73,8 @@ function Invoke-Apply {
         }.GetNewClosure()
     }
     if ($null -eq $FirewallApplier) { $FirewallApplier = { param($Plan) $seen.Plans.Add($Plan) }.GetNewClosure() }
+    # De taak voor het vullen van de trefwoorden wordt nooit echt geregistreerd: de test legt vast wat het script zou registreren.
+    if ($null -eq $TaskRegistrar) { $TaskRegistrar = { param($Name, $TaskXml) $seen.Tasks.Add([pscustomobject]@{ Name = $Name; Xml = $TaskXml }) }.GetNewClosure() }
     $refresh = { $seen.Refresh++; return 0 }.GetNewClosure()
     $arguments = @{
         Root                 = $Environment.Root
@@ -84,9 +90,11 @@ function Invoke-Apply {
         PolicyRefresh        = $refresh
         AppLockerRunner      = $AppLockerRunner
         FirewallApplier      = $FirewallApplier
+        TaskRegistrar        = $TaskRegistrar
     }
     if ($RealProtector) { $arguments.Remove('PathProtector') }
     if ($null -ne $FirewallVerifier) { $arguments['FirewallVerifier'] = $FirewallVerifier }
+    if ($null -ne $KeywordHydrator) { $arguments['KeywordHydrator'] = $KeywordHydrator }
     if ($Apply) { $arguments['Apply'] = $true }
     if ($SkipUnresolved) { $arguments['SkipUnresolved'] = $true }
     $output = & $applyScript @arguments
@@ -224,8 +232,28 @@ Invoke-ImageTest -Name 'apply-profile: met -Apply worden de beleidsbestanden, Ap
         $wire = $expectedDetails | Where-Object { $_.name -eq 'rise-azure-wireserver' }
         Assert-Equal 'Outbound|Allow|TCP|168.63.129.16|80,32526|WindowsAzureGuestAgent|' ($wire.direction + '|' + $wire.action + '|' + $wire.protocol + '|' + (@($wire.remoteAddress) -join ',') + '|' + (@($wire.remotePort) -join ',') + '|' + $wire.service + '|' + $wire.program) 'regel gebonden aan een service'
         $edgeRule = $expectedDetails | Where-Object { $_.name -eq 'rise-edge-sites-1' }
-        Assert-Equal 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe|192.0.2.10|443' ($edgeRule.program + '|' + (@($edgeRule.remoteAddress) -join ',') + '|' + (@($edgeRule.remotePort) -join ',')) 'regel gebonden aan Edge, met het adres van de website'
+        Assert-Equal 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe||443|exam.example.nl' ($edgeRule.program + '|' + (@($edgeRule.remoteAddress) -join ',') + '|' + (@($edgeRule.remotePort) -join ',') + '|' + (@($edgeRule.remoteKeyword) -join ',')) 'regel gebonden aan Edge, met een trefwoord voor de website en geen vast adres'
         Assert-True ($null -eq $edgeRule.service -and $null -eq $wire.program) 'een lege binding is null'
+        $licenseRule = $expectedDetails | Where-Object { $_.name -eq 'rise-testapp-license' }
+        Assert-Equal 'license.example.nl' (@($licenseRule.remoteKeyword) -join ',') 'ook de licentiehost van het pakket is een trefwoord'
+        Assert-Equal 0 @($wire.remoteKeyword).Count 'een regel met een vast adres heeft geen trefwoord'
+
+        # De trefwoorden: een per host, met het vaste ID uit de hostnaam; de probe en de taak bij het opstarten lezen ze hier.
+        $expectedKeywords = @(($expectedJson | ConvertFrom-Json).keywords)
+        Assert-Equal 'exam.example.nl,license.example.nl' (($expectedKeywords | ForEach-Object { $_.host }) -join ',') 'trefwoorden op host gesorteerd'
+        foreach ($keyword in $expectedKeywords) {
+            Assert-Equal (Get-RiseKeywordId -HostName $keyword.host) $keyword.id ('het ID van ' + $keyword.host + ' volgt uit de hostnaam')
+            Assert-True ($keyword.strict -eq $false) ($keyword.host + ': niet strikt (geen eindpunt van het profiel)')
+        }
+        $createdKeywords = @($environment.Seen.Plans[0] | Where-Object { $_.Operation -ceq 'CreateKeyword' } | ForEach-Object { $_.Keyword })
+        Assert-Equal 'exam.example.nl,license.example.nl' ($createdKeywords -join ',') 'het plan maakt dezelfde trefwoorden'
+
+        # Na de firewall komt de taak die de adressen van de trefwoorden bij elke opstart opnieuw vult; ze wordt hier niet echt geregistreerd.
+        Assert-Equal 1 $environment.Seen.Tasks.Count 'een taak geregistreerd'
+        Assert-Equal 'RISE Firewall Prehydrate' $environment.Seen.Tasks[0].Name 'de naam van de taak'
+        $prehydratePath = Join-Path (Split-Path -Parent $applyScript) 'prehydrate-firewall.ps1'
+        Assert-True ($environment.Seen.Tasks[0].Xml.Contains([Security.SecurityElement]::Escape($prehydratePath))) 'de taak start prehydrate-firewall.ps1 uit de map van de scripts'
+        Assert-True ($environment.Seen.Tasks[0].Xml -match '<BootTrigger>' -and $environment.Seen.Tasks[0].Xml -match '<UserId>S-1-5-18</UserId>') 'bij het opstarten, als SYSTEM'
 
         $appliedJson = [IO.File]::ReadAllText((Join-Path $environment.Root 'state\applied-profile.json'))
         Assert-Equal 0 @(Test-JsonAgainstSchema -Json $appliedJson -SchemaFile 'applied-profile.schema.json').Count 'applied-profile.json volgens het schema'
@@ -721,6 +749,7 @@ Invoke-ImageTest -Name 'apply-profile: een mislukte firewall krijgt een eigen af
             @{ Message = 'firewall-dns-unreachable: dns=timeout (de firewall is teruggedraaid)'; Exit = 22; Code = 'firewall-dns-unreachable' },
             @{ Message = 'firewall-apply-failed: regel maken kan niet (de firewall is teruggedraaid)'; Exit = 23; Code = 'firewall-apply-failed' },
             @{ Message = 'firewall-rollback-failed: firewall-agent-unreachable (x); uitgaand weer open'; Exit = 24; Code = 'firewall-rollback-failed' },
+            @{ Message = 'firewall-keyword-empty: exam.example.nl=leeg (de firewall is teruggedraaid)'; Exit = 25; Code = 'firewall-keyword-empty' },
             @{ Message = 'firewall-kapot'; Exit = 1; Code = 'apply-profile-failed' },
             @{ Message = 'iets anders'; Exit = 1; Code = 'apply-profile-failed' }
         )
@@ -775,7 +804,30 @@ Invoke-ImageTest -Name 'apply-profile: de firewall krijgt het plan, de controle 
         $result = Invoke-Apply -Environment $environment -Apply -FirewallApplier $applier
         Assert-Equal 0 $result.Exit 'afsluitcode zonder eigen controle'
         Assert-True ($captured.Verify -is [scriptblock] -and $captured.Verify.ToString().Contains('Test-RiseAgentReachable')) 'de standaardcontrole roept Test-RiseAgentReachable aan'
+        Assert-True ($captured.Verify.ToString().Contains('Invoke-RiseKeywordVerification')) 'en daarna de controle van de trefwoorden (hun adressen vullen)'
         Assert-True ($captured.Verify.ToString().Contains('Write-RiseLog')) 'en schrijft de uitkomst in het logboek'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: de taak die de trefwoorden bij het opstarten vult wordt na de firewall geregistreerd; mislukt dat, dan is het profiel niet als toegepast vastgelegd' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $failing = { param($Name, $TaskXml) throw 'toegang geweigerd' }
+        $result = Invoke-Apply -Environment $environment -Apply -TaskRegistrar $failing
+        Assert-Equal 1 $result.Exit 'afsluitcode 1'
+        Assert-True ($result.Text -match 'stap prehydrate-task mislukt: toegang geweigerd') 'de melding noemt de stap en de reden'
+        Assert-True (Test-Path -LiteralPath (Join-Path $environment.Root 'state\firewall-expected.json')) 'de firewall zelf is wel toegepast en vastgelegd'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $environment.Root 'state\applied-profile.json'))) 'maar het profiel is niet als toegepast vastgelegd, dus de eerste start probeert het opnieuw'
+
+        # In een plan (zonder -Apply) wordt er niets geregistreerd en niets gemeld over de taak, behalve de regel in het plan.
+        Reset-ApplyOutputs -Environment $environment
+        $plan = Invoke-Apply -Environment $environment
+        Assert-Equal 0 $plan.Exit 'plan'
+        Assert-Equal 0 $environment.Seen.Tasks.Count 'geen taak geregistreerd in een plan'
+        Assert-True ($plan.Text -match 'Daarna de taak RISE Firewall Prehydrate') 'het plan noemt de taak'
     }
     finally {
         Remove-ApplyEnvironment -Environment $environment
@@ -813,6 +865,67 @@ Invoke-ImageTest -Name 'apply-profile: een toestemming voor SYSTEM en een inkome
         Assert-Equal 'rise-azure-wireserver:local-user' ((Test-RiseFirewallDetails -ExpectedDetails $details -ActualDetails $actual -Names $names).Differences -join ',') 'een regel die niet meer aan SYSTEM gebonden is, wijkt af'
         ($actual | Where-Object { $_.Name -eq 'rise-azure-wireserver' }).LocalUser = 'O:LSD:(A;;CC;;;WD)'
         Assert-Equal 'rise-azure-wireserver:local-user' ((Test-RiseFirewallDetails -ExpectedDetails $details -ActualDetails $actual -Names $names).Differences -join ',') 'een regel voor iedereen wijkt af'
+    }
+    finally {
+        Remove-ApplyEnvironment -Environment $environment
+    }
+}
+
+Invoke-ImageTest -Name 'apply-profile: het netwerk van het profiel wordt strikte regels aan de programma''s van de applicaties; zonder toestemming in het plafond is het profiel ongeldig' -Action {
+    $environment = New-ApplyEnvironment
+    try {
+        $profilePath = Join-Path $environment.Root 'state\profile.json'
+        $ceilingPath = Join-Path $environment.Root 'policy\ceiling.json'
+        $withNetwork = '{"schemaVersion":1,"profileId":"exam-net","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":["exam.example.nl"],"startPage":"https://exam.example.nl/start","network":{"endpoints":[' +
+        '{"name":"licentie","host":"93.184.216.34","protocol":"tcp","ports":[27000],"purpose":"license","apps":["rise-testapp"]},' +
+        '{"name":"dienst","host":"api.example.nl","protocol":"https","ports":[443],"purpose":"service","apps":["rise-testapp"]}]}}'
+        [IO.File]::WriteAllText($profilePath, $withNetwork, [Text.Encoding]::ASCII)
+        $resolver = { param($HostName) if ($HostName -eq 'api.example.nl') { return '93.184.216.34' }; return '192.0.2.10' }
+
+        # Het plafond van de testmap noemt examNetwork niet: dan zijn er geen eindpunten van het profiel toegestaan.
+        $result = Invoke-Apply -Environment $environment -Apply -Resolver $resolver
+        Assert-Equal 1 $result.Exit 'zonder examNetwork in het plafond: afsluitcode 1'
+        Assert-True ($result.Text -match 'FOUT: het profiel is ongeldig: network-not-allowed') ('de reden: ' + $result.Text)
+        Assert-Equal 0 $environment.Seen.Plans.Count 'de firewall is niet aangepast'
+
+        [IO.File]::WriteAllText($ceilingPath, '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl","docs.example.nl"],"examNetwork":{"profileEndpoints":"none"}}', [Text.Encoding]::ASCII)
+        $none = Invoke-Apply -Environment $environment -Apply -Resolver $resolver
+        Assert-True ($none.Exit -eq 1 -and $none.Text -match 'network-not-allowed') 'ook met profileEndpoints none'
+
+        [IO.File]::WriteAllText($ceilingPath, '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl","docs.example.nl"],"examNetwork":{"profileEndpoints":"allow"}}', [Text.Encoding]::ASCII)
+        $result = Invoke-Apply -Environment $environment -Apply -Resolver $resolver
+        Assert-Equal 0 $result.Exit ('met allow: ' + $result.Text)
+        $plan = $environment.Seen.Plans[0]
+        $rules = @($plan | Where-Object { $_.Operation -ceq 'CreateRule' })
+        Assert-Equal 'rise-azure-wireserver,rise-edge-sites-1,rise-net-dienst-1,rise-net-dienst-2,rise-net-licentie-1,rise-net-licentie-2,rise-testapp-license' (($rules | ForEach-Object { $_.Name }) -join ',') 'per eindpunt en per programma een regel'
+        $helper = 'C:\Program Files\RISE Testapp\helper\testhelper.exe'
+        $starter = 'C:\Program Files\RISE Testapp\testapp.exe'
+        foreach ($rule in @($rules | Where-Object { $_.Name -like 'rise-net-*' })) {
+            Assert-True ($rule.Program -ceq $helper -or $rule.Program -ceq $starter) ($rule.Name + ': gebonden aan het startbestand of een kindproces van de applicatie')
+            Assert-Equal 'Outbound|Allow|TCP' ($rule.Direction + '|' + $rule.Action + '|' + $rule.Protocol) ($rule.Name + ': uitgaand, toestaan, TCP')
+        }
+        $license = @($rules | Where-Object { $_.Name -eq 'rise-net-licentie-2' })[0]
+        Assert-Equal '93.184.216.34|27000|' ((@($license.RemoteAddress) -join ',') + '|' + (@($license.RemotePort) -join ',') + '|' + (@($license.RemoteKeywordId) -join ',')) 'een IPv4-adres is een vast adres, zonder trefwoord'
+        $service = @($rules | Where-Object { $_.Name -eq 'rise-net-dienst-2' })[0]
+        Assert-Equal '|443|1' ((@($service.RemoteAddress) -join ',') + '|' + (@($service.RemotePort) -join ',') + '|' + @($service.RemoteKeywordId).Count) 'een FQDN is een trefwoord, zonder vast adres'
+        $keywords = @($plan | Where-Object { $_.Operation -ceq 'CreateKeyword' })
+        $strictByHost = @{}
+        foreach ($keyword in $keywords) { $strictByHost[[string] $keyword.Keyword] = [bool] $keyword.Strict }
+        Assert-Equal 'api.example.nl=True,exam.example.nl=False,license.example.nl=False' (($strictByHost.Keys | Sort-Object | ForEach-Object { $_ + '=' + $strictByHost[$_] }) -join ',') 'alleen het trefwoord van een eindpunt van het profiel is strikt'
+
+        $expectedJson = [IO.File]::ReadAllText((Join-Path $environment.Root 'state\firewall-expected.json'))
+        Assert-Equal 0 @(Test-JsonAgainstSchema -Json $expectedJson -SchemaFile 'firewall-expected.schema.json').Count 'firewall-expected.json volgens het schema'
+        $expectedKeywords = @(($expectedJson | ConvertFrom-Json).keywords)
+        Assert-Equal 'api.example.nl=True,exam.example.nl=False,license.example.nl=False' (($expectedKeywords | ForEach-Object { $_.host + '=' + $_.strict }) -join ',') 'de trefwoorden en hun strengheid staan in de verwachte staat'
+
+        # Een host die bij het plan al naar een prive-adres wijst, is voor een eindpunt van het profiel een fout voordat er iets verandert.
+        Reset-ApplyOutputs -Environment $environment
+        $private = { param($HostName) return '10.1.2.3' }
+        $rejected = Invoke-Apply -Environment $environment -Apply -Resolver $private
+        Assert-Equal 1 $rejected.Exit 'een prive-adres bij een eindpunt van het profiel'
+        Assert-True ($rejected.Text -match 'stap firewall-plan mislukt') 'de stap staat in de melding'
+        Assert-Equal 0 $environment.Seen.Plans.Count 'de firewall is niet aangepast'
+        Assert-Equal 0 $environment.Seen.AppLocker.Count 'er is niets gewijzigd'
     }
     finally {
         Remove-ApplyEnvironment -Environment $environment

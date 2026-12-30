@@ -179,6 +179,62 @@
     },
     {
       "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU",
+      "name": "UseWUServer",
+      "type": "DWord",
+      "value": 1,
+      "note": "Windows Update gebruikt een eigen updateserver (WUServer), die hieronder nooit bestaat: een scan vindt niets. Nodig voor DoNotConnectToWindowsUpdateInternetLocations. In-box ADMX WindowsUpdate.admx (CorpWuURL) [BRON]. Werking op de VM NIET GEMETEN."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate",
+      "name": "WUServer",
+      "type": "String",
+      "value": "https://wsus.invalid",
+      "note": "Dummy-updateserver op een .invalid-naam (RFC 6761: lost nooit op): geen verkeer naar Microsoft Update en geen loopbackpoort die een student kan bezetten. Waarde van het beleid CorpWuURL in-box ADMX [BRON]; de keuze van de naam is [AFGELEID]; werking NIET GEMETEN."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate",
+      "name": "WUStatusServer",
+      "type": "String",
+      "value": "https://wsus.invalid",
+      "note": "Dummy-statusserver, dezelfde naam als WUServer (de ADMX vraagt beide). In-box ADMX WindowsUpdate.admx (CorpWuURL) [BRON]; werking NIET GEMETEN."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate",
+      "name": "DoNotConnectToWindowsUpdateInternetLocations",
+      "type": "DWord",
+      "value": 1,
+      "note": "Geen verbinding met openbare Windows Update-locaties, ook niet voor de Store (alleen met een eigen updateserver: WUServer). In-box ADMX WindowsUpdate.admx [BRON]. De Store werkt dan mogelijk niet meer: dat is bedoeld, NIET GEMETEN."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate",
+      "name": "SetDisableUXWUAccess",
+      "type": "DWord",
+      "value": 1,
+      "note": "Geen toegang tot de scanfuncties van Windows Update in de gebruikersinterface (beleid DisableUXWUAccess). In-box ADMX WindowsUpdate.admx [BRON]. Werking op de VM NIET GEMETEN."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows\\DeliveryOptimization",
+      "name": "DODownloadMode",
+      "type": "DWord",
+      "value": 99,
+      "note": "Delivery Optimization uit: 99 is alleen HTTP, geen peering en geen gebruik van de DO-clouddienst (100 is verouderd in Windows 11). In-box ADMX DeliveryOptimization.adml [BRON]. De dienst DoSvc gaat ook uit (lockdown.json)."
+    },
+    {
+      "scope": "machine",
+      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\DNSClient",
+      "name": "DoHPolicy",
+      "type": "DWord",
+      "value": 1,
+      "note": "DNS over HTTPS uit (1 is verboden in de in-box ADMX DnsClient.admx [BRON]): de FQDN-regels van de firewall (dynamic keywords) werken alleen met gewone DNS (Learn: Windows Firewall Dynamic Keywords [BRON]). Werking NIET GEMETEN."
+    },
+    {
+      "scope": "machine",
       "key": "SOFTWARE\\Policies\\Microsoft\\WindowsStore",
       "name": "AutoDownload",
       "type": "DWord",

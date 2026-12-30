@@ -24,7 +24,8 @@ function Test-AgainstSchema {
 function Get-AllItems {
     $items = New-Object System.Collections.Generic.List[object]
     foreach ($list in @(
-            $data.appx.remove, $data.appx.keep, $data.services.disable, $data.services.keep, $data.features.disable,
+            $data.appx.remove, $data.appx.keep, $data.services.disable, $data.services.keep, $data.scheduledTasks.disable, $data.scheduledTasks.keep,
+            $data.features.disable,
             $data.features.keep, $data.capabilities.remove, $data.capabilities.keep, $data.audit.checks,
             $data.audit.decisions, $data.userRights.set, $data.userRights.keep, $data.eventLogs.clear, $data.eventLogs.keep,
             $data.cleanup.tempFilePatterns, $data.cleanup.keep, $data.oneDrive.defaultUser.runValues)) {
@@ -106,6 +107,14 @@ Invoke-ImageTest -Name 'Gegevens: niets wat wordt verwijderd of uitgezet staat i
             Assert-True ($name -notmatch '[*?\[\]]') "$name bij $($pair[1]) heeft geen jokerteken"
         }
     }
+    # Geplande taken: patronen met jokertekens, dus de vergelijking met de lijst niet aanraken gaat twee kanten op.
+    $taskPatterns = Get-Names $data.scheduledTasks.disable
+    Assert-Equal $taskPatterns.Count @($taskPatterns | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique).Count 'geen dubbele patronen bij taken'
+    foreach ($keepName in (Get-Names $data.scheduledTasks.keep)) {
+        foreach ($pattern in $taskPatterns) {
+            Assert-True (-not (($pattern -like $keepName) -or ($keepName -like $pattern))) "de taak $keepName staat in niet aanraken en past bij $pattern"
+        }
+    }
     foreach ($item in @($data.cleanup.tempFilePatterns)) {
         Assert-True ($item.name -like '*rise*') "het patroon $($item.name) voor tijdelijke bestanden bevat rise"
     }
@@ -142,7 +151,7 @@ Invoke-ImageTest -Name 'Gegevens: afsluiten, afsluiten op afstand en uit een doc
 
 Invoke-ImageTest -Name 'Gegevens: de lijst niet aanraken noemt wat de opdracht noemt en alle diensten waaraan de firewall regels bindt' -Action {
     $keep = Get-Names $data.services.keep
-    foreach ($name in 'RdAgent', 'WindowsAzureGuestAgent', 'TermService', 'Dnscache', 'Dhcp', 'sppsvc', 'CryptSvc', 'AppIDSvc', 'gpsvc', 'EventLog', 'Winmgmt', 'BITS', 'wuauserv',
+    foreach ($name in 'RdAgent', 'WindowsAzureGuestAgent', 'TermService', 'Dnscache', 'Dhcp', 'sppsvc', 'CryptSvc', 'AppIDSvc', 'gpsvc', 'EventLog', 'Winmgmt', 'BITS', 'DoSvc',
         'WinRM', 'seclogon', 'RDAgentBootLoader', 'msiserver', 'Schedule', 'TrustedInstaller') {
         Assert-True ($keep -contains $name) "$name staat in de lijst niet aanraken"
     }
@@ -181,6 +190,41 @@ Invoke-ImageTest -Name 'Gegevens: de lijst om te verwijderen noemt wat de opdrac
     Assert-Equal 4 @($logs | Where-Object { $_ -like 'Microsoft-Windows-AppLocker/*' }).Count 'de vier AppLocker-logboeken'
     Assert-Equal 'Users\Default\NTUSER.DAT' $data.oneDrive.defaultUser.hive 'de Default-hive, relatief aan de systeemschijf'
     Assert-Equal 'OneDriveSetup' @($data.oneDrive.defaultUser.runValues)[0].name 'de Run-waarde van OneDrive'
+}
+
+Invoke-ImageTest -Name 'Gegevens: de host doet geen updates (diensten en taken van Windows Update, Edge Update en Office uit; BITS blijft volgens Learn) en elk punt dat mag mislukken is gemarkeerd' -Action {
+    $disable = @{}
+    foreach ($item in @($data.services.disable)) { $disable[[string] $item.name] = $item }
+    foreach ($name in 'wuauserv', 'UsoSvc', 'WaaSMedicSvc', 'edgeupdate', 'edgeupdatem') {
+        Assert-True ($disable.ContainsKey($name)) "$name gaat uit"
+        Assert-True ($null -ne $disable[$name].PSObject.Properties['optional'] -and $disable[$name].optional -eq $true) "$name heeft optional: een dienst die niet uit wil, laat de build niet falen"
+    }
+    Assert-True ($null -eq $data.services.disable[0].PSObject.Properties['optional']) 'WebClient heeft geen optional: dat blijft een fout'
+    Assert-True (-not $disable.ContainsKey('BITS') -and -not $disable.ContainsKey('DoSvc') -and -not $disable.ContainsKey('ClickToRunSvc')) 'BITS, Delivery Optimization en ClickToRunSvc gaan niet uit'
+    $bits = @($data.services.keep | Where-Object { $_.name -ceq 'BITS' })[0]
+    Assert-True ($bits.evidence -ceq 'BRON' -and $bits.source -match 'bits-startup-type' -and $bits.reason -match 'Disabled') 'BITS blijft met Learn als bron: het starttype hoort niet op Disabled'
+    Assert-True ($disable['WaaSMedicSvc'].reason -match 'NIET GEMETEN' -and $disable['WaaSMedicSvc'].evidence -ceq 'AANNAME') 'van WaaSMedicSvc is niet gemeten of hij de diensten weer aanzet'
+
+    $patterns = @($data.scheduledTasks.disable | ForEach-Object { [string] $_.name })
+    foreach ($pattern in '\MicrosoftEdgeUpdate*', '\Microsoft\Office\Office Automatic Updates*', '\Microsoft\Office\Office Feature Updates*', '\Microsoft\Windows\WindowsUpdate\*',
+        '\Microsoft\Windows\UpdateOrchestrator\*', '\Microsoft\Windows\WaaSMedic\*') {
+        Assert-True ($patterns -contains $pattern) "de taken $pattern gaan uit"
+    }
+    foreach ($item in @($data.scheduledTasks.disable)) {
+        Assert-True ($item.optional -eq $true) "$($item.name) heeft optional"
+        Assert-True (([string] $item.name).StartsWith('\')) "$($item.name) begint met een backslash"
+    }
+    Assert-Equal 0 @($data.scheduledTasks.keep).Count 'er is geen taak die bewust blijft'
+
+    # De taken die het pakket van Office zelf noemt: de updates gaan uit, de monitor van ClickToRun blijft.
+    $office = Get-Content -LiteralPath (Join-Path $imageRoot 'packs\rise-office\pack.json') -Raw | ConvertFrom-Json
+    $officeTasks = @($office.declares.scheduledTasks)
+    Assert-True ($officeTasks.Count -ge 5) 'het pakket noemt taken'
+    foreach ($task in $officeTasks) {
+        $hit = @($patterns | Where-Object { ([string] $task) -like $_ }).Count -gt 0
+        if ($task -match 'Updates') { Assert-True $hit "de taak $task gaat uit" }
+        if ($task -match 'Service Monitor') { Assert-True (-not $hit) "de taak $task blijft" }
+    }
 }
 
 Invoke-ImageTest -Name 'Gegevens: de lockdown herhaalt geen beleid en zet de opdrachtregel van procescreatie nergens aan' -Action {
@@ -308,6 +352,8 @@ Invoke-ImageTest -Name 'Script: de staat die het script in PowerShell 7 schrijft
             }
             GetService = { param($Name) $null }
             DisableService = { param($Name) $true }
+            GetScheduledTasks = { @() }
+            DisableScheduledTask = { param($Path, $Name) 'Disabled' }
             GetFeatures = { @() }
             DisableFeature = { param($Name) $false }
             GetCapabilities = { @() }
@@ -321,7 +367,7 @@ Invoke-ImageTest -Name 'Script: de staat die het script in PowerShell 7 schrijft
         $stateText = Get-Content -LiteralPath (Join-Path $root 'state\lockdown.json') -Raw
         Assert-True (Test-AgainstSchema $stateText 'lockdown-state.schema.json') 'de staat volgt het schema'
         $state = $stateText | ConvertFrom-Json
-        Assert-Equal 'appx-provisioned,appx-installed,onedrive,services,features,capabilities,audit,user-rights,temp-files,logs,state-empty,event-logs,remove-staging' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'de stappen'
+        Assert-Equal 'appx-provisioned,appx-installed,onedrive,services,tasks,features,capabilities,audit,user-rights,temp-files,logs,state-empty,event-logs,remove-staging' (@($state.steps | ForEach-Object { $_.name }) -join ',') 'de stappen'
         Assert-Equal 'SeShutdownPrivilege,SeUndockPrivilege' (@(($state.steps | Where-Object { $_.name -eq 'user-rights' })[0].changed) -join ',') 'de staat noemt de rechten die veranderden'
         Assert-Equal '*S-1-5-32-544,*S-1-5-19,*S-1-5-32-545' (@($global:LockdownDataTestRights['SeTimeZonePrivilege']) -join ',') 'de tijdzone is ongemoeid'
         Assert-True (-not (Test-Path -LiteralPath $staging)) 'de bouwmap is weg'

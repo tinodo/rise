@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'LiveGuard.ps1')
 Assert-LiveEnvironment
 . (Join-Path $PSScriptRoot '..\TestHelpers.ps1')
+. (Join-Path $PSScriptRoot 'LiveFirewallPlan.ps1')
 
 # Meet op de wegwerp-runner wat de transactie van de firewall echt doet (Invoke-RiseFirewallPlan met -Verify en -SnapshotPath):
 # de momentopname (netsh advfirewall export), uitgaand standaard dicht, de controle als SYSTEM, en het terugdraaien (netsh
@@ -375,7 +376,9 @@ function New-LiveKeepStep {
 function New-LiveClosingPlan {
     param($BasePlan, $ProfilesBefore)
     $plan = New-Object System.Collections.Generic.List[object]
-    foreach ($step in @($BasePlan)) {
+    # Deze test hangt niet af van de trefwoorden van Windows (een runner is geen Windows 11; Live-FirewallKeywords meet die): een regel met een host
+    # krijgt hier de adressen van de nepresolver als vaste adressen, zoals de plannen van voor de trefwoorden.
+    foreach ($step in @(ConvertTo-LiveLiteralPlan -Plan @($BasePlan) -Addresses $fakeAddresses)) {
         if (@('RemoveRiseRules', 'CreateRule') -ccontains [string] $step.Operation) { $plan.Add($step) }
     }
     $plan.Add((New-LiveKeepStep -Name 'rise-live-keep-1' -Address @('0.0.0.0-168.63.129.15')))

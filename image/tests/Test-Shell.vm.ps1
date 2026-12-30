@@ -393,6 +393,127 @@ try {
         Set-RootFile $root 'policy\ceiling.json' ('{"schemaVersion":1,' + $packs + ',"accessibility":["utilman"]}')
         Assert-Equal 'FAIL ceiling-invalid' (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).Output 'utilman in het plafond'
     }
+
+    # Het netwerk van het profiel (network.endpoints) en het veld examNetwork van het plafond: de shell mag nooit weigeren wat Test-RiseProfile aanneemt (dan wordt de VM nooit gereed: shellValidates)
+    # en geeft dezelfde redenen. Het plafond zonder examNetwork (een plafond van een oudere bouw) staat geen eindpunten toe.
+    Invoke-ImageTest -Name 'Shell en Test-RiseProfile geven dezelfde redenen over het netwerk van het profiel' -Action {
+        $ceilingJson = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"],"examNetwork":{"profileEndpoints":"allow"}}'
+        $ceiling = $ceilingJson | ConvertFrom-Json
+        $endpoint = { param($Name, $HostName, $Protocol, $Ports, $Purpose, $Apps) '{"name":"' + $Name + '","host":"' + $HostName + '","protocol":"' + $Protocol + '","ports":' + $Ports + ',"purpose":"' + $Purpose + '","apps":' + $Apps + '}' }
+        $good = '"rise-testapp"'
+        $many = (@(1..21 | ForEach-Object { & $endpoint ('ep' + ('{0:d2}' -f $_)) 'api.example.nl' 'https' '[443]' 'service' ('[' + $good + ']') }) -join ',')
+        $manyOk = (@(1..20 | ForEach-Object { & $endpoint ('ep' + ('{0:d2}' -f $_)) 'api.example.nl' 'https' '[443]' 'service' ('[' + $good + ']') }) -join ',')
+        $cases = @(
+            @{ Name = 'geen eindpunten'; Network = '{"endpoints":[]}'; Codes = '' },
+            @{ Name = 'https met een FQDN'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '[443]' 'service' "[$good]") + ']}'); Codes = '' },
+            @{ Name = 'http op poort 80 en 8080'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'http' '[80,8080]' 'service' "[$good]") + ']}'); Codes = '' },
+            @{ Name = 'tcp met een IPv4-adres'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '93.184.216.34' 'tcp' '[27000,27001]' 'license' "[$good]") + ']}'); Codes = '' },
+            @{ Name = 'udp met een IPv4-adres'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '93.184.216.34' 'udp' '[1234]' 'license' "[$good]") + ']}'); Codes = '' },
+            @{ Name = 'twintig eindpunten'; Network = ('{"endpoints":[' + $manyOk + ']}'); Codes = '' },
+            @{ Name = 'eenentwintig eindpunten'; Network = ('{"endpoints":[' + $many + ']}'); Codes = 'network-endpoint-count' },
+            @{ Name = 'tcp met een hostnaam'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' 'license.example.nl' 'tcp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-host-fqdn-tcp-udp' },
+            @{ Name = 'udp met een hostnaam'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' 'license.example.nl' 'udp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-host-fqdn-tcp-udp' },
+            @{ Name = 'https met een IPv4-adres'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' '93.184.216.34' 'https' '[443]' 'service' "[$good]") + ']}'); Codes = 'network-host-fqdn' },
+            @{ Name = 'jokerteken'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' '*.example.nl' 'https' '[443]' 'service' "[$good]") + ']}'); Codes = 'network-host-fqdn' },
+            @{ Name = 'hoofdletters in de host'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'Api.example.nl' 'https' '[443]' 'service' "[$good]") + ']}'); Codes = 'network-host-fqdn' },
+            @{ Name = 'host zonder punt'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'localhost' 'https' '[443]' 'service' "[$good]") + ']}'); Codes = 'network-host-fqdn' },
+            @{ Name = 'een blok in plaats van een adres'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '93.184.216.0/24' 'tcp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-host-ipv4' },
+            @{ Name = 'een octet boven 255'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '300.1.1.1' 'tcp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-host-ipv4' },
+            @{ Name = 'een voorloopnul'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '01.2.3.4' 'tcp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-host-ipv4' },
+            @{ Name = 'privenetwerk 10'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '10.1.2.3' 'tcp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-address-private' },
+            @{ Name = 'privenetwerk 172.16'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '172.31.255.255' 'tcp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-address-private' },
+            @{ Name = 'net buiten 172.16/12 is openbaar'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '172.32.0.1' 'tcp' '[27000]' 'license' "[$good]") + ']}'); Codes = '' },
+            @{ Name = 'privenetwerk 192.168'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '192.168.1.1' 'udp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-address-private' },
+            @{ Name = 'gedeeld bereik 100.64'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '100.100.1.1' 'tcp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-address-private' },
+            @{ Name = 'loopback'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '127.0.0.1' 'tcp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-address-loopback' },
+            @{ Name = 'link-local'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '169.254.1.1' 'tcp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-address-link-local' },
+            @{ Name = 'de metadata-service'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '169.254.169.254' 'tcp' '[80]' 'license' "[$good]") + ']}'); Codes = 'network-address-platform' },
+            @{ Name = 'de WireServer'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '168.63.129.16' 'tcp' '[80]' 'license' "[$good]") + ']}'); Codes = 'network-address-platform' },
+            @{ Name = 'multicast'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '224.0.0.1' 'udp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-address-multicast' },
+            @{ Name = 'gereserveerd 240'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '240.0.0.1' 'tcp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-address-reserved' },
+            @{ Name = 'documentatiebereik'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '192.0.2.10' 'tcp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-address-reserved' },
+            @{ Name = 'het adres 0.0.0.0'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '0.0.0.0' 'tcp' '[27000]' 'license' "[$good]") + ']}'); Codes = 'network-address-reserved' },
+            @{ Name = 'beheerpoort 3389'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '[443,3389]' 'service' "[$good]") + ']}'); Codes = 'network-endpoint-port-forbidden' },
+            @{ Name = 'poort 53 en 445'; Network = ('{"endpoints":[' + (& $endpoint 'licentie' '93.184.216.34' 'tcp' '[53,445]' 'license' "[$good]") + ']}'); Codes = 'network-endpoint-port-forbidden' },
+            @{ Name = 'geen poorten'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '[]' 'service' "[$good]") + ']}'); Codes = 'network-endpoint-ports' },
+            @{ Name = 'negen poorten'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '[1,2,3,4,5,6,7,8,9]' 'service' "[$good]") + ']}'); Codes = 'network-endpoint-ports' },
+            @{ Name = 'poort 0'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '[0]' 'service' "[$good]") + ']}'); Codes = 'network-endpoint-ports' },
+            @{ Name = 'poort 65536'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '[65536]' 'service' "[$good]") + ']}'); Codes = 'network-endpoint-ports' },
+            @{ Name = 'poort als tekst'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '["443"]' 'service' "[$good]") + ']}'); Codes = 'network-endpoint-ports' },
+            @{ Name = 'poort met een breuk'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '[443.5]' 'service' "[$good]") + ']}'); Codes = 'network-endpoint-ports' },
+            @{ Name = 'dubbele poort'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '[443,443]' 'service' "[$good]") + ']}'); Codes = 'network-endpoint-ports' },
+            @{ Name = 'poorten geen lijst'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '443' 'service' "[$good]") + ']}'); Codes = 'network-endpoint-ports' },
+            @{ Name = 'onbekend protocol'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'ftp' '[21]' 'service' "[$good]") + ']}'); Codes = 'network-endpoint-protocol' },
+            @{ Name = 'protocol met hoofdletters'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'HTTPS' '[443]' 'service' "[$good]") + ']}'); Codes = 'network-endpoint-protocol' },
+            @{ Name = 'onbekend doel'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '[443]' 'overig' "[$good]") + ']}'); Codes = 'network-endpoint-purpose' },
+            @{ Name = 'naam met hoofdletter'; Network = ('{"endpoints":[' + (& $endpoint 'Dienst' 'api.example.nl' 'https' '[443]' 'service' "[$good]") + ']}'); Codes = 'network-endpoint-name' },
+            @{ Name = 'naam van een teken'; Network = ('{"endpoints":[' + (& $endpoint 'd' 'api.example.nl' 'https' '[443]' 'service' "[$good]") + ']}'); Codes = 'network-endpoint-name' },
+            @{ Name = 'dezelfde naam twee keer'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '[443]' 'service' "[$good]") + ',' + (& $endpoint 'dienst' 'api2.example.nl' 'https' '[443]' 'service' "[$good]") + ']}'); Codes = 'network-endpoint-duplicate' },
+            @{ Name = 'geen applicaties'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '[443]' 'service' '[]') + ']}'); Codes = 'network-endpoint-apps' },
+            @{ Name = 'een applicatie die niet in het profiel staat'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '[443]' 'service' '["calc"]') + ']}'); Codes = 'network-app-not-in-profile' },
+            @{ Name = 'een applicatie dubbel'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '[443]' 'service' "[$good,$good]") + ']}'); Codes = 'network-endpoint-apps' },
+            @{ Name = 'een applicatie-id met hoofdletters'; Network = ('{"endpoints":[' + (& $endpoint 'dienst' 'api.example.nl' 'https' '[443]' 'service' '["Rise-Testapp"]') + ']}'); Codes = 'network-endpoint-apps' },
+            @{ Name = 'een onbekende eigenschap van een eindpunt'; Network = '{"endpoints":[{"name":"dienst","host":"api.example.nl","protocol":"https","ports":[443],"purpose":"service","apps":["rise-testapp"],"path":"C:\\x.exe"}]}'; Codes = 'network-endpoint-property' },
+            @{ Name = 'een eindpunt zonder velden'; Network = '{"endpoints":[{}]}'; Codes = 'network-endpoint-apps,network-endpoint-name,network-endpoint-ports,network-endpoint-protocol,network-endpoint-purpose' },
+            @{ Name = 'een eindpunt dat geen object is'; Network = '{"endpoints":[5]}'; Codes = 'network-endpoint-type' },
+            @{ Name = 'network zonder endpoints'; Network = '{}'; Codes = 'network-endpoints-type' },
+            @{ Name = 'endpoints geen lijst'; Network = '{"endpoints":"x"}'; Codes = 'network-endpoints-type' },
+            @{ Name = 'network met een extra eigenschap'; Network = '{"endpoints":[],"extra":1}'; Codes = 'network-property' },
+            @{ Name = 'network is een lijst'; Network = '[]'; Codes = 'network-type' },
+            @{ Name = 'network is tekst'; Network = '"x"'; Codes = 'network-type' },
+            @{ Name = 'network is null'; Network = 'null'; Codes = 'network-type' }
+        )
+        $root = New-ShellRoot
+        Set-RootFile $root 'policy\ceiling.json' $ceilingJson
+        foreach ($case in $cases) {
+            $profileJson = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":[],"network":' + $case.Network + '}'
+            Set-RootFile $root 'state\profile.json' $profileJson
+            $shell = Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)
+            $shellCodes = @()
+            if ($shell.ExitCode -ne 0) { $shellCodes = @(($shell.Output -replace '\AFAIL ', '') -split ',' | Where-Object { $_ -like 'network-*' } | Sort-Object -Unique) }
+            $module = Test-RiseProfile -Profile ($profileJson | ConvertFrom-Json) -Ceiling $ceiling
+            $moduleCodes = @($module.Reasons | Where-Object { $_ -like 'network-*' } | Sort-Object -Unique)
+            Assert-Equal $case.Codes ($moduleCodes -join ',') ('Test-RiseProfile: ' + $case.Name)
+            Assert-Equal $case.Codes ($shellCodes -join ',') ('RiseShell.exe --validate: ' + $case.Name + ' (' + $shell.Output + ')')
+            Assert-Equal ([bool] $module.Valid) ($shell.ExitCode -eq 0) ('hetzelfde oordeel: ' + $case.Name)
+            foreach ($detail in @($module.Details)) { Assert-True ($detail -cmatch '\A[\x20-\x7e]{1,160}\z') ('de uitleg is korte ASCII: ' + $detail) }
+        }
+    }
+
+    Invoke-ImageTest -Name 'Shell en Test-RiseProfile: eindpunten in het profiel mogen alleen als het plafond examNetwork.profileEndpoints allow noemt' -Action {
+        $packs = '"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":["exam.example.nl"]'
+        $withEndpoint = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":[],"network":{"endpoints":[{"name":"dienst","host":"api.example.nl","protocol":"https","ports":[443],"purpose":"service","apps":["rise-testapp"]}]}}'
+        $withoutEndpoint = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":[],"network":{"endpoints":[]}}'
+        $plain = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":[]}'
+        $cases = @(
+            @{ Name = 'allow met een eindpunt'; ExamNetwork = ',"examNetwork":{"profileEndpoints":"allow"}'; Profile = $withEndpoint; Valid = $true; Output = 'OK profile=x apps=1' },
+            @{ Name = 'none met een eindpunt'; ExamNetwork = ',"examNetwork":{"profileEndpoints":"none"}'; Profile = $withEndpoint; Valid = $false; Output = 'FAIL network-not-allowed' },
+            @{ Name = 'zonder examNetwork met een eindpunt'; ExamNetwork = ''; Profile = $withEndpoint; Valid = $false; Output = 'FAIL network-not-allowed' },
+            @{ Name = 'none zonder eindpunten'; ExamNetwork = ',"examNetwork":{"profileEndpoints":"none"}'; Profile = $withoutEndpoint; Valid = $true; Output = 'OK profile=x apps=1' },
+            @{ Name = 'zonder examNetwork en zonder eindpunten'; ExamNetwork = ''; Profile = $withoutEndpoint; Valid = $true; Output = 'OK profile=x apps=1' },
+            @{ Name = 'zonder examNetwork en zonder network'; ExamNetwork = ''; Profile = $plain; Valid = $true; Output = 'OK profile=x apps=1' },
+            @{ Name = 'allow zonder network'; ExamNetwork = ',"examNetwork":{"profileEndpoints":"allow"}'; Profile = $plain; Valid = $true; Output = 'OK profile=x apps=1' },
+            @{ Name = 'examNetwork is tekst'; ExamNetwork = ',"examNetwork":"allow"'; Profile = $plain; Valid = $false; Output = 'FAIL ceiling-invalid' },
+            @{ Name = 'examNetwork is leeg'; ExamNetwork = ',"examNetwork":{}'; Profile = $plain; Valid = $false; Output = 'FAIL ceiling-invalid' },
+            @{ Name = 'examNetwork is null'; ExamNetwork = ',"examNetwork":null'; Profile = $plain; Valid = $false; Output = 'FAIL ceiling-invalid' },
+            @{ Name = 'examNetwork is een lijst'; ExamNetwork = ',"examNetwork":["allow"]'; Profile = $plain; Valid = $false; Output = 'FAIL ceiling-invalid' },
+            @{ Name = 'profileEndpoints is een boolean'; ExamNetwork = ',"examNetwork":{"profileEndpoints":true}'; Profile = $plain; Valid = $false; Output = 'FAIL ceiling-invalid' },
+            @{ Name = 'profileEndpoints met hoofdletters'; ExamNetwork = ',"examNetwork":{"profileEndpoints":"Allow"}'; Profile = $plain; Valid = $false; Output = 'FAIL ceiling-invalid' },
+            @{ Name = 'profileEndpoints onbekende waarde'; ExamNetwork = ',"examNetwork":{"profileEndpoints":"yes"}'; Profile = $plain; Valid = $false; Output = 'FAIL ceiling-invalid' },
+            @{ Name = 'examNetwork met een extra eigenschap'; ExamNetwork = ',"examNetwork":{"profileEndpoints":"allow","extra":1}'; Profile = $plain; Valid = $false; Output = 'FAIL ceiling-invalid' }
+        )
+        $root = New-ShellRoot
+        foreach ($case in $cases) {
+            $ceilingJson = '{"schemaVersion":1,' + $packs + $case.ExamNetwork + '}'
+            Set-RootFile $root 'policy\ceiling.json' $ceilingJson
+            Set-RootFile $root 'state\profile.json' $case.Profile
+            $shell = Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)
+            $module = Test-RiseProfile -Profile ($case.Profile | ConvertFrom-Json) -Ceiling ($ceilingJson | ConvertFrom-Json)
+            Assert-Equal $case.Valid ([bool] $module.Valid) ('Test-RiseProfile: ' + $case.Name + ': ' + ($module.Reasons -join ','))
+            Assert-Equal $case.Valid ($shell.ExitCode -eq 0) ('RiseShell.exe --validate: ' + $case.Name + ': ' + $shell.Output)
+            Assert-Equal $case.Output $shell.Output ('uitvoer van de shell: ' + $case.Name)
+        }
+    }
 }
 finally {
     Remove-RuntimeWorkspace -Path $workspace

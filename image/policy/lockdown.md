@@ -85,6 +85,12 @@ Blijven staan, met reden: Rekenmachine, Kladblok, Paint, Windows Terminal en Med
 - Hyper-V, `VirtualMachinePlatform`, `HypervisorPlatform`, `NetFx*` en Defender blijven staan, zodat Trusted Launch, VBS en geheugenintegriteit (HVCI) niet breken. Dat is een aanname.
 - Een onderdeel dat een herstart vraagt, wordt gemeld (`restartNeeded` in de staat). De lockdown herstart niet.
 
+### Updates van de host: diensten en geplande taken uit
+
+Hosts doen nooit zelf updates (besluit van de eigenaar, 30 december 2026): een proces bouwt het image opnieuw en werkt het bij; de bouw-VM mag vóór de lockdown en het vastleggen wel updaten (Windows Update in de bouw), maar een gebouwd image niet meer. De lockdown zet daarom uit (`services.disable` en de sectie `scheduledTasks` in `lockdown.json`): de diensten `wuauserv`, `UsoSvc`, `WaaSMedicSvc`, `edgeupdate` en `edgeupdatem`, en de geplande taken van Edge Update (`\MicrosoftEdgeUpdate*`), van de updates van Office (`\Microsoft\Office\Office Automatic Updates*` en `Office Feature Updates*`), van Windows Update, de Update Orchestrator en WaaSMedic. Een item met `optional: true` is een poging: bestaat het niet of weigert Windows het (WaaSMedic is beschermd), dan is dat een waarschuwing (`skipped`) en geen fout; zonder `optional` is een mislukking een fout. Het beleid erbij staat in `image/policy/registry` (`NoAutoUpdate`, een dummy-updateserver, Delivery Optimization uit, Defender zonder bronnen voor handtekeningen). De probe-check `hostUpdatesOff` controleert het (`image/payload/README.md`).
+
+Bewust niet uitgezet: `BITS` (Learn: het opstarttype hoort niet op Disabled) en `DoSvc` (Delivery Optimization gaat uit met het beleid `DODownloadMode`). De beleidsinstellingen van Edge Update staan in de documentatie als alleen voor een AD-domein; of ze op een Entra-VM werken, is niet gemeten (proef 7). Daarom gaan ook de diensten en de taken van Edge Update uit. NIET GEMETEN: of WaaSMedic de diensten later weer aanzet, en wat de uitgezette taken en diensten op een echte bouw-VM veranderen (de samenvatting noemt alleen waarschuwingen).
+
 ### Gebruikersrechten (afsluiten en het token van de student)
 
 Ontwerp, besluit 2: studenten mogen de VM niet afsluiten of herstarten; het recht om de computer af te sluiten is voor hen verwijderd. `NoClose` in `shell.json` verbergt alleen de knop. Het recht zelf stond nergens in de repository: de codereview wees daarop. Dit deel van de lockdown neemt het af.
@@ -101,7 +107,7 @@ Ontwerp, besluit 2: studenten mogen de VM niet afsluiten of herstarten; het rech
 
 ### Niet aanraken
 
-Diensten: `RdAgent`, `RDAgentBootLoader`, `WindowsAzureGuestAgent`, `WindowsAzureTelemetryService`, `WinRM`, `seclogon`, `TermService`, `Dnscache`, `Dhcp`, `sppsvc`, `CryptSvc`, `AppIDSvc`, `gpsvc`, `EventLog`, `Winmgmt`, `BITS`, `wuauserv`, `UsoSvc`, `WaaSMedicSvc`, `Schedule`, `msiserver`, `TrustedInstaller` en `vmic*`. Waarom, staat per dienst in `lockdown.json`. De drie belangrijkste redenen: de verborgen laatste stap van Image Builder wacht op de Azure-agent en heeft WinRM nodig (notitie i5 par. 3; alleen bij `aib`), en de bouwmethode `vm` stuurt de VM tot het vastleggen aan met Run Command, dus met de Azure-agent; de firewallregels van `image/policy/firewall/base.json` zijn aan diensten gebonden; `AppIDSvc` moet kunnen draaien voor AppLocker. Een test controleert dat elke dienst waaraan de firewall een regel bindt, in deze lijst staat.
+Diensten: `RdAgent`, `RDAgentBootLoader`, `WindowsAzureGuestAgent`, `WindowsAzureTelemetryService`, `WinRM`, `seclogon`, `TermService`, `Dnscache`, `Dhcp`, `sppsvc`, `CryptSvc`, `AppIDSvc`, `gpsvc`, `EventLog`, `Winmgmt`, `BITS`, `DoSvc`, `Schedule`, `msiserver`, `TrustedInstaller` en `vmic*`. (`wuauserv`, `UsoSvc` en `WaaSMedicSvc` gaan uit: zie 'Updates van de host'.) Waarom, staat per dienst in `lockdown.json`. De drie belangrijkste redenen: de verborgen laatste stap van Image Builder wacht op de Azure-agent en heeft WinRM nodig (notitie i5 par. 3; alleen bij `aib`), en de bouwmethode `vm` stuurt de VM tot het vastleggen aan met Run Command, dus met de Azure-agent; de firewallregels van `image/policy/firewall/base.json` zijn aan diensten gebonden; `AppIDSvc` moet kunnen draaien voor AppLocker. Een test controleert dat elke dienst waaraan de firewall een regel bindt, in deze lijst staat.
 
 ## Auditbeleid: de keuze
 

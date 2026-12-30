@@ -16,13 +16,16 @@
 #         niet-beheerders   %SystemRoot%\System32\GroupPolicyUsers\S-1-5-32-545\User\Registry.pol
 #      Elke laag krijgt een gpt.ini met de extensielijst van het register; zonder die lijst past de engine niets toe.
 #      Daarna een beleidsverversing voor de computer (gpupdate /target:computer /force)
-#   5. de firewall, als een transactie en als laatste: eerst alle toestaanregels (de regels van base, van de pakketten en
-#      van de websites van het profiel), dan de vreemde regels weg, en pas daarna uitgaand en inkomend standaard dicht.
-#      Daarna een controle als SYSTEM (TCP 80 en 32526 naar de WireServer en een naam oplossen); de namen van de
-#      verwachte regels komen in state\firewall-expected.json. Mislukt een stap of de controle, dan draait het script
+#   5. de firewall, als een transactie en als laatste: eerst de trefwoorden (elke host in een regel is een trefwoord met AutoResolve: Windows
+#      zet de adressen zelf in na een DNS-antwoord), dan alle toestaanregels (de regels van base, van de pakketten, van de websites van het
+#      profiel en de eindpunten in het netwerk van het profiel), dan de vreemde regels weg, en pas daarna uitgaand en inkomend standaard dicht.
+#      Daarna een controle als SYSTEM (TCP 80 en 32526 naar de WireServer, een naam oplossen en de adressen van alle trefwoorden vullen); de namen van de
+#      verwachte regels en de trefwoorden komen in state\firewall-expected.json. Mislukt een stap of de controle, dan draait het script
 #      de firewall terug naar de momentopname van voor stap 5 (state\firewall-before.wfw): de VM blijft bereikbaar.
 #      Afsluitcodes: 21 firewall-agent-unreachable, 22 firewall-dns-unreachable, 23 firewall-apply-failed,
-#      24 firewall-rollback-failed (het terugzetten mislukte; uitgaand is dan toch open gezet); 1 voor elke andere fout
+#      24 firewall-rollback-failed (het terugzetten mislukte; uitgaand is dan toch open gezet), 25 firewall-keyword-empty (een trefwoord
+#      kreeg geen adres, of een adres dat niet mag); 1 voor elke andere fout
+#   5b. de taak 'RISE Firewall Prehydrate' (prehydrate-firewall.ps1, bij elke opstart): Windows wist de adressen van de trefwoorden bij een herstart
 #   6. vastleggen dat dit profiel is toegepast (state\applied-profile.json)
 # Zonder -Apply is dit een plan: het script leest alleen, schrijft op wat het zou doen en wijzigt niets.
 # -SkipUnresolved laat het plan hosts zonder adres overslaan (de VM blijft dan dicht voor die host). Standaard is
@@ -44,7 +47,9 @@ param(
     [scriptblock] $PolicyRefresh,
     [scriptblock] $AppLockerRunner,
     [scriptblock] $FirewallApplier,
-    [scriptblock] $FirewallVerifier
+    [scriptblock] $FirewallVerifier,
+    [scriptblock] $KeywordHydrator,
+    [scriptblock] $TaskRegistrar
 )
 
 $ErrorActionPreference = 'Stop'
@@ -119,13 +124,16 @@ function Invoke-ApplyProfile {
         $profilePacks = [string[]] @((Get-RisePropertyBox $profile 'packs').Value | ForEach-Object { [string] $_ })
         $profileApps = [string[]] @((Get-RisePropertyBox $profile 'apps').Value | ForEach-Object { [string] $_ })
         $profileSites = [string[]] @((Get-RisePropertyBox $profile 'sites').Value | ForEach-Object { [string] $_ })
+        $profileNetwork = (Get-RisePropertyBox $profile 'network').Value
+        $networkText = 'geen'
+        if ($null -ne $profileNetwork) { $networkText = '' + @((Get-RisePropertyBox $profileNetwork 'endpoints').Value).Count + ' eindpunten' }
         $profileAccessibility = Get-RiseProfileAccessibility -Profile $profile
         $startPage = Get-RiseProfileStartPage -Profile $profile
         $startText = 'geen'
         if ($null -ne $startPage) { $startText = $startPage }
         $accessibilityText = 'geen'
         if ($profileAccessibility.Count -gt 0) { $accessibilityText = ($profileAccessibility -join ',') }
-        Add-Line ('profiel ' + $profileId + ': pakketten ' + ($profilePacks -join ',') + '; applicaties ' + ($profileApps -join ',') + '; websites ' + ($profileSites -join ',') + '; startpagina ' + $startText + '; toegankelijkheid ' + $accessibilityText)
+        Add-Line ('profiel ' + $profileId + ': pakketten ' + ($profilePacks -join ',') + '; applicaties ' + ($profileApps -join ',') + '; websites ' + ($profileSites -join ',') + '; startpagina ' + $startText + '; toegankelijkheid ' + $accessibilityText + '; netwerk ' + $networkText)
 
         $step = 'apps'
         $resolved = Resolve-RiseProfileApps -Profile $profile -Ceiling $ceiling
@@ -178,9 +186,10 @@ function Invoke-ApplyProfile {
         $plan = @()
         $expectedNames = @()
         $expectedRules = @()
+        $expectedKeywords = @()
         $planFailure = $null
         try {
-            $rules = Get-RiseFirewallRulesForProfile -PolicyRoot $policyRoot -Resolved $resolved -Packs $profilePacks -Sites $profileSites
+            $rules = Get-RiseFirewallRulesForProfile -PolicyRoot $policyRoot -Resolved $resolved -Packs $profilePacks -Sites $profileSites -Network $profileNetwork
             $resolver = $Resolver
             if ($null -eq $resolver) { $resolver = { param($HostName) Resolve-RiseHostAddress -HostName $HostName } }
             $planArguments = @{ Rules = $rules; Resolver = $resolver }
@@ -188,6 +197,7 @@ function Invoke-ApplyProfile {
             $plan = @(Get-RiseFirewallPlan @planArguments)
             $expectedNames = Get-RiseExpectedFirewallNames -Plan $plan
             $expectedRules = Get-RiseExpectedFirewallRules -Plan $plan
+            $expectedKeywords = Get-RiseExpectedFirewallKeywords -Plan $plan
         }
         catch {
             if ($Apply) { throw }
@@ -197,9 +207,10 @@ function Invoke-ApplyProfile {
             Add-Line ('WAARSCHUWING: het firewallplan is niet te maken: ' + $planFailure)
         }
         else {
-            Add-Line ('- firewall: plan met ' + $plan.Count + ' stappen; verwachte regels: ' + ($expectedNames -join ','))
+            Add-Line ('- firewall: plan met ' + $plan.Count + ' stappen; verwachte regels: ' + ($expectedNames -join ',') + '; trefwoorden (hosts die Windows zelf omzet): ' + $expectedKeywords.Count)
             foreach ($line in @(Invoke-RiseFirewallPlan -Plan $plan)) { Add-Line ('    ' + $line) }
-            Add-Line '  Met -Apply: eerst een momentopname van de firewall, dan deze stappen (uitgaand en inkomend gaat als laatste dicht), dan een controle als SYSTEM (TCP 80 en 32526 naar de WireServer en een naam oplossen). Mislukt een stap of de controle, dan wordt de momentopname teruggezet en blijft de VM bereikbaar (afsluitcode 21 tot 24).'
+            Add-Line '  Met -Apply: eerst een momentopname van de firewall, dan deze stappen (uitgaand en inkomend gaat als laatste dicht), dan een controle als SYSTEM (TCP 80 en 32526 naar de WireServer, een naam oplossen en de adressen van de trefwoorden vullen). Mislukt een stap of de controle, dan wordt de momentopname teruggezet en blijft de VM bereikbaar (afsluitcode 21 tot 25).'
+            Add-Line '  Daarna de taak RISE Firewall Prehydrate (bij elke opstart; Windows wist de adressen van de trefwoorden bij een herstart).'
         }
 
         $step = 'appcontrol'
@@ -295,13 +306,24 @@ function Invoke-ApplyProfile {
             if ($expectedNames.Count -lt 1) { throw 'firewall-expected-empty' }
             $verify = $FirewallVerifier
             if ($null -eq $verify) {
+                # De controle als SYSTEM: de agent moet de WireServer bereiken en een naam oplossen, en daarna moeten de adressen van alle trefwoorden gevuld zijn
+                # (anders geldt een regel voor een host niet en staat de VM dicht voor die host). De sluiting (GetNewClosure) legt de lijst en de provider vast.
+                $keywordList = $expectedKeywords
+                $keywordHydrator = $KeywordHydrator
                 $verify = {
                     $result = Test-RiseAgentReachable
                     $level = 'INFO'
                     if (-not $result.Ok) { $level = 'ERROR' }
                     Write-RiseLog -Message ('firewall: controle als SYSTEM: ' + $result.Detail) -Level $level
-                    return $result
-                }
+                    if (-not $result.Ok) { return $result }
+                    $verification = @{ Keywords = $keywordList }
+                    if ($null -ne $keywordHydrator) { $verification['Hydrator'] = $keywordHydrator }
+                    $keywordResult = Invoke-RiseKeywordVerification @verification
+                    $keywordLevel = 'INFO'
+                    if (-not $keywordResult.Ok) { $keywordLevel = 'ERROR' }
+                    Write-RiseLog -Message ('firewall: trefwoorden: ' + $keywordResult.Detail) -Level $keywordLevel
+                    return $keywordResult
+                }.GetNewClosure()
             }
             $applied = @()
             if ($null -ne $FirewallApplier) { $applied = @(& $FirewallApplier $plan $verify) }
@@ -312,8 +334,17 @@ function Invoke-ApplyProfile {
                     time          = (Format-RiseTime)
                     rules         = [string[]] $expectedNames
                     details       = @($expectedRules)
+                    keywords      = [object[]] @($expectedKeywords)
                 })
-            Write-RiseLog -Message ('firewall toegepast: ' + $expectedNames.Count + ' regels')
+            Write-RiseLog -Message ('firewall toegepast: ' + $expectedNames.Count + ' regels, ' + $expectedKeywords.Count + ' trefwoorden')
+
+            # Windows wist de adressen van de trefwoorden bij een herstart: een taak vult ze bij elke opstart opnieuw (prehydrate-firewall.ps1).
+            $step = 'prehydrate-task'
+            $taskXml = New-RiseFirewallPrehydrateTaskXml -ScriptPath (Join-Path $PSScriptRoot 'prehydrate-firewall.ps1')
+            $taskArguments = @{ TaskName = 'RISE Firewall Prehydrate'; Xml = $taskXml; Apply = $true }
+            if ($null -ne $TaskRegistrar) { $taskArguments['Registrar'] = $TaskRegistrar }
+            [void] (Register-RiseFirstBootTask @taskArguments)
+            Write-RiseLog -Message 'taak RISE Firewall Prehydrate geregistreerd'
         }
 
         $step = 'record'

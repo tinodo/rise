@@ -33,6 +33,11 @@
             "description": "Waarom deze instelling er staat en waar de waarde vandaan komt.",
             "type": "string",
             "maxLength": 300
+          },
+          "group": {
+            "description": "Optioneel: de naam van een groep instellingen die de build kan weglaten. Zonder deze eigenschap geldt de instelling altijd. Nu: defender-definitions-off (de instellingen die het bijwerken van de definities van Microsoft Defender Antivirus uitzetten; de build laat ze weg met hostUpdates.defenderDefinitions true).",
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{1,40}$"
           }
         }
       }

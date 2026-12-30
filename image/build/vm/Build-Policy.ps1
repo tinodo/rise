@@ -166,7 +166,15 @@ function Read-BuildConfig {
     }
     $sortedAccessibility = $accessibilityList.ToArray()
     [System.Array]::Sort($sortedAccessibility, [System.StringComparer]::Ordinal)
-    return [pscustomobject]@{ Packs = $packs; Sites = $uniqueSites.ToArray(); Mode = $mode; DenyBase = $denyBase; AllowList = $allowList; Accessibility = $sortedAccessibility }
+    # De hosts doen geen updates (hostUpdates, standaard niets); alleen de definities van Microsoft Defender Antivirus zijn een keuze.
+    $hostUpdates = Get-Member2 $config 'hostUpdates' $null
+    $defenderDefinitions = Get-Member2 $hostUpdates 'defenderDefinitions' $false
+    if ($defenderDefinitions -isnot [bool]) { throw 'config-host-updates: hostUpdates.defenderDefinitions is true of false.' }
+    # Het netwerk per examen: mag een profiel eigen eindpunten noemen (network.endpoints)? Standaard allow; de keuze komt in ceiling.json.
+    $examNetwork = Get-Member2 $config 'examNetwork' $null
+    $profileEndpoints = [string] (Get-Member2 $examNetwork 'profileEndpoints' 'allow')
+    if ($profileEndpoints -cne 'allow' -and $profileEndpoints -cne 'none') { throw ('config-exam-network: examNetwork.profileEndpoints is allow of none, niet ' + $profileEndpoints) }
+    return [pscustomobject]@{ Packs = $packs; Sites = $uniqueSites.ToArray(); Mode = $mode; DenyBase = $denyBase; AllowList = $allowList; Accessibility = $sortedAccessibility; DefenderDefinitions = [bool] $defenderDefinitions; ProfileEndpoints = $profileEndpoints }
 }
 
 function Get-PackProgram {
@@ -205,8 +213,14 @@ function New-PackFirewallRules {
     foreach ($endpoint in $endpoints) {
         $endpointIndex++
         $hostName = ([string] $endpoint.host).ToLowerInvariant()
-        $protocol = ([string] $endpoint.protocol).ToUpperInvariant()
-        if ($protocol -cne 'TCP' -and $protocol -cne 'UDP') { throw ('pack-endpoint-protocol: ' + $PackName + ' eindpunt ' + $endpointIndex) }
+        # http en https zijn voor de VM-firewall TCP: het protocol van het eindpunt zegt de centrale firewall welke regel het wordt.
+        $protocolName = ([string] $endpoint.protocol).ToLowerInvariant()
+        if (@('http', 'https', 'tcp', 'udp') -cnotcontains $protocolName) { throw ('pack-endpoint-protocol: ' + $PackName + ' eindpunt ' + $endpointIndex) }
+        if (($protocolName -ceq 'http' -or $protocolName -ceq 'https') -and $hostName -match '\A[0-9]{1,3}(\.[0-9]{1,3}){3}\z') {
+            throw ('pack-endpoint-host: ' + $PackName + ' eindpunt ' + $endpointIndex + ': http en https vragen een FQDN, geen IPv4-adres.')
+        }
+        $protocol = 'TCP'
+        if ($protocolName -ceq 'udp') { $protocol = 'UDP' }
         $purpose = [string] (Get-Member2 $endpoint 'purpose' '')
         $description = ('Eindpunt van ' + $PackName + ': ' + $purpose)
         if ($description.Length -gt 200) { $description = $description.Substring(0, 200) }
@@ -603,18 +617,22 @@ function Invoke-BuildPolicy {
 
     # 7. Het lokale groepsbeleid: de vaste instellingen van de build, per laag. De Edge-sites en de startpagina komen
     # niet uit de build maar uit het profiel bij de eerste start.
-    $settings = @(Get-RiseRegistrySettings -Directory (Join-Path $sourceRoot 'registry'))
+    $skipGroups = @()
+    if ($config.DefenderDefinitions) { $skipGroups = @('defender-definitions-off') }
+    $settings = @(Get-RiseRegistrySettings -Directory (Join-Path $sourceRoot 'registry') -SkipGroup $skipGroups)
     foreach ($scope in 'machine', 'nonadmin') {
         $written = ConvertTo-RiseRegistryPol -Settings $settings -Scope $scope -Path (Join-Path $policyRoot ('gpo\' + $scope + '\Registry.pol'))
         if ($written.Entries -lt 1) { throw ('policy-empty-' + $scope + ': de laag ' + $scope + ' heeft geen instellingen.') }
         Write-Line ('- Registry.pol ' + $scope + ': ' + $written.Entries + ' instellingen')
     }
+    if ($config.DefenderDefinitions) { Write-Line '- hostUpdates.defenderDefinitions is true: de instellingen die het bijwerken van de definities van Microsoft Defender Antivirus uitzetten, staan niet in het beleid.' }
 
-    # 8. Het plafond (de hulpmiddelen voor toegankelijkheid staan er alleen in als de configuratie er een noemt)
+    # 8. Het plafond (de hulpmiddelen voor toegankelijkheid staan er alleen in als de configuratie er een noemt; examNetwork staat er altijd in)
     $ceilingPacks = @()
     foreach ($item in $packs) { $ceilingPacks += , ([ordered]@{ name = $item.Name; apps = @($item.Apps) }) }
     $ceiling = [ordered]@{ schemaVersion = 1; packs = @($ceilingPacks); sites = @($config.Sites) }
     if ($config.Accessibility.Count -gt 0) { $ceiling['accessibility'] = @($config.Accessibility) }
+    $ceiling['examNetwork'] = [ordered]@{ profileEndpoints = [string] $config.ProfileEndpoints }
     Write-TextFile -Path (Join-Path $policyRoot 'ceiling.json') -Text ((ConvertTo-JsonText -Value $ceiling) + "`n")
 
     # 9. Het manifest: alles onder policy\ en de shell, met de SHA-256 van elk bestand

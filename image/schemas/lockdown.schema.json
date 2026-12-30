@@ -79,6 +79,16 @@
         "keep": { "$ref": "#/definitions/itemList" }
       }
     },
+    "scheduledTasks": {
+      "description": "Optioneel: geplande taken die de lockdown uitzet. De naam is een pad met de naam van de taak, met jokertekens (bijvoorbeeld \\Microsoft\\Windows\\UpdateOrchestrator\\*); de vergelijking negeert hoofdletters.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["disable", "keep"],
+      "properties": {
+        "disable": { "$ref": "#/definitions/itemList" },
+        "keep": { "$ref": "#/definitions/itemList" }
+      }
+    },
     "features": {
       "type": "object",
       "additionalProperties": false,
@@ -204,7 +214,11 @@
           "name": { "type": "string", "minLength": 1, "maxLength": 120 },
           "reason": { "$ref": "#/definitions/reason" },
           "source": { "$ref": "#/definitions/source" },
-          "evidence": { "$ref": "#/definitions/evidence" }
+          "evidence": { "$ref": "#/definitions/evidence" },
+          "optional": {
+            "description": "Alleen bij services.disable en scheduledTasks.disable: true betekent dat een mislukking (bijvoorbeeld een beschermde dienst of taak) een waarschuwing is en geen fout. Het punt komt dan in skipped van de stap, met de reden. De probe (hostUpdatesOff) controleert de kern van de updates van de host toch: een image dat die niet uit heeft, wordt niet gereed.",
+            "type": "boolean"
+          }
         }
       }
     }

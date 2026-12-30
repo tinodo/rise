@@ -344,6 +344,158 @@ Invoke-ImageTest -Name 'Plafond: Test-RiseCeiling weigert wat niet klopt' -Actio
     }
 }
 
+Invoke-ImageTest -Name 'Plafond: examNetwork.profileEndpoints staat eindpunten in het profiel toe (allow) of niet (none, of zonder het veld)' -Action {
+    $head = '{"schemaVersion":1,"packs":[],"sites":[]'
+    Assert-True (Test-RiseCeiling -Ceiling ($head + ',"examNetwork":{"profileEndpoints":"allow"}}' | ConvertFrom-Json)).Valid 'allow'
+    Assert-True (Test-RiseCeiling -Ceiling ($head + ',"examNetwork":{"profileEndpoints":"none"}}' | ConvertFrom-Json)).Valid 'none'
+    Assert-True (Test-RiseCeiling -Ceiling ($head + '}' | ConvertFrom-Json)).Valid 'zonder het veld (een plafond van een oudere bouw)'
+    foreach ($bad in ',"examNetwork":"allow"', ',"examNetwork":{}', ',"examNetwork":null', ',"examNetwork":["allow"]', ',"examNetwork":{"profileEndpoints":true}',
+        ',"examNetwork":{"profileEndpoints":"Allow"}', ',"examNetwork":{"profileEndpoints":"yes"}', ',"examNetwork":{"profileEndpoints":null}', ',"examNetwork":{"profileEndpoints":"allow","extra":1}') {
+        $check = Test-RiseCeiling -Ceiling ($head + $bad + '}' | ConvertFrom-Json)
+        Assert-True (-not $check.Valid) ('weigert ' + $bad)
+        Assert-True ($check.Reasons -contains 'ceiling-exam-network') ('met de code ceiling-exam-network voor ' + $bad)
+    }
+    Assert-Equal 'allow' (Get-RiseExamNetworkMode -Ceiling ($head + ',"examNetwork":{"profileEndpoints":"allow"}}' | ConvertFrom-Json)) 'allow'
+    Assert-Equal 'none' (Get-RiseExamNetworkMode -Ceiling ($head + ',"examNetwork":{"profileEndpoints":"none"}}' | ConvertFrom-Json)) 'none'
+    Assert-Equal 'none' (Get-RiseExamNetworkMode -Ceiling ($head + '}' | ConvertFrom-Json)) 'zonder het veld geldt none'
+    Assert-Equal 'none' (Get-RiseExamNetworkMode -Ceiling $null) 'zonder plafond geldt none'
+    Assert-Equal 'none' (Get-RiseExamNetworkMode -Ceiling ($head + ',"examNetwork":{"profileEndpoints":"Allow"}}' | ConvertFrom-Json)) 'een waarde die geen allow is, geldt als none'
+}
+
+Invoke-ImageTest -Name 'Netwerk van het profiel: de details zijn korte ASCII-zinnen met het eindpunt erin; een hostnaam bij tcp of udp noemt Azure Firewall Standard; de redenen zijn korte codes' -Action {
+    $allow = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":[],"examNetwork":{"profileEndpoints":"allow"}}'
+    $none = '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":[]}'
+    $head = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":[],"network":{"endpoints":['
+    $license = '{"name":"licentie","host":"license.example.nl","protocol":"tcp","ports":[27000],"purpose":"license","apps":["rise-testapp"]}'
+    $result = Test-RiseProfile -Profile ($head + $license + ']}}' | ConvertFrom-Json) -Ceiling ($allow | ConvertFrom-Json)
+    Assert-True (-not $result.Valid) 'een hostnaam bij tcp is ongeldig'
+    Assert-Equal 'network-host-fqdn-tcp-udp' ($result.Reasons -join ',') 'alleen die reden'
+    Assert-True ($result.Details[0] -match 'licentie' -and $result.Details[0] -match 'Azure Firewall Standard' -and $result.Details[0] -match 'besluit van de eigenaar') ('de uitleg noemt het eindpunt, Standard en de eigenaar: ' + $result.Details[0])
+
+    $manyProblems = '{"name":"dienst","host":"10.0.0.5","protocol":"tcp","ports":[3389,443,443,0],"purpose":"overig","apps":["calc","rise-testapp"]}'
+    $result = Test-RiseProfile -Profile ($head + $manyProblems + ']}}' | ConvertFrom-Json) -Ceiling ($allow | ConvertFrom-Json)
+    foreach ($code in 'network-address-private', 'network-endpoint-port-forbidden', 'network-endpoint-ports', 'network-endpoint-purpose', 'network-app-not-in-profile') {
+        Assert-True ($result.Reasons -contains $code) ('de reden ' + $code + ' (kreeg ' + ($result.Reasons -join ',') + ')')
+    }
+    foreach ($code in $result.Reasons) { Assert-True ($code -cmatch '\A[a-z0-9-]{1,48}\z') ('een korte code: ' + $code) }
+    foreach ($detail in $result.Details) { Assert-True ($detail -cmatch '\A[\x20-\x7e]{1,160}\z') ('een korte ASCII-zin: ' + $detail) }
+    Assert-True (@($result.Details | Where-Object { $_ -match 'dienst' -and $_ -match '10\.0\.0\.5' }).Count -ge 1) 'de uitleg bij het adres noemt het eindpunt en het adres'
+
+    $good = '{"name":"dienst","host":"api.example.nl","protocol":"https","ports":[443],"purpose":"service","apps":["rise-testapp"]}'
+    Assert-True (Test-RiseProfile -Profile ($head + $good + ']}}' | ConvertFrom-Json) -Ceiling ($allow | ConvertFrom-Json)).Valid 'een geldig eindpunt met allow'
+    $refused = Test-RiseProfile -Profile ($head + $good + ']}}' | ConvertFrom-Json) -Ceiling ($none | ConvertFrom-Json)
+    Assert-Equal 'network-not-allowed' ($refused.Reasons -join ',') 'zonder toestemming in het plafond'
+    Assert-True (Test-RiseProfile -Profile ($head + ']}}' | ConvertFrom-Json) -Ceiling ($none | ConvertFrom-Json)).Valid 'zonder eindpunten is een plafond zonder toestemming geen probleem'
+    $otherReasons = Get-ProfileReasons ($head + $good + ']}}') $none
+    Assert-Equal 0 @($otherReasons | Where-Object { $_ -ne 'network-not-allowed' }).Count 'verder niets mis'
+    # Het eindpunt kan alleen apps van het profiel binden; een profiel zonder apps kan geen netwerk hebben.
+    $noApps = '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"network":{"endpoints":[' + $good + ']}}'
+    Assert-True ((Get-ProfileReasons $noApps $allow) -contains 'network-app-not-in-profile') 'een eindpunt voor een applicatie die niet in het profiel staat'
+    Assert-Equal 'network-type' ((Get-ProfileReasons '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"network":null}' $allow) -join ',') 'network is null'
+    Assert-Equal 'unknown-property' ((Get-ProfileReasons '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"Network":{"endpoints":[]}}' $allow) -join ',') 'hoofdletters in de naam van network'
+
+    # Get-RiseIpv4AddressClass: de klassen en de randen van de bereiken.
+    foreach ($case in @(
+            @('168.63.129.16', 'platform'), @('169.254.169.254', 'platform'), @('169.254.0.1', 'link-local'), @('127.255.255.254', 'loopback'),
+            @('10.255.255.255', 'private'), @('172.16.0.0', 'private'), @('172.31.255.255', 'private'), @('192.168.0.1', 'private'), @('100.64.0.0', 'private'), @('100.127.255.255', 'private'),
+            @('224.0.0.1', 'multicast'), @('239.255.255.255', 'multicast'), @('240.0.0.1', 'reserved'), @('255.255.255.255', 'reserved'), @('0.1.2.3', 'reserved'),
+            @('192.0.2.1', 'reserved'), @('198.51.100.7', 'reserved'), @('203.0.113.9', 'reserved'), @('198.18.0.1', 'reserved'), @('198.19.255.255', 'reserved'))) {
+        $class = Get-RiseIpv4AddressClass -Address $case[0]
+        Assert-True ($null -ne $class -and $class.Class -ceq $case[1]) ($case[0] + ' is ' + $case[1])
+    }
+    foreach ($publicAddress in '93.184.216.34', '8.8.8.8', '172.15.255.255', '172.32.0.0', '100.63.255.255', '100.128.0.0', '198.17.255.255', '198.20.0.0', '11.0.0.1', '223.255.255.255') {
+        Assert-True ($null -eq (Get-RiseIpv4AddressClass -Address $publicAddress)) ($publicAddress + ' is een openbaar adres')
+    }
+}
+
+Invoke-ImageTest -Name 'Netwerk van het profiel: Get-RiseProfileNetworkRules maakt per eindpunt en per programma een strikte regel, nooit aan elk programma' -Action {
+    $workspace = New-RuntimeWorkspace
+    try {
+        [void] (New-RuntimeRoot -Path $workspace -WithProfile)
+        Set-RiseRoot -Path $workspace
+        $ceiling = Read-RiseJson -Path (Get-RisePath -Name CeilingFile)
+        $profileObject = '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":[],"network":{"endpoints":[' +
+        '{"name":"dienst","host":"api.example.nl","protocol":"https","ports":[8443,443],"purpose":"service","apps":["rise-testapp"]},' +
+        '{"name":"web","host":"www.example.nl","protocol":"http","ports":[80],"purpose":"service","apps":["rise-testapp"]},' +
+        '{"name":"licentie","host":"93.184.216.34","protocol":"tcp","ports":[27000],"purpose":"license","apps":["rise-testapp"]},' +
+        '{"name":"stream","host":"93.184.216.35","protocol":"udp","ports":[5000],"purpose":"service","apps":["rise-testapp"]}]}}' | ConvertFrom-Json
+        $resolved = Resolve-RiseProfileApps -Profile $profileObject -Ceiling $ceiling
+        Assert-True $resolved.Ok ('opgelost: ' + ($resolved.Errors -join ','))
+        $rules = Get-RiseProfileNetworkRules -Network $profileObject.network -Resolved $resolved
+        Assert-Equal 8 $rules.Count 'vier eindpunten en twee programma''s (het startbestand en het kindproces): acht regels'
+        Assert-Equal 'rise-net-dienst-1,rise-net-dienst-2,rise-net-web-1,rise-net-web-2,rise-net-licentie-1,rise-net-licentie-2,rise-net-stream-1,rise-net-stream-2' (($rules | ForEach-Object { $_.name }) -join ',') 'de namen: rise-net-<naam>-<n>'
+        $helper = 'C:\Program Files\RISE Testapp\helper\testhelper.exe'
+        $starter = 'C:\Program Files\RISE Testapp\testapp.exe'
+        foreach ($rule in $rules) {
+            Assert-True ($rule.program -ceq $helper -or $rule.program -ceq $starter) ($rule.name + ' is gebonden aan een programma van de applicatie')
+            Assert-Equal 'Allow|Outbound|True' ($rule.action + '|' + $rule.direction + '|' + $rule.strict) ($rule.name + ': toestaan, uitgaand, strikt')
+            Assert-True ($rule.description -cmatch '\A[\x20-\x7e]{1,200}\z') ($rule.name + ': de omschrijving is ASCII')
+        }
+        $dienst = $rules[0]
+        Assert-Equal 'TCP|api.example.nl|443,8443' ($dienst.protocol + '|' + ($dienst.hosts -join ',') + '|' + ($dienst.remotePorts -join ',')) 'https wordt TCP met een host en gesorteerde poorten'
+        Assert-True ($null -eq $dienst.PSObject.Properties['remoteAddresses']) 'een host geeft geen vast adres'
+        $web = $rules[2]
+        Assert-Equal 'TCP|www.example.nl|80' ($web.protocol + '|' + ($web.hosts -join ',') + '|' + ($web.remotePorts -join ',')) 'http wordt ook TCP'
+        $license = $rules[4]
+        Assert-Equal 'TCP|93.184.216.34|27000' ($license.protocol + '|' + ($license.remoteAddresses -join ',') + '|' + ($license.remotePorts -join ',')) 'tcp met een IPv4-adres: een vast adres, geen host'
+        Assert-True ($null -eq $license.PSObject.Properties['hosts']) 'een adres geeft geen host'
+        $stream = $rules[6]
+        Assert-Equal 'UDP|93.184.216.35|5000' ($stream.protocol + '|' + ($stream.remoteAddresses -join ',') + '|' + ($stream.remotePorts -join ',')) 'udp blijft UDP'
+
+        # De regels gaan door het plan van RisePolicy (de vorm die het verwacht) en geven strikte trefwoorden voor de hosts.
+        Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RisePolicy.psm1')
+        $plan = @(Get-RiseFirewallPlan -Rules $rules -Resolver { param($HostName) return '93.184.216.34' })
+        Assert-Equal 8 @($plan | Where-Object { $_.Operation -ceq 'CreateRule' }).Count 'het plan maakt acht regels'
+        Assert-Equal 'api.example.nl=True,www.example.nl=True' ((@($plan | Where-Object { $_.Operation -ceq 'CreateKeyword' }) | Sort-Object { $_.Keyword } | ForEach-Object { $_.Keyword + '=' + $_.Strict }) -join ',') 'twee strikte trefwoorden'
+
+        # Geen netwerk, of een netwerk zonder eindpunten, geeft geen regels.
+        Assert-Equal 0 (Get-RiseProfileNetworkRules -Network $null -Resolved $resolved).Count 'geen netwerk'
+        Assert-Equal 0 (Get-RiseProfileNetworkRules -Network ('{"endpoints":[]}' | ConvertFrom-Json) -Resolved $resolved).Count 'geen eindpunten'
+        # Een applicatie die niet is opgelost, is een fout (de code van Test-RiseProfile had dat al moeten weigeren).
+        Assert-Throws { Get-RiseProfileNetworkRules -Network ('{"endpoints":[{"name":"dienst","host":"api.example.nl","protocol":"https","ports":[443],"purpose":"service","apps":["onbekend"]}]}' | ConvertFrom-Json) -Resolved $resolved } 'network-app-unresolved' 'een onbekende applicatie'
+    }
+    finally {
+        Set-RiseRoot -Path 'C:\RISE'
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
+Invoke-ImageTest -Name 'Netwerk van het profiel: hoogstens 100 regels (eindpunten maal programma''s)' -Action {
+    $apps = @(1..8 | ForEach-Object { [pscustomobject]@{ id = ('app' + $_ + 'x'); fullPath = ('C:\Program Files\Nep\app' + $_ + '.exe'); pack = $null } })
+    $resolved = [pscustomobject]@{ Apps = $apps; Packs = @{} }
+    $appList = '[' + ((1..8 | ForEach-Object { '"app' + $_ + 'x"' }) -join ',') + ']'
+    $endpoints = {
+        param([int] $Count)
+        '{"endpoints":[' + ((1..$Count | ForEach-Object { '{"name":"ep' + ('{0:d2}' -f $_) + '","host":"api.example.nl","protocol":"https","ports":[443],"purpose":"service","apps":' + $appList + '}' }) -join ',') + ']}' | ConvertFrom-Json
+    }
+    Assert-Equal 96 (Get-RiseProfileNetworkRules -Network (& $endpoints 12) -Resolved $resolved).Count 'twaalf eindpunten van acht programma''s: 96 regels'
+    Assert-Throws { Get-RiseProfileNetworkRules -Network (& $endpoints 13) -Resolved $resolved } 'network-too-many-rules' 'dertien eindpunten geven 104 regels'
+}
+
+Invoke-ImageTest -Name 'Netwerk van het profiel: het grootst mogelijke profiel is geldig en past in userData (hoogstens 65.535 bytes)' -Action {
+    $label = 'a' * 63
+    $longHost = $label + '.' + $label + '.' + $label + '.' + ('b' * 61)
+    Assert-Equal 253 $longHost.Length 'de langste hostnaam'
+    $appIds = @(1..40 | ForEach-Object { 'app' + ('{0:d2}' -f $_) + ('x' * 35) })
+    Assert-Equal 40 $appIds[0].Length 'het langste applicatie-id'
+    $siteNames = @(1..20 | ForEach-Object { ('{0:d2}' -f $_) + ('a' * 61) + '.' + $label + '.' + $label + '.' + ('b' * 61) })
+    Assert-Equal 253 $siteNames[0].Length 'de langste websitenaam'
+    $quote = { param($List) '[' + ((@($List) | ForEach-Object { '"' + $_ + '"' }) -join ',') + ']' }
+    $ceilingText = '{"schemaVersion":1,"packs":[{"name":"rise-aaa","apps":' + (& $quote $appIds[0..19]) + '},{"name":"rise-bbb","apps":' + (& $quote $appIds[20..39]) + '}],"sites":' + (& $quote $siteNames) + ',"accessibility":["magnifier","narrator","osk"],"examNetwork":{"profileEndpoints":"allow"}}'
+    $firstEight = & $quote $appIds[0..7]
+    $endpointText = (@(1..20 | ForEach-Object {
+                '{"name":"n' + ('{0:d2}' -f $_) + ('a' * 36) + 'z","host":"' + $longHost + '","protocol":"https","ports":[10001,10002,10003,10004,10005,10006,10007,10008],"purpose":"service","apps":' + $firstEight + '}'
+            }) -join ',')
+    $startPage = 'https://' + $siteNames[0] + '/' + ('p' * (2048 - 8 - 253 - 1))
+    Assert-Equal 2048 $startPage.Length 'de langste startpagina'
+    $profileText = '{"schemaVersion":1,"profileId":"' + ('a' * 63) + '","packs":["rise-aaa","rise-bbb"],"apps":' + (& $quote $appIds) + ',"sites":' + (& $quote $siteNames) + ',"startPage":"' + $startPage + '","tenantId":"00000000-0000-0000-0000-000000000007","accessibility":{"magnifier":true,"narrator":true,"osk":true},"network":{"endpoints":[' + $endpointText + ']}}'
+    $result = Test-RiseProfile -Profile ($profileText | ConvertFrom-Json) -Ceiling ($ceilingText | ConvertFrom-Json)
+    Assert-True $result.Valid ('het grootste profiel is geldig: ' + ($result.Reasons -join ',') + ' ' + (($result.Details | Select-Object -First 3) -join ' | '))
+    $bytes = [Text.Encoding]::UTF8.GetByteCount($profileText)
+    Assert-True ($bytes -lt 65535) ('het grootste profiel past in userData (65.535 bytes): ' + $bytes + ' bytes')
+    Assert-True ($bytes -gt 20000) ('en de meting is dus echt een groot profiel: ' + $bytes + ' bytes')
+}
+
 Invoke-ImageTest -Name 'Pakket: Test-RisePack weigert onveilige beschrijvingen' -Action {
     $base = '{"schemaVersion":1,"name":"rise-testapp","installDir":"C:\\Program Files\\RISE Testapp","startFiles":[{"id":"rise-testapp","path":"testapp.exe","displayName":"Test","arguments":["--examen"]}]}'
     Assert-True (Test-RisePack -Pack ($base | ConvertFrom-Json) -ExpectedName 'rise-testapp').Valid 'geldig pakket'
