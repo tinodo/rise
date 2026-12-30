@@ -1,0 +1,195 @@
+@page "/inzicht/kosten"
+@inherits RisePagina<KostenDto>
+
+<PageTitle>@T["Nav_Kosten"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@(Waarde is { } kop ? T["Kosten_Titel", O.MaandJaar(kop.Maand)] : T["Nav_Kosten"])</h1>
+</div>
+<p class="rise-toelichting">@T["Kosten_Uitleg"]</p>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        var naAfloop = gegevens.Examens.Where(e => e.RamingNa is not null).ToList();
+        var bevestigd = gegevens.Examens.Where(e => e.Werkelijk is not null).ToList();
+        var openstaand = gegevens.Examens.Count - bevestigd.Count;
+        var boven = gegevens.Examens.Where(e => e.BovenPlafond).ToList();
+
+        <div class="rise-kolom">
+            <div class="rise-kpi4">
+                <FluentCard Class="rise-kpi">
+                    <div class="rise-kpi__label">@T["Kosten_RamingNaKop"]</div>
+                    <div class="rise-kpi__waarde">@O.Euro(naAfloop.Sum(e => e.RamingNa!.Value))</div>
+                    <div class="rise-kpi__toelichting">@(naAfloop.Count == 1 ? T["Kosten_EenExamen"] : T["Kosten_AantalExamens", naAfloop.Count])</div>
+                </FluentCard>
+                <FluentCard Class="rise-kpi">
+                    <div class="rise-kpi__label">@T["Kosten_WerkelijkKop"]</div>
+                    <div class="rise-kpi__waarde">@O.Euro(bevestigd.Sum(e => e.Werkelijk!.Value))</div>
+                    <div class="rise-kpi__toelichting">@T["Kosten_VanExamens", bevestigd.Count, gegevens.Examens.Count]</div>
+                </FluentCard>
+                <FluentCard Class="rise-kpi">
+                    <div class="rise-kpi__label">@T["Kosten_NogNietKop"]</div>
+                    <div class="@(openstaand > 0 ? "rise-kpi__waarde rise-kpi__waarde--waarschuwing" : "rise-kpi__waarde")">@O.Aantal(openstaand)</div>
+                    <div class="rise-kpi__toelichting">@T["Kosten_Vertraging", gegevens.VertragingDagen]</div>
+                </FluentCard>
+                <FluentCard Class="rise-kpi">
+                    <div class="rise-kpi__label">@T["Kosten_VastKop"]</div>
+                    <div class="rise-kpi__waarde">@O.Euro(gegevens.VasteKosten)</div>
+                    <div class="rise-kpi__toelichting">@T["Kosten_VastToelichting"]</div>
+                </FluentCard>
+            </div>
+
+            @if (boven.Count > 0)
+            {
+                <FluentCard Class="rise-paneel rise-paneel--aandacht">
+                    <p>@(boven.Count == 1 ? T["Kosten_BovenPlafondEen", O.Euro(gegevens.Plafond)] : T["Kosten_BovenPlafond", boven.Count, O.Euro(gegevens.Plafond)])</p>
+                    <ul>
+                        @foreach (var examen in boven)
+                        {
+                            <li @key="examen.Id"><a href="@Paden.Examen(examen.Id)">@examen.Naam</a></li>
+                        }
+                    </ul>
+                </FluentCard>
+            }
+
+            <FluentCard Class="rise-paneel">
+                <div class="rise-segment" role="group" aria-label="@T["Kosten_Indeling"]">
+                    <button type="button" aria-pressed="@Gedrukt(Indeling.Examen)" @onclick="() => _indeling = Indeling.Examen">@T["Kosten_PerExamen"]</button>
+                    <button type="button" aria-pressed="@Gedrukt(Indeling.Faculteit)" @onclick="() => _indeling = Indeling.Faculteit">@T["Kosten_PerFaculteit"]</button>
+                    <button type="button" aria-pressed="@Gedrukt(Indeling.Maand)" @onclick="() => _indeling = Indeling.Maand">@T["Kosten_PerMaand"]</button>
+                </div>
+
+                @if (gegevens.Examens.Count == 0)
+                {
+                    <p>@T["Kosten_Leeg"]</p>
+                }
+                else
+                {
+                    <Schuifvlak Naam="@T["Kosten_Tabel"]">
+                        <table class="rise-tabel">
+                            <caption class="rise-visueel-verborgen">@T["Kosten_Tabel"]</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">@EersteKolom</th>
+                                    <th scope="col" class="rise-tabel__getal">@T["Kolom_Plekken"]</th>
+                                    <th scope="col" class="rise-tabel__getal">@T["Kosten_Kolom_Vooraf"]</th>
+                                    <th scope="col" class="rise-tabel__getal">@T["Kosten_Kolom_Na"]</th>
+                                    <th scope="col" class="rise-tabel__getal">@T["Kosten_Kolom_Werkelijk"]</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var rij in Rijen(gegevens))
+                                {
+                                    <tr @key="rij.Sleutel">
+                                        <th scope="row">
+                                            @if (rij.Id is { } id)
+                                            {
+                                                <a href="@Paden.Examen(id)">@rij.Naam</a>
+                                            }
+                                            else
+                                            {
+                                                @rij.Naam
+                                            }
+                                        </th>
+                                        <td class="rise-tabel__getal">@O.Aantal(rij.Plekken)</td>
+                                        <td class="rise-tabel__getal">@O.Euro(rij.Vooraf)</td>
+                                        <td class="rise-tabel__getal">@Deelbedrag(rij.Na, rij.MetNa, rij.Aantal, T["Kosten_NogNiet"])</td>
+                                        <td class="rise-tabel__getal">@Deelbedrag(rij.Werkelijk, rij.MetWerkelijk, rij.Aantal, T["Kosten_NogNietBevestigd"])</td>
+                                    </tr>
+                                }
+                            </tbody>
+                            <tfoot>
+                                <tr class="rise-tabel__totaal">
+                                    <th scope="row">@T["Kosten_Totaal"]</th>
+                                    <td class="rise-tabel__getal">@O.Aantal(gegevens.Examens.Sum(e => e.Plekken))</td>
+                                    <td class="rise-tabel__getal">@O.Euro(gegevens.Examens.Sum(e => e.RamingVooraf))</td>
+                                    <td class="rise-tabel__getal">@Deelbedrag(naAfloop.Count > 0 ? naAfloop.Sum(e => e.RamingNa!.Value) : null, naAfloop.Count, gegevens.Examens.Count, T["Kosten_NogNiet"])</td>
+                                    <td class="rise-tabel__getal">@Deelbedrag(bevestigd.Count > 0 ? bevestigd.Sum(e => e.Werkelijk!.Value) : null, bevestigd.Count, gegevens.Examens.Count, T["Kosten_NogNietBevestigd"])</td>
+                                </tr>
+                            </tfoot>
+                        </table>
+                    </Schuifvlak>
+                }
+                @if (gegevens.Bijgewerkt is { } bijgewerkt)
+                {
+                    <p class="rise-toelichting">@T["Kosten_Bijgewerkt", O.DatumTijd(bijgewerkt)]</p>
+                }
+                <p class="rise-toelichting">@T["Kosten_Voet"]</p>
+            </FluentCard>
+        </div>
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    private enum Indeling
+    {
+        Examen,
+        Faculteit,
+        Maand,
+    }
+
+    private sealed record Rij(
+        string Sleutel,
+        string? Id,
+        string Naam,
+        int Plekken,
+        decimal Vooraf,
+        decimal? Na,
+        int MetNa,
+        decimal? Werkelijk,
+        int MetWerkelijk,
+        int Aantal);
+
+    private Indeling _indeling;
+
+    protected override string Pad => "api/inzicht/kosten";
+
+    private string EersteKolom => _indeling switch
+    {
+        Indeling.Faculteit => T["Kosten_Kolom_Faculteit"],
+        Indeling.Maand => T["Kosten_Kolom_Maand"],
+        _ => T["Kolom_Examen"],
+    };
+
+    private string Gedrukt(Indeling indeling) => _indeling == indeling ? "true" : "false";
+
+    private IEnumerable<Rij> Rijen(KostenDto gegevens) => _indeling switch
+    {
+        Indeling.Faculteit => gegevens.Examens
+            .GroupBy(e => e.Faculteit, StringComparer.Ordinal)
+            .OrderBy(g => g.Key, StringComparer.Ordinal)
+            .Select(g => Samen(g.Key, g.Key, g)),
+        Indeling.Maand => gegevens.Examens
+            .GroupBy(e => new DateOnly(e.Dag.Year, e.Dag.Month, 1))
+            .OrderBy(g => g.Key)
+            .Select(g => Samen(g.Key.ToString("yyyy-MM", System.Globalization.CultureInfo.InvariantCulture), O.MaandJaar(g.Key), g)),
+        _ => gegevens.Examens
+            .OrderBy(e => e.Dag)
+            .ThenBy(e => e.Naam, StringComparer.Ordinal)
+            .Select(e => new Rij(
+                e.Id, e.Id, T["Kosten_ExamenDag", e.Naam, O.DatumKort(e.Dag)], e.Plekken, e.RamingVooraf,
+                e.RamingNa, e.RamingNa is null ? 0 : 1, e.Werkelijk, e.Werkelijk is null ? 0 : 1, 1)),
+    };
+
+    private static Rij Samen(string sleutel, string naam, IEnumerable<KostenExamenDto> groep)
+    {
+        var examens = groep.ToList();
+        var na = examens.Where(e => e.RamingNa is not null).ToList();
+        var werkelijk = examens.Where(e => e.Werkelijk is not null).ToList();
+        return new Rij(
+            sleutel, null, naam, examens.Sum(e => e.Plekken), examens.Sum(e => e.RamingVooraf),
+            na.Count > 0 ? na.Sum(e => e.RamingNa!.Value) : null, na.Count,
+            werkelijk.Count > 0 ? werkelijk.Sum(e => e.Werkelijk!.Value) : null, werkelijk.Count,
+            examens.Count);
+    }
+
+    // Een deelsom zegt over hoeveel examens hij gaat; anders lijkt hij op een totaal.
+    private string Deelbedrag(decimal? som, int met, int van, string leeg) => som switch
+    {
+        null => leeg,
+        { } bedrag when met == van => O.Euro(bedrag),
+        { } bedrag => T["Kosten_Deel", O.Euro(bedrag), met, van],
+    };
+}

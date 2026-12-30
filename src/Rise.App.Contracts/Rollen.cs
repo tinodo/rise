@@ -109,6 +109,22 @@ public static class RolToegang
     /// <summary>Wie een proefzitting start en de controlelijst invult.</summary>
     public static readonly IReadOnlyList<string> Proefzitting = [Rollen.Examinator, Rollen.Platformbeheerder];
 
+    /// <summary>Wie de vangrails, leesrollen, privacyverzoeken en de woordkeuze beheert.</summary>
+    public static readonly IReadOnlyList<string> Beheren = [Rollen.SecurityPrivacy];
+
+    /// <summary>Wie de kosten en wat RISE leert ziet; de commissie niet.</summary>
+    public static readonly IReadOnlyList<string> InzichtCijfers =
+        [Rollen.Platformbeheerder, Rollen.Toetscoordinator, Rollen.SecurityPrivacy];
+
+    /// <summary>Wie het auditlogboek ziet.</summary>
+    public static readonly IReadOnlyList<string> InzichtAudit = [Rollen.SecurityPrivacy, Rollen.Platformbeheerder];
+
+    /// <summary>Wie een leervoorstel overneemt, een voorstel aan het Atelier doet of de opslag opnieuw bevraagt.</summary>
+    public static readonly IReadOnlyList<string> InzichtBeheren = [Rollen.Platformbeheerder];
+
+    /// <summary>Wie achtergebleven Entra-apparaten mag opruimen, met zijn eigen rechten.</summary>
+    public static readonly IReadOnlyList<string> ApparatenOpruimen = [Rollen.Platformbeheerder, Rollen.SecurityPrivacy];
+
     public static IReadOnlyList<string> VoorApp(RiseApp app) => PerApp[app];
 
     /// <summary>De apps die iemand met deze rollen ziet, in de volgorde van de balk.</summary>

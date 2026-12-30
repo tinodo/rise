@@ -95,7 +95,22 @@ public sealed partial class TekstenTests
             .Concat(Enum.GetValues<VersieStap>().Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<VersieStatus>().Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<ProefPunt>().Select(Teksten.Sleutel))
-            .Concat(Enum.GetValues<StudentStand>().Select(Teksten.Sleutel));
+            .Concat(Enum.GetValues<StudentStand>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<RapportOnderdeel>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<RegelStand>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<OpruimSoort>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<AuditSoort>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<StartStap>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<StartVoorwaarde>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<GezondheidsOnderdeel>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<OnderdeelStand>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<WakkerStap>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<KoppelingSoort>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<StandaardTaal>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<GroepWoord>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<PlekWoord>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<PrivacySoort>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<PrivacyUitkomst>().Select(Teksten.Sleutel));
 
     private static IEnumerable<string> SleutelsUitDeCode()
     {

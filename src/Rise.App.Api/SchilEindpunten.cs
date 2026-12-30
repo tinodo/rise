@@ -8,15 +8,16 @@ public sealed partial class RiseApi
 
     private void SchilRoutes(List<Route> routes)
     {
-        routes.Add(new("GET", "/api/ik", Beleid.Aangemeld, c => ValueTask.FromResult(Ik(c))));
+        routes.Add(new("GET", "/api/ik", Beleid.Aangemeld, Ik));
         routes.Add(new("GET", "/api/zoek", Beleid.Aangemeld, Zoeken));
         routes.Add(new("GET", "/api/meldingen", Beleid.Aangemeld, Meldingen));
     }
 
-    private ApiAntwoord Ik(VerzoekContext context)
+    private async ValueTask<ApiAntwoord> Ik(VerzoekContext context)
     {
         var rollen = context.Gebruiker.Rollen.Where(Rollen.Alle.Contains).Order(StringComparer.Ordinal).ToList();
-        return Inhoud(context, new IkDto(context.Gebruiker.Code, rollen, RolToegang.Apps(rollen), _opties.Voorbeeldgegevens));
+        var weergave = _beheer is null ? null : await _beheer.WeergaveAsync(context.Annuleren);
+        return Inhoud(context, new IkDto(context.Gebruiker.Code, rollen, RolToegang.Apps(rollen), _opties.Voorbeeldgegevens, weergave));
     }
 
     private async ValueTask<ApiAntwoord> Zoeken(VerzoekContext context)

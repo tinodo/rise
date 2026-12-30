@@ -99,7 +99,7 @@ internal sealed class DemoGegevens : IRiseGegevens
         _api = new RiseApi(
             new DemoFeedBron(wereld, klok, tijd), tijd, opties, klok,
             new DemoRooster(wereld), new DemoSchil(wereld), new DemoCapaciteit(wereld), new DemoRegie(wereld),
-            new DemoAtelier(wereld), new DemoMijnExamen(wereld));
+            new DemoAtelier(wereld), new DemoMijnExamen(wereld), new DemoInzicht(wereld), new DemoBeheer(wereld));
         _tijdkeuze = tijdkeuze;
         _rollen = new HashSet<string>(rollen.Length > 0 ? rollen : [Rollen.Platformbeheerder], StringComparer.Ordinal);
     }
@@ -199,7 +199,7 @@ internal static class DemoDiensten
         ctx.Services.AddSingleton(tijd);
         ctx.Services.AddSingleton(tijdkeuze);
         ctx.Services.AddSingleton<IRiseGegevens>(gegevens);
-        ctx.Services.AddSingleton(new GebruikerInfo(gegevens));
+        ctx.Services.AddSingleton(sp => new GebruikerInfo(gegevens, sp.GetService<Woordkeuze>()));
         return ctx;
     }
 }

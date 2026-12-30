@@ -40,6 +40,10 @@ internal static class TekortDinsdag
         [.. Enumerable.Range(67, Plekken).Select(n => FormattableString.Invariant($"B-{n:000}"))];
 
     public static DateTimeOffset Gezien(Examen examen) => examen.Begin.AddMinutes(-22);
+
+    /// <summary>Wat in de voorbeeldweek is gekozen als je na afloop kijkt en niemand in de voorbeeldomgeving koos.</summary>
+    public static Besluitkeuze Achteraf { get; } =
+        new(Id, BesluitOptie.ReserveInzetten, Voorbeeldinstelling.Coordinator, Demotijd.Op(Dag, new(8, 42)));
 }
 
 /// <summary>Donderdagochtend: op veertien plekken van Wiskunde B start MATLAB niet.</summary>
@@ -56,6 +60,9 @@ internal static class IncidentDonderdag
         [.. Enumerable.Range(0, Plekken).Select(i => FormattableString.Invariant($"A-{181 + (4 * i):000}"))];
 
     public static DateTimeOffset Gezien(Examen examen) => examen.Begin.AddMinutes(19);
+
+    public static Incidentkeuze Achteraf { get; } =
+        new(Id, IncidentOptie.PlekkenVervangen, Voorbeeldinstelling.Coordinator, Demotijd.Op(Dag, new(9, 20)));
 }
 
 /// <summary>
@@ -65,6 +72,17 @@ internal static class IncidentDonderdag
 internal static class Draaiboek
 {
     public const int Vervangminuten = 5;
+
+    /// <summary>Zoveel plekken met het incident kunnen naar de reserve.</summary>
+    public const int ReserveBijIncident = 12;
+
+    /// <summary>Wanneer de plekken met het incident weer werken na de keuze.</summary>
+    public static DateTimeOffset HersteldOp(Incidentkeuze keuze) => keuze.Tijdstip.AddMinutes(keuze.Optie switch
+    {
+        IncidentOptie.PlekkenVervangen => 7,
+        IncidentOptie.VorigeVersie => 20,
+        _ => 3,
+    });
 
     private static readonly Dictionary<string, char> Letters = new(StringComparer.Ordinal)
     {
@@ -117,18 +135,21 @@ internal static class Draaiboek
     public static IReadOnlyList<Storing> StoringenVan(Examen examen) =>
         examen.Gepubliceerd && examen.Dag == IncidentDonderdag.Dag ? Storingen.GetValueOrDefault(examen.Id) ?? [] : [];
 
-    public static Besluitkeuze? Keuze(RegieStaat regie, DateTimeOffset nu) =>
-        regie.Keuzes.FirstOrDefault(k => k.Id == TekortDinsdag.Id && k.Tijdstip <= nu);
+    /// <summary>De keuze bij het tekort; na afloop van het examen telt de keuze van toen.</summary>
+    public static Besluitkeuze? Keuze(RegieStaat regie, Examen examen, DateTimeOffset nu) =>
+        regie.Keuzes.FirstOrDefault(k => k.Id == TekortDinsdag.Id && k.Tijdstip <= nu)
+        ?? (TekortSpeelt(examen) && nu >= examen.Eind ? TekortDinsdag.Achteraf : null);
 
-    public static Incidentkeuze? IncidentKeuze(RegieStaat regie, DateTimeOffset nu) =>
-        regie.Incidentkeuzes.FirstOrDefault(k => k.Id == IncidentDonderdag.Id && k.Tijdstip <= nu);
+    public static Incidentkeuze? IncidentKeuze(RegieStaat regie, Examen examen, DateTimeOffset nu) =>
+        regie.Incidentkeuzes.FirstOrDefault(k => k.Id == IncidentDonderdag.Id && k.Tijdstip <= nu)
+        ?? (IncidentSpeelt(examen) && nu >= examen.Eind ? IncidentDonderdag.Achteraf : null);
 
     /// <summary>
     /// Wanneer de laatste ontbrekende plek van het tekort klaar is; leeg zolang er niet is gekozen of als de keuze niet alles
     /// oplost.
     /// </summary>
     public static DateTimeOffset? Opgelost(Examen examen, RegieStaat regie, DateTimeOffset nu) =>
-        Keuze(regie, nu) is { } keuze ? KlaarOp(examen, keuze, TekortDinsdag.Plekken - 1) : null;
+        Keuze(regie, examen, nu) is { } keuze ? KlaarOp(examen, keuze, TekortDinsdag.Plekken - 1) : null;
 
     /// <summary>Wanneer de bureaubladen klaar waren (laag 2) en wanneer de toegang is geproefd (laag 3).</summary>
     public static (DateTimeOffset? Klaar, DateTimeOffset? Toegang) Gereedtijden(Examen examen, RegieStaat regie, DateTimeOffset nu)
@@ -183,9 +204,9 @@ internal static class Draaiboek
             .Where(v => v.ExamenId == examen.Id && v.Tijdstip <= nu)
             .ToLookup(v => v.Plek, v => v.Tijdstip, StringComparer.Ordinal);
         var tekort = TekortSpeelt(examen);
-        var keuze = tekort ? Keuze(regie, nu) : null;
+        var keuze = tekort ? Keuze(regie, examen, nu) : null;
         var incident = IncidentSpeelt(examen) && nu >= IncidentDonderdag.Gezien(examen);
-        var incidentKeuze = incident ? IncidentKeuze(regie, nu) : null;
+        var incidentKeuze = incident ? IncidentKeuze(regie, examen, nu) : null;
         var reserveIngezet = keuze?.Optie == BesluitOptie.ReserveInzetten || incidentKeuze?.Optie == IncidentOptie.NaarReserve;
         var storingen = StoringenVan(examen);
 
@@ -256,17 +277,12 @@ internal static class Draaiboek
                     return Als(PlekToestand.Probleem, PlekPunt.ToepassingStartNiet, sinds);
                 }
 
-                if (gekozen.Optie == IncidentOptie.NaarReserve && defect >= 12)
+                if (gekozen.Optie == IncidentOptie.NaarReserve && defect >= ReserveBijIncident)
                 {
                     return Als(PlekToestand.Probleem, PlekPunt.ToepassingStartNiet, sinds);
                 }
 
-                var hersteld = gekozen.Tijdstip.AddMinutes(gekozen.Optie switch
-                {
-                    IncidentOptie.PlekkenVervangen => 7,
-                    IncidentOptie.VorigeVersie => 20,
-                    _ => 3,
-                });
+                var hersteld = HersteldOp(gekozen);
                 return nu < hersteld
                     ? NietKlaar(PlekPunt.WordtVervangen, gekozen.Tijdstip)
                     : Als(PlekToestand.Bezig, gemaakt: gekozen.Optie == IncidentOptie.NaarReserve ? null : hersteld);

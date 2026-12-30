@@ -14,6 +14,7 @@ public static class RiseUiExtensies
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(keuze);
         services.AddSingleton(keuze);
+        services.AddSingleton<Woordkeuze>();
         services.AddSingleton<ITeksten, Teksten>();
         services.AddFluentUIComponents(configuratie => configuratie.Localizer = new FluentTaal(keuze));
         return services;

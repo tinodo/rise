@@ -143,6 +143,7 @@ a { color: var(--colorBrandForegroundLink, #006783); }
     cursor: pointer;
 }
 .rise-segment > button[aria-pressed="true"] { border-color: var(--colorBrandStroke1, #007696); background: var(--colorBrandBackground2, #ebf4f7); font-weight: 600; }
+.rise-segment + .rise-veld { margin-top: 10px; }
 
 .rise-badge {
     display: inline-block;
@@ -417,10 +418,21 @@ div.rise-keuzes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
 .rise-akkoord { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
 .rise-akkoord__naam { min-width: 200px; font-weight: 600; }
 .rise-stand::before { margin-right: 4px; }
+.rise-stand + span.rise-zacht { margin-left: 8px; }
 .rise-stand[data-stand="Akkoord"]::before { content: "✓" / ""; }
 .rise-stand[data-stand="Open"] { border-style: dashed; }
 .rise-stand[data-stand="Open"]::before { content: "…" / ""; }
 .rise-stand[data-stand="Afgewezen"]::before { content: "×" / ""; }
+.rise-stand[data-stand="Goed"], .rise-stand[data-stand="Gezond"], .rise-stand[data-stand="Bewezen"] { color: var(--colorStatusSuccessForeground1, #0e700e); border-color: var(--colorStatusSuccessBorder1, #9fd89f); }
+.rise-stand[data-stand="Goed"]::before, .rise-stand[data-stand="Gezond"]::before, .rise-stand[data-stand="Bewezen"]::before, .rise-stand[data-stand="Gedaan"]::before, .rise-stand[data-stand="Afgehandeld"]::before { content: "✓" / ""; }
+.rise-stand[data-stand="Aandacht"]::before, .rise-stand[data-stand="Verouderd"]::before { content: "!" / ""; }
+.rise-stand[data-stand="Fout"] { color: var(--colorStatusDangerForeground1, #b10e1c); border-color: var(--colorStatusDangerBorder1, #eeacb2); background: var(--colorStatusDangerBackground1, #fdf3f4); }
+.rise-stand[data-stand="Fout"]::before { content: "×" / ""; }
+.rise-stand[data-stand="Onbekend"], .rise-stand[data-stand="Gepland"] { border-style: dashed; }
+.rise-stand[data-stand="Onbekend"]::before { content: "?" / ""; }
+.rise-stand[data-stand="Nu"]::before { content: "→" / ""; }
+.rise-download { display: inline-flex; align-items: center; min-height: 32px; font-weight: 600; }
+.rise-paneel h2 + .rise-feiten, .rise-paneel h2 + p { margin-top: 6px; }
 .rise-veld.rise-veld--tekst { max-width: 560px; }
 .rise-veld--tekst textarea { font-family: var(--fontFamilyBase, system-ui); white-space: pre-wrap; }
 .rise-actie .rise-veld { margin-bottom: 0; }

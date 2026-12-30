@@ -1,0 +1,14 @@
+@* Een stand als woord, symbool en kleur samen; het symbool komt uit de stylesheet. *@
+<span class="@Klasse" data-stand="@Stand">@Tekst</span>
+
+@code {
+    [Parameter, EditorRequired]
+    public Enum Stand { get; set; } = default!;
+
+    [Parameter, EditorRequired]
+    public string Tekst { get; set; } = string.Empty;
+
+    private string Klasse => Stand is RegelStand.Aandacht or RegelStand.Fout or OnderdeelStand.Verouderd
+        ? "rise-badge rise-badge--aandacht rise-stand"
+        : "rise-badge rise-stand";
+}

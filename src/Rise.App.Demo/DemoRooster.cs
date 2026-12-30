@@ -8,7 +8,6 @@ namespace Rise.App.Demo;
 /// <summary>De app Rooster op de voorbeeldwereld. Niets hiervan raakt Azure: opdrachten veranderen alleen het geheugen.</summary>
 public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
 {
-    internal const double MinimumDoel = 0.99;
     internal const double StandaardDoel = 0.995;
     internal const int MaxPlekken = Grenzen.MaxPlekken;
     internal const int MinDuur = Grenzen.MinDuur;
@@ -18,10 +17,13 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
     private const int MaxVerschuiving = Grenzen.MaxVerschuiving;
     private const int LaterMinuten = 30;
     private const int GpuNaQuotum = 80;
-    private const int Pogingen = 412;
-    private const decimal PrijsPerUur = 0.1786m;
+    internal const int Pogingen = 412;
+    internal const decimal PrijsPerUur = 0.1786m;
 
-    private static readonly double[] Doelen = [MinimumDoel, StandaardDoel, 0.999];
+    /// <summary>De raming per bureaublad per uur; een GPU-bureaublad kost een veelvoud.</summary>
+    internal static decimal PrijsPerUurVan(Examen examen) => Examenstand.Gpu(examen) ? 0.90m : PrijsPerUur;
+
+    private static readonly double[] Doelen = [0.99, StandaardDoel, 0.999];
     private static readonly TimeOnly Middaggrens = new(12, 0);
 
     public ValueTask<RoosterOverzichtDto> OverzichtAsync(int? week, DateTimeOffset nu, CancellationToken cancellationToken)
@@ -66,8 +68,8 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
         return Klaar(new RoosterKeuzesDto(
             [.. Voorbeeldinstelling.Profielen.Select(p => new ProfielKeuzeDto(p.Id, p.Naam, p.Gpu, p.Apps))],
             [.. stand.Netwerken.Select(n => new NetwerkKeuzeDto(n.Naam, n.Plekken, n.Aangewezen, n.QuotumTekortVcpu))],
-            MinimumDoel,
-            Doelen,
+            LaagsteDoel(stand),
+            ToegestaneDoelen(stand),
             VroegsteDag(stand)));
     }
 
@@ -205,24 +207,31 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
     public ValueTask<OpdrachtResultaat> VoerActieUitAsync(RoosterActieDto actie, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken) =>
         Klaar(wereld.Wijzig(staat => Voer(staat, actie, door, Stand(nu).Nu)));
 
-    /// <summary>De reserve die bij een doel hoort: hoe hoger het doel, hoe meer extra bureaubladen.</summary>
-    internal static int ReserveBijDoel(int studenten, double doel, bool gpu)
+    /// <summary>
+    /// De reserve die bij een doel hoort: hoe hoger het doel, hoe meer extra bureaubladen.
+    /// Het reservepercentage van de instelling geldt bij het standaarddoel; hoger of GPU is het dubbele, lager een kwart.
+    /// </summary>
+    internal static int ReserveBijDoel(int studenten, double doel, bool gpu, int reservePercentage)
     {
-        var procent = gpu || doel >= 0.999 ? 10m : doel >= StandaardDoel ? 5m : 1.25m;
+        var procent = gpu || doel >= 0.999 ? reservePercentage * 2m : doel >= StandaardDoel ? reservePercentage : reservePercentage / 4m;
         return (int)Math.Ceiling(studenten * procent / 100m);
     }
+
+    private static double LaagsteDoel(Examenstand stand) => stand.Beeld.Beheer.Vangrails.LaagsteDoel;
+
+    private static double[] ToegestaneDoelen(Examenstand stand) => [.. Doelen.Where(d => d >= LaagsteDoel(stand))];
 
     /// <summary>Een aanvraag moet minstens acht dagen vooruit: dan passen proefzitting en vriesdatum nog.</summary>
     internal static DateOnly VroegsteDag(Examenstand stand) => stand.Vandaag.AddDays(8);
 
-    internal static Examen AlsExamen(string id, NieuwExamenDto aanvraag, IReadOnlyList<string> netwerken) => new(
+    internal static Examen AlsExamen(string id, NieuwExamenDto aanvraag, IReadOnlyList<string> netwerken, int reservePercentage) => new(
         id,
         aanvraag.Naam?.Trim() ?? string.Empty,
         aanvraag.Dag,
         aanvraag.Start,
         aanvraag.DuurMinuten,
         aanvraag.Plekken,
-        ReserveBijDoel(aanvraag.Plekken, aanvraag.Doel, Voorbeeldinstelling.Profiel(aanvraag.ProfielId).Gpu),
+        ReserveBijDoel(aanvraag.Plekken, aanvraag.Doel, Voorbeeldinstelling.Profiel(aanvraag.ProfielId).Gpu, reservePercentage),
         aanvraag.ProfielId,
         aanvraag.Doel,
         Voorbeeldinstelling.Coordinator,
@@ -440,10 +449,10 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
             }
         }
 
-        if (examen.Doel > MinimumDoel)
+        if (examen.Doel > LaagsteDoel(stand))
         {
             opties.Add(new(
-                BerichtDto.Van(BerichtSoort.OptieDoelVerlagen, Argument.Procent(MinimumDoel)),
+                BerichtDto.Van(BerichtSoort.OptieDoelVerlagen, Argument.Procent(LaagsteDoel(stand))),
                 BerichtDto.Van(BerichtSoort.EffectDoelVerlagen),
                 BerichtDto.Van(BerichtSoort.DuurDirect),
                 BerichtDto.Van(BerichtSoort.KostenLager),
@@ -478,7 +487,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
             Moment(TijdlijnStap.Opbouw, dag, examen.Start.AddMinutes(-90), StapStand.Gedaan),
             Moment(TijdlijnStap.TweedeControle, dag, examen.Start.AddMinutes(-15), bewezen),
             Periode(TijdlijnStap.Start, examen.Begin, examen.Eind),
-            Periode(TijdlijnStap.Afbouw, examen.Eind, examen.Eind.AddMinutes(60)),
+            Periode(TijdlijnStap.Afbouw, examen.Eind, stand.Opruimklaar(examen)),
         ];
 
         TijdlijnStapDto Datum(TijdlijnStap stap, DateOnly op) =>
@@ -546,7 +555,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
             return null;
         }
 
-        var reserve = ReserveBijDoel(examen.Studenten, 0.999, false);
+        var reserve = ReserveBijDoel(examen.Studenten, 0.999, false, stand.Beeld.Beheer.Vangrails.ReservePercentage);
         var ruimte = Examenstand.GewoonAanbod - (Examenstand.Druk(examen, stand.Gepubliceerd) - examen.Plekken);
         var tekort = (int)Math.Ceiling(examen.Studenten + reserve - ruimte);
         return tekort <= 0
@@ -608,24 +617,24 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
             return (BerichtDto.Van(BerichtSoort.RegelDag, vroegste), "dag");
         }
 
-        return Doelen.Contains(examen.Doel)
+        return ToegestaneDoelen(stand).Contains(examen.Doel)
             ? null
-            : (BerichtDto.Van(BerichtSoort.RegelDoel, Argument.Procent(MinimumDoel)), "doel");
+            : (BerichtDto.Van(BerichtSoort.RegelDoel, Argument.Procent(LaagsteDoel(stand))), "doel");
     }
 
     private static SchattingDto Schatting(Examenstand stand, NieuwExamenDto aanvraag)
     {
         var netwerken = NetwerkIds(stand, aanvraag.Netwerken)!;
-        var nieuw = AlsExamen("nieuw", aanvraag, netwerken);
+        var nieuw = AlsExamen("nieuw", aanvraag, netwerken, stand.Beeld.Beheer.Vangrails.ReservePercentage);
         return new(
-            [.. Doelen.Select(doel => DoelPrijs(stand, aanvraag, netwerken, doel))],
+            [.. ToegestaneDoelen(stand).Select(doel => DoelPrijs(stand, aanvraag, netwerken, doel))],
             stand.Verwachting(nieuw, [.. stand.Gepubliceerd, nieuw]),
             nieuw.Reserve);
     }
 
     private static DoelPrijsDto DoelPrijs(Examenstand stand, NieuwExamenDto aanvraag, IReadOnlyList<string> netwerken, double doel)
     {
-        var examen = AlsExamen("nieuw", aanvraag with { Doel = doel }, netwerken);
+        var examen = AlsExamen("nieuw", aanvraag with { Doel = doel }, netwerken, stand.Beeld.Beheer.Vangrails.ReservePercentage);
         var bureaubladen = examen.Plekken;
         var anderen = Examenstand.Druk(examen, stand.Gepubliceerd) - bureaubladen;
         var gpu = Examenstand.Gpu(examen);
@@ -646,8 +655,8 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
         }
 
         var uren = (aanvraag.DuurMinuten / 60m) + 1;
-        var prijs = Math.Round(bureaubladen * uren * PrijsPerUur, 0, MidpointRounding.AwayFromZero);
-        var opmerking = doel <= MinimumDoel ? BerichtDto.Van(BerichtSoort.PrijsMinimum)
+        var prijs = Math.Round(bureaubladen * uren * PrijsPerUurVan(examen), 0, MidpointRounding.AwayFromZero);
+        var opmerking = doel <= LaagsteDoel(stand) ? BerichtDto.Van(BerichtSoort.PrijsMinimum)
             : doel <= StandaardDoel ? BerichtDto.Van(BerichtSoort.PrijsStandaard)
             : null;
         return new(doel, bureaubladen, prijs, opmerking, true);
@@ -656,7 +665,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
     private static string BewaarConcept(Wereldstaat staat, NieuwExamenDto aanvraag, IReadOnlyList<string> netwerken, Gebruiker door, DateTimeOffset nu)
     {
         var id = staat.NieuwExamenId();
-        staat.Examens.Add(AlsExamen(id, aanvraag, netwerken) with
+        staat.Examens.Add(AlsExamen(id, aanvraag, netwerken, staat.Beheer.Vangrails.ReservePercentage) with
         {
             Concept = true,
             Groepen = Voorbeeldinstelling.Verdeel(aanvraag.Plekken, netwerken),
@@ -746,7 +755,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
                 gedaan = BerichtSoort.GedaanNetwerkAangevraagd;
                 break;
             case ActieSoort.VraagDoelVerlaging:
-                log = BerichtDto.Van(BerichtSoort.LogDoelVerlaging, Argument.Procent(MinimumDoel));
+                log = BerichtDto.Van(BerichtSoort.LogDoelVerlaging, Argument.Procent(staat.Beheer.Vangrails.LaagsteDoel));
                 gedaan = BerichtSoort.GedaanDoelAangevraagd;
                 break;
             case ActieSoort.StelStartVoor when actie.Minuten is { } minuten && minuten != 0 && Math.Abs(minuten) <= MaxVerschuiving:

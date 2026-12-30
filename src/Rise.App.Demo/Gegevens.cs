@@ -93,6 +93,25 @@ internal static class Voorbeeldinstelling
     public const string AppBeheerder = "Kees van Dam";
     public const string Security = "Ahmed Bouzid";
 
+    public const string Betawetenschappen = "Bètawetenschappen";
+    public const string Techniek = "Techniek";
+    public const string EconomieEnRecht = "Economie en recht";
+
+    public static readonly IReadOnlyList<string> Faculteiten = [Betawetenschappen, Techniek, EconomieEnRecht];
+
+    private static readonly IReadOnlyDictionary<string, string> Codes = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        [Coordinator] = "M-011",
+        [Platform] = "M-012",
+        [Examinator] = "M-013",
+        [Begeleider] = "M-021",
+        [AppBeheerder] = "M-031",
+        [Security] = "M-041",
+    };
+
+    /// <summary>De medewerkercode bij een voorbeeldnaam; wat al een code is, blijft zoals het is.</summary>
+    public static string Code(string wie) => Codes.GetValueOrDefault(wie, wie);
+
     public static readonly IReadOnlyList<Profiel> Profielen =
     [
         new("wiskunde", "Wiskunde met MATLAB", false, ["MATLAB R2026b", "Signal Processing Toolbox"]),
@@ -143,6 +162,14 @@ internal static class Voorbeeldinstelling
     public static Profiel Profiel(string id) => ZoekProfiel(id) ?? throw new InvalidOperationException($"Onbekend profiel: {id}");
 
     public static Netwerk Netwerk(string id) => Netwerken.First(n => n.Id == id);
+
+    /// <summary>De faculteit van een examen; een examen dat je zelf maakt telt in het voorbeeld bij de bètawetenschappen.</summary>
+    public static string Faculteit(string examenId) => examenId switch
+    {
+        "e-mechanica" or "e-tekenen" or "e-informatica" => Techniek,
+        "e-recht-1" or "e-economie" or "e-engels-a" or "e-marketing-1" or "e-geschiedenis" or "e-bedrijfskunde" => EconomieEnRecht,
+        _ => Betawetenschappen,
+    };
 
     /// <summary>De standaardreserve: 5 %, en 10 % bij GPU omdat daar minder ruimte te winnen is.</summary>
     public static int ReserveVoor(int studenten, bool gpu = false) => gpu ? (studenten + 9) / 10 : (studenten + 19) / 20;

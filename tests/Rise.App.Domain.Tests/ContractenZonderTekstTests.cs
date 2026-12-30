@@ -251,6 +251,42 @@ public sealed class ContractenZonderTekstTests
         "NieuwExamenDto.Naam",
         "NieuwExamenDto.Netwerken",
         "ZoekOpdrachtDto.Waarde",
+
+        // Inzicht: examens, faculteiten, profielen, versies en de codes van wie iets deed.
+        "ApparatenOpruimenDto.ExamenId",
+        "AtelierVoorstelDto.ExamenId",
+        "AuditRegelDto.Code",
+        "AuditRegelDto.Examen",
+        "CertificaatDto.Id",
+        "CertificaatDto.Imageversie",
+        "CertificaatDto.Naam",
+        "CertificaatDto.ProfielNaam",
+        "CertificaatKopDto.Id",
+        "CertificaatKopDto.Naam",
+        "KostenExamenDto.Faculteit",
+        "KostenExamenDto.Id",
+        "KostenExamenDto.Naam",
+        "LeerExamenDto.Naam",
+        "OpslagOpnieuwDto.ExamenId",
+        "TijdregelDto.Medewerker",
+
+        // Beheer: netwerknamen, app-rollen, faculteiten, medewerker- en studentcodes.
+        "LeesrolDto.Door",
+        "LeesrolDto.Faculteit",
+        "LeesrolDto.Id",
+        "LeesrolIntrekkenDto.Id",
+        "NieuweLeesrolDto.Faculteit",
+        "NieuwPrivacyVerzoekDto.Code",
+        "PrivacyAfhandelenDto.Id",
+        "PrivacyVerzoekDto.Code",
+        "PrivacyVerzoekDto.Id",
+        "RollenDto.Faculteiten",
+        "RolRegelDto.Medewerkers",
+        "RolRegelDto.Rol",
+        "StartNetwerkDto.Naam",
+        "StartNetwerkDto.Regio",
+        "StartNetwerkDto.Subnet",
+        "WijzigingDto.Door",
     ];
 
     private static IEnumerable<string> TekstEigenschappen() =>

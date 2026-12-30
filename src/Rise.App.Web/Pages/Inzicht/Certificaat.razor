@@ -1,0 +1,196 @@
+@page "/inzicht/certificaat/{Id}"
+@inherits RisePagina<CertificaatDto>
+@inject IJSRuntime Script
+
+<PageTitle>@T["Certificaat_PaginaTitel"]</PageTitle>
+
+<nav class="rise-kruimels" aria-label="@T["Kruimels_Label"]">
+    <ol>
+        <li><a href="@Paden.Inzicht">@T.Woord(RiseApp.Inzicht)</a></li>
+        <li><a href="@Paden.InzichtBewijs">@T["Nav_Bewijs"]</a></li>
+        <li aria-current="page">@(Waarde?.Naam ?? T["Certificaat_PaginaTitel"])</li>
+    </ol>
+</nav>
+
+<div class="rise-paginakop">
+    <h1>@(Waarde is { } kop ? T["Certificaat_Titel", kop.Naam] : T["Certificaat_PaginaTitel"])</h1>
+    @if (Waarde is { } certificaat)
+    {
+        <span class="rise-paginakop__acties">
+            @if (certificaat.Opgeruimd is { } opgeruimd)
+            {
+                <span class="rise-badge">@T["Certificaat_Opgeruimd", O.DatumTijd(opgeruimd)]</span>
+            }
+            <FluentButton Appearance="ButtonAppearance.Outline" OnClick="AfdrukkenAsync">@T["Knop_Afdrukken"]</FluentButton>
+            <JsonDownload Gegevens="certificaat" Bestand="@($"opruimcertificaat-{certificaat.Id}.json")" Opschrift="@T["Knop_Bestand"]" />
+        </span>
+    }
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        var azureKlaar = gegevens.Mislukt == 0 && gegevens.Open == 0 && gegevens.Opslag == OpslagStand.Bevestigd;
+        var klaar = azureKlaar && gegevens.EntraGebleven == 0;
+
+        <div class="rise-kolom">
+            <FluentCard Class="@(klaar ? "rise-paneel" : "rise-paneel rise-paneel--aandacht")">
+                <h2>@(klaar ? T["Certificaat_AllesOpgeruimd"] : azureKlaar ? T["Certificaat_AzureOpgeruimd", gegevens.EntraGebleven] : T["Certificaat_NietAlles"])</h2>
+                <dl class="rise-feiten">
+                    <dt>@T["Certificaat_Ingetrokken"]</dt>
+                    <dd>@(gegevens.Ingetrokken is { } ingetrokken ? O.DatumTijd(ingetrokken) : T["Certificaat_NogNiet"])</dd>
+                    <dt>@T["Certificaat_Bevestigd"]</dt>
+                    <dd>@(gegevens.Bevestigd is { } bevestigd ? O.DatumTijd(bevestigd) : T["Certificaat_NietBevestigd"])</dd>
+                    <dt>@T["Kolom_Mislukt"]</dt>
+                    <dd>@O.Aantal(gegevens.Mislukt)</dd>
+                    <dt>@T["Kolom_Open"]</dt>
+                    <dd>@O.Aantal(gegevens.Open)</dd>
+                    <dt>@T["Certificaat_Raming"]</dt>
+                    <dd>@T["Certificaat_RamingWaarde", O.Euro(gegevens.Raming)]</dd>
+                </dl>
+                @if (gegevens.Opslag == OpslagStand.NietBevestigd)
+                {
+                    <p>@T["Certificaat_ZonderBevestiging"]</p>
+                    @if (Gebruiker.Mag(RolToegang.InzichtBeheren))
+                    {
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@Opdracht" OnClick="OpslagOpnieuwAsync">@T["Certificaat_OpslagOpnieuw"]</FluentButton>
+                    }
+                }
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <Schuifvlak Naam="@T["Certificaat_Tabel"]">
+                    <table class="rise-tabel">
+                        <caption class="rise-visueel-verborgen">@T["Certificaat_Tabel"]</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@T["Kolom_Wat"]</th>
+                                <th scope="col" class="rise-tabel__getal">@T["Kolom_Aantal"]</th>
+                                <th scope="col">@T["Kolom_Controle"]</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var regel in gegevens.Regels)
+                            {
+                                <tr @key="regel.Soort">
+                                    <th scope="row">@T.Woord(regel.Soort)</th>
+                                    <td class="rise-tabel__getal">@O.Aantal(regel.Aantal)</td>
+                                    <td>
+                                        <Standlabel Stand="regel.Stand" Tekst="@T.Woord(regel.Stand)" />
+                                        @if (regel.Controle is { } controle)
+                                        {
+                                            <span class="rise-zacht">@T["Certificaat_Gemeten", O.TijdKort(controle)]</span>
+                                        }
+                                        @if (regel.Uitleg is { } uitleg)
+                                        {
+                                            <div>@T.Bericht(uitleg)</div>
+                                        }
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </Schuifvlak>
+
+                @if (gegevens.EntraGebleven > 0 && Gebruiker.Mag(RolToegang.ApparatenOpruimen))
+                {
+                    <p class="rise-toelichting">@T["Certificaat_EntraToelichting"]</p>
+                    @if (_bevestigen)
+                    {
+                        <FluentCard Class="rise-paneel rise-paneel--aandacht">
+                            <p>@T["Certificaat_EntraBevestig", gegevens.EntraGebleven]</p>
+                            <div class="rise-stapknoppen">
+                                <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@Opdracht" OnClick="ApparatenOpruimenAsync">@T["Certificaat_EntraJa", gegevens.EntraGebleven]</FluentButton>
+                                <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="() => _bevestigen = false">@T["Akkoord_TochNiet"]</FluentButton>
+                            </div>
+                        </FluentCard>
+                    }
+                    else
+                    {
+                        <FluentButton Appearance="ButtonAppearance.Outline" OnClick="() => _bevestigen = true">@T["Certificaat_EntraKnop", gegevens.EntraGebleven]</FluentButton>
+                    }
+                }
+
+                <p class="rise-toelichting">@T["Certificaat_Bewaard", gegevens.LogboekDagen]</p>
+                <p class="rise-toelichting">@T["Certificaat_NietVerklaard"]</p>
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Certificaat_Tijdens"]</h2>
+                @if (gegevens.TijdensExamen.Count == 0)
+                {
+                    <p>@T["Certificaat_GeenGebeurtenissen"]</p>
+                }
+                else
+                {
+                    <Schuifvlak Naam="@T["Certificaat_Tijdens"]">
+                        <table class="rise-tabel">
+                            <caption class="rise-visueel-verborgen">@T["Certificaat_Tijdens"]</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">@T["Kolom_Tijdstip"]</th>
+                                    <th scope="col">@T["Kolom_Gebeurtenis"]</th>
+                                    <th scope="col">@T["Kolom_Medewerker"]</th>
+                                    <th scope="col">@T["Kolom_Reden"]</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var gebeurtenis in gegevens.TijdensExamen)
+                                {
+                                    <tr>
+                                        <td>@O.TijdKort(gebeurtenis.Tijdstip)</td>
+                                        <td>@T.Bericht(gebeurtenis.Bericht)</td>
+                                        <td>@(gebeurtenis.Medewerker ?? T["Certificaat_DoorRise"])</td>
+                                        <td>@(gebeurtenis.Reden is { } reden ? T.Woord(reden) : T["Certificaat_Geen"])</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </Schuifvlak>
+                }
+            </FluentCard>
+
+            @if (gegevens.Leerpunt is { } leerpunt)
+            {
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Certificaat_Leerpunt"]</h2>
+                    <p>@T.Bericht(leerpunt)</p>
+                    @if (gegevens.VoorstelGedaan)
+                    {
+                        <p class="rise-zacht">@T["Certificaat_VoorstelGedaan"]</p>
+                    }
+                    else if (Gebruiker.Mag(RolToegang.InzichtBeheren))
+                    {
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@Opdracht" OnClick="AtelierVoorstelAsync">@T["Certificaat_VoorstelKnop"]</FluentButton>
+                    }
+                </FluentCard>
+            }
+
+            <p class="rise-toelichting">@T["Certificaat_Gekoppeld", gegevens.ProfielNaam, gegevens.Imageversie] <a href="@Paden.Inzicht">@T["Certificaat_NaarRapport"]</a></p>
+        </div>
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    private bool _bevestigen;
+
+    [Parameter]
+    public string Id { get; set; } = string.Empty;
+
+    protected override string Pad => "api/inzicht/certificaat/" + Uri.EscapeDataString(Id);
+
+    private async Task ApparatenOpruimenAsync()
+    {
+        if (await DoeAsync("api/inzicht/apparaten", new ApparatenOpruimenDto(Id)) is not null)
+        {
+            _bevestigen = false;
+        }
+    }
+
+    private async Task OpslagOpnieuwAsync() => await DoeAsync("api/inzicht/opslag", new OpslagOpnieuwDto(Id));
+
+    private async Task AtelierVoorstelAsync() => await DoeAsync("api/inzicht/atelier-voorstel", new AtelierVoorstelDto(Id));
+
+    private async Task AfdrukkenAsync() => await Script.InvokeVoidAsync("print");
+}

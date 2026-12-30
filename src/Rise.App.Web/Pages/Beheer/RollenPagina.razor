@@ -1,0 +1,444 @@
+@page "/beheer/rollen"
+@inherits RisePagina<RollenDto>
+@using System.Globalization
+
+<PageTitle>@T["Nav_Rollen"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Nav_Rollen"]</h1>
+    <span class="rise-paginakop__acties">
+        @if (Waarde is { } export)
+        {
+            <JsonDownload Gegevens="export" Bestand="rise-rollen-en-vangrails.json" Opschrift="@T["Knop_Bestand"]" />
+        }
+    </span>
+</div>
+<p class="rise-toelichting">@T["Rollen_Uitleg"]</p>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        var magBeheren = Gebruiker.Mag(RolToegang.Beheren);
+
+        <div class="rise-kolom">
+            @if (!magBeheren)
+            {
+                <p class="rise-zacht">@T["Rollen_AlleenLezen"]</p>
+            }
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Rollen_WieMagWat"]</h2>
+                <Schuifvlak Naam="@T["Rollen_WieMagWat"]">
+                    <table class="rise-tabel">
+                        <caption class="rise-visueel-verborgen">@T["Rollen_WieMagWat"]</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@T["Kolom_Rol"]</th>
+                                <th scope="col">@T["Kolom_Mag"]</th>
+                                <th scope="col">@T["Kolom_Autopilot"]</th>
+                                <th scope="col">@T["Kolom_Medewerker"]</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var regel in gegevens.Rollen)
+                            {
+                                var (naam, mag) = Omschrijving(regel.Rol);
+                                <tr @key="regel.Rol">
+                                    <th scope="row">@naam</th>
+                                    <td>@mag</td>
+                                    <td>@(regel.Rol is Rollen.Toetscoordinator or Rollen.Examenregisseur ? T.Woord(gegevens.Vangrails.Autopilot) : T["Rollen_Nvt"])</td>
+                                    <td>@(regel.Medewerkers.Count > 0 ? T.Lijst(regel.Medewerkers) : T["Rollen_Niemand"])</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </Schuifvlak>
+                <p class="rise-toelichting">@T["Rollen_Toewijzen"]</p>
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Rollen_Vangrails"]</h2>
+                @if (magBeheren && _formulier is { } formulier)
+                {
+                    <fieldset class="rise-keuzes">
+                        <legend>@T["Veld_LaagsteDoel"]</legend>
+                        @foreach (var doel in Doelen)
+                        {
+                            <label class="rise-keuze">
+                                <input type="radio" name="doel" value="@doel.ToString(CultureInfo.InvariantCulture)" checked="@(formulier.LaagsteDoel == doel)" @onchange="() => Wijzig(v => v with { LaagsteDoel = doel })" />
+                                <span>@T["Procent", O.Procent(doel)]</span>
+                            </label>
+                        }
+                    </fieldset>
+                    <label class="rise-veld">
+                        <span>@T["Veld_Budgetplafond"]</span>
+                        <input type="number" id="budget" min="1" max="100000" value="@formulier.BudgetPerExamen" @onchange="@(e => Wijzig(v => v with { BudgetPerExamen = Getal(e.Value) }))" />
+                    </label>
+                    <label class="rise-veld">
+                        <span>@T["Veld_Reserve"]</span>
+                        <input type="number" id="reserve" min="1" max="25" value="@formulier.ReservePercentage" @onchange="@(e => Wijzig(v => v with { ReservePercentage = Getal(e.Value) }))" />
+                    </label>
+                    <label class="rise-veld">
+                        <span>@T["Veld_LogboekDagen"]</span>
+                        <input type="number" id="logboek" min="30" max="3650" value="@formulier.LogboekDagen" @onchange="@(e => Wijzig(v => v with { LogboekDagen = Getal(e.Value) }))" />
+                    </label>
+                    <label class="rise-veld">
+                        <span>@T["Veld_NaamkoppelingDagen"]</span>
+                        <input type="number" id="naamkoppeling" min="1" max="365" value="@formulier.NaamkoppelingDagen" @onchange="@(e => Wijzig(v => v with { NaamkoppelingDagen = Getal(e.Value) }))" />
+                    </label>
+                    <label class="rise-veld">
+                        <span>@T["Veld_ZoekKenmerk"]</span>
+                        <select id="zoekkenmerk" value="@(formulier.ZoekKenmerk?.ToString() ?? string.Empty)" @onchange="@(e => Wijzig(v => v with { ZoekKenmerk = Kenmerk(e.Value) }))">
+                            <option value="">@T["Rollen_ZoekUit"]</option>
+                            @foreach (var kenmerk in Enum.GetValues<ZoekKenmerk>())
+                            {
+                                <option value="@kenmerk">@T.Woord(kenmerk)</option>
+                            }
+                        </select>
+                    </label>
+                    <label class="rise-veld">
+                        <span>@T["Veld_RapportmailDagen"]</span>
+                        <input type="number" id="rapportmail" min="1" max="3650" value="@formulier.RapportmailDagen" @onchange="@(e => Wijzig(v => v with { RapportmailDagen = Getal(e.Value) }))" />
+                    </label>
+                    <fieldset class="rise-keuzes">
+                        <legend>@T["Veld_Autopilot"]</legend>
+                        <div class="rise-segment">
+                            @foreach (var niveau in Enum.GetValues<AutopilotNiveau>())
+                            {
+                                <button type="button" aria-pressed="@(formulier.Autopilot == niveau ? "true" : "false")" @onclick="() => Wijzig(v => v with { Autopilot = niveau })">@T.Woord(niveau)</button>
+                            }
+                        </div>
+                    </fieldset>
+                }
+                else
+                {
+                    var vast = gegevens.Vangrails;
+                    <dl class="rise-feiten">
+                        <dt>@T["Veld_LaagsteDoel"]</dt>
+                        <dd>@T["Procent", O.Procent(vast.LaagsteDoel)]</dd>
+                        <dt>@T["Veld_Budgetplafond"]</dt>
+                        <dd>@O.Euro(vast.BudgetPerExamen)</dd>
+                        <dt>@T["Veld_Reserve"]</dt>
+                        <dd>@T["Procent", vast.ReservePercentage]</dd>
+                        <dt>@T["Veld_LogboekDagen"]</dt>
+                        <dd>@O.Aantal(vast.LogboekDagen)</dd>
+                        <dt>@T["Veld_NaamkoppelingDagen"]</dt>
+                        <dd>@O.Aantal(vast.NaamkoppelingDagen)</dd>
+                        <dt>@T["Veld_ZoekKenmerk"]</dt>
+                        <dd>@(vast.ZoekKenmerk is { } kenmerk ? T.Woord(kenmerk) : T["Rollen_ZoekUit"])</dd>
+                        <dt>@T["Veld_RapportmailDagen"]</dt>
+                        <dd>@O.Aantal(vast.RapportmailDagen)</dd>
+                        <dt>@T["Veld_Autopilot"]</dt>
+                        <dd>@T.Woord(vast.Autopilot)</dd>
+                    </dl>
+                }
+                <p class="rise-zacht">@T["Rollen_GeenReservering"]</p>
+                <p class="rise-toelichting">@T["Rollen_VangrailsUitleg"]</p>
+                @if (magBeheren && _formulier is { } nieuw)
+                {
+                    <div class="rise-stapknoppen">
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Opdracht || nieuw == gegevens.Vangrails)" OnClick="VangrailsAsync">@T["Knop_Opslaan"]</FluentButton>
+                        @if (nieuw != gegevens.Vangrails)
+                        {
+                            <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="() => _formulier = gegevens.Vangrails">@T["Akkoord_TochNiet"]</FluentButton>
+                        }
+                    </div>
+                }
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Rollen_Leesrollen"]</h2>
+                <p>@T["Rollen_LeesrollenUitleg"]</p>
+                @if (gegevens.Leesrollen.Count == 0)
+                {
+                    <p class="rise-zacht">@T["Rollen_GeenLeesrollen"]</p>
+                }
+                else
+                {
+                    <Schuifvlak Naam="@T["Rollen_Leesrollen"]">
+                        <table class="rise-tabel">
+                            <caption class="rise-visueel-verborgen">@T["Rollen_Leesrollen"]</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">@T["Kolom_Faculteit"]</th>
+                                    <th scope="col">@T["Kolom_ExamensVanTot"]</th>
+                                    <th scope="col">@T["Kolom_GeldigTot"]</th>
+                                    <th scope="col">@T["Kolom_Door"]</th>
+                                    @if (magBeheren)
+                                    {
+                                        <th scope="col">@T["Kolom_Acties"]</th>
+                                    }
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var leesrol in gegevens.Leesrollen)
+                                {
+                                    <tr @key="leesrol.Id">
+                                        <th scope="row">@leesrol.Faculteit</th>
+                                        <td>@T["Rollen_Periode", O.DatumJaar(leesrol.Van), O.DatumJaar(leesrol.Tot)]</td>
+                                        <td>@O.DatumJaar(leesrol.GeldigTot)</td>
+                                        <td>@T["Rollen_Gegeven", leesrol.Door, O.DatumTijd(leesrol.Gegeven)]</td>
+                                        @if (magBeheren)
+                                        {
+                                            <td>
+                                                <FluentButton Appearance="ButtonAppearance.Outline" Disabled="@Opdracht" OnClick="() => IntrekkenAsync(leesrol.Id)">@T["Rollen_Intrekken"]</FluentButton>
+                                            </td>
+                                        }
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </Schuifvlak>
+                }
+
+                @if (magBeheren)
+                {
+                    <h3>@T["Rollen_NieuweLeesrol"]</h3>
+                    <label class="rise-veld">
+                        <span>@T["Kolom_Faculteit"]</span>
+                        <select id="faculteit" value="@_faculteit" @onchange="@(e => _faculteit = e.Value as string)">
+                            @foreach (var faculteit in gegevens.Faculteiten)
+                            {
+                                <option value="@faculteit">@faculteit</option>
+                            }
+                        </select>
+                    </label>
+                    <label class="rise-veld">
+                        <span>@T["Veld_ExamensVan"]</span>
+                        <input type="date" id="van" value="@Iso(_van)" @onchange="@(e => _van = Dag(e.Value))" />
+                    </label>
+                    <label class="rise-veld">
+                        <span>@T["Veld_ExamensTot"]</span>
+                        <input type="date" id="tot" value="@Iso(_tot)" @onchange="@(e => _tot = Dag(e.Value))" />
+                    </label>
+                    <label class="rise-veld">
+                        <span>@T["Kolom_GeldigTot"]</span>
+                        <input type="date" id="geldigtot" value="@Iso(_geldigTot)" @onchange="@(e => _geldigTot = Dag(e.Value))" />
+                    </label>
+                    <div class="rise-stapknoppen">
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Opdracht || _faculteit is null || _van is null || _tot is null || _geldigTot is null)" OnClick="LeesrolAsync">@T["Rollen_Geven"]</FluentButton>
+                    </div>
+                }
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Rollen_Privacy"]</h2>
+                <p>@T["Rollen_PrivacyUitleg"]</p>
+                @if (gegevens.Privacyverzoeken.Count == 0)
+                {
+                    <p class="rise-zacht">@T["Rollen_GeenPrivacy"]</p>
+                }
+                else
+                {
+                    <Schuifvlak Naam="@T["Rollen_Privacy"]">
+                        <table class="rise-tabel">
+                            <caption class="rise-visueel-verborgen">@T["Rollen_Privacy"]</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">@T["Kolom_Code"]</th>
+                                    <th scope="col">@T["Kolom_Betrokkene"]</th>
+                                    <th scope="col">@T["Kolom_Soort"]</th>
+                                    <th scope="col">@T["Kolom_Ontvangen"]</th>
+                                    <th scope="col">@T["Kolom_Termijn"]</th>
+                                    <th scope="col">@T["Kolom_Status"]</th>
+                                    @if (magBeheren)
+                                    {
+                                        <th scope="col">@T["Kolom_Acties"]</th>
+                                    }
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var verzoek in gegevens.Privacyverzoeken)
+                                {
+                                    <tr @key="verzoek.Id">
+                                        <th scope="row">@verzoek.Id</th>
+                                        <td>@verzoek.Code</td>
+                                        <td>@T.Woord(verzoek.Soort)</td>
+                                        <td>@O.DatumJaar(verzoek.Ontvangen)</td>
+                                        <td>@O.DatumJaar(verzoek.Termijn)</td>
+                                        <td><Standlabel Stand="verzoek.Uitkomst" Tekst="@T.Woord(verzoek.Uitkomst)" /></td>
+                                        @if (magBeheren)
+                                        {
+                                            <td>
+                                                @if (verzoek.Uitkomst == PrivacyUitkomst.Open)
+                                                {
+                                                    <FluentButton Appearance="ButtonAppearance.Outline" Disabled="@Opdracht" OnClick="() => AfhandelenAsync(verzoek.Id, PrivacyUitkomst.Afgehandeld)">@T["Rollen_Afgehandeld"]</FluentButton>
+                                                    <FluentButton Appearance="ButtonAppearance.Subtle" Disabled="@Opdracht" OnClick="() => AfhandelenAsync(verzoek.Id, PrivacyUitkomst.Afgewezen)">@T["Rollen_Afwijzen"]</FluentButton>
+                                                }
+                                            </td>
+                                        }
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </Schuifvlak>
+                }
+
+                @if (magBeheren)
+                {
+                    <h3>@T["Rollen_NieuwVerzoek"]</h3>
+                    <label class="rise-veld">
+                        <span>@T["Veld_BetrokkeneCode"]</span>
+                        <input type="text" id="betrokkene" maxlength="7" value="@_code" @oninput="@(e => _code = e.Value as string ?? string.Empty)" />
+                    </label>
+                    <fieldset class="rise-keuzes">
+                        <legend>@T["Kolom_Soort"]</legend>
+                        @foreach (var soort in Enum.GetValues<PrivacySoort>())
+                        {
+                            <label class="rise-keuze">
+                                <input type="radio" name="privacysoort" value="@soort" checked="@(soort == _soort)" @onchange="() => _soort = soort" />
+                                <span>@T.Woord(soort)</span>
+                            </label>
+                        }
+                    </fieldset>
+                    <label class="rise-veld">
+                        <span>@T["Kolom_Ontvangen"]</span>
+                        <input type="date" id="ontvangen" value="@Iso(_ontvangen)" @onchange="@(e => _ontvangen = Dag(e.Value))" />
+                    </label>
+                    <div class="rise-stapknoppen">
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Opdracht || string.IsNullOrWhiteSpace(_code) || _ontvangen is null)" OnClick="VerzoekAsync">@T["Rollen_Vastleggen"]</FluentButton>
+                    </div>
+                }
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Rollen_Wijzigingen"]</h2>
+                @if (gegevens.Wijzigingen.Count == 0)
+                {
+                    <p class="rise-zacht">@T["Rollen_GeenWijzigingen"]</p>
+                }
+                else
+                {
+                    <Schuifvlak Naam="@T["Rollen_Wijzigingen"]">
+                        <table class="rise-tabel">
+                            <caption class="rise-visueel-verborgen">@T["Rollen_Wijzigingen"]</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">@T["Kolom_Tijdstip"]</th>
+                                    <th scope="col">@T["Kolom_Medewerker"]</th>
+                                    <th scope="col">@T["Kolom_Gebeurtenis"]</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var wijziging in gegevens.Wijzigingen)
+                                {
+                                    <tr>
+                                        <td>@O.DatumTijd(wijziging.Tijdstip)</td>
+                                        <td>@wijziging.Door</td>
+                                        <td>@T.Bericht(wijziging.Bericht)</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </Schuifvlak>
+                }
+            </FluentCard>
+        </div>
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    private static readonly double[] Doelen = [0.99, 0.995, 0.999];
+
+    private VangrailsDto? _formulier;
+    private VangrailsDto? _uitgangspunt;
+    private string? _faculteit;
+    private DateOnly? _van;
+    private DateOnly? _tot;
+    private DateOnly? _geldigTot;
+    private string _code = string.Empty;
+    private PrivacySoort _soort = PrivacySoort.Inzage;
+    private DateOnly? _ontvangen;
+
+    protected override string Pad => "api/beheer/rollen";
+
+    protected override void Geladen()
+    {
+        if (Waarde is not { } gegevens)
+        {
+            return;
+        }
+
+        // Wie niets heeft aangepast, volgt de server; een half ingevuld formulier blijft staan.
+        if (_formulier is null || _formulier == _uitgangspunt)
+        {
+            _formulier = gegevens.Vangrails;
+        }
+
+        _uitgangspunt = gegevens.Vangrails;
+        _faculteit ??= gegevens.Faculteiten.Count > 0 ? gegevens.Faculteiten[0] : null;
+    }
+
+    private void Wijzig(Func<VangrailsDto, VangrailsDto> wijziging) => _formulier = _formulier is { } nu ? wijziging(nu) : null;
+
+    // Een leeg of onleesbaar getal wordt 0; de server legt dan uit wat wel mag.
+    private static int Getal(object? waarde) =>
+        int.TryParse(waarde?.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var getal) ? getal : 0;
+
+    private static ZoekKenmerk? Kenmerk(object? waarde) =>
+        Enum.TryParse<ZoekKenmerk>(waarde?.ToString(), out var kenmerk) ? kenmerk : null;
+
+    private static DateOnly? Dag(object? waarde) =>
+        DateOnly.TryParseExact(waarde?.ToString(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var dag) ? dag : null;
+
+    private static string Iso(DateOnly? dag) => dag?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? string.Empty;
+
+    private (string Naam, string Mag) Omschrijving(string rol) => rol switch
+    {
+        Rollen.Toetscoordinator => (T["Rol_Toetscoordinator"], T["Mag_Toetscoordinator"]),
+        Rollen.Examenleider => (T["Rol_Examenleider"], T["Mag_Examenleider"]),
+        Rollen.Examenregisseur => (T["Rol_Examenregisseur"], T["Mag_Examenregisseur"]),
+        Rollen.Surveillant => (T["Rol_Surveillant"], T["Mag_Surveillant"]),
+        Rollen.Servicedesk => (T["Rol_Servicedesk"], T["Mag_Servicedesk"]),
+        Rollen.Studentbegeleider => (T["Rol_Studentbegeleider"], T["Mag_Studentbegeleider"]),
+        Rollen.Examinator => (T["Rol_Examinator"], T["Mag_Examinator"]),
+        Rollen.ApplicatieBeheerder => (T["Rol_ApplicatieBeheerder"], T["Mag_ApplicatieBeheerder"]),
+        Rollen.Platformbeheerder => (T["Rol_Platformbeheerder"], T["Mag_Platformbeheerder"]),
+        Rollen.SecurityPrivacy => (T["Rol_SecurityPrivacy"], T["Mag_SecurityPrivacy"]),
+        Rollen.Commissie => (T["Rol_Commissie"], T["Mag_Commissie"]),
+        Rollen.Netwerkteam => (T["Rol_Netwerkteam"], T["Mag_Netwerkteam"]),
+        Rollen.Student => (T["Rol_Student"], T["Mag_Student"]),
+        _ => (rol, string.Empty),
+    };
+
+    private async Task VangrailsAsync()
+    {
+        if (_formulier is { } nieuw)
+        {
+            await DoeAsync("api/beheer/vangrails", nieuw);
+        }
+    }
+
+    private async Task LeesrolAsync()
+    {
+        if (_faculteit is null || _van is not { } van || _tot is not { } tot || _geldigTot is not { } geldigTot)
+        {
+            return;
+        }
+
+        if (await DoeAsync("api/beheer/leesrollen", new NieuweLeesrolDto(_faculteit, van, tot, geldigTot)) is not null)
+        {
+            _van = _tot = _geldigTot = null;
+        }
+    }
+
+    private Task IntrekkenAsync(string id) => DoeAsync("api/beheer/leesrollen/intrekken", new LeesrolIntrekkenDto(id));
+
+    private async Task VerzoekAsync()
+    {
+        if (_ontvangen is not { } ontvangen)
+        {
+            return;
+        }
+
+        if (await DoeAsync("api/beheer/privacy", new NieuwPrivacyVerzoekDto(_code.Trim().ToUpperInvariant(), _soort, ontvangen)) is not null)
+        {
+            _code = string.Empty;
+            _ontvangen = null;
+        }
+    }
+
+    private Task AfhandelenAsync(string id, PrivacyUitkomst uitkomst) =>
+        DoeAsync("api/beheer/privacy/afhandelen", new PrivacyAfhandelenDto(id, uitkomst));
+}

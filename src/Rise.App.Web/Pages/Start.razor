@@ -20,6 +20,8 @@
             _ when ik.Apps.Contains(RiseApp.Regiekamer) => Paden.RegieStart(Gebruiker),
             _ when ik.Apps.Contains(RiseApp.Capaciteit) => Paden.Capaciteit,
             _ when ik.Apps.Contains(RiseApp.Atelier) => Paden.Atelier,
+            _ when ik.Apps.Contains(RiseApp.Inzicht) => Paden.Inzicht,
+            _ when ik.Apps.Contains(RiseApp.Beheer) => Paden.Beheer,
             _ when ik.Apps.Contains(RiseApp.MijnExamen) => Paden.MijnExamen,
             _ => Paden.Rooster,
         };

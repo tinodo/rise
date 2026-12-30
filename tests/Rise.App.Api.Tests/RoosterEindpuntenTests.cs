@@ -26,7 +26,9 @@ public sealed class RoosterEindpuntenTests
             new DemoCapaciteit(wereld),
             new DemoRegie(wereld),
             new DemoAtelier(wereld),
-            new DemoMijnExamen(wereld));
+            new DemoMijnExamen(wereld),
+            new DemoInzicht(wereld),
+            new DemoBeheer(wereld));
     }
 
     internal static ApiVerzoek Lees(string pad, string rol = Rollen.Platformbeheerder, string? etag = null, params (string Naam, string Waarde)[] query) =>

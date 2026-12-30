@@ -220,12 +220,21 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
             return ExamenFase.Live;
         }
 
-        if (Nu < eind.AddMinutes(60))
+        var klaar = Opruimklaar(examen);
+        if (Nu < klaar)
         {
             return ExamenFase.Afbouw;
         }
 
-        return Nu < eind.AddMinutes(90) ? ExamenFase.Opgeruimd : ExamenFase.Afgerond;
+        return Nu < klaar.AddMinutes(30) ? ExamenFase.Opgeruimd : ExamenFase.Afgerond;
+    }
+
+    /// <summary>Wanneer alles van een examen is opgeruimd: ruim een half uur na de laatste plek, niet eerder dan 80 minuten na het einde.</summary>
+    public DateTimeOffset Opruimklaar(Examen examen)
+    {
+        var laatste = Draaiboek.Plekken(Beeld, examen, Nu).Max(p => p.Einde).AddMinutes(35);
+        var vroegst = examen.Eind.AddMinutes(80);
+        return laatste > vroegst ? laatste : vroegst;
     }
 
     public ExamenKaartDto Kaart(Examen examen)

@@ -1,0 +1,18 @@
+@using System.Text.Json
+
+@* Het bestand staat in de link zelf: er is geen server nodig en er gaat niets het apparaat af. *@
+<a class="rise-download" href="@Adres" download="@Bestand">@Opschrift</a>
+
+@code {
+    [Parameter, EditorRequired]
+    public object Gegevens { get; set; } = default!;
+
+    [Parameter, EditorRequired]
+    public string Bestand { get; set; } = string.Empty;
+
+    [Parameter, EditorRequired]
+    public string Opschrift { get; set; } = string.Empty;
+
+    private string Adres =>
+        "data:application/json;charset=utf-8," + Uri.EscapeDataString(JsonSerializer.Serialize(Gegevens, Gegevens.GetType(), RiseJson.Opties));
+}

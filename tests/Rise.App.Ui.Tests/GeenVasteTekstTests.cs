@@ -10,7 +10,9 @@ using Rise.App.Design;
 using Rise.App.Web.Layout;
 using Rise.App.Web.Pages;
 using Rise.App.Web.Pages.Atelier;
+using Rise.App.Web.Pages.Beheer;
 using Rise.App.Web.Pages.Capaciteit;
+using Rise.App.Web.Pages.Inzicht;
 using Rise.App.Web.Pages.Regie;
 using Rise.App.Web.Pages.Rooster;
 using Rise.App.Web.Services;
@@ -125,6 +127,10 @@ public sealed partial class GeenVasteTekstTests
         "NCasT4_v3",
         "NV-2026-001",
         "NV-2026-014",
+        "PV-2026-001",
+        "Bètawetenschappen",
+        "Techniek",
+        "Economie en recht",
         "RISE",
         "inhoud",
     ];
@@ -624,6 +630,128 @@ public sealed partial class GeenVasteTekstTests
         await Toets<MijnExamen>("mijn examen voorbij", voorbij, rollen: Rollen.Student);
 
         Assert.AreEqual(0, fouten.Distinct().Count(), "Vaste tekst in Atelier of Mijn examen:" + Environment.NewLine + string.Join(Environment.NewLine, fouten.Distinct()));
+    }
+
+    [TestMethod]
+    public void Inzicht_toont_alleen_teksten_uit_de_taalbestanden_en_namen_uit_de_gegevens()
+    {
+        var certificaat = new DateTimeOffset(2027, 1, 14, 13, 21, 0, Voorbeeld.Amsterdam);
+        var certificaatVrijdag = new DateTimeOffset(2027, 1, 15, 13, 25, 0, Voorbeeld.Amsterdam);
+        var kosten = new DateTimeOffset(2027, 1, 15, 18, 0, 0, Voorbeeld.Amsterdam);
+        var rapport = new DateTimeOffset(2027, 2, 1, 8, 0, 0, Voorbeeld.Amsterdam);
+        var leren = new DateTimeOffset(2027, 2, 1, 9, 30, 0, Voorbeeld.Amsterdam);
+        var fouten = new List<string>();
+
+        void Toets<TPagina>(
+            string naam,
+            DateTimeOffset? moment = null,
+            Action<ComponentParameterCollectionBuilder<TPagina>>? parameters = null,
+            Action<IRenderedComponent<TPagina>>? daarna = null,
+            params string[] rollen)
+            where TPagina : IComponent
+        {
+            using var ctx = Context(rollen: rollen.Length > 0 ? rollen : [Rollen.Platformbeheerder, Rollen.SecurityPrivacy]);
+            if (moment is { } kies)
+            {
+                ctx.Services.GetRequiredService<Tijdkeuze>().Kies(kies);
+            }
+
+            var cut = ctx.Render(parameters);
+            cut.WaitForState(() => !cut.Markup.Contains("rise-laden", StringComparison.Ordinal));
+            daarna?.Invoke(cut);
+            Assert.IsTrue(cut.Markup.Contains('\u27E6', StringComparison.Ordinal), $"{naam}: de pagina gebruikt de proeftaal niet.");
+            fouten.AddRange(Vondsten(cut.Markup).Select(v => $"{naam}: \"{v}\""));
+        }
+
+        static void KlikAls<TPagina>(IRenderedComponent<TPagina> cut, string sleutel)
+            where TPagina : IComponent =>
+            cut.FindAll("fluent-button").FirstOrDefault(b => b.TextContent.Contains($"\u27E6{sleutel}", StringComparison.Ordinal))?.Click();
+
+        Toets<Rapport>("rapport zonder examens");
+        Toets<Rapport>("rapport", rapport);
+        Toets<Rapport>("rapport voor de commissie", rapport, rollen: Rollen.Commissie);
+        Toets<Kosten>("kosten zonder cijfers");
+        Toets<Kosten>("kosten", kosten);
+        Toets<Kosten>("kosten per maand", kosten, daarna: c => c.FindAll("button[aria-pressed]")[^1].Click());
+        Toets<Bewijs>("bewijs", certificaatVrijdag);
+        Toets<Bewijs>("bewijs voor de commissie", certificaatVrijdag, rollen: Rollen.Commissie);
+        foreach (var examen in new[] { "e-wiskunde-b", "e-informatica", "e-bestaat-niet" })
+        {
+            Toets<Certificaat>($"certificaat {examen}", certificaatVrijdag, p => p.Add(x => x.Id, examen));
+        }
+
+        Toets<Certificaat>("certificaat tijdens het opruimen", certificaat, p => p.Add(x => x.Id, "e-wiskunde-b"), c => KlikAls(c, "Certificaat_EntraKnop"));
+        Toets<Certificaat>("certificaat met voorstel", certificaatVrijdag, p => p.Add(x => x.Id, "e-informatica"), c =>
+        {
+            KlikAls(c, "Certificaat_VoorstelKnop");
+            KlikAls(c, "Certificaat_OpslagOpnieuw");
+        });
+        Toets<Leren>("leren zonder cijfers");
+        Toets<Leren>("leren", leren);
+        Toets<Leren>("leren overgenomen", leren, daarna: c => KlikAls(c, "Leren_Overnemen"));
+        Toets<Audit>("audit", certificaatVrijdag);
+        Toets<Audit>("audit gefilterd", certificaatVrijdag, daarna: c =>
+        {
+            c.FindAll("button[aria-pressed]")[1].Click();
+            c.Find("input[type=search]").Input("M-011");
+        });
+
+        Assert.AreEqual(0, fouten.Distinct().Count(), "Vaste tekst in Inzicht:" + Environment.NewLine + string.Join(Environment.NewLine, fouten.Distinct()));
+    }
+
+    [TestMethod]
+    public void Beheer_toont_alleen_teksten_uit_de_taalbestanden_en_namen_uit_de_gegevens()
+    {
+        var examendag = new DateTimeOffset(2027, 1, 14, 7, 2, 0, Voorbeeld.Amsterdam);
+        var nacht = new DateTimeOffset(2027, 1, 14, 3, 0, 0, Voorbeeld.Amsterdam);
+        var rapportmail = new DateTimeOffset(2027, 2, 1, 8, 0, 0, Voorbeeld.Amsterdam);
+        var fouten = new List<string>();
+
+        void Toets<TPagina>(
+            string naam,
+            DateTimeOffset? moment = null,
+            Action<IRenderedComponent<TPagina>>? daarna = null,
+            params string[] rollen)
+            where TPagina : IComponent
+        {
+            using var ctx = Context(rollen: rollen.Length > 0 ? rollen : [Rollen.SecurityPrivacy]);
+            if (moment is { } kies)
+            {
+                ctx.Services.GetRequiredService<Tijdkeuze>().Kies(kies);
+            }
+
+            var cut = ctx.Render<TPagina>();
+            cut.WaitForState(() => !cut.Markup.Contains("rise-laden", StringComparison.Ordinal));
+            daarna?.Invoke(cut);
+            Assert.IsTrue(cut.Markup.Contains('\u27E6', StringComparison.Ordinal), $"{naam}: de pagina gebruikt de proeftaal niet.");
+            fouten.AddRange(Vondsten(cut.Markup).Select(v => $"{naam}: \"{v}\""));
+        }
+
+        Toets<BeheerStart>("startwizard");
+        Toets<BeheerStart>("startwizard alleen lezen", rollen: Rollen.Platformbeheerder);
+        Toets<RollenPagina>("rollen");
+        Toets<RollenPagina>("rollen alleen lezen", rollen: Rollen.Platformbeheerder);
+        Toets<RollenPagina>("rollen na wijzigen", daarna: c =>
+        {
+            c.Find("#budget").Change("500");
+            c.Find("#reserve").Change("99");
+            c.FindAll("fluent-button").First(b => b.TextContent.Contains("\u27E6Knop_Opslaan", StringComparison.Ordinal)).Click();
+            c.WaitForState(() => c.FindAll(".rise-melding").Count > 0);
+        });
+        Toets<GezondheidPagina>("gezondheid rustig");
+        Toets<GezondheidPagina>("gezondheid examendag", examendag);
+        Toets<GezondheidPagina>("gezondheid nacht", nacht);
+        Toets<KoppelingenPagina>("koppelingen");
+        Toets<KoppelingenPagina>("koppelingen na de rapportmail", rapportmail);
+        Toets<WeergavePagina>("weergave");
+        Toets<WeergavePagina>("weergave na wijzigen", daarna: c =>
+        {
+            c.FindAll("input[name=groepwoord]")[1].Change(true);
+            c.FindAll("fluent-button").First(b => b.TextContent.Contains("\u27E6Knop_Opslaan", StringComparison.Ordinal)).Click();
+            c.WaitForState(() => c.FindAll(".rise-melding").Count > 0);
+        });
+
+        Assert.AreEqual(0, fouten.Distinct().Count(), "Vaste tekst in Beheer:" + Environment.NewLine + string.Join(Environment.NewLine, fouten.Distinct()));
     }
 
     [TestMethod]
