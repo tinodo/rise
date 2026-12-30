@@ -9,9 +9,17 @@
 # uit staat gaat op Manual; zonder een van deze drie is er een fout). usosvc is optioneel: ontbreekt hij, staat hij uit of is hij
 # niet te starten, dan is dat een waarschuwing, want de WUA-COM werkt zonder. Verder zet het de Store-autoupdate uit (HKLM\SOFTWARE\Policies\Microsoft\
 # WindowsStore AutoDownload = 2, zodat een bijgewerkte inbox-app op de bouw-account sysprep later niet laat mislukken met
-# 0x80073cf2) en doet het daarna de pas. Er kan geen interactieve vraag blijven hangen: een update die invoer van een gebruiker
-# kan vragen wordt overgeslagen, een EULA wordt alleen met -AcceptEula geaccepteerd, de installatie draait stil (ForceQuiet) en
-# zonder vragen om een bron (AllowSourcePrompts uit).
+# 0x80073cf2) en de automatische updates van Windows zelf (...\WindowsUpdate\AU NoAutoUpdate = 1, zodat de Update Orchestrator niet tegelijk zelf
+# installeert en een herstart achterlaat; dit script werkt via de WUA-COM en die valt niet onder dat beleid) en doet het daarna de pas. Er kan geen
+# interactieve vraag blijven hangen: een update die invoer van een gebruiker kan vragen wordt overgeslagen, een EULA wordt alleen met -AcceptEula
+# geaccepteerd, de installatie draait stil (ForceQuiet) en zonder vragen om een bron (AllowSourcePrompts uit).
+#
+# Een herstart die wacht (ISystemInformation.RebootRequired van WUA of de sleutel RebootRequired van Windows Update of RebootPending van CBS)
+# blokkeert het installeren. Met -AfterRestart (de aanroeper heeft de VM net herstart omdat een eerdere pas erom vroeg) installeert het toch als
+# IUpdateInstaller.RebootRequiredBeforeInstallation onwaar is: een herstart heeft die melding dan niet weggehaald en WUA zelf vraagt er vooraf geen.
+# Bij een geblokkeerde of doorgezette pas, en bij een pas die niets installeerde en toch een herstart vraagt, staan er regels DIAGNOSE met wat er
+# wacht: de sleutels, de pakketten van CBS, de bestandsacties bij de volgende herstart, de laatste vijf regels van de updategeschiedenis (met wie ze
+# uitvoerde), de opstarttijd en NoAutoUpdate. Gebruikersnamen in paden staan er als [naam].
 #
 # Welke updates: de updates van het zoekcriterium, zonder verborgen updates en zonder titels die bij een van de -like-patronen
 # van -ExcludeTitle passen (standaard '*Preview*' en '*Feature update*', zoals het sjabloon van Image Builder), hoogstens
@@ -47,6 +55,7 @@ param(
     [int] $Limit = 100,
     [string] $SearchCriteria = 'IsInstalled=0',
     [switch] $AcceptEula,
+    [switch] $AfterRestart,
     [hashtable] $Providers
 )
 
@@ -66,9 +75,13 @@ $script:ServiceNames = @('wuauserv', 'bits', 'cryptsvc', 'usosvc')
 $script:OptionalServices = @('usosvc')
 $script:NoUpdate = '80240024'
 $script:StoreKey = 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore'
+$script:AutoUpdateKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
 $script:WuRebootKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
-$script:CbsRebootKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
-
+$script:CbsKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
+$script:CbsRebootKey = $script:CbsKey + '\RebootPending'
+$script:SessionManagerKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
+$script:DiagnosisItems = 3
+$script:DiagnosisHistory = 5
 
 function ConvertTo-AsciiText {
     param([AllowNull()][string] $Text, [int] $MaxLength = 200)
@@ -148,6 +161,12 @@ function New-DefaultProvider {
         return [bool] $information.RebootRequired
     }
     $p['RegistryKeyExists'] = { param($Path) Test-Path -LiteralPath $Path }
+    $p['GetRegistrySubKeyNames'] = {
+        param($Path)
+        if (-not (Test-Path -LiteralPath $Path)) { return , @() }
+        return , @(Get-ChildItem -LiteralPath $Path -ErrorAction Stop | ForEach-Object { $_.PSChildName })
+    }
+    $p['GetBootTime'] = { return (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime() }
     $p['GetRegistryValue'] = {
         param($Key, $Name)
         $item = Get-ItemProperty -LiteralPath $Key -Name $Name -ErrorAction SilentlyContinue
@@ -176,6 +195,87 @@ function Get-RebootReason {
     if ([bool] (& $P['RegistryKeyExists'] $script:WuRebootKey)) { [void] $reasons.Add('sleutel-windows-update') }
     if ([bool] (& $P['RegistryKeyExists'] $script:CbsRebootKey)) { [void] $reasons.Add('sleutel-cbs') }
     return , $reasons.ToArray()
+}
+
+# Wat de installer van WUA zelf zegt over een herstart vooraf: 'ja', 'nee' of 'onbekend' (niet te lezen).
+function Get-InstallerRebootAnswer {
+    param($Session)
+    try {
+        $installer = $Session.CreateUpdateInstaller()
+        if ([bool] $installer.RebootRequiredBeforeInstallation) { return 'ja' }
+        return 'nee'
+    }
+    catch {
+        return 'onbekend'
+    }
+}
+
+# Wat er op een herstart wacht, als regels DIAGNOSE. Alleen lezen; een onderdeel dat niet te lezen is, staat er als 'niet te lezen' en maakt
+# de pas nooit stuk. De paden en titels komen van de VM: gebruikersnamen worden [naam]; de pipeline haalt ID's eruit.
+function Add-RebootDiagnosis {
+    param([hashtable] $P, $Searcher, [string[]] $Reasons, [string] $InstallerAnswer)
+
+    $boot = 'niet te lezen'
+    try { $boot = ([datetime] (& $P['GetBootTime'])).ToString('yyyy-MM-ddTHH:mm:ssZ') } catch { $boot = 'niet te lezen' }
+    Add-Line ('DIAGNOSE herstart: redenen ' + ($Reasons -join ', ') + '; installer vraagt vooraf een herstart: ' + $InstallerAnswer + '; opgestart ' + $boot)
+
+    try {
+        $inProgress = 'nee'
+        if ([bool] (& $P['RegistryKeyExists'] ($script:CbsKey + '\RebootInProgress'))) { $inProgress = 'ja' }
+        $names = & $P['GetRegistrySubKeyNames'] ($script:CbsKey + '\PackagesPending')
+        $text = 'DIAGNOSE cbs: RebootInProgress ' + $inProgress + '; PackagesPending ' + @($names).Count
+        if (@($names).Count -gt 0) { $text += ': ' + ((@($names) | Select-Object -First $script:DiagnosisItems) -join ', ') }
+        Add-Line $text
+    }
+    catch {
+        Add-Line 'DIAGNOSE cbs: niet te lezen'
+    }
+
+    try {
+        $value = & $P['GetRegistryValue'] $script:SessionManagerKey 'PendingFileRenameOperations'
+        # Paren van bron en doel; een leeg doel betekent verwijderen.
+        $sources = New-Object System.Collections.Generic.List[string]
+        $all = @()
+        if ($null -ne $value) { $all = @($value) }
+        for ($i = 0; $i -lt $all.Count; $i += 2) {
+            $source = [regex]::Replace([string] $all[$i], '\A!?\\\?\?\\', '')
+            if ($source.Length -gt 0) { [void] $sources.Add([regex]::Replace($source, '(?i)(\\Users\\)(?!(Public|Default)(\\|\z))[^\\]+', '${1}[naam]')) }
+        }
+        $text = 'DIAGNOSE bestandsacties bij herstart: ' + $sources.Count
+        if ($sources.Count -gt 0) { $text += ': ' + ((@($sources) | Select-Object -First $script:DiagnosisItems) -join ', ') }
+        Add-Line $text
+    }
+    catch {
+        Add-Line 'DIAGNOSE bestandsacties bij herstart: niet te lezen'
+    }
+
+    try {
+        $policy = & $P['GetRegistryValue'] $script:AutoUpdateKey 'NoAutoUpdate'
+        $text = 'afwezig'
+        if ($null -ne $policy) { $text = [string] $policy }
+        Add-Line ('DIAGNOSE beleid: NoAutoUpdate ' + $text)
+    }
+    catch {
+        Add-Line 'DIAGNOSE beleid: niet te lezen'
+    }
+
+    try {
+        $total = [int] $Searcher.GetTotalHistoryCount()
+        if ($total -le 0) {
+            Add-Line 'DIAGNOSE geschiedenis: leeg'
+        }
+        else {
+            foreach ($entry in $Searcher.QueryHistory(0, [Math]::Min($script:DiagnosisHistory, $total))) {
+                $operation = 'installatie'
+                if ([int] $entry.Operation -eq 2) { $operation = 'verwijdering' }
+                Add-Line ('DIAGNOSE geschiedenis: ' + ([datetime] $entry.Date).ToString('yyyy-MM-ddTHH:mmZ') + ' code ' + [int] $entry.ResultCode +
+                    ' ' + $operation + ' door ' + [string] $entry.ClientApplicationID + ': ' + [string] $entry.Title)
+            }
+        }
+    }
+    catch {
+        Add-Line 'DIAGNOSE geschiedenis: niet te lezen'
+    }
 }
 
 function Initialize-UpdateService {
@@ -249,6 +349,26 @@ function Initialize-StorePolicy {
     Add-Line 'OK: Store-autoupdate uitgezet (AutoDownload = 2)'
 }
 
+# Automatische updates van Windows zelf uit (NoAutoUpdate = 1, in-box ADMX WindowsUpdate.admx; het image zet hetzelfde beleid). De WUA-COM van dit
+# script blijft werken.
+function Initialize-AutoUpdatePolicy {
+    param([hashtable] $P)
+    $now = & $P['GetRegistryValue'] $script:AutoUpdateKey 'NoAutoUpdate'
+    $text = 'afwezig'
+    if ($null -ne $now) { $text = [string] $now }
+    if ($text -eq '1') {
+        Add-Line 'OK: automatische updates staan al uit (NoAutoUpdate = 1)'
+        return
+    }
+    if (-not $Apply) {
+        Add-Line ('PLAN: automatische updates uitzetten: HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU NoAutoUpdate = 1 (nu ' + $text + ')')
+        return
+    }
+    try { [void] (& $P['SetRegistryValue'] $script:AutoUpdateKey 'NoAutoUpdate' 1) } catch { throw 'au-policy-failed' }
+    if ([string] (& $P['GetRegistryValue'] $script:AutoUpdateKey 'NoAutoUpdate') -ne '1') { throw 'au-policy-failed' }
+    Add-Line 'OK: automatische updates uitgezet (NoAutoUpdate = 1)'
+}
+
 # De uitkomst van WUA voor een update: ok (ResultCode 2), warning (3, geslaagd met fouten), nothing (HResult 80240024, WU_E_NO_UPDATE:
 # er was niets te doen, geen mislukking) of failed (al het andere, ook afgebroken en niet gestart).
 function Get-UpdateOutcome {
@@ -307,6 +427,7 @@ function Invoke-UpdatePass {
     Add-Line ('RISE Windows Update (' + $mode + '): zoekcriterium ' + $SearchCriteria + ', hoogstens ' + $Limit + ' update(s)')
     Initialize-UpdateService -P $P
     Initialize-StorePolicy -P $P
+    Initialize-AutoUpdatePolicy -P $P
 
     try { $session = & $P['NewSession'] } catch { throw 'com-session' }
     try { $session.ClientApplicationID = 'RISE' } catch { Add-Line 'WAARSCHUWING: ClientApplicationID is niet te zetten' }
@@ -372,11 +493,20 @@ function Invoke-UpdatePass {
     }
     if ($selected.Count -eq 0) {
         Add-Line 'Niets te installeren in deze pas.'
+        if ($rebootBefore.Count -gt 0) {
+            Add-RebootDiagnosis -P $P -Searcher $searcher -Reasons $rebootBefore -InstallerAnswer (Get-InstallerRebootAnswer -Session $session)
+        }
         return (New-Result -Installed 0 -Failed 0 -Remaining $candidates.Count -RebootRequired ($rebootBefore.Count -gt 0))
     }
     if ($rebootBefore.Count -gt 0) {
-        Add-Line ('HERSTART NODIG (' + ($rebootBefore -join ', ') + '): niets geinstalleerd. Herstart de VM en draai het script opnieuw.')
-        return (New-Result -Installed 0 -Failed 0 -Remaining $candidates.Count -RebootRequired $true)
+        $installerAnswer = Get-InstallerRebootAnswer -Session $session
+        if (-not ($AfterRestart -and $installerAnswer -eq 'nee')) {
+            Add-Line ('HERSTART NODIG (' + ($rebootBefore -join ', ') + '): niets geinstalleerd. Herstart de VM en draai het script opnieuw.')
+            Add-RebootDiagnosis -P $P -Searcher $searcher -Reasons $rebootBefore -InstallerAnswer $installerAnswer
+            return (New-Result -Installed 0 -Failed 0 -Remaining $candidates.Count -RebootRequired $true)
+        }
+        Add-Line ('WAARSCHUWING: na een herstart wacht er nog een herstart (' + ($rebootBefore -join ', ') + '), maar WUA vraagt er vooraf geen: installeren gaat door.')
+        Add-RebootDiagnosis -P $P -Searcher $searcher -Reasons $rebootBefore -InstallerAnswer $installerAnswer
     }
 
     $items = New-Object System.Collections.Generic.List[object]
@@ -519,6 +649,9 @@ function Invoke-UpdatePass {
         if ($rebootFromResult) { [void] $why.Add('resultaat-installatie') }
         foreach ($reason in $rebootAfter) { [void] $why.Add([string] $reason) }
         Add-Line ('Herstart nodig: ja (' + ($why -join ', ') + ')')
+        if ($installed -eq 0) {
+            Add-RebootDiagnosis -P $P -Searcher $searcher -Reasons $why.ToArray() -InstallerAnswer (Get-InstallerRebootAnswer -Session $session)
+        }
     }
     return (New-Result -Installed $installed -Failed $failed -Remaining ($candidates.Count - $installed) -RebootRequired $reboot)
 }
