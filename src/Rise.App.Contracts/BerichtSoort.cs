@@ -94,4 +94,10 @@ public enum BerichtSoort
     NotificatieOnderDoel,
     NotificatieVoorwaarde,
     NotificatieStartcontrole,
+
+    // Netwerken (app Capaciteit).
+    GedaanNetwerkAangewezen,
+    GedaanNetwerkverzoek,
+    RegelAlAangewezen,
+    RegelNetwerkTeKlein,
 }

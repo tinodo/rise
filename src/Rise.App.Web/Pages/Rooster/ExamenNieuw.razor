@@ -94,13 +94,15 @@
                                 @foreach (var netwerk in keuzes.Netwerken)
                                 {
                                     <label class="rise-keuze">
-                                        <input type="checkbox" value="@netwerk.Naam" checked="@_netwerken.Contains(netwerk.Naam)" disabled="@(!netwerk.Aangewezen)"
+                                        <input type="checkbox" value="@netwerk.Naam" checked="@_netwerken.Contains(netwerk.Naam)" disabled="@(!Kiesbaar(netwerk))"
                                                @onchange="e => KiesNetwerkAsync(netwerk.Naam, e.Value is true)" />
                                         <span>
                                             <strong>@netwerk.Naam</strong>
-                                            <span class="rise-zacht">@(netwerk.Aangewezen
-                                                    ? T["Nieuw_Netwerk_Plekken", O.Aantal(netwerk.Plekken)]
-                                                    : T["Nieuw_Netwerk_NietAangewezen"])</span>
+                                            <span class="rise-zacht">@(!netwerk.Aangewezen
+                                                    ? T["Nieuw_Netwerk_NietAangewezen"]
+                                                    : netwerk.QuotumTekortVcpu > 0
+                                                        ? T["Nieuw_Netwerk_Quotum", O.Aantal(netwerk.QuotumTekortVcpu)]
+                                                        : T["Nieuw_Netwerk_Plekken", O.Aantal(netwerk.Plekken)])</span>
                                         </span>
                                     </label>
                                 }
@@ -156,7 +158,7 @@
                                 <p class="rise-toelichting">@T["Nieuw_Raming_Toelichting", O.Procent(keuzes.MinimumDoel)]</p>
                                 @if (schatting.Doelen.Any(d => !d.TeKoop))
                                 {
-                                    <p class="rise-toelichting"><a href="@Paden.Capaciteit">@T["Nieuw_BekijkNetwerken"]</a></p>
+                                    <p class="rise-toelichting"><a href="@Paden.Netwerken">@T["Nieuw_BekijkNetwerken"]</a></p>
                                 }
                             }
                             else
@@ -287,6 +289,8 @@
 
     private bool KanOpslaan => !Opdracht && _naam.Trim().Length > 0 && Compleet && Gekozen is { TeKoop: true };
 
+    private static bool Kiesbaar(NetwerkKeuzeDto netwerk) => netwerk is { Aangewezen: true, QuotumTekortVcpu: 0 };
+
     private bool Compleet => Aanvraag is not null;
 
     private DoelPrijsDto? Gekozen => _schatting?.Doelen.FirstOrDefault(d => d.Doel == _doel);
@@ -309,7 +313,7 @@
 
         if (!_netwerkenGekozen && _netwerken.Count == 0)
         {
-            _netwerken.UnionWith(keuzes.Netwerken.Where(n => n.Aangewezen).Select(n => n.Naam));
+            _netwerken.UnionWith(keuzes.Netwerken.Where(Kiesbaar).Select(n => n.Naam));
         }
 
         _doel ??= keuzes.Doelen.Count > 1 ? keuzes.Doelen[1] : keuzes.Doelen.Count == 1 ? keuzes.Doelen[0] : null;

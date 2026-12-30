@@ -60,12 +60,16 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
         return Klaar(examen is null ? null : Detail(stand, examen));
     }
 
-    public ValueTask<RoosterKeuzesDto> KeuzesAsync(DateTimeOffset nu, CancellationToken cancellationToken) => Klaar(new RoosterKeuzesDto(
-        [.. Voorbeeldinstelling.Profielen.Select(p => new ProfielKeuzeDto(p.Id, p.Naam, p.Gpu, p.Apps))],
-        [.. Voorbeeldinstelling.Netwerken.Select(n => new NetwerkKeuzeDto(n.Naam, n.Plekken, n.Aangewezen))],
-        MinimumDoel,
-        Doelen,
-        VroegsteDag(Stand(nu))));
+    public ValueTask<RoosterKeuzesDto> KeuzesAsync(DateTimeOffset nu, CancellationToken cancellationToken)
+    {
+        var stand = Stand(nu);
+        return Klaar(new RoosterKeuzesDto(
+            [.. Voorbeeldinstelling.Profielen.Select(p => new ProfielKeuzeDto(p.Id, p.Naam, p.Gpu, p.Apps))],
+            [.. stand.Netwerken.Select(n => new NetwerkKeuzeDto(n.Naam, n.Plekken, n.Aangewezen, n.QuotumTekortVcpu))],
+            MinimumDoel,
+            Doelen,
+            VroegsteDag(stand)));
+    }
 
     public ValueTask<SchattingDto?> SchattingAsync(NieuwExamenDto examen, DateTimeOffset nu, CancellationToken cancellationToken)
     {
@@ -158,7 +162,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
             return Klaar(OpdrachtResultaat.Weiger(fout.Regel, fout.Veld));
         }
 
-        var netwerken = NetwerkIds(examen.Netwerken)!;
+        var netwerken = NetwerkIds(stand, examen.Netwerken)!;
         if (!DoelPrijs(stand, examen, netwerken, examen.Doel).TeKoop)
         {
             return Klaar(Weiger(BerichtSoort.RegelNietTeKoop, "doel"));
@@ -293,7 +297,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
             case StatusTaal.NietGekwalificeerd when Examenstand.OntbrekendeLicentie(examen) is { } licentie:
                 return (BerichtDto.Van(BerichtSoort.LicentieNietOpgegeven, licentie), new(ActieSoort.VraagLicentieAantal, examen.Eigenaar));
             case StatusTaal.NietGekwalificeerd:
-                var netwerk = examen.Netwerken.Select(Voorbeeldinstelling.Netwerk).FirstOrDefault(n => !n.Aangewezen);
+                var netwerk = examen.Netwerken.Select(stand.Netwerk).FirstOrDefault(n => !n.Aangewezen);
                 return netwerk is null
                     ? null
                     : (BerichtDto.Van(BerichtSoort.OptieNetwerkAanwijzen, netwerk.Naam), new(ActieSoort.VerzoekNetwerk, netwerk.Naam));
@@ -325,7 +329,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
         return new(
             stand.Kaart(examen),
             examen.AangevraagdDoor,
-            gepubliceerd ? ZwaksteSchakel(examen) : null,
+            gepubliceerd ? ZwaksteSchakel(stand, examen) : null,
             gepubliceerd && examen.Begin > stand.Nu ? Opties(stand, examen) : [],
             Tijdlijn(stand, examen),
             stand.Bewijs(examen).NaarDto(),
@@ -350,14 +354,14 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
     private static DateTimeOffset OpVijfMinuten(DateTimeOffset moment) =>
         new(moment.Year, moment.Month, moment.Day, moment.Hour, moment.Minute / 5 * 5, 0, moment.Offset);
 
-    private static ZwaksteSchakelDto? ZwaksteSchakel(Examen examen)
+    private static ZwaksteSchakelDto? ZwaksteSchakel(Examenstand stand, Examen examen)
     {
         if (Examenstand.Gpu(examen))
         {
             return new(BerichtDto.Van(BerichtSoort.SchakelGpu), null, [BeperkingsFactor.Quotum]);
         }
 
-        var netwerk = examen.Netwerken.Select(Voorbeeldinstelling.Netwerk).Where(n => n.Aangewezen).MaxBy(n => n.Plekken);
+        var netwerk = examen.Netwerken.Select(stand.Netwerk).Where(n => n.Aangewezen).MaxBy(n => n.Plekken);
         return netwerk is null
             ? null
             : new(
@@ -398,7 +402,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
             return opties;
         }
 
-        if (Voorbeeldinstelling.Netwerken.FirstOrDefault(n => !n.Aangewezen) is { } nieuw)
+        if (stand.Netwerken.FirstOrDefault(n => !n.Aangewezen) is { } nieuw)
         {
             var met = stand.Kans(examen, aanbod: Examenstand.GewoonAanbod + nieuw.Plekken);
             opties.Add(new(
@@ -538,8 +542,8 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
                 Math.Min(reserve, tekort));
     }
 
-    /// <summary>De netwerknamen uit een aanvraag als ID's, of null als er een onbekend of niet aangewezen is.</summary>
-    private static List<string>? NetwerkIds(IReadOnlyList<string>? namen)
+    /// <summary>De netwerknamen uit een aanvraag als ID's, of null als er een onbekend of niet boekbaar is.</summary>
+    private static List<string>? NetwerkIds(Examenstand stand, IReadOnlyList<string>? namen)
     {
         if (namen is not { Count: > 0 })
         {
@@ -549,7 +553,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
         var ids = new List<string>();
         foreach (var naam in namen.Distinct(StringComparer.Ordinal))
         {
-            if (Voorbeeldinstelling.Netwerken.FirstOrDefault(n => n.Naam == naam && n.Aangewezen) is not { } netwerk)
+            if (stand.Boekbaar.FirstOrDefault(n => n.Naam == naam) is not { } netwerk)
             {
                 return null;
             }
@@ -567,7 +571,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
             return (BerichtDto.Van(BerichtSoort.RegelProfiel), "profielId");
         }
 
-        if (NetwerkIds(examen.Netwerken) is null)
+        if (NetwerkIds(stand, examen.Netwerken) is null)
         {
             return (BerichtDto.Van(BerichtSoort.RegelNetwerk), "netwerken");
         }
@@ -595,7 +599,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
 
     private static SchattingDto Schatting(Examenstand stand, NieuwExamenDto aanvraag)
     {
-        var netwerken = NetwerkIds(aanvraag.Netwerken)!;
+        var netwerken = NetwerkIds(stand, aanvraag.Netwerken)!;
         var nieuw = AlsExamen("nieuw", aanvraag, netwerken);
         return new(
             [.. Doelen.Select(doel => DoelPrijs(stand, aanvraag, netwerken, doel))],
@@ -749,6 +753,11 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
         }
 
         staat.Logboek.Add(new(examen.Id, nu, door.Code, log));
+        if (actie.Actie == ActieSoort.VerzoekNetwerk)
+        {
+            DemoCapaciteit.VraagAan(staat, nu);
+        }
+
         return OpdrachtResultaat.Klaar(BerichtDto.Van(gedaan), examen.Id);
     }
 }

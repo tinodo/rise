@@ -1,0 +1,180 @@
+@page "/capaciteit/quotum"
+@inherits RisePagina<QuotumDto>
+
+<PageTitle>@T["Quotum_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Quotum_Titel"]</h1>
+    @if (Waarde is { } kop)
+    {
+        if (kop.Aanvraag is { } tekort)
+        {
+            <span class="rise-badge rise-badge--aandacht">@T["Quotum_Tekort", tekort.Netwerk, O.Aantal(tekort.ExtraVcpu)]</span>
+        }
+        else
+        {
+            <span class="rise-badge">@T["Quotum_Dekt"]</span>
+        }
+        <span class="rise-paginakop__acties">
+            <KopieerKnop Weergave="ButtonAppearance.Outline" Tekst="@Tabeltekst(kop)" Opschrift="@T["Quotum_KopieerTabel"]" />
+        </span>
+    }
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        <div class="rise-kolom">
+            <FluentCard Class="rise-paneel">
+                <Schuifvlak Naam="@T["Quotum_Titel"]">
+                    <table class="rise-tabel">
+                        <caption class="rise-visueel-verborgen">@T["Quotum_Titel"]</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@T["Kolom_Regio"]</th>
+                                <th scope="col">@T["Kolom_Familie"]</th>
+                                <th scope="col" class="rise-tabel__getal">@T["Kolom_QuotumVcpu"]</th>
+                                <th scope="col" class="rise-tabel__getal">@Gepland(gegevens)</th>
+                                <th scope="col" class="rise-tabel__getal">@T["Kolom_Vrij"]</th>
+                                <th scope="col">@T["Kolom_Status"]</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var regel in gegevens.Regels)
+                            {
+                                <tr>
+                                    <th scope="row">@regel.Regio</th>
+                                    <td>
+                                        @regel.Familie
+                                        @if (regel.Gpu)
+                                        {
+                                            @(" ")<span class="rise-badge">@T["Quotum_Gpu"]</span>
+                                        }
+                                    </td>
+                                    <td class="rise-tabel__getal">@O.Aantal(regel.Quotum)</td>
+                                    <td class="rise-tabel__getal">@O.Aantal(regel.Gepland)</td>
+                                    <td class="rise-tabel__getal">@O.Aantal(regel.Vrij)</td>
+                                    <td>
+                                        <span class="@(regel.Status == QuotumStatus.TeWeinig ? "rise-badge rise-badge--aandacht" : "rise-badge")">@Stand(regel)</span>
+                                        @if (regel.Voorwaardelijk)
+                                        {
+                                            @(" ")<span class="rise-zacht">@T["Quotum_Voorwaardelijk"]</span>
+                                        }
+                                    </td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </Schuifvlak>
+            </FluentCard>
+
+            <div class="rise-kolommen rise-kolommen--gelijk">
+                @if (gegevens.Aanvraag is { } aanvraag)
+                {
+                    <FluentCard Class="rise-paneel">
+                        <h2>@T["Quotum_Aanvragen", aanvraag.Netwerk]</h2>
+                        <dl class="rise-feiten">
+                            <dt>@T["Quotum_FamilieIn", aanvraag.Familie, aanvraag.Regio]</dt>
+                            <dd>@T["Quotum_Extra", O.Aantal(aanvraag.ExtraVcpu)]</dd>
+                            @if (aanvraag is { EffectPunten: { } effect, ExamenNaam: { } examen })
+                            {
+                                <dt>@T["Quotum_Effect", examen]</dt>
+                                <dd>@T["Quotum_Punten", O.Getal(effect, 1)]</dd>
+                            }
+                            <dt>@T["Quotum_Duur"]</dt>
+                            <dd>@T["Quotum_Duur_Dagen"]</dd>
+                        </dl>
+                        @if (_voorbereid)
+                        {
+                            var tekst = Verzoektekst(gegevens, aanvraag);
+                            <label class="rise-veld">
+                                <span>@T["Quotum_Verzoektekst"]</span>
+                                <textarea id="verzoektekst" readonly rows="4">@tekst</textarea>
+                            </label>
+                            <div class="rise-stapknoppen">
+                                <KopieerKnop Tekst="@tekst" TekstZichtbaar="true" />
+                            </div>
+                        }
+                        else
+                        {
+                            <div class="rise-stapknoppen">
+                                <FluentButton Appearance="ButtonAppearance.Primary" OnClick="@(() => _voorbereid = true)">@T["Quotum_Voorbereiden"]</FluentButton>
+                            </div>
+                        }
+                        <p class="rise-toelichting">@T["Quotum_Indienen"]</p>
+                    </FluentCard>
+                }
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Quotum_Werking_Kop"]</h2>
+                    <p>@T["Quotum_Werking_Familie"]</p>
+                    <p>@T["Quotum_Werking_Voorwaardelijk"]</p>
+                    <p>@T["Quotum_Werking_Besluit"]</p>
+                </FluentCard>
+            </div>
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Quotum_Toegestaan_Kop"]</h2>
+                <Schuifvlak Naam="@T["Quotum_Toegestaan_Kop"]">
+                    <table class="rise-tabel">
+                        <caption class="rise-visueel-verborgen">@T["Quotum_Toegestaan_Kop"]</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@T["Kolom_Regio"]</th>
+                                <th scope="col">@T["Kolom_Familie"]</th>
+                                <th scope="col">@T["Kolom_Toegestaan"]</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var regel in gegevens.Toegestaan)
+                            {
+                                <tr>
+                                    <th scope="row">@regel.Regio</th>
+                                    <td>@regel.Familie</td>
+                                    <td>@Toegestaan(regel)</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </Schuifvlak>
+            </FluentCard>
+        </div>
+    }
+</Paginakader>
+
+@code {
+    private bool _voorbereid;
+
+    protected override string Pad => "api/capaciteit/quotum";
+
+    private string Gepland(QuotumDto gegevens) => T["Kolom_Gepland", O.DatumKort(gegevens.Dag), O.Tijd(gegevens.Start)];
+
+    private string Stand(QuotumRegelDto regel) => regel.Status switch
+    {
+        QuotumStatus.TeWeinig => T.Woord(regel.Status, O.Aantal(-regel.Vrij)),
+        QuotumStatus.Buffer => T.Woord(regel.Status, O.Aantal(regel.BufferPlekken)),
+        _ => T.Woord(regel.Status),
+    };
+
+    private string Toegestaan(ToegestaanRegelDto regel) =>
+        regel.Uitsluiting is { } reden ? T.Woord(reden)
+        : !regel.Toegestaan ? T["Quotum_Nee"]
+        : regel.Voorwaardelijk ? T["Quotum_Voorwaardelijk"]
+        : T["Quotum_Ja"];
+
+    private string Tabeltekst(QuotumDto gegevens) => string.Join('\n',
+    [
+        string.Join('\t', T["Kolom_Regio"], T["Kolom_Familie"], T["Kolom_QuotumVcpu"], Gepland(gegevens), T["Kolom_Vrij"], T["Kolom_Status"]),
+        .. gegevens.Regels.Select(r => string.Join('\t', r.Regio, r.Familie, O.Aantal(r.Quotum), O.Aantal(r.Gepland), O.Aantal(r.Vrij), Stand(r))),
+    ]);
+
+    private string Verzoektekst(QuotumDto gegevens, QuotumAanvraagDto aanvraag)
+    {
+        var quotum = gegevens.Regels
+            .Where(r => r.Regio == aanvraag.Regio && r.Familie == aanvraag.Familie)
+            .Sum(r => r.Quotum);
+        return string.Join('\n',
+            T["Quotum_Verzoek_Wat", aanvraag.Familie, aanvraag.Regio, O.Aantal(aanvraag.ExtraVcpu)],
+            T["Quotum_Verzoek_Hoeveel", O.Aantal(quotum), O.Aantal(quotum + aanvraag.ExtraVcpu)],
+            T["Quotum_Verzoek_Reden", O.Datum(gegevens.Dag), O.Tijd(gegevens.Start)]);
+    }
+}

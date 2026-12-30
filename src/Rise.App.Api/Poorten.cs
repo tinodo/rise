@@ -59,3 +59,17 @@ public interface ISchilBron
 
     ValueTask<IReadOnlyList<NotificatieDto>> NotificatiesAsync(DateTimeOffset nu, CancellationToken cancellationToken);
 }
+
+/// <summary>Netwerken en quotum van de app Capaciteit. RISE maakt of wijzigt zelf geen netwerken en dient geen quotum in.</summary>
+public interface ICapaciteitBron
+{
+    ValueTask<NetwerkenDto> NetwerkenAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<NetwerkverzoekDto?> VerzoekAsync(string id, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<QuotumDto> QuotumAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> WijsAanAsync(NetwerkOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> MaakVerzoekAsync(NetwerkOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+}

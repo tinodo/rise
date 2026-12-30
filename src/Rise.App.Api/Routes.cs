@@ -69,6 +69,7 @@ public sealed partial class RiseApi
         };
         SchilRoutes(routes);
         RoosterRoutes(routes);
+        CapaciteitRoutes(routes);
         return routes;
     }
 

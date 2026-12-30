@@ -71,7 +71,11 @@ public sealed partial class TekstenTests
             .Concat(Enum.GetValues<StapStand>().Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<GoedkeuringSoort>().Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<EffectSoort>().Select(Teksten.Sleutel))
-            .Concat(Enum.GetValues<VoorzieningSoort>().Select(Teksten.Sleutel));
+            .Concat(Enum.GetValues<VoorzieningSoort>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<NetwerkStatus>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<MetingStand>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<QuotumStatus>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<Uitsluiting>().Select(Teksten.Sleutel));
 
     private static IEnumerable<string> SleutelsUitDeCode()
     {

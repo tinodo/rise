@@ -200,7 +200,8 @@ public sealed record NieuweVoorzieningDto(string ExamenId, string Groep, int Ple
 
 public sealed record ProfielKeuzeDto(string Id, string Naam, bool VraagtGpu, IReadOnlyList<string> Apps);
 
-public sealed record NetwerkKeuzeDto(string Naam, int Plekken, bool Aangewezen);
+/// <summary>Kiezen kan als het netwerk is aangewezen en er geen quotum tekort is.</summary>
+public sealed record NetwerkKeuzeDto(string Naam, int Plekken, bool Aangewezen, int QuotumTekortVcpu);
 
 public sealed record RoosterKeuzesDto(
     IReadOnlyList<ProfielKeuzeDto> Profielen,

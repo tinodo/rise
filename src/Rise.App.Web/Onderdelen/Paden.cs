@@ -11,6 +11,10 @@ public static class Paden
     public const string Importeren = "rooster/importeren";
     public const string Voorzieningen = "rooster/voorzieningen";
     public const string Capaciteit = "capaciteit";
+    public const string Netwerken = "capaciteit/netwerken";
+    public const string Quotum = "capaciteit/quotum";
+
+    public static string Netwerkverzoek(string id) => "capaciteit/netwerkverzoek/" + Uri.EscapeDataString(id);
 
     public static string Examen(string id) => "rooster/examen/" + Uri.EscapeDataString(id);
 

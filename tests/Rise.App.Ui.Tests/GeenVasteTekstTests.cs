@@ -9,6 +9,7 @@ using Rise.App.Contracts;
 using Rise.App.Design;
 using Rise.App.Web.Layout;
 using Rise.App.Web.Pages;
+using Rise.App.Web.Pages.Capaciteit;
 using Rise.App.Web.Pages.Rooster;
 using Rise.App.Web.Services;
 
@@ -105,6 +106,16 @@ public sealed partial class GeenVasteTekstTests
         "Polen",
         "Noord",
         "West",
+        "Duitsland",
+        "westeurope",
+        "northeurope",
+        "swedencentral",
+        "germanywestcentral",
+        "eastus",
+        "Dsv5",
+        "NCasT4_v3",
+        "NV-2026-001",
+        "NV-2026-014",
         "RISE",
         "inhoud",
     ];
@@ -345,6 +356,54 @@ public sealed partial class GeenVasteTekstTests
         }
 
         Assert.AreEqual(0, fouten.Distinct().Count(), "Vaste tekst in het rooster:" + Environment.NewLine + string.Join(Environment.NewLine, fouten.Distinct()));
+    }
+
+    [TestMethod]
+    public void De_capaciteitsschermen_tonen_alleen_teksten_uit_de_taalbestanden_en_namen_uit_de_gegevens()
+    {
+        var fouten = new List<string>();
+
+        void Toets<TPagina>(
+            string naam,
+            Action<ComponentParameterCollectionBuilder<TPagina>>? parameters = null,
+            bool metVerzoek = false,
+            Action<IRenderedComponent<TPagina>>? daarna = null)
+            where TPagina : IComponent
+        {
+            using var ctx = Context();
+            if (metVerzoek)
+            {
+                var gedaan = ctx.Services.GetRequiredService<IRiseGegevens>()
+                    .DoeAsync<UitkomstDto>("api/capaciteit/netwerkverzoek", new NetwerkOpdrachtDto("n-zweden"), CancellationToken.None)
+                    .GetAwaiter()
+                    .GetResult();
+                Assert.AreEqual(LeesUitkomst.Ok, gedaan.Uitkomst, "Het netwerkverzoek kon niet worden gemaakt.");
+            }
+
+            var cut = ctx.Render(parameters);
+            cut.WaitForState(() => !cut.Markup.Contains("rise-laden", StringComparison.Ordinal));
+            daarna?.Invoke(cut);
+            Assert.IsTrue(cut.Markup.Contains('\u27E6', StringComparison.Ordinal), $"{naam}: de pagina gebruikt de proeftaal niet.");
+            fouten.AddRange(Vondsten(cut.Markup).Select(v => $"{naam}: \"{v}\""));
+        }
+
+        static void Klik<TPagina>(IRenderedComponent<TPagina> cut, string sleutel)
+            where TPagina : IComponent =>
+            cut.FindAll("fluent-button").First(b => b.TextContent.Contains($"\u27E6{sleutel}\u27E7", StringComparison.Ordinal)).Click();
+
+        Toets<Netwerken>("netwerken");
+        foreach (var sleutel in new[] { "Netwerken_Aanwijzen", "Netwerken_Paspoort", "Netwerken_Waarom", "Netwerken_MaakVerzoek" })
+        {
+            Toets<Netwerken>($"netwerken na {sleutel}", daarna: c => Klik(c, sleutel));
+        }
+
+        // The demo world numbers its first request 14, so 1 never exists.
+        Toets<Netwerkverzoek>("netwerkverzoek", p => p.Add(x => x.Id, "NV-2026-014"), metVerzoek: true);
+        Toets<Netwerkverzoek>("onbekend netwerkverzoek", p => p.Add(x => x.Id, "NV-2026-001"));
+        Toets<Quotum>("quotum");
+        Toets<Quotum>("quotum met verzoektekst", daarna: c => Klik(c, "Quotum_Voorbereiden"));
+
+        Assert.AreEqual(0, fouten.Distinct().Count(), "Vaste tekst in de capaciteitsschermen:" + Environment.NewLine + string.Join(Environment.NewLine, fouten.Distinct()));
     }
 
     [TestMethod]

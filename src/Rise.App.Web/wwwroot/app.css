@@ -184,7 +184,7 @@ a { color: var(--colorBrandForegroundLink, #006783); }
 .rise-tabel__getal { text-align: right !important; font-variant-numeric: tabular-nums; }
 .rise-tabel__totaal th, .rise-tabel__totaal td { font-weight: 600; }
 .rise-tabel__zacht { color: var(--colorNeutralForeground2, #424242); font-size: 12px; }
-.rise-schuif { overflow-x: auto; }
+.rise-schuif { position: relative; overflow-x: auto; }
 .rise-schuif:focus-visible { outline: 2px solid var(--colorStrokeFocus2, #005a70); outline-offset: 2px; }
 
 .rise-voetnoten { list-style: none; margin: 16px 0 0; padding: 0; display: grid; gap: 4px; font: 400 12px/16px var(--fontFamilyBase, system-ui); color: var(--colorNeutralForeground2, #424242); }
@@ -331,6 +331,14 @@ tr[data-fout="true"] > * { background: var(--colorStatusWarningBackground1, #fff
 }
 #blazor-error-ui .dismiss { cursor: pointer; position: absolute; right: 16px; top: 8px; }
 
+/* Afdrukken: alleen de inhoud. De melding dat het voorbeeldgegevens zijn blijft staan. */
+@media print {
+    body { background: #fff; }
+    .rise-kop, .rise-rail, .rise-sla-over, .rise-inhoud button, .rise-inhoud fluent-button, #blazor-error-ui { display: none !important; }
+    .rise-lichaam { display: block; }
+    .rise-inhoud { max-width: none; padding: 0; }
+}
+
 @media (max-width: 900px) {
     .rise-kolommen { grid-template-columns: minmax(0, 1fr); }
     .rise-inhoud { padding: 12px 12px 32px; }
@@ -340,7 +348,7 @@ tr[data-fout="true"] > * { background: var(--colorStatusWarningBackground1, #fff
     .rise-rail { display: flex; overflow-x: auto; padding: 6px 8px; }
     .rise-rail a { white-space: nowrap; }
     .rise-zijpaneel { position: static; }
-    .rise-kop__rechts .rise-uitklap__inhoud { position: fixed; left: 8px; right: 8px; top: 56px; max-width: none; }
+    .rise-kop .rise-uitklap__inhoud { position: fixed; left: 8px; right: 8px; top: 56px; max-width: none; }
     .rise-kop__rechts { flex-wrap: wrap; justify-content: flex-end; gap: 2px; }
     .rise-kop__rechts fluent-button { min-width: 0; white-space: nowrap; }
 }

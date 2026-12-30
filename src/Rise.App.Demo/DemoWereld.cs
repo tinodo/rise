@@ -4,13 +4,16 @@ namespace Rise.App.Demo;
 internal sealed record Momentopname(
     IReadOnlyList<Examen> Examens,
     IReadOnlyList<Voorziening> Voorzieningen,
-    IReadOnlyList<Logregel> Logboek);
+    IReadOnlyList<Logregel> Logboek,
+    IReadOnlyDictionary<string, DateTimeOffset> Aanwijzingen,
+    IReadOnlyList<Netwerkverzoek> Netwerkverzoeken);
 
 /// <summary>De wereld zelf; alleen aanpassen binnen <see cref="DemoWereld.Wijzig{T}"/>.</summary>
 internal sealed class Wereldstaat
 {
     private int _examen;
     private int _voorziening = Voorbeeldinstelling.Voorzieningen.Count;
+    private int _verzoek = 13;
 
     public List<Examen> Examens { get; } = [.. Voorbeeldinstelling.Examens];
 
@@ -18,11 +21,25 @@ internal sealed class Wereldstaat
 
     public List<Logregel> Logboek { get; } = [.. Voorbeeldinstelling.Logboek];
 
+    /// <summary>Sinds wanneer de instelling een netwerk voor examens heeft aangewezen.</summary>
+    public Dictionary<string, DateTimeOffset> Aanwijzingen { get; } = Voorbeeldinstelling.Netwerken
+        .Where(n => n.Aangewezen)
+        .ToDictionary(n => n.Id, _ => Demotijd.Op(new(2026, 9, 1), new(9, 0)), StringComparer.Ordinal);
+
+    public List<Netwerkverzoek> Netwerkverzoeken { get; } = [];
+
     public string NieuwExamenId() => $"c-{++_examen}";
 
     public string NieuweVoorzieningId() => $"v-{++_voorziening}";
 
-    public Momentopname Kopie() => new([.. Examens], [.. Voorzieningen], [.. Logboek]);
+    public string NieuwVerzoekId(DateOnly dag) => FormattableString.Invariant($"NV-{dag.Year}-{++_verzoek:000}");
+
+    public Momentopname Kopie() => new(
+        [.. Examens],
+        [.. Voorzieningen],
+        [.. Logboek],
+        new Dictionary<string, DateTimeOffset>(Aanwijzingen, StringComparer.Ordinal),
+        [.. Netwerkverzoeken]);
 }
 
 /// <summary>De geheugenstaat van de voorbeeldomgeving: het rooster plus wat je er zelf aan toevoegt.</summary>

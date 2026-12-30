@@ -98,6 +98,10 @@ else
                 <FluentCard Class="rise-paneel">
                     <h2 class="rise-paneel__kop">@T["Paneel_Beperking_Kop"] <sup>4</sup></h2>
                     <p>@BeperkingZin(agenda.Beperking, agenda.Filter)</p>
+                    <div class="rise-stapknoppen">
+                        <a href="@Paden.Netwerken">@T["Agenda_NaarNetwerken"]</a>
+                        <a href="@Paden.Quotum">@T["Agenda_NaarQuotum"]</a>
+                    </div>
                 </FluentCard>
                 <FluentCard Class="rise-paneel">
                     <h2 class="rise-paneel__kop">@T["Paneel_Profiel_Kop", O.DatumKort(agenda.Dag), O.Tijd(agenda.Van), O.Tijd(agenda.Tot)]</h2>

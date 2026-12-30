@@ -144,6 +144,9 @@
   <data name="Voetnoot_4" xml:space="preserve"><value>De bindende beperking zegt in één zin wat het aanbod nu bepaalt, in het uur waarin het aanbod het kleinst is.</value></data>
   <data name="Voetnoot_5" xml:space="preserve"><value>Aanbod en vraag zijn per profiel, niet één totaal: GPU, licenties en adressen kunnen elk zelfstandig knellen. Over licenties zegt deze agenda niets: de feed geeft er geen aantallen van.</value></data>
 
+  <data name="Agenda_NaarNetwerken" xml:space="preserve"><value>Netwerken bekijken</value></data>
+  <data name="Agenda_NaarQuotum" xml:space="preserve"><value>Quotum bekijken</value></data>
+
   <!-- Voorwaarden van een examen -->
   <data name="VoorwaardeSoort_NetwerkAangewezen" xml:space="preserve"><value>Netwerk {0} aangewezen</value></data>
   <data name="VoorwaardeSoort_NetwerkBewezen" xml:space="preserve"><value>Netwerk {0} bewezen</value></data>
@@ -179,6 +182,8 @@
   <data name="Nav_Nieuw" xml:space="preserve"><value>Nieuw examen</value></data>
   <data name="Nav_Importeren" xml:space="preserve"><value>Importeren</value></data>
   <data name="Nav_Voorzieningen" xml:space="preserve"><value>Voorzieningen</value></data>
+  <data name="Nav_Netwerken" xml:space="preserve"><value>Netwerken</value></data>
+  <data name="Nav_Quotum" xml:space="preserve"><value>Quotum</value></data>
   <data name="Pagina_Laden" xml:space="preserve"><value>De pagina wordt geladen…</value></data>
   <data name="Optie_Aanbevolen" xml:space="preserve"><value>Aanbevolen</value></data>
 
@@ -196,6 +201,8 @@
   <data name="Knop_OpenExamen" xml:space="preserve"><value>Open examen</value></data>
   <data name="Knop_SleepEnZie" xml:space="preserve"><value>Verschuiven en effect zien</value></data>
   <data name="Knop_Sluiten" xml:space="preserve"><value>Sluiten</value></data>
+  <data name="Knop_Kopieer" xml:space="preserve"><value>Kopiëren</value></data>
+  <data name="Knop_Afdrukken" xml:space="preserve"><value>Afdrukken</value></data>
   <data name="Kolom_Aangeleverd" xml:space="preserve"><value>Aangeleverd</value></data>
   <data name="Kolom_Bewijs" xml:space="preserve"><value>Bewijs</value></data>
   <data name="Kolom_Bureaubladen" xml:space="preserve"><value>Bureaubladen</value></data>
@@ -220,6 +227,15 @@
   <data name="Kolom_Verwachting" xml:space="preserve"><value>Verwachting (raming)</value></data>
   <data name="Kolom_Voorziening" xml:space="preserve"><value>Voorziening</value></data>
   <data name="Kolom_Wat" xml:space="preserve"><value>Wat</value></data>
+  <data name="Kolom_Regio" xml:space="preserve"><value>Regio</value></data>
+  <data name="Kolom_Subnet" xml:space="preserve"><value>Subnet</value></data>
+  <data name="Kolom_Vrij" xml:space="preserve"><value>Vrij</value></data>
+  <data name="Kolom_Aanbod" xml:space="preserve"><value>Aanbod voor RISE</value></data>
+  <data name="Kolom_Acties" xml:space="preserve"><value>Acties</value></data>
+  <data name="Kolom_Familie" xml:space="preserve"><value>Familie</value></data>
+  <data name="Kolom_QuotumVcpu" xml:space="preserve"><value>Quotum (vCPU)</value></data>
+  <data name="Kolom_Gepland" xml:space="preserve"><value>Gepland {0} {1}</value></data>
+  <data name="Kolom_Toegestaan" xml:space="preserve"><value>Toegestaan</value></data>
   <data name="Veld_Naam" xml:space="preserve"><value>Naam</value></data>
   <data name="Veld_Datum" xml:space="preserve"><value>Datum</value></data>
   <data name="Veld_Start" xml:space="preserve"><value>Starttijd</value></data>
@@ -293,6 +309,7 @@
   <data name="Nieuw_Gpu" xml:space="preserve"><value>GPU</value></data>
   <data name="Nieuw_Netwerk_Plekken" xml:space="preserve"><value>{0} plekken</value></data>
   <data name="Nieuw_Netwerk_NietAangewezen" xml:space="preserve"><value>niet aangewezen</value></data>
+  <data name="Nieuw_Netwerk_Quotum" xml:space="preserve"><value>quotum {0} vCPU te weinig</value></data>
   <data name="Nieuw_Doel_Uitleg" xml:space="preserve"><value>Kies hoe zeker je wilt zijn dat alle bureaubladen klaarstaan en zie wat het kost, als het te koop is. Het laagste doel van de instelling is {0} %.</value></data>
   <data name="Nieuw_NietTeKoop" xml:space="preserve"><value>niet te koop</value></data>
   <data name="Nieuw_Gekozen" xml:space="preserve"><value>gekozen</value></data>
@@ -436,6 +453,97 @@
   <data name="Voorzieningen_Privacy" xml:space="preserve"><value>RISE slaat geen namen of diagnoses op. De koppeling van een student aan een groep gebeurt bij de aanmelddienst; RISE kent alleen plekcodes.</value></data>
   <data name="Voorzieningen_Opslaan" xml:space="preserve"><value>Voorziening opslaan</value></data>
 
+  <!-- Gedeeld: kopiëren -->
+  <data name="Kopieer_Gedaan" xml:space="preserve"><value>Gekopieerd</value></data>
+  <data name="Kopieer_Mislukt" xml:space="preserve"><value>Kopiëren lukt niet; selecteer de tekst zelf</value></data>
+  <data name="Kopieer_Tekst" xml:space="preserve"><value>Tekst om te kopiëren</value></data>
+
+  <!-- Capaciteit: netwerken -->
+  <data name="Netwerken_Titel" xml:space="preserve"><value>Netwerken</value></data>
+  <data name="Netwerken_MaaktGeen" xml:space="preserve"><value>RISE maakt geen netwerken</value></data>
+  <data name="Netwerken_Aanwijzen" xml:space="preserve"><value>Netwerk aanwijzen</value></data>
+  <data name="Netwerken_Aanwijzen_Uitleg" xml:space="preserve"><value>Aanwijzen geeft een subnet van de instelling vrij voor examens. RISE verandert niets in het netwerk. Een proef meet daarna het pad en de scheiding; pas dan, en met genoeg quotum, telt het aanbod mee.</value></data>
+  <data name="Netwerken_WijsAan" xml:space="preserve"><value>Wijs {0} aan · aanbod blijft voorwaardelijk</value></data>
+  <data name="Netwerken_TeltMee" xml:space="preserve"><value>{0} telt mee zodra er een geslaagde proef is en het quotum klopt.</value></data>
+  <data name="Netwerken_Waarom" xml:space="preserve"><value>Waarom?</value></data>
+  <data name="Netwerken_WaaromVan" xml:space="preserve"><value>Waarom is {0} te klein?</value></data>
+  <data name="Netwerken_Verzoek" xml:space="preserve"><value>Netwerkverzoek</value></data>
+  <data name="Netwerken_VerzoekVan" xml:space="preserve"><value>Netwerkverzoek voor {0}</value></data>
+  <data name="Netwerken_MaakVerzoek" xml:space="preserve"><value>Maak netwerkverzoek</value></data>
+  <data name="Netwerken_MaakVerzoekVoor" xml:space="preserve"><value>Maak netwerkverzoek voor {0}</value></data>
+  <data name="Netwerken_Paspoort" xml:space="preserve"><value>Paspoort</value></data>
+  <data name="Netwerken_PaspoortVan" xml:space="preserve"><value>Paspoort van {0}</value></data>
+  <data name="Netwerken_VrijeAdressen" xml:space="preserve"><value>Vrije adressen</value></data>
+  <data name="Netwerken_BeperktDoor" xml:space="preserve"><value>Beperkt door</value></data>
+  <data name="Netwerken_QuotumTekort" xml:space="preserve"><value>Quotum tekort</value></data>
+  <data name="Netwerken_Vcpu" xml:space="preserve"><value>{0} vCPU</value></data>
+  <data name="Netwerken_ProefZegt" xml:space="preserve"><value>Een proef bewijst pad en scheiding, niet capaciteit.</value></data>
+  <data name="Netwerken_TeKlein_Uitleg" xml:space="preserve"><value>{0} heeft {1} vrije adressen in {2}; er zijn er minstens {3} nodig. Vraag het netwerkteam om een groter subnet.</value></data>
+  <data name="Netwerken_Betekenis_Kop" xml:space="preserve"><value>Wat betekent dit</value></data>
+  <data name="Netwerken_Betekenis_Aangewezen" xml:space="preserve"><value>De instelling heeft dit subnet voor examens vrijgegeven.</value></data>
+  <data name="Netwerken_Proef_Woord" xml:space="preserve"><value>Proef</value></data>
+  <data name="Netwerken_Betekenis_Proef" xml:space="preserve"><value>Geslaagd en nog geldig ({0} dagen). Voor toegang tot een examen is een proef van de laatste {1} uur nodig. Een proef bewijst pad en scheiding, niet de capaciteit.</value></data>
+  <data name="Netwerken_Betekenis_NogNiet" xml:space="preserve"><value>Telt alleen voorwaardelijk mee. Boekbaar pas na aanwijzen, bewijs en quotum.</value></data>
+  <data name="Netwerken_Werking_Kop" xml:space="preserve"><value>Zo werkt het</value></data>
+  <data name="Netwerken_Werking" xml:space="preserve"><value>De klant regelt het netwerk: routes, forced tunneling, DNS en IP-adressen blijven van het netwerkteam. RISE adviseert en meet na. Per examen wijst de instelling de subnetten aan; RISE controleert of dat kan.</value></data>
+  <data name="Netwerken_Proef" xml:space="preserve"><value>Proef {0} {1}</value></data>
+  <data name="Netwerken_NietBewezen" xml:space="preserve"><value>nog niet bewezen</value></data>
+  <data name="Netwerken_Voorwaardelijk" xml:space="preserve"><value>+{0} voorwaardelijk</value></data>
+
+  <!-- Capaciteit: netwerkverzoek -->
+  <data name="Verzoek_Titel" xml:space="preserve"><value>Netwerkverzoek {0}</value></data>
+  <data name="Verzoek_AlleenLezen" xml:space="preserve"><value>Netwerkverzoek {0} · alleen lezen</value></data>
+  <data name="Verzoek_Kop" xml:space="preserve"><value>Netwerk {0} voor RISE-examens ({1})</value></data>
+  <data name="Verzoek_Open" xml:space="preserve"><value>Open · uiterlijk {0}</value></data>
+  <data name="Verzoek_Afgerond" xml:space="preserve"><value>Afgerond · nagemeten</value></data>
+  <data name="Verzoek_Intro" xml:space="preserve"><value>Het examenplatform RISE heeft voor de examens van {0} extra capaciteit nodig. Wil je onderstaande punten in het netwerk van de instelling regelen? RISE verandert zelf niets in jullie netwerk. Zodra je klaar bent, meet RISE na en laat het resultaat zien.</value></data>
+  <data name="Verzoek_Punten" xml:space="preserve"><value>Wat er geregeld moet worden</value></data>
+  <data name="Verzoek_Kolom_Nodig" xml:space="preserve"><value>Wat we nodig hebben</value></data>
+  <data name="Verzoek_Kolom_Beslist" xml:space="preserve"><value>Wat jij beslist of invult</value></data>
+  <data name="Verzoek_Kolom_Meting" xml:space="preserve"><value>Meting door RISE</value></data>
+  <data name="Verzoek_Voet" xml:space="preserve"><value>Eigenaar van het verzoek: {0} · gemaakt {1} · bewijs volgt na uitvoering</value></data>
+  <data name="Verzoek_Subnet_Nodig" xml:space="preserve"><value>Een subnet voor examenbureaubladen in {0}</value></data>
+  <data name="Verzoek_Licentie_Nodig" xml:space="preserve"><value>Route naar de licentieserver, poort {0}</value></data>
+  <data name="Verzoek_Dns_Nodig" xml:space="preserve"><value>DNS bereikbaar voor de bureaubladen</value></data>
+  <data name="Verzoek_Delegatie_Nodig" xml:space="preserve"><value>Geen service-delegatie op het subnet</value></data>
+  <data name="Verzoek_Tunnel_Nodig" xml:space="preserve"><value>Bij forced tunneling: uitzondering of route voor het toetssysteem</value></data>
+  <data name="Verzoek_Subnet_Beslist" xml:space="preserve"><value>Minimaal een {0}; naam en adresbereik kies jij</value></data>
+  <data name="Verzoek_Licentie_Beslist" xml:space="preserve"><value>Het adres van de server heeft de instelling aan RISE doorgegeven</value></data>
+  <data name="Verzoek_Dns_Beslist" xml:space="preserve"><value>Welke resolver jullie gebruiken, geef je aan RISE door</value></data>
+  <data name="Verzoek_Delegatie_Beslist" xml:space="preserve"><value>Het subnet is niet gedelegeerd</value></data>
+  <data name="Verzoek_Tunnel_Beslist" xml:space="preserve"><value>Zoals de instelling dat wil</value></data>
+  <data name="Verzoek_Quotum" xml:space="preserve"><value>Niet voor jou: het quotum in {0} ({1} vCPU extra) vraagt {2} apart aan. Zonder dat quotum telt het netwerk niet mee als boekbaar aanbod.</value></data>
+  <data name="Verzoek_Regel" xml:space="preserve"><value>{0}. {1}: {2}</value></data>
+  <data name="Verzoek_Kopieer" xml:space="preserve"><value>Kopieer als tekst</value></data>
+
+  <!-- Capaciteit: quotum -->
+  <data name="Quotum_Titel" xml:space="preserve"><value>Quotum</value></data>
+  <data name="Quotum_Tekort" xml:space="preserve"><value>{0}: {1} vCPU te weinig</value></data>
+  <data name="Quotum_Dekt" xml:space="preserve"><value>Het quotum dekt de planning</value></data>
+  <data name="Quotum_Gpu" xml:space="preserve"><value>GPU</value></data>
+  <data name="Quotum_Voorwaardelijk" xml:space="preserve"><value>voorwaardelijk</value></data>
+  <data name="Quotum_Aanvragen" xml:space="preserve"><value>Quotum aanvragen voor {0}</value></data>
+  <data name="Quotum_FamilieIn" xml:space="preserve"><value>Familie {0} in {1}</value></data>
+  <data name="Quotum_Extra" xml:space="preserve"><value>+{0} vCPU</value></data>
+  <data name="Quotum_Effect" xml:space="preserve"><value>Effect op {0} (raming)</value></data>
+  <data name="Quotum_Punten" xml:space="preserve"><value>+{0} punt</value></data>
+  <data name="Quotum_Duur" xml:space="preserve"><value>Duur</value></data>
+  <data name="Quotum_Duur_Dagen" xml:space="preserve"><value>Dagen; Microsoft beoordeelt de aanvraag</value></data>
+  <data name="Quotum_Verzoektekst" xml:space="preserve"><value>Verzoektekst</value></data>
+  <data name="Quotum_Voorbereiden" xml:space="preserve"><value>Verzoektekst voorbereiden</value></data>
+  <data name="Quotum_Indienen" xml:space="preserve"><value>RISE dient zelf niets in. Vraag het quotum aan in de Azure-portal en gebruik deze tekst als reden.</value></data>
+  <data name="Quotum_Werking_Kop" xml:space="preserve"><value>Hoe RISE hiermee omgaat</value></data>
+  <data name="Quotum_Werking_Familie" xml:space="preserve"><value>RISE kiest hardware per regio en familie op beschikbaarheid en prijs, dus quotum telt per familie.</value></data>
+  <data name="Quotum_Werking_Voorwaardelijk" xml:space="preserve"><value>Quotum van een regio die niet is aangewezen telt alleen voorwaardelijk mee.</value></data>
+  <data name="Quotum_Werking_Besluit" xml:space="preserve"><value>RISE verhoogt nooit stilletjes quotum of aantallen; elke aanvraag is een besluit van een persoon.</value></data>
+  <data name="Quotum_Toegestaan_Kop" xml:space="preserve"><value>Toegestane regio's en families</value></data>
+  <data name="Quotum_Nee" xml:space="preserve"><value>Nee</value></data>
+  <data name="Quotum_Ja" xml:space="preserve"><value>Ja</value></data>
+  <data name="Quotum_Verzoek_Wat" xml:space="preserve"><value>Quotumaanvraag {0} in {1}: +{2} vCPU.</value></data>
+  <data name="Quotum_Verzoek_Hoeveel" xml:space="preserve"><value>Huidig quotum {0}, gevraagd {1}.</value></data>
+  <data name="Quotum_Verzoek_Reden" xml:space="preserve"><value>Reden: op {0} om {1} is meer gepland dan het quotum toelaat.</value></data>
+  <data name="Quotum_KopieerTabel" xml:space="preserve"><value>Kopieer tabel</value></data>
+
   <!-- Woorden van de opsommingen -->
   <data name="RiseApp_Rooster" xml:space="preserve"><value>Rooster</value></data>
   <data name="RiseApp_Regiekamer" xml:space="preserve"><value>Regiekamer</value></data>
@@ -501,6 +609,19 @@
   <data name="EffectSoort_Onbekend" xml:space="preserve"><value>Niet te berekenen</value></data>
   <data name="VoorzieningSoort_ExtraTijd" xml:space="preserve"><value>Extra tijd</value></data>
   <data name="VoorzieningSoort_Hulpmiddel" xml:space="preserve"><value>Hulpmiddel</value></data>
+  <data name="NetwerkStatus_Aangewezen" xml:space="preserve"><value>Aangewezen</value></data>
+  <data name="NetwerkStatus_NogNietAangewezen" xml:space="preserve"><value>Nog niet aangewezen</value></data>
+  <data name="NetwerkStatus_TeKlein" xml:space="preserve"><value>Te klein</value></data>
+  <data name="MetingStand_NietGemeten" xml:space="preserve"><value>nog niet gemeten</value></data>
+  <data name="MetingStand_InOrde" xml:space="preserve"><value>in orde</value></data>
+  <data name="MetingStand_NietInOrde" xml:space="preserve"><value>niet in orde</value></data>
+  <data name="MetingStand_Onbekend" xml:space="preserve"><value>onbekend</value></data>
+  <data name="QuotumStatus_Bindend" xml:space="preserve"><value>Bindend</value></data>
+  <data name="QuotumStatus_Genoeg" xml:space="preserve"><value>Genoeg</value></data>
+  <data name="QuotumStatus_TeWeinig" xml:space="preserve"><value>{0} te weinig</value></data>
+  <data name="QuotumStatus_Buffer" xml:space="preserve"><value>{0} bureaubladen buffer</value></data>
+  <data name="Uitsluiting_TeKlein" xml:space="preserve"><value>te klein</value></data>
+  <data name="Uitsluiting_BuitenBeleid" xml:space="preserve"><value>buiten beleid</value></data>
 
   <!-- Berichten: waarom een examen aandacht vraagt -->
   <data name="BerichtSoort_TekortZonderGpu" xml:space="preserve"><value>Op {0} om {1} zijn er {2} bureaubladen zonder GPU nodig; het aanbod op bewezen netwerken is {3}.</value></data>
@@ -556,6 +677,8 @@
   <data name="BerichtSoort_GedaanConcept" xml:space="preserve"><value>Opgeslagen als concept. Er is niets gepubliceerd.</value></data>
   <data name="BerichtSoort_GedaanGeimporteerd" xml:space="preserve"><value>Geïmporteerd als concept: {0}.</value></data>
   <data name="BerichtSoort_GedaanVoorziening" xml:space="preserve"><value>Voorziening vastgelegd. De groep eindigt om {0}.</value></data>
+  <data name="BerichtSoort_GedaanNetwerkAangewezen" xml:space="preserve"><value>Netwerk {0} is aangewezen. Het aanbod blijft voorwaardelijk tot een proef is geslaagd.</value></data>
+  <data name="BerichtSoort_GedaanNetwerkverzoek" xml:space="preserve"><value>Netwerkverzoek {0} is gemaakt. Kopieer het en stuur het naar je netwerkbeheerder.</value></data>
 
   <!-- Berichten: regels die een opdracht tegenhouden -->
   <data name="BerichtSoort_RegelNaam" xml:space="preserve"><value>De naam ontbreekt of is te lang.</value></data>
@@ -571,6 +694,8 @@
   <data name="BerichtSoort_RegelVoorbij" xml:space="preserve"><value>Dit kan niet: het examen is niet gepubliceerd of al begonnen.</value></data>
   <data name="BerichtSoort_RegelVoorzieningPlekken" xml:space="preserve"><value>Zoveel kan niet: in deze groep zijn nog {0} van de {1} plekken vrij.</value></data>
   <data name="BerichtSoort_RegelVoorzieningExtra" xml:space="preserve"><value>Kies 1 tot 100 % extra tijd.</value></data>
+  <data name="BerichtSoort_RegelAlAangewezen" xml:space="preserve"><value>Dit netwerk is al aangewezen.</value></data>
+  <data name="BerichtSoort_RegelNetwerkTeKlein" xml:space="preserve"><value>Dit netwerk is te klein voor examens. Kies een subnet met meer vrije adressen.</value></data>
   <data name="BerichtSoort_RegelImportFouten" xml:space="preserve"><value>Sommige regels hebben een fout. Herstel ze of importeer alleen de regels zonder fout.</value></data>
   <data name="BerichtSoort_RegelImportLeeg" xml:space="preserve"><value>Er is geen regel om te importeren.</value></data>
 

@@ -44,6 +44,7 @@ public sealed partial class RiseApi
     private readonly IPlanningsklok _klok;
     private readonly IRoosterBron? _rooster;
     private readonly ISchilBron? _schil;
+    private readonly ICapaciteitBron? _capaciteit;
     private readonly SnelheidsBegrenzer _begrenzer;
 
     public RiseApi(
@@ -52,7 +53,8 @@ public sealed partial class RiseApi
         ApiOpties opties,
         IPlanningsklok? klok = null,
         IRoosterBron? rooster = null,
-        ISchilBron? schil = null)
+        ISchilBron? schil = null,
+        ICapaciteitBron? capaciteit = null)
     {
         _bron = bron;
         _tijd = tijd;
@@ -60,6 +62,7 @@ public sealed partial class RiseApi
         _klok = klok ?? new SysteemKlok(tijd);
         _rooster = rooster;
         _schil = schil;
+        _capaciteit = capaciteit;
         _begrenzer = new SnelheidsBegrenzer(opties.VerzoekenPerMinuut, TimeSpan.FromMinutes(1), tijd);
     }
 
