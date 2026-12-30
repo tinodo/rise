@@ -474,31 +474,70 @@ Invoke-ImageTest -Name 'Bouwmethode vm: Run Command, extensies, vastleggen en de
     }
 }
 
-Invoke-ImageTest -Name 'Definitie: de features van een image-definitie mag de keten alleen lezen (sig image-definition show); maken, wijzigen en verwijderen blijft geweigerd, ook voor de controle' -Action {
+Invoke-ImageTest -Name 'Definitie: de features van een image-definitie leest de keten met een az rest-GET op precies die definitie, met het abonnement ingevuld door Invoke-AzSafe; elke andere az rest-aanroep en sig image-definition show (dat startsAtVersion weglaat) is geweigerd, ook in mode check' -Action {
     Reset-AzSafeState
-    Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @('[]') }
-    $show = @('sig', 'image-definition', 'show', '--resource-group', 'rg-x', '--gallery-name', 'g', '--gallery-image-definition', 'd', '--query', 'features', '--output', 'json')
-    [void] (Invoke-AzSafe -Arguments $show -SubscriptionId $subscription -Quiet)
-    Assert-Equal 1 $script:Calls.Count 'de leesopdracht gaat door'
-    foreach ($words in @(
-            @('sig', 'image-definition', 'create', '--gallery-name', 'g'), @('sig', 'image-definition', 'update', '--gallery-name', 'g', '--allow-update-image', 'true'),
-            @('sig', 'image-definition', 'delete', '--gallery-name', 'g'), @('sig', 'image-definition', 'list', '--gallery-name', 'g'),
-            @('sig', '--name', 'image-definition', 'show'))) {
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @('{}') }
+    $url = 'https://management.azure.com/subscriptions/{subscriptionId}/resourceGroups/rg-rise-gallery-primary/providers/Microsoft.Compute/galleries/rise_exam_primary/images/rise-win11-exam?api-version=2026-03-03'
+    $read = @('rest', '--method', 'get', '--url', $url, '--output', 'json')
+    [void] (Invoke-AzSafe -Arguments $read -SubscriptionId $subscription -Quiet)
+    [void] (Invoke-AzSafe -Arguments @('rest', '--url', $url, '--method', 'get') -SubscriptionId $subscription -Quiet)
+    Assert-Equal 2 $script:Calls.Count 'de leesopdracht gaat door, ook zonder --output en in een andere volgorde'
+    $call = @($script:Calls[0])
+    $sent = [string] $call[([array]::IndexOf($call, '--url')) + 1]
+    Assert-True ($sent -ceq "https://management.azure.com/subscriptions/$subscription/resourceGroups/rg-rise-gallery-primary/providers/Microsoft.Compute/galleries/rise_exam_primary/images/rise-win11-exam?api-version=2026-03-03") 'Invoke-AzSafe vult het abonnement in de URL in'
+    Assert-Equal 1 @($call | Where-Object { $_ -eq '--subscription' }).Count 'en --subscription staat er ook bij, precies een keer'
+    Assert-True ($call -contains '--only-show-errors') 'alleen fouten tonen'
+    Assert-Equal $url ([string] @($read)[4]) 'de aanroeper geeft de plaatshouder en geen ID'
+
+    # Een gewone GET op een andere resource, een andere methode, een andere API-versie en elke extra optie zijn geweigerd.
+    $refused = @(
+        @('rest', '--method', 'put', '--url', $url), @('rest', '--method', 'post', '--url', $url), @('rest', '--method', 'patch', '--url', $url), @('rest', '--method', 'delete', '--url', $url),
+        @('rest', '--method', 'GET', '--url', $url), @('rest', '--url', $url), @('rest', '--method', 'get'), @('rest'), @('rest', '--method', 'get', '--url'),
+        @('rest', '--method', 'get', '--url', $url, '--body', '{}'), @('rest', '--method', 'get', '--url', $url, '--headers', 'a=b'), @('rest', '--method', 'get', '--url', $url, '--output-file', 'x.json'),
+        @('rest', '--method', 'get', '--url', $url, '--resource', 'https://example.test'), @('rest', '--method', 'get', '--url', $url, '--skip-authorization-header'),
+        @('rest', '--method', 'get', '--url', $url, '--url', $url), @('rest', '--method', 'get', '--method', 'get', '--url', $url), @('rest', '-m', 'get', '-u', $url), @('rest', '--method', 'get', '--uri', $url),
+        @('rest', '--method', 'get', '--url', $url, '--output', 'table'), @('rest', '--method', 'get', '--url', $url, '--query', 'properties'),
+        @('rest', '--method', 'get', '--url', ($url -replace '2026-03-03', '2025-01-01')), @('rest', '--method', 'get', '--url', ($url + '&$expand=x')),
+        @('rest', '--method', 'get', '--url', ($url + "`n")), @('rest', '--method', 'get', '--url', ($url -replace '\?api', '/versions/1.0.0?api')),
+        @('rest', '--method', 'get', '--url', ($url -replace '/images/rise-win11-exam', '')), @('rest', '--method', 'get', '--url', ($url -replace 'Microsoft.Compute/galleries/rise_exam_primary/images/rise-win11-exam', 'Microsoft.Compute/virtualMachines/vm-x')),
+        @('rest', '--method', 'get', '--url', ($url -replace 'galleries/rise_exam_primary/images/rise-win11-exam', 'galleries/rise_exam_primary')),
+        @('rest', '--method', 'get', '--url', ($url -replace '\{subscriptionId\}', $subscription)), @('rest', '--method', 'get', '--url', ($url -replace 'rg-rise-gallery-primary', '..')),
+        @('rest', '--method', 'get', '--url', ($url -replace 'management\.azure\.com', 'example.test')), @('rest', '--method', 'get', '--url', ($url -replace 'https', 'http')),
+        @('rest', '--method', 'get', '--url', 'https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.Authorization/roleAssignments?api-version=2026-03-03'),
+        @('REST', '--method', 'get', '--url', $url), @('--method', 'get', 'rest', '--url', $url))
+    foreach ($words in $refused) {
         $thrown = $false
         try { [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet) } catch { $thrown = $true }
         Assert-True $thrown "geweigerd: $($words -join ' ')"
     }
-    Assert-Equal 1 $script:Calls.Count 'geweigerde opdrachten bereiken az niet'
-    # De run leest de definitie vlak voor de uitrol, niet in mode check: die opdracht staat daar niet op de lijst.
+    # De CLI-opdracht die startsAtVersion weglaat en elke andere opdracht voor een definitie: geweigerd.
+    foreach ($words in @(
+            @('sig', 'image-definition', 'show', '--resource-group', 'rg-x', '--gallery-name', 'g', '--gallery-image-definition', 'd', '--query', 'features', '--output', 'json'),
+            @('sig', 'image-definition', 'create', '--gallery-name', 'g'), @('sig', 'image-definition', 'update', '--gallery-name', 'g', '--allow-update-image', 'true'),
+            @('sig', 'image-definition', 'delete', '--gallery-name', 'g'), @('sig', 'image-definition', 'list', '--gallery-name', 'g'),
+            @('sig', '--name', 'image-definition', 'show'), @('resource', 'show', '--ids', '/x'))) {
+        $thrown = $false
+        try { [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet) } catch { $thrown = $true }
+        Assert-True $thrown "geweigerd: $($words -join ' ')"
+    }
+    Assert-Equal 2 $script:Calls.Count 'geweigerde opdrachten bereiken az niet'
+    # De run leest de definitie vlak voor de uitrol, niet in mode check: die aanroep staat daar niet op de lijst.
     Enable-AzSafeCheckOnly
     try {
         $thrown = $false
-        try { [void] (Invoke-AzSafe -Arguments $show -SubscriptionId $subscription -Quiet) } catch { $thrown = $true }
+        try { [void] (Invoke-AzSafe -Arguments $read -SubscriptionId $subscription -Quiet) } catch { $thrown = $true }
         Assert-True $thrown 'in mode check geweigerd'
     }
     finally {
         Disable-AzSafeCheckOnly
     }
+    Assert-Equal 2 $script:Calls.Count 'en ook die bereikt az niet'
+
+    # De API-versie van de lezing is die van de definitie in gallery.bicep: lopen ze uit elkaar, dan leest de pipeline een andere vorm dan ze uitrolt.
+    $bicep = Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'bicep\gallery.bicep') -Raw
+    Assert-True ($bicep -match "Microsoft\.Compute/galleries/images@(?<version>\d{4}-\d{2}-\d{2})'") 'gallery.bicep noemt de API-versie van de definitie'
+    $bicepVersion = $Matches['version']
+    Assert-Equal '2026-03-03' $bicepVersion 'de lezing (Invoke-AzSafe.ps1 en ImageBuild.Azure.ps1) en gallery.bicep gebruiken dezelfde API-versie; pas de lezing aan als gallery.bicep verandert'
 }
 
 Invoke-ImageTest -Name 'Geen directe az-aanroep buiten Invoke-AzSafe.ps1 in de scripts van de keten' -Action {

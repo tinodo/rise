@@ -19,6 +19,9 @@ $script:AzPath = if ($null -ne $azCommand) { [string] $azCommand.Source } else {
 # Vlaggen die elke opdracht van az heeft (de algemene argumenten). Ze zijn vrijgesteld.
 $script:ExemptFlag = @('--output', '--query', '--only-show-errors', '--subscription', '--debug', '--verbose', '--help')
 
+# Opdrachten van az die uit een woord bestaan (az rest: de GET op de definitie van een image, zie Get-LiveDiskControllerFeature).
+$script:SingleWordCommand = @('rest')
+
 # --- De lezer ---
 
 # Het bereik waarin een variabele een waarde krijgt: de functie om de aanroep heen, of anders het hele bestand.
@@ -127,7 +130,8 @@ function New-AzUsage {
     )
 
     $words = @(Get-AzCommandWord -Literal $Literal)
-    if ($Problem -eq '' -and $words.Count -lt 2) {
+    # Een opdracht van een woord is alleen toegestaan als az hem zo kent (az rest): voor elke andere zijn de woorden niet te bepalen.
+    if ($Problem -eq '' -and $words.Count -lt 2 -and -not ($words.Count -eq 1 -and $script:SingleWordCommand -contains $words[0])) {
         $Problem = 'de woorden van de opdracht zijn niet te bepalen: de test wil minstens twee letterlijke woorden voor de eerste vlag'
     }
     return [pscustomobject]@{ Where = $Where; Words = $words; Flags = @(Get-AzFlag -Literal $Literal); Problem = $Problem }
@@ -354,11 +358,14 @@ function Test-Onleesbaar {
     Invoke-AzSafe -Arguments $nergens
     Invoke-AzSafe @('group', 'list')
 }
+function Test-Rest {
+    Invoke-AzSafe -Arguments @('rest', '--method', 'get', '--url', $url, '--output', 'json') -AllowFailure -Quiet
+}
 '@
     $usages = @(Get-AzUsageFromText -Text $sample -Name 'voorbeeld.ps1')
-    Assert-Equal 7 $usages.Count 'zeven aanroepen van Invoke-AzSafe'
+    Assert-Equal 8 $usages.Count 'acht aanroepen van Invoke-AzSafe'
     $readable = @($usages | Where-Object { -not $_.Problem })
-    Assert-Equal 4 $readable.Count 'vier aanroepen zijn te lezen'
+    Assert-Equal 5 $readable.Count 'vijf aanroepen zijn te lezen'
     Assert-Equal 'group exists' (@($readable[0].Words) -join ' ') 'de woorden van een gewone array'
     Assert-Equal '--name,--output' (@($readable[0].Flags) -join ',') 'en zijn vlaggen, niet de waarden'
     Assert-Equal 'group create' (@($readable[1].Words) -join ' ') 'de woorden van een uitdrukking met haakjes en een plus'
@@ -368,6 +375,8 @@ function Test-Onleesbaar {
     Assert-True ($readable[2].Where -match 'voorbeeld\.ps1:\d+ \(toewijzing op regel \d+\)') 'met de plek van de aanroep en van de toewijzing'
     Assert-Equal 'sig image-version update' (@($readable[3].Words) -join ' ') 'de woorden van een som met een variabele vooraan ($common + @(...))'
     Assert-Equal '--resource-group,--gallery-name,--set,--output' (@($readable[3].Flags) -join ',') 'en zijn vlaggen, zonder de namen van leden ($item.Group)'
+    Assert-Equal 'rest' (@($readable[4].Words) -join ',') 'az rest is een opdracht van een woord en telt als opdracht'
+    Assert-Equal '--method,--url,--output' (@($readable[4].Flags) -join ',') 'met zijn vlaggen'
     $unreadable = @($usages | Where-Object { $_.Problem })
     Assert-Equal 3 $unreadable.Count 'drie aanroepen zijn niet te lezen'
     Assert-True (@($unreadable | Where-Object { $_.Problem -match 'woorden van de opdracht' }).Count -eq 1) 'een woord dat een variabele is: de woorden zijn niet te bepalen'
@@ -456,7 +465,7 @@ Invoke-ImageTest -Name 'Az-vlaggen: elke vlag die de keten aan az meegeeft, staa
     Assert-True ($found.Files -ge 10) "de scripts onder image/build zijn gevonden ($($found.Files))"
     Assert-True (@($found.Usages).Count -ge 30) "de aanroepen van Invoke-AzSafe zijn gevonden ($(@($found.Usages).Count))"
     $result = Invoke-WithAzHelp -Action { param($help) Get-AzUsageProblem -Usage @($found.Usages) -Help $help }
-    foreach ($required in 'vm run-command show', 'vm run-command create', 'sig image-version create', 'deployment group validate', 'group create') {
+    foreach ($required in 'vm run-command show', 'vm run-command create', 'sig image-version create', 'deployment group validate', 'group create', 'rest') {
         Assert-True (@($result.Commands) -contains $required) "de opdracht $required is gevonden in de code"
     }
     Assert-True (@($result.Commands).Count -ge 25) "minstens 25 verschillende opdrachten gevonden ($(@($result.Commands).Count))"
