@@ -200,8 +200,9 @@ Invoke-ImageTest -Name 'Configuratie rise-smoke-enforced-nvme.json (de gehandhaa
 }
 
 # De referentiebouw (rise-exam-reference.json): alles wat los is gemeten in een bouw. Een kopie van de gehandhaafde Office-configuratie met NVMe in de definitie en in de test-VM, Windows Update aan,
-# een bouw die bij de eerste mislukte stap stopt (zonder sysprep-lab: dat werkt alleen met de diagnosemodus) en een tweede doelregio voor de weerbaarheid.
-Invoke-ImageTest -Name 'Configuratie rise-exam-reference.json (de referentiebouw: alles samen): gelijk aan rise-smoke-enforced-office.json op NVMe in de definitie en in de test-VM, Windows Update, de bouw die bij de eerste mislukte stap stopt (zonder sysprep-lab) en de tweede doelregio na; gehandhaafd, geen experiment, variant of overlay' -Action {
+# een bouw die bij de eerste mislukte stap stopt (zonder sysprep-lab: dat werkt alleen met de diagnosemodus), een tweede doelregio voor de weerbaarheid en een einddatum die het maandelijkse
+# onderhoud overleeft (45 dagen: een maand tot de volgende bouw en speling voor de goedkeuring).
+Invoke-ImageTest -Name 'Configuratie rise-exam-reference.json (de referentiebouw: alles samen): gelijk aan rise-smoke-enforced-office.json op NVMe in de definitie en in de test-VM, Windows Update, de bouw die bij de eerste mislukte stap stopt (zonder sysprep-lab), de tweede doelregio en de einddatum na; gehandhaafd, geen experiment, variant of overlay' -Action {
     $referenceText = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-exam-reference.json') -Raw
     $reference = $referenceText | ConvertFrom-Json
     $office = Get-Content -LiteralPath (Join-Path $root 'image\config\rise-smoke-enforced-office.json') -Raw | ConvertFrom-Json
@@ -216,6 +217,8 @@ Invoke-ImageTest -Name 'Configuratie rise-exam-reference.json (de referentiebouw
     Assert-Equal 'westeurope=3,swedencentral=1' (@($reference.galleries[0].targetRegions | ForEach-Object { "$($_.name)=$($_.replicaCount)" }) -join ',') 'twee doelregio''s: westeurope eerst (de regio van de bouw-VM en van de test-VM) met 3 replica''s, swedencentral met 1'
     Assert-Equal 'rise-testapp,rise-office' (@($reference.packs) -join ',') 'het testpakket en Office'
     Assert-True ($reference.postBuild.vmSize -ceq 'Standard_D4s_v6' -and $reference.postBuild.diskController -ceq 'NVMe' -and $reference.postBuild.acceleratedNetworking -eq $true) 'de test-VM start op NVMe, op een v6-maat met versnelde netwerkverbinding'
+    Assert-True ([int] $reference.versioning.endOfLifeDays -ge 45) 'een versie verloopt niet voordat het maandelijkse onderhoud de volgende heeft kunnen bouwen en laten goedkeuren'
+    $reference.versioning.endOfLifeDays = $office.versioning.endOfLifeDays
     $reference.PSObject.Properties.Remove('diskControllers')
     $reference.windowsUpdate = $office.windowsUpdate
     $reference.buildVm.continueAfterStepFailure = $true
