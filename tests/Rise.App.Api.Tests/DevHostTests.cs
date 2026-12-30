@@ -12,7 +12,7 @@ public sealed class DevHostTests
 {
     private static WebApplicationFactory<Program> Maak(params (string Sleutel, string Waarde)[] instellingen)
     {
-        var alles = new Dictionary<string, string?> { ["Replay:PubliceerSeconden"] = "0" };
+        var alles = new Dictionary<string, string?> { ["Dev:Feed"] = "Replay", ["Replay:PubliceerSeconden"] = "0" };
         foreach (var (sleutel, waarde) in instellingen)
         {
             alles[sleutel] = waarde;

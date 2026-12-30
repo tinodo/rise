@@ -1,0 +1,154 @@
+@page "/rooster/watals/{Id}"
+@inherits RisePagina<WatAlsDto>
+@using System.Globalization
+
+<PageTitle>@T["WatAls_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@(Waarde is { } kop ? T["WatAls_Kop", kop.Naam] : T["WatAls_Titel"])</h1>
+    <span class="rise-badge">@T["WatAls_NietsOpgeslagen"]</span>
+    <span class="rise-paginakop__acties">
+        <FluentAnchorButton Href="@Paden.Examen(Van ?? Id)">@Terug</FluentAnchorButton>
+    </span>
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } watals)
+    {
+        <div class="rise-kolommen rise-kolommen--gelijk">
+            <div class="rise-kolom">
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["WatAls_Verschuiving_Kop"]</h2>
+                    <div class="rise-segment" role="group" aria-label="@T["WatAls_Verschuiving_Kop"]">
+                        @foreach (var keuze in Keuzes)
+                        {
+                            <button type="button" aria-pressed="@(_minuten == keuze ? "true" : "false")" @onclick="@(() => KiesAsync(keuze))">@Minuten(keuze)</button>
+                        }
+                    </div>
+                    <label class="rise-veld">
+                        <span>@T["WatAls_Eigen"]</span>
+                        <input type="number" min="@(-Grenzen.MaxVerschuiving)" max="@Grenzen.MaxVerschuiving" step="5" value="@_minuten" @onchange="EigenAsync" />
+                    </label>
+                    <p>@T["WatAls_Start", O.Tijd(watals.Start), O.Tijd(watals.Start.AddMinutes(-watals.Minuten))]</p>
+                    <div class="rise-melding">
+                        <FluentMessageBar Intent="MessageBarIntent.Info" Title="@T["WatAls_Gepubliceerd_Kop"]" Layout="MessageBarLayout.MultiLine">
+                            @T["WatAls_Gepubliceerd"]
+                        </FluentMessageBar>
+                    </div>
+                    <div class="rise-stapknoppen">
+                        @if (Gebruiker.Mag(RolToegang.Plannen))
+                        {
+                            <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Opdracht || _minuten == 0 || Rekent)" OnClick="VoorstellenAsync">@T["WatAls_Voorstellen"]</FluentButton>
+                        }
+                        <FluentAnchorButton Href="@Paden.Examen(Van ?? Id)">@T["WatAls_NietsWijzigen"]</FluentAnchorButton>
+                    </div>
+                </FluentCard>
+            </div>
+            <div class="rise-kolom">
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["WatAls_Effect_Kop"]</h2>
+                    <p class="rise-toelichting" role="status">
+                        @(Rekent ? T["WatAls_Berekenen"] : T["WatAls_Berekend", O.Tijd(watals.Berekend)])
+                    </p>
+                    <Schuifvlak Naam="@T["WatAls_Effect_Kop"]">
+                        <table class="rise-tabel">
+                            <thead>
+                                <tr>
+                                    <th scope="col">@T["Kolom_Examen"]</th>
+                                    <th scope="col">@T["Kolom_Nu"]</th>
+                                    <th scope="col">@T["Kolom_Straks"]</th>
+                                    <th scope="col">@T["Kolom_Effect"]</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var effect in watals.Effecten)
+                                {
+                                    <tr>
+                                        <th scope="row"><a href="@Paden.Examen(effect.ExamenId)">@effect.Naam</a></th>
+                                        <td>@Stand(effect.Nu)</td>
+                                        <td>@Stand(effect.Straks)</td>
+                                        <td>@T.Woord(effect.Effect)</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </Schuifvlak>
+                    <p class="rise-toelichting">
+                        @T["WatAls_Ramingen"]
+                        @if (BlijftOnder(watals) is { } onder)
+                        {
+                            @(" ")
+                            @T["WatAls_BlijftOnder", Minuten(watals.Minuten), onder.Naam, O.Procent(onder.Straks.Doel)]
+                        }
+                        @(" ")
+                        <a href="@Paden.Capaciteit">@T["Rooster_Weer_Agenda"]</a>
+                    </p>
+                </FluentCard>
+            </div>
+        </div>
+    }
+</Paginakader>
+
+@code {
+    private const int Standaard = 30;
+    private static readonly int[] Keuzes = [-30, -15, 0, 15, 30, 45, 60];
+
+    private int _minuten = Standaard;
+    private string? _id;
+
+    [Parameter]
+    public string Id { get; set; } = string.Empty;
+
+    /// <summary>Het examen van waaruit de verschuiving werd voorgesteld.</summary>
+    [SupplyParameterFromQuery(Name = "van")]
+    public string? Van { get; set; }
+
+    protected override string Pad =>
+        "api/rooster/watals?examen=" + Uri.EscapeDataString(Id) + "&minuten=" + _minuten.ToString(CultureInfo.InvariantCulture);
+
+    private bool Rekent => Waarde is { } watals && watals.Minuten != _minuten;
+
+    private string Terug =>
+        Waarde?.Effecten.FirstOrDefault(e => e.ExamenId == (Van ?? Id))?.Naam is { } naam
+            ? T["WatAls_Terug", naam]
+            : T["WatAls_Terug_Examen"];
+
+    protected override void OnParametersSet()
+    {
+        if (_id != Id)
+        {
+            _id = Id;
+            _minuten = Standaard;
+        }
+    }
+
+    private string Minuten(int minuten) =>
+        T["WatAls_Minuten", (minuten > 0 ? "+" : string.Empty) + minuten.ToString(CultureInfo.InvariantCulture)];
+
+    private Task KiesAsync(int minuten)
+    {
+        _minuten = minuten;
+        return HerlaadAsync();
+    }
+
+    private Task EigenAsync(ChangeEventArgs e) =>
+        int.TryParse(e.Value?.ToString(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var minuten)
+            ? KiesAsync(Math.Clamp(minuten, -Grenzen.MaxVerschuiving, Grenzen.MaxVerschuiving))
+            : Task.CompletedTask;
+
+    private Task VoorstellenAsync() => ActieAsync(new(ActieSoort.StelStartVoor, Id, _minuten));
+
+    private RenderFragment Stand(VerwachtingDto v) => @<span class="rise-tabel__kans">
+        <StatusLabel Status="v.Status" />
+        @if (v.Kans is { } kans)
+        {
+            <span class="rise-zacht">@T["Procent", O.Procent(kans)]</span>
+        }
+    </span>;
+
+    /// <summary>Het examen waar het om begon, als het ook met deze verschuiving onder zijn doel blijft.</summary>
+    private EffectDto? BlijftOnder(WatAlsDto watals) =>
+        Van is { } van && watals.Minuten != 0
+            ? watals.Effecten.FirstOrDefault(e => e.ExamenId == van && e.Straks.Status == StatusTaal.OnderDoel)
+            : null;
+}

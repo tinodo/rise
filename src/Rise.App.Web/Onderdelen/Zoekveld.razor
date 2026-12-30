@@ -1,0 +1,85 @@
+@inherits SchilOnderdeel
+@inject IRiseGegevens Bron
+@inject ILogger<Zoekveld> Logger
+
+<div class="rise-zoek" role="search" @onkeydown="Toets">
+    <FluentTextInput Value="@_vraag" ValueChanged="ZoekAsync" Immediate="true" ImmediateDelay="300"
+                     Placeholder="@T["Shell_Zoek_Plaatshouder"]" AriaLabel="@T["Shell_Zoek_Label"]" />
+    @if (_treffers is { } treffers)
+    {
+        <ul class="rise-zoek__resultaten" aria-label="@T["Shell_Zoek_Resultaten"]">
+            @foreach (var treffer in treffers)
+            {
+                <li>
+                    <a href="@treffer.Pad" @onclick="Sluit">
+                        <span class="rise-zoek__soort">@T.Woord(treffer.Soort)</span> @treffer.Naam
+                    </a>
+                </li>
+            }
+            @if (treffers.Count == 0)
+            {
+                <li class="rise-zoek__leeg">@T["Shell_Zoek_Niets"]</li>
+            }
+        </ul>
+    }
+</div>
+
+@code {
+    private string _vraag = string.Empty;
+    private IReadOnlyList<ZoekTrefferDto>? _treffers;
+    private CancellationTokenSource? _bezig;
+
+    private async Task ZoekAsync(string? waarde)
+    {
+        _vraag = waarde ?? string.Empty;
+        _bezig?.Cancel();
+        if (_vraag.Trim().Length < 2)
+        {
+            _treffers = null;
+            return;
+        }
+
+        var stop = _bezig = new CancellationTokenSource();
+        try
+        {
+            var vraag = _vraag.Trim();
+            var antwoord = await Bron.LeesAsync<ZoekResultaatDto>(
+                "api/zoek?q=" + Uri.EscapeDataString(vraag.Length > 80 ? vraag[..80] : vraag), stop.Token);
+            if (!stop.IsCancellationRequested)
+            {
+                _treffers = antwoord.Waarde is { } resultaat ? Bestaand(resultaat.Treffers) : [];
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Logger.LogError(ex, "Zoeken is mislukt.");
+            _treffers = [];
+        }
+    }
+
+    // De zaal en het zoeken op een plek horen bij de Regiekamer, die er nog niet is; een netwerk staat in de agenda.
+    private static IReadOnlyList<ZoekTrefferDto> Bestaand(IReadOnlyList<ZoekTrefferDto> treffers) =>
+    [
+        .. treffers
+            .Where(t => t.Soort is ZoekSoort.Examen or ZoekSoort.Netwerk)
+            .Select(t => t with { Pad = t.Soort == ZoekSoort.Netwerk ? Paden.Capaciteit : t.Pad.TrimStart('/') }),
+    ];
+
+    private void Toets(KeyboardEventArgs e)
+    {
+        if (e.Key == "Escape")
+        {
+            Sluit();
+        }
+    }
+
+    private void Sluit()
+    {
+        _bezig?.Cancel();
+        _treffers = null;
+        _vraag = string.Empty;
+    }
+}

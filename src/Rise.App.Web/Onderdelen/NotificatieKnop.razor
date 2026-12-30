@@ -1,0 +1,95 @@
+@inherits SchilOnderdeel
+@inject IRiseGegevens Bron
+@inject Tijdkeuze Tijdkeuze
+@inject TimeProvider Klok
+@inject ILogger<NotificatieKnop> Logger
+
+<details class="rise-uitklap rise-meldingen" @key="Navigatie.Uri">
+    <summary aria-label="@(Aantal == 0 ? T["Shell_Meldingen"] : T["Shell_Meldingen_Aantal", Aantal])">
+        <FluentIcon Value="@(new Icons.Regular.Size20.Alert())" />
+        @if (Aantal > 0)
+        {
+            <span class="rise-teller">@T.Opmaak.Aantal(Aantal)</span>
+        }
+    </summary>
+    <div class="rise-uitklap__inhoud">
+        <h2>@T["Shell_Meldingen"]</h2>
+        @if (Aantal == 0)
+        {
+            <p>@T["Shell_Meldingen_Geen"]</p>
+        }
+        else
+        {
+            <ul>
+                @foreach (var melding in _meldingen)
+                {
+                    <li>
+                        <a href="@melding.Pad.TrimStart('/')">@T.Bericht(melding.Bericht)</a>
+                        <span class="rise-zacht">@T.Opmaak.DatumKort(DateOnly.FromDateTime(melding.Tijdstip.DateTime)) @T.Opmaak.TijdKort(melding.Tijdstip)</span>
+                    </li>
+                }
+            </ul>
+        }
+    </div>
+</details>
+
+@code {
+    private IReadOnlyList<NotificatieDto> _meldingen = [];
+    private ITimer? _timer;
+    private readonly CancellationTokenSource _stop = new();
+
+    private int Aantal => _meldingen.Count;
+
+    protected override void OnInitialized()
+    {
+        base.OnInitialized();
+        Tijdkeuze.Gewijzigd += Opnieuw;
+        _timer = Klok.CreateTimer(_ => Opnieuw(), null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
+    }
+
+    protected override Task OnInitializedAsync() => HaalAsync();
+
+    private async Task HaalAsync()
+    {
+        try
+        {
+            var antwoord = await Bron.LeesAsync<NotificatiesDto>("api/meldingen", _stop.Token);
+            if (antwoord.Uitkomst == LeesUitkomst.Ok && antwoord.Waarde is { } gevonden)
+            {
+                _meldingen = gevonden.Notificaties;
+            }
+            else if (antwoord.Uitkomst is LeesUitkomst.NietIngelogd or LeesUitkomst.GeenToegang)
+            {
+                _meldingen = [];
+            }
+        }
+        catch (OperationCanceledException) when (_stop.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Logger.LogError(ex, "De meldingen konden niet worden opgehaald.");
+        }
+    }
+
+    private void Opnieuw() => _ = InvokeAsync(async () =>
+    {
+        if (!_stop.IsCancellationRequested)
+        {
+            await HaalAsync();
+            StateHasChanged();
+        }
+    });
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            Tijdkeuze.Gewijzigd -= Opnieuw;
+            _timer?.Dispose();
+            _stop.Cancel();
+        }
+
+        base.Dispose(disposing);
+    }
+}

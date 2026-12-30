@@ -1,0 +1,255 @@
+using Rise.App.Contracts;
+using Rise.App.Domain;
+
+namespace Rise.App.Demo;
+
+/// <summary>
+/// Alles wat van een examen is af te leiden op een moment: kans, voorwaarden, fase en bewijs. Rooster, de balk en de feed
+/// rekenen allemaal hiermee, zodat de schermen elkaar niet tegenspreken.
+/// </summary>
+internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
+{
+    private static readonly TimeSpan ProefGeldig = TimeSpan.FromHours(24);
+    private static readonly TimeSpan NetwerkGeldig = TimeSpan.FromDays(7);
+
+    public Momentopname Beeld { get; } = beeld;
+
+    public DateTimeOffset Nu { get; } = nu;
+
+    public DateOnly Vandaag => Demotijd.Dag(Nu);
+
+    public IReadOnlyList<Examen> Gepubliceerd { get; } = [.. beeld.Examens.Where(e => e.Gepubliceerd)];
+
+    /// <summary>Het aanbod dat nu telt: aangewezen netwerken zonder quotumtekort.</summary>
+    public static int GewoonAanbod { get; } =
+        Voorbeeldinstelling.Netwerken.Where(n => n.Aangewezen && n.QuotumTekortVcpu == 0).Sum(n => n.Plekken);
+
+    /// <summary>Alles bij elkaar, ook wat nog niet is aangewezen: meer kan het niet worden.</summary>
+    public static int MaximaalAanbod { get; } = Voorbeeldinstelling.Netwerken.Sum(n => n.Plekken);
+
+    public static bool Gpu(Examen examen) => Voorbeeldinstelling.Profiel(examen.ProfielId).Gpu;
+
+    public static int Aanbod(bool gpu) => gpu ? Capaciteitsmodel.GpuPool : GewoonAanbod;
+
+    /// <summary>De eigen plekken plus die van examens rond dezelfde tijd, lichter naarmate ze verder uit elkaar starten.</summary>
+    public static double Druk(Examen examen, IEnumerable<Examen> anderen)
+    {
+        var gpu = Gpu(examen);
+        return examen.Plekken + anderen
+            .Where(a => a.Id != examen.Id && a.Dag == examen.Dag && Gpu(a) == gpu)
+            .Sum(a => a.Plekken * Capaciteitsmodel.Gewicht((a.Start.ToTimeSpan() - examen.Start.ToTimeSpan()).TotalMinutes));
+    }
+
+    /// <summary>
+    /// De kans in een wereld met een bepaald aanbod. Examens uit het voorbeeldrooster houden hun kans daaruit en schuiven
+    /// alleen mee met wat er verandert.
+    /// </summary>
+    public double Kans(Examen examen, IReadOnlyList<Examen>? wereld = null, int? aanbod = null)
+    {
+        var gpu = Gpu(examen);
+        var model = Capaciteitsmodel.Kans(Druk(examen, wereld ?? Gepubliceerd), aanbod ?? Aanbod(gpu), gpu);
+        if (examen.Basis is not { } basis)
+        {
+            return model;
+        }
+
+        var oorspronkelijk = Voorbeeldinstelling.Examens.First(e => e.Id == examen.Id);
+        var uitgangspunt = Capaciteitsmodel.Kans(Druk(oorspronkelijk, Voorbeeldinstelling.Examens), Aanbod(gpu), gpu);
+        return Math.Clamp(basis + model - uitgangspunt, 0.5, 0.999);
+    }
+
+    public IReadOnlyList<FeedVoorwaarde> Voorwaarden(Examen examen, IReadOnlyList<Examen>? wereld = null)
+    {
+        var profiel = Voorbeeldinstelling.Profiel(examen.ProfielId);
+        var voorwaarden = new List<FeedVoorwaarde>();
+        foreach (var netwerk in Netwerken(examen))
+        {
+            voorwaarden.Add(new(
+                VoorwaardeSoort.NetwerkAangewezen,
+                netwerk.Aangewezen ? FeedVoorwaardeToestand.InOrde : FeedVoorwaardeToestand.Ontbreekt,
+                netwerk.Naam));
+            voorwaarden.Add(new(
+                VoorwaardeSoort.NetwerkBewezen,
+                NetwerkBewezen(netwerk) ? FeedVoorwaardeToestand.InOrde : FeedVoorwaardeToestand.NietGemeten,
+                netwerk.Naam));
+        }
+
+        voorwaarden.Add(new(VoorwaardeSoort.ImageGoedgekeurd, FeedVoorwaardeToestand.InOrde));
+        if (profiel.Licentie is { } licentie)
+        {
+            voorwaarden.Add(new(
+                VoorwaardeSoort.LicentieOpgegeven,
+                Voorbeeldinstelling.OpgegevenLicenties.Contains(licentie)
+                    ? FeedVoorwaardeToestand.InOrde
+                    : FeedVoorwaardeToestand.Ontbreekt,
+                licentie));
+        }
+
+        if (profiel.Gpu)
+        {
+            voorwaarden.Add(new(
+                VoorwaardeSoort.GpuBeschikbaar,
+                examen.Plekken + Capaciteitsmodel.GpuBuffer <= Capaciteitsmodel.GpuPool
+                    ? FeedVoorwaardeToestand.InOrde
+                    : FeedVoorwaardeToestand.Onhaalbaar));
+        }
+        else if (Druk(examen, wereld ?? Gepubliceerd) > MaximaalAanbod)
+        {
+            voorwaarden.Add(new(VoorwaardeSoort.NetwerkAangewezen, FeedVoorwaardeToestand.Onhaalbaar));
+        }
+
+        return voorwaarden;
+    }
+
+    public static string? OntbrekendeLicentie(Examen examen) =>
+        Voorbeeldinstelling.Profiel(examen.ProfielId).Licentie is { } licentie
+        && !Voorbeeldinstelling.OpgegevenLicenties.Contains(licentie)
+            ? licentie
+            : null;
+
+    public static IReadOnlyList<ClaimDto> Claims(Examen examen)
+    {
+        var groepen = examen.Groepen.Count > 0
+            ? examen.Groepen
+            : Voorbeeldinstelling.Verdeel(examen.Studenten, examen.Netwerken);
+        return [.. examen.Netwerken
+            .Select((id, i) => new ClaimDto(
+                Voorbeeldinstelling.Netwerk(id).Naam,
+                groepen.Where(g => g.NetwerkId == id).Sum(g => g.Plekken) + (i == 0 ? examen.Reserve : 0)))
+            .Where(c => c.Plekken > 0)];
+    }
+
+    /// <summary>Een netwerk telt als bewezen zolang de laatste netwerkproef niet ouder is dan een week.</summary>
+    public bool NetwerkBewezen(Netwerk netwerk) => netwerk.Aangewezen && Nu - LaatsteMaandagproef(Nu) <= NetwerkGeldig;
+
+    public FeedExam AlsFeedExam(Examen examen, IReadOnlyList<Examen>? wereld = null) => new(
+        examen.Id,
+        examen.ProfielId,
+        examen.Naam,
+        examen.Dag,
+        examen.Start,
+        examen.Einde,
+        examen.Plekken,
+        Kans(examen, wereld),
+        examen.Doel,
+        Voorwaarden(examen, wereld));
+
+    public VerwachtingDto Verwachting(Examen examen, IReadOnlyList<Examen>? wereld = null) =>
+        VerwachtingsBeoordelaar.Maak(AlsFeedExam(examen, wereld), verouderd: false);
+
+    /// <summary>Het bewijs op dit moment; na het examen blijft de stand van het einde staan.</summary>
+    public BewijsBeoordeling Bewijs(Examen examen)
+    {
+        var moment = Nu < examen.Eind ? Nu : examen.Eind;
+        var netwerken = Netwerken(examen).Select(n => n.Naam).ToList();
+        var proef = LaatsteProef(examen, moment);
+        var metingen = netwerken.Select(n => new BewijsMeting(BewijsLaag.Netwerkproef, n, proef, ProefGeldig)).ToList();
+        if (examen.Gepubliceerd)
+        {
+            var geldigheid = TimeSpan.FromMinutes(Math.Max(240, examen.DuurMinuten + 60));
+            foreach (var (laag, minuten) in new[] { (BewijsLaag.BureaubladenKlaar, 30), (BewijsLaag.KlaarVoorToegang, 16) })
+            {
+                var tijdstip = examen.Begin.AddMinutes(-minuten);
+                if (tijdstip <= moment)
+                {
+                    metingen.Add(new(laag, examen.Id, tijdstip, geldigheid));
+                }
+            }
+        }
+
+        return BewijsBeoordelaar.Beoordeel(netwerken, examen.Id, metingen, moment);
+    }
+
+    public ExamenFase Fase(Examen examen)
+    {
+        if (examen.Geannuleerd)
+        {
+            return ExamenFase.Geannuleerd;
+        }
+
+        if (examen.Concept)
+        {
+            return ExamenFase.Concept;
+        }
+
+        var (begin, eind) = (examen.Begin, examen.Eind);
+        if (Nu < begin.AddDays(-7))
+        {
+            return ExamenFase.Gepland;
+        }
+
+        if (Nu < begin.AddMinutes(-90))
+        {
+            return ExamenFase.Voorbereid;
+        }
+
+        if (Nu < begin.AddMinutes(-30))
+        {
+            return ExamenFase.Opbouw;
+        }
+
+        if (Nu < begin)
+        {
+            return Bewijs(examen).BewezenGereed ? ExamenFase.BewezenGereed : ExamenFase.Opbouw;
+        }
+
+        if (Nu < eind)
+        {
+            return ExamenFase.Live;
+        }
+
+        if (Nu < eind.AddMinutes(60))
+        {
+            return ExamenFase.Afbouw;
+        }
+
+        return Nu < eind.AddMinutes(90) ? ExamenFase.Opgeruimd : ExamenFase.Afgerond;
+    }
+
+    public ExamenKaartDto Kaart(Examen examen)
+    {
+        var profiel = Voorbeeldinstelling.Profiel(examen.ProfielId);
+        var bewezen = examen.Gepubliceerd && Bewijs(examen).BewezenGereed;
+        return new(
+            examen.Id,
+            examen.Naam,
+            examen.Dag,
+            examen.Start,
+            examen.Einde,
+            examen.Studenten,
+            examen.Reserve,
+            profiel.Id,
+            profiel.Naam,
+            profiel.Gpu,
+            profiel.Apps,
+            examen.Eigenaar,
+            Fase(examen),
+            Verwachting(examen),
+            bewezen ? BewijsStand.Bewezen : BewijsStand.NogNiet,
+            bewezen ? examen.Begin.AddMinutes(-16) : null);
+    }
+
+    private static IEnumerable<Netwerk> Netwerken(Examen examen) => examen.Netwerken.Select(Voorbeeldinstelling.Netwerk);
+
+    private static DateTimeOffset LaatsteMaandagproef(DateTimeOffset moment)
+    {
+        var dag = Demotijd.Dag(moment);
+        var proef = Demotijd.Op(dag.AddDays(-(((int)dag.DayOfWeek + 6) % 7)), new(14, 0));
+        return proef <= moment ? proef : proef.AddDays(-7);
+    }
+
+    /// <summary>Netwerkproeven: elke maandag 14:00, de dag voor het examen om 09:00 en tachtig minuten voor de start.</summary>
+    private static DateTimeOffset LaatsteProef(Examen examen, DateTimeOffset moment)
+    {
+        var laatste = LaatsteMaandagproef(moment);
+        foreach (var proef in new[] { Demotijd.Op(examen.Dag.AddDays(-1), new(9, 0)), examen.Begin.AddMinutes(-80) })
+        {
+            if (proef <= moment && proef > laatste)
+            {
+                laatste = proef;
+            }
+        }
+
+        return laatste;
+    }
+}

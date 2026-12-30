@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Rise.App.Api\Rise.App.Api.csproj" />
+    <ProjectReference Include="..\Rise.App.Demo\Rise.App.Demo.csproj" />
     <ProjectReference Include="..\Rise.App.Web\Rise.App.Web.csproj" />
   </ItemGroup>
 

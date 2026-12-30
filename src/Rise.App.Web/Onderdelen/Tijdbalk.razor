@@ -1,0 +1,64 @@
+@using System.Globalization
+@inherits SchilOnderdeel
+@inject IRiseGegevens Bron
+@inject Tijdkeuze Tijdkeuze
+
+@if (Bron.Nu is { } nu)
+{
+    @if (Gebruiker.Ik?.Voorbeeld == true)
+    {
+        <details class="rise-uitklap rise-tijd">
+            <summary>
+                <FluentIcon Value="@(new Icons.Regular.Size20.Clock())" />
+                <span>@Weergave(nu)</span>
+                @if (Tijdkeuze.Moment is not null)
+                {
+                    <span class="rise-tijd__gekozen">@T["Shell_Tijd_Gekozen"]</span>
+                }
+            </summary>
+            <div class="rise-uitklap__inhoud">
+                <label class="rise-veld">
+                    <span>@T["Shell_Tijd_Moment"]</span>
+                    <input type="datetime-local" value="@nu.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture)" @onchange="Kies" />
+                </label>
+                <FluentButton Disabled="@(Tijdkeuze.Moment is null)" OnClick="@(() => Tijdkeuze.Kies(null))">@T["Shell_Tijd_Terug"]</FluentButton>
+            </div>
+        </details>
+    }
+    else
+    {
+        <span class="rise-tijd">@Weergave(nu)</span>
+    }
+}
+
+@code {
+    protected override void OnInitialized()
+    {
+        base.OnInitialized();
+        Bron.NuGewijzigd += Herteken;
+        Tijdkeuze.Gewijzigd += Herteken;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            Bron.NuGewijzigd -= Herteken;
+            Tijdkeuze.Gewijzigd -= Herteken;
+        }
+
+        base.Dispose(disposing);
+    }
+
+    private string Weergave(DateTimeOffset nu) =>
+        $"{T.Opmaak.DatumKort(DateOnly.FromDateTime(nu.DateTime))} {nu.Year.ToString(CultureInfo.InvariantCulture)} {T.Opmaak.TijdKort(nu)}";
+
+    private void Kies(ChangeEventArgs e)
+    {
+        if (DateTime.TryParseExact(e.Value as string, "yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var moment))
+        {
+            // De gekozen tijd is een tijd op de klok van de server.
+            Tijdkeuze.Kies(new DateTimeOffset(moment, Bron.Nu?.Offset ?? TimeSpan.FromHours(1)));
+        }
+    }
+}

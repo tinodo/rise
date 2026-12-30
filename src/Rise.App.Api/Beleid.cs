@@ -1,3 +1,5 @@
+using Rise.App.Contracts;
+
 namespace Rise.App.Api;
 
 public enum BeleidUitkomst
@@ -15,9 +17,26 @@ public sealed record Beleid(string Naam, IReadOnlySet<string> ToegestaneRollen, 
 {
     public static readonly Beleid Open = new("anoniem", new HashSet<string>(), Anoniem: true);
 
-    public static readonly Beleid CapaciteitLezen = new(
-        "capaciteit.lezen",
-        new HashSet<string> { Rollen.Platformbeheerder, Rollen.Toetscoordinator });
+    /// <summary>Elke aangemelde gebruiker, ook zonder rol: voor de eigen gegevens van de schil.</summary>
+    public static readonly Beleid Aangemeld = new("aangemeld", new HashSet<string>()) { ElkeGebruiker = true };
+
+    public static readonly Beleid CapaciteitLezen = Lezen(RiseApp.Capaciteit);
+
+    public static readonly Beleid RoosterLezen = Lezen(RiseApp.Rooster);
+
+    public static readonly Beleid RoosterPlannen = Schrijven("rooster.plannen", RolToegang.Plannen);
+
+    public static readonly Beleid ExamenAnnuleren = Schrijven("examen.annuleren", RolToegang.Annuleren);
+
+    public static readonly Beleid VoorzieningenSchrijven = Schrijven("voorzieningen.schrijven", RolToegang.Voorzieningen);
+
+    public bool ElkeGebruiker { get; init; }
+
+    public static Beleid Lezen(RiseApp app) =>
+        new($"{app.ToString().ToLowerInvariant()}.lezen", new HashSet<string>(RolToegang.VoorApp(app), StringComparer.Ordinal));
+
+    private static Beleid Schrijven(string naam, IReadOnlyList<string> rollen) =>
+        new(naam, new HashSet<string>(rollen, StringComparer.Ordinal));
 
     public BeleidUitkomst Toets(Gebruiker? gebruiker)
     {
@@ -31,7 +50,7 @@ public sealed record Beleid(string Naam, IReadOnlySet<string> ToegestaneRollen, 
             return BeleidUitkomst.NietIngelogd;
         }
 
-        return gebruiker.Rollen.Overlaps(ToegestaneRollen) ? BeleidUitkomst.Toegestaan : BeleidUitkomst.GeenRol;
+        return ElkeGebruiker || gebruiker.Rollen.Overlaps(ToegestaneRollen) ? BeleidUitkomst.Toegestaan : BeleidUitkomst.GeenRol;
     }
 
     public static ApiAntwoord Weiger(BeleidUitkomst uitkomst) => uitkomst switch

@@ -7,8 +7,17 @@ namespace Rise.App.Host.Dev;
 
 public sealed class DevOpties
 {
+    /// <summary>De waarde van <see cref="Feed"/> die een vast bestand afspeelt in plaats van de voorbeeldwereld.</summary>
+    public const string Replay = "Replay";
+
+    /// <summary>
+    /// Waar de gegevens vandaan komen: "Voorbeeld" (een werkende voorbeeldwereld in het geheugen) of "Replay" (een vast
+    /// bestand, alleen de agenda). In beide gevallen wordt niets in Azure gedaan.
+    /// </summary>
+    public string Feed { get; set; } = "Voorbeeld";
+
     /// <summary>De rollen van de ontwikkelaar. Leeg betekent: ingelogd zonder rol.</summary>
-    public string[] Rollen { get; set; } = [Rise.App.Api.Rollen.Platformbeheerder];
+    public string[] Rollen { get; set; } = [Contracts.Rollen.Platformbeheerder];
 
     /// <summary>
     /// Laat een test of een ontwikkelaar de rollen per verzoek kiezen met de kop X-Dev-Rollen
@@ -22,7 +31,7 @@ public static class Vertaler
 {
     public const string RollenKop = "X-Dev-Rollen";
 
-    public static ApiVerzoek Verzoek(HttpContext context, DevOpties dev)
+    public static async ValueTask<ApiVerzoek> VerzoekAsync(HttpContext context, DevOpties dev)
     {
         var query = context.Request.Query.ToDictionary(k => k.Key, k => k.Value.ToString(), StringComparer.OrdinalIgnoreCase);
         return new ApiVerzoek(
@@ -30,7 +39,34 @@ public static class Vertaler
             query,
             context.Request.Headers.IfNoneMatch.ToString() is { Length: > 0 } etag ? etag : null,
             Gebruiker(context, dev),
-            ClientSleutel(context));
+            ClientSleutel(context))
+        {
+            Methode = context.Request.Method,
+            Inhoud = await InhoudAsync(context),
+            InhoudType = context.Request.ContentType,
+            RiseKop = context.Request.Headers["X-Rise"].ToString() is { Length: > 0 } kop ? kop : null,
+        };
+    }
+
+    /// <summary>De inhoud van een POST, nooit meer dan een teken boven het maximum: te lang wordt door de API geweigerd.</summary>
+    private static async ValueTask<string?> InhoudAsync(HttpContext context)
+    {
+        if (!HttpMethods.IsPost(context.Request.Method))
+        {
+            return null;
+        }
+
+        using var lezer = new StreamReader(context.Request.Body, Encoding.UTF8);
+        var buffer = new char[RiseApi.MaxInhoud + 1];
+        var lengte = 0;
+        int gelezen;
+        while (lengte < buffer.Length
+            && (gelezen = await lezer.ReadAsync(buffer.AsMemory(lengte), context.RequestAborted)) > 0)
+        {
+            lengte += gelezen;
+        }
+
+        return new string(buffer, 0, lengte);
     }
 
     private static Gebruiker? Gebruiker(HttpContext context, DevOpties dev)

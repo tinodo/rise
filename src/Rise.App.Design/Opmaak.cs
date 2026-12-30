@@ -40,6 +40,10 @@ public sealed class Opmaak(Taal taal)
     public string Datum(DateOnly dag) =>
         $"{G.Dagen[(int)dag.DayOfWeek]} {dag.Day.ToString(CultureInfo.InvariantCulture)} {G.Maanden[dag.Month - 1]}";
 
+    /// <summary>14 januari / 14 January</summary>
+    public string DagMaand(DateOnly dag) =>
+        $"{dag.Day.ToString(CultureInfo.InvariantCulture)} {G.Maanden[dag.Month - 1]}";
+
     /// <summary>do 14 jan / Thu 14 Jan</summary>
     public string DatumKort(DateOnly dag) =>
         $"{G.DagenKort[(int)dag.DayOfWeek]} {dag.Day.ToString(CultureInfo.InvariantCulture)} {G.MaandenKort[dag.Month - 1]}";
@@ -63,4 +67,12 @@ public sealed class Opmaak(Taal taal)
     /// <summary>1.000 / 1,000</summary>
     public string Aantal(int aantal) =>
         aantal.ToString("#,##0", CultureInfo.InvariantCulture).Replace(',', G.Duizendtal);
+
+    /// <summary>€ 1.121,40 / €1,121.40</summary>
+    public string Euro(decimal bedrag)
+    {
+        var cijfers = bedrag.ToString("#,##0.00", CultureInfo.InvariantCulture)
+            .Select(teken => teken == ',' ? G.Duizendtal : teken == '.' ? G.Decimaalteken : teken);
+        return (Taal == Taal.En ? "€" : "€ ") + string.Concat(cijfers);
+    }
 }

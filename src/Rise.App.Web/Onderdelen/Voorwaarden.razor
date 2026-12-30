@@ -1,0 +1,42 @@
+@inject ITeksten T
+
+@if (Items.Count > 0)
+{
+    <ul class="rise-voorwaarden">
+        @foreach (var voorwaarde in Items)
+        {
+            <li class="rise-voorwaarde rise-voorwaarde--@Css(voorwaarde.Toestand)">
+                <span class="rise-voorwaarde__teken" aria-hidden="true">@Teken(voorwaarde.Toestand)</span>
+                <span>@Naam(voorwaarde)</span>
+                <span class="rise-voorwaarde__toestand">@T.Woord(voorwaarde.Toestand)</span>
+            </li>
+        }
+    </ul>
+}
+
+@code {
+    [Parameter, EditorRequired]
+    public IReadOnlyList<VoorwaardeDto> Items { get; set; } = [];
+
+    // Zonder onderwerp is er geen netwerk om te noemen: dan passen de plekken in geen enkel aangewezen netwerk.
+    private string Naam(VoorwaardeDto voorwaarde) => voorwaarde is { Soort: VoorwaardeSoort.NetwerkAangewezen, Onderwerp: null }
+        ? T["Voorwaarde_TeWeinigPlekken"]
+        : T.Woord(voorwaarde.Soort, voorwaarde.Onderwerp ?? string.Empty);
+
+    // Geen groen: een voorwaarde die in orde is, is nog geen gemeten bewijs.
+    private static string Css(FeedVoorwaardeToestand toestand) => toestand switch
+    {
+        FeedVoorwaardeToestand.InOrde => "in-orde",
+        FeedVoorwaardeToestand.Ontbreekt => "ontbreekt",
+        FeedVoorwaardeToestand.Onhaalbaar => "onhaalbaar",
+        _ => "niet-gemeten",
+    };
+
+    private static string Teken(FeedVoorwaardeToestand toestand) => toestand switch
+    {
+        FeedVoorwaardeToestand.InOrde => "✓",
+        FeedVoorwaardeToestand.Ontbreekt => "!",
+        FeedVoorwaardeToestand.Onhaalbaar => "✕",
+        _ => "?",
+    };
+}

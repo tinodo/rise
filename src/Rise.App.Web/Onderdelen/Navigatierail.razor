@@ -1,0 +1,31 @@
+@inherits SchilOnderdeel
+
+@if (HuidigeApp is { } app)
+{
+    <nav class="rise-rail" aria-label="@T["Shell_Rail_Label"]">
+        @if (app == RiseApp.Rooster)
+        {
+            <NavLink href="@Paden.Rooster" Match="NavLinkMatch.All">
+                <FluentIcon Value="@(new Icons.Regular.Size20.Home())" /><span>@T["Nav_Overzicht"]</span>
+            </NavLink>
+            <NavLink href="@Paden.Week">
+                <FluentIcon Value="@(new Icons.Regular.Size20.CalendarWeekNumbers())" /><span>@T["Nav_Week"]</span>
+            </NavLink>
+            <NavLink href="@Paden.Nieuw">
+                <FluentIcon Value="@(new Icons.Regular.Size20.Add())" /><span>@T["Nav_Nieuw"]</span>
+            </NavLink>
+            <NavLink href="@Paden.Importeren">
+                <FluentIcon Value="@(new Icons.Regular.Size20.ArrowImport())" /><span>@T["Nav_Importeren"]</span>
+            </NavLink>
+            <NavLink href="@Paden.Voorzieningen">
+                <FluentIcon Value="@(new Icons.Regular.Size20.Accessibility())" /><span>@T["Nav_Voorzieningen"]</span>
+            </NavLink>
+        }
+        else
+        {
+            <NavLink href="@Paden.Capaciteit">
+                <FluentIcon Value="@(new Icons.Regular.Size20.CalendarAgenda())" /><span>@T["Nav_Agenda"]</span>
+            </NavLink>
+        }
+    </nav>
+}

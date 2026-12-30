@@ -1,0 +1,412 @@
+@page "/rooster/examen/{Id}"
+@inherits RisePagina<ExamenDetailDto>
+@using System.Globalization
+
+<PageTitle>@(Waarde?.Kaart.Naam ?? T["Examen_Titel"])</PageTitle>
+
+@if (Waarde is not { } kop)
+{
+    <h1>@T["Examen_Titel"]</h1>
+}
+else
+{
+    <nav class="rise-kruimels" aria-label="@T["Kruimels_Label"]">
+        <ol>
+            <li><a href="@Paden.Rooster">@T.Woord(RiseApp.Rooster)</a></li>
+            <li><a href="@Weken.Link(Paden.Rooster, kop.Kaart.Dag)">@T["Kruimel_Week", ISOWeek.GetWeekOfYear(kop.Kaart.Dag.ToDateTime(TimeOnly.MinValue))]</a></li>
+            <li aria-current="page">@kop.Kaart.Naam</li>
+        </ol>
+    </nav>
+
+    <div class="rise-paginakop">
+        <h1>@kop.Kaart.Naam</h1>
+        @if (kop.Kaart.Fase is ExamenFase.Concept or ExamenFase.Geannuleerd)
+        {
+            <span class="rise-badge">@T.Woord(kop.Kaart.Fase)</span>
+        }
+        else
+        {
+            <StatusLabel Status="kop.Kaart.Verwachting.Status" />
+            <span class="rise-badge">@BewijsBadge(kop.Kaart.Bewijs)</span>
+        }
+        @if (MagAnnuleren(kop.Kaart))
+        {
+            <span class="rise-paginakop__acties">
+                @if (_bevestig)
+                {
+                    <span>@T["Examen_Annuleren_Vraag"]</span>
+                    <FluentButton Appearance="ButtonAppearance.Primary" Disabled="Opdracht" OnClick="AnnuleerAsync">@T["Examen_Annuleren_Ja"]</FluentButton>
+                    <FluentButton OnClick="@(() => _bevestig = false)">@T["Examen_Annuleren_Nee"]</FluentButton>
+                }
+                else
+                {
+                    <FluentButton Disabled="Opdracht" OnClick="@(() => _bevestig = true)">@T.Woord(ActieSoort.Annuleren)</FluentButton>
+                }
+            </span>
+        }
+    </div>
+
+    <p class="rise-toelichting">@Meta(kop)</p>
+}
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } examen)
+    {
+        <div class="rise-tabs" role="group" aria-label="@T["Tabs_Label"]">
+            <button type="button" class="rise-tab" aria-pressed="@Ingedrukt(Tab.Overzicht)" @onclick="@(() => _tab = Tab.Overzicht)">@T["Tab_Overzicht"]</button>
+            <button type="button" class="rise-tab" aria-pressed="@Ingedrukt(Tab.Profiel)" @onclick="@(() => _tab = Tab.Profiel)">@T["Tab_Examenprofiel"]</button>
+            <button type="button" class="rise-tab" aria-pressed="@Ingedrukt(Tab.Netwerken)" @onclick="@(() => _tab = Tab.Netwerken)">@T["Tab_Netwerken"]</button>
+            <button type="button" class="rise-tab" aria-pressed="@Ingedrukt(Tab.Logboek)" @onclick="@(() => _tab = Tab.Logboek)">@T["Tab_Logboek"]</button>
+        </div>
+
+        @switch (_tab)
+        {
+            case Tab.Overzicht:
+                <div class="rise-kolommen">
+                    <div class="rise-kolom">
+                        @Verwachting(examen)
+                        @if (examen.Opties.Count > 0)
+                        {
+                            <FluentCard Class="rise-paneel">
+                                <h2>@T["Examen_Opties_Kop"]</h2>
+                                <OptieLijst Opties="examen.Opties" ExamenId="@examen.Kaart.Id" Uit="Opdracht" OnOpdracht="ActieAsync" />
+                            </FluentCard>
+                        }
+                        @Tijdlijn(examen)
+                    </div>
+                    <div class="rise-kolom">
+                        <FluentCard Class="rise-paneel">
+                            <h2>@T["Examen_Bewijs_Kop"]</h2>
+                            <BewijsPoort Bewijs="examen.Bewijs" />
+                            <p class="rise-toelichting">@T["Examen_Bewijs_Uitleg"]</p>
+                        </FluentCard>
+                        @if (examen.Profiel is { } profiel)
+                        {
+                            @Profielkaart(profiel)
+                        }
+                        @Claims(examen)
+                        @Voorzieningen(examen)
+                        @if (examen.WaaromNiet is { } waarom)
+                        {
+                            <FluentCard Class="rise-paneel">
+                                <h2>@T["Examen_WaaromNiet_Kop"]</h2>
+                                <p>@T.Bericht(waarom)</p>
+                            </FluentCard>
+                        }
+                    </div>
+                </div>
+                break;
+
+            case Tab.Profiel:
+                @if (examen.Profiel is { } stapel)
+                {
+                    @Profielkaart(stapel)
+                }
+                break;
+
+            case Tab.Netwerken:
+                <div class="rise-kolommen rise-kolommen--gelijk">
+                    <div class="rise-kolom">
+                        @Claims(examen)
+                    </div>
+                    <div class="rise-kolom">
+                        @if (examen.ZwaksteSchakel is { } schakel)
+                        {
+                            <FluentCard Class="rise-paneel">
+                                @Schakel(schakel)
+                            </FluentCard>
+                        }
+                    </div>
+                </div>
+                break;
+
+            default:
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Tab_Logboek"]</h2>
+                    @if (examen.Logboek.Count == 0)
+                    {
+                        <p>@T["Examen_Logboek_Leeg"]</p>
+                    }
+                    else
+                    {
+                        <Schuifvlak Naam="@T["Tab_Logboek"]">
+                            <table class="rise-tabel">
+                                <thead>
+                                    <tr>
+                                        <th scope="col">@T["Kolom_Tijdstip"]</th>
+                                        <th scope="col">@T["Kolom_Door"]</th>
+                                        <th scope="col">@T["Kolom_Wat"]</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    @foreach (var regel in examen.Logboek)
+                                    {
+                                        <tr>
+                                            <td>@O.DatumKort(DateOnly.FromDateTime(regel.Tijdstip.DateTime)) @O.TijdKort(regel.Tijdstip)</td>
+                                            <td>@regel.Door</td>
+                                            <td>@T.Bericht(regel.Bericht)</td>
+                                        </tr>
+                                    }
+                                </tbody>
+                            </table>
+                        </Schuifvlak>
+                    }
+                </FluentCard>
+                break;
+        }
+    }
+</Paginakader>
+
+@code {
+    private enum Tab
+    {
+        Overzicht,
+        Profiel,
+        Netwerken,
+        Logboek,
+    }
+
+    private Tab _tab;
+    private bool _bevestig;
+    private string? _id;
+
+    [Parameter]
+    public string Id { get; set; } = string.Empty;
+
+    protected override string Pad => "api/rooster/examen/" + Uri.EscapeDataString(Id);
+
+    protected override void OnParametersSet()
+    {
+        if (_id != Id)
+        {
+            _id = Id;
+            _tab = Tab.Overzicht;
+            _bevestig = false;
+        }
+    }
+
+    private string Ingedrukt(Tab tab) => _tab == tab ? "true" : "false";
+
+    private string BewijsBadge(BewijsStand stand) => stand switch
+    {
+        BewijsStand.Bewezen => T["Examen_Badge_Bewezen"],
+        BewijsStand.Verouderd => T["Examen_Badge_Verouderd"],
+        BewijsStand.Mislukt => T["Examen_Badge_Mislukt"],
+        _ => T["Examen_Badge_NogNiet"],
+    };
+
+    private bool MagAnnuleren(ExamenKaartDto kaart) =>
+        Gebruiker.Mag(RolToegang.Annuleren)
+        && kaart.Fase is ExamenFase.Concept or ExamenFase.Gepland or ExamenFase.Voorbereid or ExamenFase.Opbouw or ExamenFase.BewezenGereed;
+
+    private async Task AnnuleerAsync()
+    {
+        if (Waarde is { } examen)
+        {
+            await ActieAsync(new(ActieSoort.Annuleren, examen.Kaart.Id, null));
+            _bevestig = false;
+        }
+    }
+
+    private string Meta(ExamenDetailDto d)
+    {
+        var k = d.Kaart;
+        var delen = new List<string>
+        {
+            T["Examen_Moment", $"{O.DatumKort(k.Dag)} {k.Dag.Year.ToString(CultureInfo.InvariantCulture)}", O.Tijd(k.Start), O.Tijd(k.Einde)],
+            T["Meta_Plekken", O.Aantal(k.Plekken), O.Aantal(k.Reserve)],
+            T["Examen_Profiel_Naam", k.ProfielNaam],
+            T["Meta_Eigenaar", k.Eigenaar],
+        };
+        if (d.AangevraagdDoor is { } aanvrager)
+        {
+            delen.Add(T["Examen_Aangevraagd", aanvrager]);
+        }
+
+        return string.Join(" · ", delen);
+    }
+
+    private string Rekenregel(ExamenDetailDto d)
+    {
+        var delen = new List<string>();
+        if (d.Kaart.Verwachting.Raming)
+        {
+            delen.Add(T["Examen_Raming"]);
+        }
+
+        delen.Add(T["Rooster_Doel", O.Procent(d.Kaart.Verwachting.Doel)]);
+        if (d.Berekening is { } meta)
+        {
+            delen.Add(T["Examen_Berekend", O.TijdKort(meta.Berekend)]);
+            delen.Add(T["Examen_Pogingen", O.Aantal(meta.Pogingen)]);
+            if (meta.AlleenAllocatie)
+            {
+                delen.Add(T["Examen_AlleenAllocatie"]);
+            }
+
+            delen.Add(T["Examen_Onafhankelijk"]);
+        }
+
+        return string.Join(" · ", delen);
+    }
+
+    private RenderFragment Verwachting(ExamenDetailDto d) => @<FluentCard Class="rise-paneel">
+        <h2>@T["Examen_Verwachting_Kop"]</h2>
+        <div class="rise-verwachting">
+            <VerwachtingsRing Status="d.Kaart.Verwachting.Status" Kans="d.Kaart.Verwachting.Kans" Doel="d.Kaart.Verwachting.Doel"
+                              Vulling="d.Kaart.Verwachting.Vulling" DoelVulling="d.Kaart.Verwachting.DoelVulling" Raming="d.Kaart.Verwachting.Raming" Grootte="120" />
+            <div>
+                <StatusLabel Status="d.Kaart.Verwachting.Status" />
+                <p class="rise-toelichting">@Rekenregel(d)</p>
+            </div>
+        </div>
+        @if (d.Kaart.Verwachting.Voorwaarden.Count > 0 && d.Kaart.Verwachting.Voorwaarden.All(v => v.Toestand == FeedVoorwaardeToestand.InOrde))
+        {
+            <p>@T["Examen_Voorwaarden_InOrde"]</p>
+        }
+        <Voorwaarden Items="d.Kaart.Verwachting.Voorwaarden" />
+        @if (d.ZwaksteSchakel is { } schakel)
+        {
+            @Schakel(schakel)
+        }
+    </FluentCard>;
+
+    private RenderFragment Schakel(ZwaksteSchakelDto schakel) => @<div class="rise-schakel">
+        <p><strong>@T["Examen_Schakel"]</strong> @T.Bericht(schakel.Zin)</p>
+        @if (schakel.BeperktDoor.Count > 0)
+        {
+            var factoren = T.Lijst(schakel.BeperktDoor.Select(f => T.Woord(f)));
+            <p class="rise-zacht">@(schakel.Netwerk is { } netwerk ? T["Examen_Bindend", factoren, netwerk] : T["Examen_Bindend_Zonder", factoren])</p>
+        }
+    </div>;
+
+    private RenderFragment Tijdlijn(ExamenDetailDto d) => @<FluentCard Class="rise-paneel">
+        <h2>@T["Examen_Tijdlijn_Kop"]</h2>
+        @if (d.Tijdlijn.Count == 0)
+        {
+            <p>@T["Examen_Tijdlijn_Geen"]</p>
+        }
+        else
+        {
+            <ol class="rise-tijdlijn">
+                @foreach (var stap in d.Tijdlijn)
+                {
+                    <li class="rise-tijdlijn__stap" data-stand="@stap.Stand" aria-current="@(stap.Stand == StapStand.Nu ? "step" : null)">
+                        <span class="rise-tijdlijn__naam">@T.Woord(stap.Stap)</span>
+                        <span class="rise-tijdlijn__moment">@StapMoment(stap)</span>
+                        <span class="rise-tijdlijn__stand">@T.Woord(stap.Stand)</span>
+                    </li>
+                }
+            </ol>
+            @if (d.Tijdlijn.FirstOrDefault(s => s.Stap == TijdlijnStap.Vriesdatum) is { } vries)
+            {
+                <p class="rise-toelichting">@T["Examen_Vriesdatum_Uitleg", O.Datum(vries.Dag)]</p>
+            }
+        }
+    </FluentCard>;
+
+    private string StapMoment(TijdlijnStapDto stap)
+    {
+        var moment = O.DatumKort(stap.Dag);
+        if (stap.Tijd is { } tijd)
+        {
+            moment = $"{moment} {O.Tijd(tijd)}";
+        }
+
+        return stap.TotEnMet is { } tot ? T["Examen_Tijdlijn_Tot", moment, O.DatumKort(tot)] : moment;
+    }
+
+    private RenderFragment Profielkaart(ProfielStapelDto profiel) => @<FluentCard Class="rise-paneel">
+        <h2>@T["Examen_Profiel_Kop"]</h2>
+        <p><strong>@T["Examen_Image", profiel.Naam, profiel.ImageVersie]</strong></p>
+        <ul class="rise-apps">
+            @foreach (var app in profiel.Apps)
+            {
+                <li>@app</li>
+            }
+        </ul>
+        <p class="rise-zacht">@Hardware(profiel)</p>
+        <ul class="rise-lijst">
+            @foreach (var goedkeuring in profiel.Goedkeuringen)
+            {
+                <li>@Goedkeuring(goedkeuring)</li>
+            }
+        </ul>
+    </FluentCard>;
+
+    private string Hardware(ProfielStapelDto p)
+    {
+        var delen = new List<string>();
+        if (p.GeenInternet)
+        {
+            delen.Add(T["Examen_GeenInternet"]);
+        }
+
+        delen.Add(T["Examen_Hardware", O.Aantal(p.Vcpu), O.Aantal(p.GeheugenGb)]);
+        if (p.Gpu)
+        {
+            delen.Add(T["Examen_Gpu"]);
+        }
+
+        return string.Join(" · ", delen);
+    }
+
+    private string Goedkeuring(GoedkeuringDto g) => (g.Gegeven, g.Persoon) switch
+    {
+        (true, { } persoon) => T["Examen_Goedkeuring_Gegeven", T.Woord(g.Soort), persoon, O.DatumKort(g.Dag)],
+        (true, null) => T["Examen_Goedkeuring_Op", T.Woord(g.Soort), O.DatumKort(g.Dag)],
+        _ => T["Examen_Goedkeuring_Gepland", T.Woord(g.Soort), O.DatumKort(g.Dag)],
+    };
+
+    private RenderFragment Claims(ExamenDetailDto d) => @<FluentCard Class="rise-paneel">
+        <h2>@T["Examen_Claims_Kop"]</h2>
+        @if (d.Claims.Count == 0)
+        {
+            <p>@T["Examen_Claims_Geen"]</p>
+        }
+        else
+        {
+            <table class="rise-tabel">
+                <thead>
+                    <tr>
+                        <th scope="col">@T["Kolom_Netwerk"]</th>
+                        <th scope="col" class="rise-tabel__getal">@T["Kolom_Plekken"]</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var claim in d.Claims)
+                    {
+                        <tr>
+                            <th scope="row">@claim.Netwerk</th>
+                            <td class="rise-tabel__getal">@O.Aantal(claim.Plekken)</td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        }
+        <p class="rise-toelichting">@T["Examen_Claims_Uitleg"]</p>
+    </FluentCard>;
+
+    private RenderFragment Voorzieningen(ExamenDetailDto d) => @<FluentCard Class="rise-paneel">
+        <h2>@T["Nav_Voorzieningen"]</h2>
+        @if (d.Voorzieningen.Count == 0)
+        {
+            <p>@T["Examen_Voorzieningen_Geen"]</p>
+        }
+        else
+        {
+            <ul class="rise-lijst">
+                @foreach (var v in d.Voorzieningen)
+                {
+                    <li>
+                        <div>@(v.Soort == VoorzieningSoort.ExtraTijd
+                                 ? T["Examen_Voorziening_Tijd", O.Aantal(v.Plekken), v.ExtraProcent, O.Tijd(v.Einde)]
+                                 : T["Examen_Voorziening_Hulpmiddel", O.Aantal(v.Plekken), v.Hulpmiddel ?? string.Empty])</div>
+                        <div class="rise-zacht">@T["Examen_Voorziening_Herkomst", O.DatumKort(v.Aangeleverd)]</div>
+                    </li>
+                }
+            </ul>
+        }
+        <p><a href="@Paden.Voorzieningen">@T["Examen_Voorzieningen_Alle"]</a></p>
+    </FluentCard>;
+}

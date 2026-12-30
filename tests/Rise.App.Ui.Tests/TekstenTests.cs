@@ -48,7 +48,7 @@ public sealed partial class TekstenTests
     [GeneratedRegex(@"\{(\d+)\}")]
     private static partial Regex Plaats();
 
-    // De enums waarvan de waarden een woord op het scherm krijgen. AgendaUitkomst.Ok is geen melding en heeft er geen.
+    // De enums waarvan de waarden een woord op het scherm krijgen. Een uitkomst "Ok" is geen melding en heeft er geen.
     private static IEnumerable<string> EnumSleutels() =>
         Enum.GetValues<Taal>().Select(Teksten.Sleutel)
             .Concat(Enum.GetValues<StatusTaal>().Select(Teksten.Sleutel))
@@ -58,7 +58,20 @@ public sealed partial class TekstenTests
             .Concat(Enum.GetValues<VoorwaardeSoort>().Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<OnbekendReden>().Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<ProfielFilter>().Select(Teksten.Sleutel))
-            .Concat(Enum.GetValues<AgendaUitkomst>().Where(u => u != AgendaUitkomst.Ok).Select(Teksten.Sleutel));
+            .Concat(Enum.GetValues<AgendaUitkomst>().Where(u => u != AgendaUitkomst.Ok).Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<LeesUitkomst>().Where(u => u != LeesUitkomst.Ok).Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<BerichtSoort>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<RiseApp>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<ActieSoort>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<ZoekSoort>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<BewijsStand>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<ExamenFase>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<FeedVoorwaardeToestand>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<TijdlijnStap>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<StapStand>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<GoedkeuringSoort>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<EffectSoort>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<VoorzieningSoort>().Select(Teksten.Sleutel));
 
     private static IEnumerable<string> SleutelsUitDeCode()
     {

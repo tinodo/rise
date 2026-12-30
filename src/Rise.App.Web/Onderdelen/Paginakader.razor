@@ -1,0 +1,59 @@
+@inject ITeksten T
+
+@if (Terugkoppeling is { } terug)
+{
+    <div class="rise-melding" role="status">
+        <FluentMessageBar Intent="@(terug.Gelukt ? MessageBarIntent.Success : MessageBarIntent.Error)" Layout="MessageBarLayout.MultiLine">
+            @(terug.Bericht is { } bericht ? T.Bericht(bericht) : T.Woord(terug.Uitkomst))
+        </FluentMessageBar>
+    </div>
+}
+
+@if (HeeftGegevens)
+{
+    if (Uitkomst is { } uit && uit != LeesUitkomst.Ok)
+    {
+        <div class="rise-melding" role="status">
+            <FluentMessageBar Intent="MessageBarIntent.Warning" Title="@T["Melding_Kop_Verversen"]" Layout="MessageBarLayout.MultiLine">
+                @T.Woord(uit)
+            </FluentMessageBar>
+        </div>
+    }
+
+    @ChildContent
+}
+else if (Uitkomst is null or LeesUitkomst.Ok)
+{
+    <p class="rise-laden" role="status">@T["Pagina_Laden"]</p>
+}
+else
+{
+    <FluentMessageBar Intent="MessageBarIntent.Warning" Title="@Kop(Uitkomst.Value)" Layout="MessageBarLayout.MultiLine">
+        @(Melding?.Bericht is { } reden ? T.Bericht(reden) : T.Woord(Uitkomst.Value))
+    </FluentMessageBar>
+}
+
+@code {
+    [Parameter]
+    public LeesUitkomst? Uitkomst { get; set; }
+
+    [Parameter]
+    public MeldingDto? Melding { get; set; }
+
+    [Parameter]
+    public Terugkoppeling? Terugkoppeling { get; set; }
+
+    [Parameter]
+    public bool HeeftGegevens { get; set; }
+
+    [Parameter]
+    public RenderFragment? ChildContent { get; set; }
+
+    private string Kop(LeesUitkomst uitkomst) => uitkomst switch
+    {
+        LeesUitkomst.NietIngelogd => T["Melding_Kop_NietIngelogd"],
+        LeesUitkomst.GeenToegang => T["Melding_Kop_GeenToegang"],
+        LeesUitkomst.NietGevonden => T["NietGevonden_Kop"],
+        _ => T["Melding_Kop_Verversen"],
+    };
+}

@@ -9,6 +9,7 @@ using Rise.App.Contracts;
 using Rise.App.Design;
 using Rise.App.Web.Layout;
 using Rise.App.Web.Pages;
+using Rise.App.Web.Pages.Rooster;
 using Rise.App.Web.Services;
 
 namespace Rise.App.Ui.Tests;
@@ -44,17 +45,61 @@ public sealed partial class GeenVasteTekstTests
 {
     private static readonly DateTimeOffset Nu = new(2026, 12, 31, 11, 2, 40, Voorbeeld.Amsterdam);
 
-    // Namen uit de gegevens van de voorbeelden (examens, profielen, netwerken), het merk en de tekst van de test zelf.
+    // Namen uit de gegevens van de voorbeelden (examens, profielen, netwerken, programma's en mensen), het merk, de code
+    // van de testgebruiker en de tekst van de test zelf.
     private static readonly string[] Gegevens =
     [
         "Statistiek met SPSS en R",
         "Wiskunde met MATLAB",
+        "Wiskunde basis",
+        "Basis Windows 11",
+        "Natuurkunde met Python",
+        "Scheikunde met ChemDraw",
+        "Informatica met Visual Studio",
         "Technisch Tekenen",
+        "Algebra 1",
+        "Scheikunde 2",
+        "Mechanica",
+        "Biologie",
+        "Anatomie",
+        "Recht 1",
+        "Economie",
+        "Organische chemie",
+        "Engels A",
         "Statistiek 1",
         "Wiskunde B",
-        "Biologie",
+        "Natuurkunde 2",
+        "Marketing 1",
+        "Informatica",
+        "Geschiedenis",
+        "Bedrijfskunde",
         "Examen X",
         "Examen Y",
+        "MATLAB R2026b",
+        "Signal Processing Toolbox",
+        "Calculator",
+        "Word",
+        "Excel",
+        "SPSS 31",
+        "R 4.5",
+        "RStudio",
+        "Python 3.13",
+        "Jupyter",
+        "ChemDraw 23",
+        "Visual Studio 2026",
+        "Git",
+        "AutoCAD 2027",
+        "ArcGIS Pro 3.6",
+        "MATLAB",
+        "SPSS",
+        "schermvergroting",
+        "Marloes Bakker",
+        "Noor Verhoeven",
+        "Jan de Vries",
+        "Sanne Vos",
+        "Kees van Dam",
+        "Ahmed Bouzid",
+        "M-TEST0000",
         "Zweden",
         "Finland",
         "Polen",
@@ -67,8 +112,13 @@ public sealed partial class GeenVasteTekstTests
     // De eigen tekst van Fluent komt via de vertaling van Fluent (FluentTaal) en niet via de sleutels van de app.
     private static readonly string[] FluentTekst = ["Dit bericht verbergen"];
 
-    [GeneratedRegex("\u27E6[^\u27E7]*\u27E7")]
+    // Alleen het binnenste paar; herhaald tot er niets meer verandert, want een argument kan zelf een vertaling zijn.
+    [GeneratedRegex("\u27E6[^\u27E6\u27E7]*\u27E7")]
     private static partial Regex Haakjes();
+
+    // Dagen en maanden komen uit de cultuur (Opmaak), zalen uit de gegevens.
+    [GeneratedRegex(@"\b(maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|ma|di|wo|do|vr|za|zo|januari|februari|maart|april|mei|juni|juli|augustus|september|oktober|november|december|jan|feb|mrt|apr|jun|jul|aug|sep|sept|okt|nov|dec)\b\.?|\b[A-H]\d\.\d\d\b|\bZaal \d+\b")]
+    private static partial Regex DatumsEnZalen();
 
     private static IEnumerable<INode> Alle(INode knoop)
     {
@@ -109,13 +159,20 @@ public sealed partial class GeenVasteTekstTests
     {
         foreach (var tekst in ZichtbareTeksten(markup))
         {
-            var rest = Haakjes().Replace(tekst, " ");
+            var rest = tekst;
+            string vorige;
+            do
+            {
+                vorige = rest;
+                rest = Haakjes().Replace(rest, " ");
+            }
+            while (rest != vorige);
             foreach (var woord in Gegevens.Concat(FluentTekst).OrderByDescending(g => g.Length))
             {
                 rest = rest.Replace(woord, " ", StringComparison.Ordinal);
             }
 
-            if (Regex.IsMatch(rest, @"\p{L}"))
+            if (Regex.IsMatch(DatumsEnZalen().Replace(rest, " "), @"\p{L}"))
             {
                 yield return tekst;
             }
@@ -129,7 +186,7 @@ public sealed partial class GeenVasteTekstTests
         ctx.Services.AddRiseUi(new TaalKeuze());
         ctx.Services.AddSingleton<ITeksten>(new PseudoTeksten());
         var tijd = new TestTijd(Nu);
-        ctx.Services.AddSingleton<TimeProvider>(tijd);
+        ctx.VoegDemoToe(tijd);
         ctx.Services.AddSingleton<IRiseClient>(new TestClient { Antwoord = v => (antwoord ?? ((t, vraag) => Voorbeeld.Ok(t.GetUtcNow().AddSeconds(-20), filter: vraag.Filter)))(tijd, v), Verwachtingen = verwachtingen });
         return ctx;
     }
@@ -228,6 +285,66 @@ public sealed partial class GeenVasteTekstTests
         }
 
         Assert.AreEqual(0, fouten.Distinct().Count(), "Vaste tekst op de ontwerppagina of in de schil:" + Environment.NewLine + string.Join(Environment.NewLine, fouten.Distinct()));
+    }
+
+    [TestMethod]
+    public void De_startpagina_en_het_rooster_tonen_alleen_teksten_uit_de_taalbestanden_en_namen_uit_de_gegevens()
+    {
+        var fouten = new List<string>();
+
+        void Toets<TPagina>(
+            string naam,
+            Action<ComponentParameterCollectionBuilder<TPagina>>? parameters = null,
+            string? pad = null,
+            Action<IRenderedComponent<TPagina>>? daarna = null)
+            where TPagina : IComponent
+        {
+            using var ctx = Context();
+            if (pad is not null)
+            {
+                ctx.Services.GetRequiredService<NavigationManager>().NavigateTo(pad);
+            }
+
+            var cut = ctx.Render(parameters);
+            cut.WaitForState(() => !cut.Markup.Contains("rise-laden", StringComparison.Ordinal));
+            daarna?.Invoke(cut);
+            Assert.IsTrue(cut.Markup.Contains('\u27E6', StringComparison.Ordinal), $"{naam}: de pagina gebruikt de proeftaal niet.");
+            fouten.AddRange(Vondsten(cut.Markup).Select(v => $"{naam}: \"{v}\""));
+        }
+
+        Toets<RoosterOverzicht>("overzicht");
+        Toets<RoosterWeek>("week", daarna: c => c.Find("button.rise-kaart").Click());
+        foreach (var id in new[] { "e-wiskunde-b", "e-statistiek-1", "e-biologie", "e-bestaat-niet" })
+        {
+            Toets<ExamenPagina>($"examen {id}", p => p.Add(x => x.Id, id));
+        }
+
+        for (var tab = 1; tab < 4; tab++)
+        {
+            var keuze = tab;
+            Toets<ExamenPagina>($"tabblad {keuze}", p => p.Add(x => x.Id, "e-wiskunde-b"), daarna: c => c.FindAll("button.rise-tab")[keuze].Click());
+        }
+
+        Toets<ExamenNieuw>("nieuw");
+        Toets<ImporterenPagina>("importeren", daarna: c =>
+        {
+            c.FindAll("fluent-button").First(b => b.TextContent.Contains("Import_Voorbeeld", StringComparison.Ordinal)).Click();
+            c.FindAll("fluent-button").First(b => b.TextContent.Contains("Import_Controleer", StringComparison.Ordinal)).Click();
+            c.WaitForState(() => c.FindAll("table.rise-tabel tbody tr").Count > 0);
+        });
+        Toets<VoorzieningenPagina>("voorzieningen");
+        Toets<WatAlsPagina>("wat als", p => p.Add(x => x.Id, "e-wiskunde-b"));
+
+        // The start page sends you on, so it never leaves its loading state.
+        using (var ctx = Context())
+        {
+            var cut = ctx.Render<Start>();
+            var navigatie = ctx.Services.GetRequiredService<NavigationManager>();
+            cut.WaitForState(() => navigatie.Uri.EndsWith("/rooster", StringComparison.Ordinal));
+            fouten.AddRange(Vondsten(cut.Markup).Select(v => $"start: \"{v}\""));
+        }
+
+        Assert.AreEqual(0, fouten.Distinct().Count(), "Vaste tekst in het rooster:" + Environment.NewLine + string.Join(Environment.NewLine, fouten.Distinct()));
     }
 
     [TestMethod]

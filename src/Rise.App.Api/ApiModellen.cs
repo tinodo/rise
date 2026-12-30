@@ -1,12 +1,6 @@
-namespace Rise.App.Api;
+using Rise.App.Contracts;
 
-public static class Rollen
-{
-    public const string Platformbeheerder = "Platformbeheerder";
-    public const string Toetscoordinator = "Toetscoordinator";
-    public const string Examenleider = "Examenleider";
-    public const string Examenregisseur = "Examenregisseur";
-}
+namespace Rise.App.Api;
 
 /// <summary>De ingelogde gebruiker, zoals de host hem aanlevert. De API bewaart geen identiteit.</summary>
 public sealed record Gebruiker(string Code, IReadOnlySet<string> Rollen);
@@ -19,6 +13,16 @@ public sealed record ApiVerzoek(
     Gebruiker? Gebruiker,
     string ClientSleutel)
 {
+    public string Methode { get; init; } = "GET";
+
+    /// <summary>De inhoud van een POST; de host leest nooit meer dan <see cref="RiseApi.MaxInhoud"/> tekens.</summary>
+    public string? Inhoud { get; init; }
+
+    public string? InhoudType { get; init; }
+
+    /// <summary>De waarde van de kop X-Rise: een eigen kop die een formulier op een andere site niet kan zetten.</summary>
+    public string? RiseKop { get; init; }
+
     public string? Waarde(string naam) =>
         Query.TryGetValue(naam, out var waarde) && !string.IsNullOrWhiteSpace(waarde) ? waarde : null;
 }
@@ -35,17 +39,7 @@ public sealed record ApiAntwoord(
 
     public static ApiAntwoord Fout(int status, MeldingCode code, IReadOnlyDictionary<string, string>? koppen = null) =>
         new(status, new MeldingDto(code), null, koppen);
-}
 
-/// <summary>Waarom een verzoek mislukte. Een code, geen tekst: de browser kiest de woorden per taal.</summary>
-public enum MeldingCode
-{
-    NietIngelogd = 0,
-    GeenRol = 1,
-    TeVeelVerzoeken = 2,
-    GeenGegevens = 3,
-    VraagOnjuist = 4,
-    OnbekendEindpunt = 5,
+    public static ApiAntwoord Fout(int status, MeldingCode code, string? veld, BerichtDto? bericht = null) =>
+        new(status, new MeldingDto(code, veld, bericht));
 }
-
-public sealed record MeldingDto(MeldingCode Code);

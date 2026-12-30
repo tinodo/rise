@@ -1,0 +1,200 @@
+@page "/rooster/voorzieningen"
+@inherits RisePagina<VoorzieningenDto>
+@using System.Globalization
+
+<PageTitle>@T["Voorzieningen_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Voorzieningen_Titel"]</h1>
+    <span class="rise-badge">@T["Voorzieningen_AlleenTijd"]</span>
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        <FluentCard Class="rise-paneel">
+            @if (gegevens.Regels.Count == 0)
+            {
+                <p>@T["Voorzieningen_Geen"]</p>
+            }
+            else
+            {
+                <Schuifvlak Naam="@T["Voorzieningen_Titel"]">
+                    <table class="rise-tabel">
+                        <caption class="rise-visueel-verborgen">@T["Voorzieningen_Titel"]</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@T["Kolom_Examen"]</th>
+                                <th scope="col">@T["Kolom_Groep"]</th>
+                                <th scope="col">@T["Kolom_Plekken"]</th>
+                                <th scope="col">@T["Kolom_Voorziening"]</th>
+                                <th scope="col">@T["Kolom_Einde"]</th>
+                                <th scope="col">@T["Kolom_Aangeleverd"]</th>
+                                <th scope="col">@T["Kolom_Status"]</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var regel in gegevens.Regels)
+                            {
+                                <tr>
+                                    <th scope="row"><a href="@Paden.Examen(regel.ExamenId)">@Examennaam(gegevens, regel)</a></th>
+                                    <td>@regel.Groep</td>
+                                    <td class="rise-tabel__getal">@O.Aantal(regel.Plekken)</td>
+                                    <td>@Omschrijving(regel)</td>
+                                    <td>@O.Tijd(regel.Einde)</td>
+                                    <td>@T["Voorzieningen_Aangeleverd", O.DatumKort(regel.Aangeleverd)]</td>
+                                    <td>@(regel.Verwerkt ? T["Voorzieningen_Verwerkt"] : T["Voorzieningen_Wacht"])</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </Schuifvlak>
+            }
+            <p class="rise-toelichting">@T["Voorzieningen_Uitleg"]</p>
+        </FluentCard>
+
+        @if (Gebruiker.Mag(RolToegang.Voorzieningen) && Gekozen(gegevens) is { } examen)
+        {
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Voorzieningen_Nieuw"]</h2>
+                <label class="rise-veld">
+                    <span>@T["Veld_Examen"]</span>
+                    <select id="examen" value="@examen.Id" @onchange="@(e => KiesExamen(e.Value as string))">
+                        @foreach (var keuze in gegevens.Examens)
+                        {
+                            <option value="@keuze.Id">@T["Voorzieningen_Examen", keuze.Naam, O.DatumKort(keuze.Dag)]</option>
+                        }
+                    </select>
+                </label>
+                <label class="rise-veld">
+                    <span>@T["Veld_Groep"]</span>
+                    <select id="groep" value="@_groep" @onchange="@(e => _groep = e.Value as string)">
+                        @foreach (var groep in examen.Groepen)
+                        {
+                            <option value="@groep">@groep</option>
+                        }
+                    </select>
+                </label>
+                <label class="rise-veld">
+                    <span>@T["Veld_AantalPlekken"]</span>
+                    <input type="number" id="plekken" min="1" max="@Grenzen.MaxPlekken" value="@_plekken" @onchange="@(e => _plekken = Getal(e.Value))" />
+                </label>
+                <fieldset class="rise-keuzes">
+                    <legend>@T["Veld_Soort"]</legend>
+                    @foreach (var soort in Enum.GetValues<VoorzieningSoort>())
+                    {
+                        <label class="rise-keuze">
+                            <input type="radio" name="soort" value="@soort" checked="@(soort == _soort)" @onchange="() => _soort = soort" />
+                            <span>@T.Woord(soort)</span>
+                        </label>
+                    }
+                </fieldset>
+                @if (_soort == VoorzieningSoort.ExtraTijd)
+                {
+                    <div class="rise-segment" role="group" aria-label="@T["Veld_ExtraTijd"]">
+                        @foreach (var keuze in Percentages)
+                        {
+                            <button type="button" aria-pressed="@(_procent == keuze ? "true" : "false")" @onclick="() => _procent = keuze">@T["Voorzieningen_Procent", keuze]</button>
+                        }
+                    </div>
+                    <label class="rise-veld">
+                        <span>@T["Veld_AnderPercentage"]</span>
+                        <input type="number" id="procent" min="1" max="100" value="@_procent" @onchange="@(e => _procent = Getal(e.Value))" />
+                    </label>
+                }
+                else
+                {
+                    <label class="rise-veld">
+                        <span>@T["Veld_Hulpmiddel"]</span>
+                        <input type="text" id="hulpmiddel" maxlength="@Grenzen.MaxHulpmiddel" value="@_hulpmiddel" @oninput="@(e => _hulpmiddel = e.Value as string ?? string.Empty)" />
+                    </label>
+                }
+                <p role="status">@EindeZin(examen)</p>
+                <p class="rise-zacht">@T["Voorzieningen_Privacy"]</p>
+                <div class="rise-stapknoppen">
+                    <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Opdracht || !KanOpslaan)" OnClick="OpslaanAsync">@T["Voorzieningen_Opslaan"]</FluentButton>
+                </div>
+            </FluentCard>
+        }
+    }
+</Paginakader>
+
+@code {
+    private static readonly int[] Percentages = [25, 33, 50];
+
+    private string? _examenId;
+    private string? _groep;
+    private int? _plekken;
+    private VoorzieningSoort _soort = VoorzieningSoort.ExtraTijd;
+    private int? _procent = 25;
+    private string _hulpmiddel = string.Empty;
+
+    protected override string Pad => "api/rooster/voorzieningen";
+
+    private bool KanOpslaan =>
+        _examenId is not null && _groep is not null && _plekken is > 0
+        && (_soort == VoorzieningSoort.ExtraTijd ? _procent is >= 1 and <= 100 : !string.IsNullOrWhiteSpace(_hulpmiddel));
+
+    protected override void Geladen()
+    {
+        if (Waarde is not { } gegevens)
+        {
+            return;
+        }
+
+        // Een examen dat inmiddels is begonnen valt uit de lijst.
+        var examen = Gekozen(gegevens) ?? gegevens.Examens.FirstOrDefault();
+        _examenId = examen?.Id;
+        if (examen is null || _groep is null || !examen.Groepen.Contains(_groep))
+        {
+            _groep = examen?.Groepen.FirstOrDefault();
+        }
+    }
+
+    private ExamenKeuzeDto? Gekozen(VoorzieningenDto gegevens) => gegevens.Examens.FirstOrDefault(e => e.Id == _examenId);
+
+    private void KiesExamen(string? id)
+    {
+        _examenId = id;
+        _groep = Waarde is { } gegevens ? Gekozen(gegevens)?.Groepen.FirstOrDefault() : null;
+    }
+
+    private static int? Getal(object? waarde) =>
+        int.TryParse(waarde?.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var getal) ? getal : null;
+
+    private string Examennaam(VoorzieningenDto gegevens, VoorzieningRegelDto regel) =>
+        gegevens.Examens.FirstOrDefault(e => e.Id == regel.ExamenId) is { } examen
+            ? T["Voorzieningen_Examen", regel.ExamenNaam, O.DatumKort(examen.Dag)]
+            : regel.ExamenNaam;
+
+    private string Omschrijving(VoorzieningRegelDto regel) =>
+        regel.Soort == VoorzieningSoort.ExtraTijd ? T["Voorzieningen_ExtraTijd", regel.ExtraProcent] : regel.Hulpmiddel ?? string.Empty;
+
+    private string EindeZin(ExamenKeuzeDto examen)
+    {
+        if (_soort != VoorzieningSoort.ExtraTijd || _procent is not { } procent || procent is < 1 or > 100)
+        {
+            return T["Voorzieningen_EindeGelijk", O.Tijd(examen.Einde)];
+        }
+
+        var duur = (examen.Einde - examen.Start).TotalMinutes;
+        var nieuw = Math.Ceiling(duur * (100 + procent) / 100.0);
+        return T["Voorzieningen_Einde", O.Tijd(examen.Start.AddMinutes(nieuw)), (int)duur, (int)(nieuw - duur)];
+    }
+
+    private async Task OpslaanAsync()
+    {
+        if (!KanOpslaan)
+        {
+            return;
+        }
+
+        var extra = _soort == VoorzieningSoort.ExtraTijd;
+        var voorziening = new NieuweVoorzieningDto(_examenId!, _groep!, _plekken!.Value, _soort, extra ? _procent!.Value : 0, extra ? null : _hulpmiddel.Trim());
+        if (await DoeAsync("api/rooster/voorziening", voorziening) is not null)
+        {
+            _plekken = null;
+            _hulpmiddel = string.Empty;
+        }
+    }
+}

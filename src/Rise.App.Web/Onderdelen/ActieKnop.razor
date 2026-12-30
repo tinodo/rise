@@ -1,0 +1,48 @@
+@inject ITeksten T
+@inject GebruikerInfo Gebruiker
+
+@if (Link is { } link)
+{
+    <FluentAnchorButton Href="@link" Appearance="@Appearance">@Label</FluentAnchorButton>
+}
+else if (Toegestaan)
+{
+    <FluentButton Appearance="@Appearance" Disabled="@Uit" OnClick="@Klik">@Label</FluentButton>
+}
+
+@code {
+    [Parameter, EditorRequired]
+    public ActieDto Actie { get; set; } = default!;
+
+    [Parameter, EditorRequired]
+    public string ExamenId { get; set; } = string.Empty;
+
+    /// <summary>De gekozen verschuiving, alleen voor het voorstellen van een starttijd.</summary>
+    [Parameter]
+    public int? Minuten { get; set; }
+
+    [Parameter]
+    public bool Uit { get; set; }
+
+    [Parameter]
+    public ButtonAppearance Appearance { get; set; } = ButtonAppearance.Outline;
+
+    [Parameter]
+    public EventCallback<RoosterActieDto> OnOpdracht { get; set; }
+
+    private string Label => T.Woord(Actie.Soort, Actie.Doel ?? string.Empty);
+
+    private string? Link => Actie.Soort switch
+    {
+        ActieSoort.Openen or ActieSoort.WatKanIk or ActieSoort.KiesProfiel => Paden.Examen(Actie.Doel ?? ExamenId),
+        ActieSoort.NaarQuotum => Paden.Capaciteit,
+        ActieSoort.BekijkVerschuiving when Actie.Doel is { } ander && ander != ExamenId =>
+            Paden.WatAls(ander) + "?van=" + Uri.EscapeDataString(ExamenId),
+        ActieSoort.BekijkVerschuiving => Paden.WatAls(ExamenId),
+        _ => null,
+    };
+
+    private bool Toegestaan => Gebruiker.Mag(Actie.Soort == ActieSoort.Annuleren ? RolToegang.Annuleren : RolToegang.Plannen);
+
+    private Task Klik() => OnOpdracht.InvokeAsync(new RoosterActieDto(Actie.Soort, ExamenId, Minuten));
+}

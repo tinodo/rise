@@ -15,6 +15,9 @@ builder.Services.AddRiseUi(taal);
 builder.Services.AddScoped(_ => new HttpClient { BaseAddress = new Uri(builder.HostEnvironment.BaseAddress) });
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddScoped<IRiseClient, RiseClient>();
+builder.Services.AddScoped<Tijdkeuze>();
+builder.Services.AddScoped<IRiseGegevens, RiseGegevens>();
+builder.Services.AddScoped<GebruikerInfo>();
 
 var host = builder.Build();
 await TaalStart.ZetAsync(host.Services.GetRequiredService<IJSRuntime>(), taal, host.Services.GetRequiredService<NavigationManager>().Uri);

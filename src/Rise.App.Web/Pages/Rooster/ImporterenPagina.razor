@@ -1,0 +1,209 @@
+@page "/rooster/importeren"
+@inherits RisePagina<RoosterKeuzesDto>
+@using System.Globalization
+@using System.Text
+
+<PageTitle>@T["Import_Titel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Import_Titel"]</h1>
+    <span class="rise-badge">@T.Woord(ExamenFase.Concept)</span>
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="@(_fout ?? Terugkoppeling)" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } keuzes)
+    {
+        @if (!Gebruiker.Mag(RolToegang.Plannen))
+        {
+            <p>@T["Nieuw_AlleenLezen"]</p>
+        }
+        else
+        {
+            <FluentCard Class="rise-paneel">
+                <h2 id="plak-kop">@T["Import_Plakken_Kop"]</h2>
+                <div class="rise-stapknoppen">
+                    <FluentButton OnClick="@(() => VulVoorbeeld(keuzes))">@T["Import_Voorbeeld"]</FluentButton>
+                    <a href="@Sjabloon" download="@T["Import_SjabloonBestand"]">@T["Import_Sjabloon"]</a>
+                </div>
+                <label class="rise-veld">
+                    <span>@T["Import_Rooster"]</span>
+                    <textarea id="rooster" rows="8" value="@_tekst" @oninput="@(e => Typ(e.Value as string ?? string.Empty))"></textarea>
+                </label>
+                <p class="rise-zacht">@T["Import_Kolommen"]</p>
+                <div class="rise-stapknoppen">
+                    <FluentButton Appearance="@(_voorbeeld is null ? ButtonAppearance.Primary : ButtonAppearance.Default)"
+                                  Disabled="@(_controleert || string.IsNullOrWhiteSpace(_tekst))" OnClick="ControleerAsync">@T["Import_Controleer"]</FluentButton>
+                </div>
+            </FluentCard>
+
+            @if (_geimporteerd)
+            {
+                <p><a href="@Paden.Rooster">@T["Import_NaarRooster"]</a></p>
+            }
+
+            @if (_voorbeeld is { } voorbeeld)
+            {
+                var fouten = voorbeeld.Regels.Count(r => r.Fout);
+                var goed = voorbeeld.Regels.Count - fouten;
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Import_Controle_Kop"]</h2>
+                    <Schuifvlak Naam="@T["Import_Controle_Kop"]">
+                        <table class="rise-tabel">
+                            <thead>
+                                <tr>
+                                    <th scope="col">@T["Kolom_Regel"]</th>
+                                    <th scope="col">@T["Kolom_Examen"]</th>
+                                    <th scope="col">@T["Kolom_Moment"]</th>
+                                    <th scope="col">@T["Kolom_Plekken"]</th>
+                                    <th scope="col">@T["Kolom_Profiel"]</th>
+                                    <th scope="col">@T["Kolom_Verwachting"]</th>
+                                    <th scope="col">@T["Kolom_Opmerking"]</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var regel in voorbeeld.Regels)
+                                {
+                                    <tr data-fout="@(regel.Fout ? "true" : null)">
+                                        <td>@regel.Regel</td>
+                                        <th scope="row">@regel.Naam</th>
+                                        <td>@Moment(regel)</td>
+                                        <td class="rise-tabel__getal">@(regel.Aantal is { } aantal ? O.Aantal(aantal) : "–")</td>
+                                        <td>@regel.Profiel</td>
+                                        <td>
+                                            @if (regel.Verwachting is { } verwachting)
+                                            {
+                                                <StatusLabel Status="verwachting.Status" />
+                                                @if (verwachting.Kans is { } kans)
+                                                {
+                                                    <span class="rise-zacht">@T["Procent", O.Procent(kans)]</span>
+                                                }
+                                            }
+                                            else
+                                            {
+                                                <span class="rise-zacht">@T["Import_GeenRaming"]</span>
+                                            }
+                                        </td>
+                                        <td>@T.Bericht(regel.Opmerking)</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </Schuifvlak>
+
+                    <h3>@T["Import_Samenvatting_Kop"]</h3>
+                    <ul class="rise-feiten">
+                        @foreach (var groep in voorbeeld.Regels.Where(r => r.Verwachting is not null).GroupBy(r => r.Verwachting!.Status).OrderBy(g => g.Key))
+                        {
+                            <li><StatusLabel Status="groep.Key" /> <span>@O.Aantal(groep.Count())</span></li>
+                        }
+                        @if (fouten > 0)
+                        {
+                            <li>@T["Import_Fouten", O.Aantal(fouten)]</li>
+                        }
+                    </ul>
+                    <p>@T["Import_Concept_Uitleg"]</p>
+                    <div class="rise-stapknoppen">
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Opdracht || goed == 0)" OnClick="@(() => ImporteerAsync(fouten > 0))">@Importknop(goed, fouten)</FluentButton>
+                    </div>
+                </FluentCard>
+            }
+        }
+    }
+</Paginakader>
+
+@code {
+    private static readonly int[] VoorbeeldPlekken = [120, 240, 60, 150, 30];
+
+    private string _tekst = string.Empty;
+    private string _gecontroleerd = string.Empty;
+    private ImportVoorbeeldDto? _voorbeeld;
+    private Terugkoppeling? _fout;
+    private bool _controleert;
+    private bool _geimporteerd;
+
+    protected override string Pad => "api/rooster/keuzes";
+
+    private string Sjabloon => "data:text/tab-separated-values;charset=utf-8," + Uri.EscapeDataString(T["Import_Sjabloon_Kop"] + "\n");
+
+    private void Typ(string tekst)
+    {
+        _tekst = tekst;
+        _fout = null;
+        _geimporteerd = false;
+
+        // Wat je importeert is wat je hebt gecontroleerd.
+        if (tekst != _gecontroleerd)
+        {
+            _voorbeeld = null;
+        }
+    }
+
+    private void VulVoorbeeld(RoosterKeuzesDto keuzes)
+    {
+        var tekst = new StringBuilder(T["Import_Sjabloon_Kop"]);
+        var dag = keuzes.VroegsteDag;
+        for (var i = 0; i < Math.Min(keuzes.Profielen.Count, VoorbeeldPlekken.Length); i++)
+        {
+            while (dag.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday)
+            {
+                dag = dag.AddDays(1);
+            }
+
+            tekst.Append('\n').AppendJoin('\t',
+                T["Import_Voorbeeld_Naam", i + 1],
+                dag.ToString("dd-MM-yyyy", CultureInfo.InvariantCulture),
+                "09:00",
+                "2:00",
+                VoorbeeldPlekken[i].ToString(CultureInfo.InvariantCulture),
+                keuzes.Profielen[i].Naam);
+            dag = dag.AddDays(1);
+        }
+
+        Typ(tekst.ToString());
+    }
+
+    private async Task ControleerAsync()
+    {
+        var tekst = _tekst;
+        _controleert = true;
+        _fout = null;
+        _geimporteerd = false;
+        var antwoord = await VraagAsync<ImportVoorbeeldDto>("api/rooster/import/voorbeeld", new ImportOpdrachtDto(tekst, false));
+        _controleert = false;
+        if (antwoord is { Uitkomst: LeesUitkomst.Ok, Waarde: { } voorbeeld })
+        {
+            if (tekst == _tekst)
+            {
+                _voorbeeld = voorbeeld;
+                _gecontroleerd = tekst;
+            }
+        }
+        else if (antwoord is not null)
+        {
+            _fout = new(false, antwoord.Melding?.Bericht, antwoord.Uitkomst);
+        }
+    }
+
+    private async Task ImporteerAsync(bool alleenZonderFout)
+    {
+        _fout = null;
+        if (await DoeAsync("api/rooster/import", new ImportOpdrachtDto(_gecontroleerd, alleenZonderFout)) is not null)
+        {
+            _tekst = string.Empty;
+            _gecontroleerd = string.Empty;
+            _voorbeeld = null;
+            _geimporteerd = true;
+        }
+    }
+
+    private string Moment(ImportRegelDto regel) =>
+        regel is { Dag: { } dag, Start: { } start } ? $"{O.DatumKort(dag)} {O.Tijd(start)}" : "–";
+
+    private string Importknop(int goed, int fouten) => (fouten, goed) switch
+    {
+        (0, 1) => T["Import_Alles_Een"],
+        (0, _) => T["Import_Alles_Meer", O.Aantal(goed)],
+        (_, 1) => T["Import_ZonderFout_Een"],
+        _ => T["Import_ZonderFout_Meer", O.Aantal(goed)],
+    };
+}

@@ -1,0 +1,12 @@
+@* Een tabel die breder is dan haar kaart schuift hier horizontaal, ook met het toetsenbord. *@
+<div class="rise-schuif" role="region" aria-label="@Naam" tabindex="0">
+    @ChildContent
+</div>
+
+@code {
+    [Parameter, EditorRequired]
+    public string Naam { get; set; } = "";
+
+    [Parameter, EditorRequired]
+    public RenderFragment ChildContent { get; set; } = default!;
+}
