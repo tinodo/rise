@@ -31,7 +31,7 @@ internal static class Importlezer
         // De verwachting telt de hele lijst mee: samen kunnen ze een dag vol maken.
         var nieuw = gelezen
             .Where(r => r.Aanvraag is not null)
-            .Select(r => DemoRooster.AlsExamen($"import-{r.Regel.Regel}", r.Aanvraag!, r.Netwerken))
+            .Select(r => DemoRooster.AlsExamen($"import-{r.Regel.Regel}", r.Aanvraag!, r.Netwerken, stand.Beeld.Beheer.Vangrails.ReservePercentage))
             .ToDictionary(e => e.Id);
         List<Examen> wereld = [.. stand.Gepubliceerd, .. nieuw.Values];
         return [.. gelezen.Select(r => nieuw.TryGetValue($"import-{r.Regel.Regel}", out var examen)
@@ -102,7 +102,7 @@ internal static class Importlezer
                 profiel.Id,
                 aantal!.Value,
                 [.. netwerken.Select(id => Voorbeeldinstelling.Netwerk(id).Naam)],
-                DemoRooster.StandaardDoel);
+                Math.Max(DemoRooster.StandaardDoel, stand.Beeld.Beheer.Vangrails.LaagsteDoel));
         }
 
         var opmerking = fout ?? BerichtDto.Van(BerichtSoort.ImportOk);

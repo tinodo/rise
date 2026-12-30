@@ -11,8 +11,6 @@ namespace Rise.App.Demo;
 /// </summary>
 public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
 {
-    private const AutopilotNiveau Autopilot = AutopilotNiveau.Adviseren;
-    private const int BewaarDagen = 90;
     private const int MaximaalVerlengen = 60;
     private const int Regels = 10;
 
@@ -23,7 +21,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
         var stand = Stand(nu);
         var lopend = Lopend(stand);
         return ValueTask.FromResult(new RegieNuDto(
-            Autopilot,
+            stand.Beeld.Beheer.Vangrails.Autopilot,
             [.. lopend.Select(l => Kaart(stand, l))],
             Uitzonderingen(stand, lopend),
             OpenBesluiten(stand),
@@ -146,10 +144,11 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
             .Where(x => x.Plek.Code.Equals(gezocht, StringComparison.OrdinalIgnoreCase))
             .Select(x => new ZoekUitslagDto(x.Examen.Id, x.Examen.Naam, Plek(stand, Duren(stand), x.Plek), stand.Nu.AddSeconds(-20)))
             .FirstOrDefault();
+        var kenmerk = stand.Beeld.Beheer.Vangrails.ZoekKenmerk;
         return ValueTask.FromResult(new RegieZoekenDto(
-            true,
-            ZoekKenmerk.Studentnummer,
-            BewaarDagen,
+            kenmerk is not null,
+            kenmerk ?? ZoekKenmerk.Studentnummer,
+            stand.Beeld.Beheer.Vangrails.LogboekDagen,
             [
                 .. stand.Beeld.Regie.Zoeklog
                     .Where(r => r.Tijdstip <= stand.Nu && Demotijd.Dag(r.Tijdstip) == stand.Vandaag)
@@ -328,7 +327,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
             return ValueTask.FromResult(OpdrachtResultaat.NietGevonden);
         }
 
-        if (Draaiboek.Keuze(stand.Beeld.Regie, stand.Nu) is { } eerder)
+        if (Draaiboek.Keuze(stand.Beeld.Regie, examen, stand.Nu) is { } eerder)
         {
             return Weiger(BerichtSoort.RegelAlGekozen, null, eerder.Door, Klok(eerder.Tijdstip));
         }
@@ -350,7 +349,9 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
     public ValueTask<OpdrachtResultaat> StuurZaalberichtAsync(ZaalberichtOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken)
     {
         var stand = Stand(nu);
-        if (opdracht.Id != TekortDinsdag.Id || TekortExamen(stand) is null || Draaiboek.Keuze(stand.Beeld.Regie, stand.Nu) is null)
+        if (opdracht.Id != TekortDinsdag.Id
+            || TekortExamen(stand) is not { } examen
+            || Draaiboek.Keuze(stand.Beeld.Regie, examen, stand.Nu) is null)
         {
             return ValueTask.FromResult(OpdrachtResultaat.NietGevonden);
         }
@@ -370,12 +371,12 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
     public ValueTask<OpdrachtResultaat> KiesIncidentAsync(IncidentKeuzeDto keuze, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken)
     {
         var stand = Stand(nu);
-        if (keuze.Id != IncidentDonderdag.Id || IncidentExamen(stand) is null || !Enum.IsDefined(keuze.Optie))
+        if (keuze.Id != IncidentDonderdag.Id || IncidentExamen(stand) is not { } examen || !Enum.IsDefined(keuze.Optie))
         {
             return ValueTask.FromResult(OpdrachtResultaat.NietGevonden);
         }
 
-        if (Draaiboek.IncidentKeuze(stand.Beeld.Regie, stand.Nu) is { } eerder)
+        if (Draaiboek.IncidentKeuze(stand.Beeld.Regie, examen, stand.Nu) is { } eerder)
         {
             return Weiger(BerichtSoort.RegelAlGekozen, null, eerder.Door, Klok(eerder.Tijdstip));
         }
@@ -391,7 +392,13 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
     public ValueTask<OpdrachtResultaat> ZoekStudentAsync(ZoekOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken)
     {
         var waarde = opdracht.Waarde?.Trim().ToLowerInvariant() ?? string.Empty;
-        if (!Studentnummer().IsMatch(waarde))
+        var stand = Stand(nu);
+        if (stand.Beeld.Beheer.Vangrails.ZoekKenmerk is not { } kenmerk)
+        {
+            return Weiger(BerichtSoort.RegelZoekenUit, "waarde");
+        }
+
+        if (!Zoekpatroon(kenmerk).IsMatch(waarde))
         {
             return Weiger(BerichtSoort.RegelZoekwaarde, "waarde");
         }
@@ -401,7 +408,6 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
             return Weiger(BerichtSoort.RegelReden, "reden");
         }
 
-        var stand = Stand(nu);
         var bezet = Lopend(stand)
             .SelectMany(l => l.Plekken)
             .Where(p => !p.Stoel.Reserve && p.Begin <= stand.Nu && stand.Nu < p.Einde)
@@ -428,8 +434,21 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
         return ValueTask.FromResult<IdentiteitDto?>(new(BerichtDto.Van(BerichtSoort.RegieVoorbeeldStudent, plek.Code)));
     }
 
+    private static Regex Zoekpatroon(ZoekKenmerk kenmerk) => kenmerk switch
+    {
+        ZoekKenmerk.Aanmeldnaam => Aanmeldnaam(),
+        ZoekKenmerk.MedewerkerId => MedewerkerId(),
+        _ => Studentnummer(),
+    };
+
     [GeneratedRegex("^s[0-9]{7}$")]
     private static partial Regex Studentnummer();
+
+    [GeneratedRegex("^[a-z][a-z0-9._-]{2,63}(@[a-z0-9-]+(\\.[a-z0-9-]+)+)?$")]
+    private static partial Regex Aanmeldnaam();
+
+    [GeneratedRegex("^[a-z]{0,2}-?[0-9]{3,10}$")]
+    private static partial Regex MedewerkerId();
 
     private Examenstand Stand(DateTimeOffset nu) => new(wereld.Lees(), nu.ToOffset(Demotijd.Offset));
 
@@ -666,7 +685,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
             if (Draaiboek.TekortSpeelt(examen))
             {
                 Voeg(TekortDinsdag.Gezien(examen), BerichtSoort.RegieTekortGezien, TekortDinsdag.Plekken, TekortDinsdag.Groep);
-                if (Draaiboek.Keuze(regie, stand.Nu) is { } keuze)
+                if (Draaiboek.Keuze(regie, examen, stand.Nu) is { } keuze)
                 {
                     var soort = keuze.Optie switch
                     {
@@ -682,7 +701,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
             if (Draaiboek.IncidentSpeelt(examen))
             {
                 Voeg(IncidentDonderdag.Gezien(examen), BerichtSoort.RegieIncidentGezien, IncidentDonderdag.Plekken, "MATLAB");
-                if (Draaiboek.IncidentKeuze(regie, stand.Nu) is { } keuze)
+                if (Draaiboek.IncidentKeuze(regie, examen, stand.Nu) is { } keuze)
                 {
                     switch (keuze.Optie)
                     {
@@ -730,7 +749,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
 
     private static List<OpenBesluitDto> OpenBesluiten(Examenstand stand)
     {
-        if (TekortExamen(stand) is not { } examen || Draaiboek.Keuze(stand.Beeld.Regie, stand.Nu) is not null)
+        if (TekortExamen(stand) is not { } examen || Draaiboek.Keuze(stand.Beeld.Regie, examen, stand.Nu) is not null)
         {
             return [];
         }
@@ -744,7 +763,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
     private static RegieBesluitDto Besluit(Examenstand stand, Examen examen)
     {
         var regie = stand.Beeld.Regie;
-        var keuze = Draaiboek.Keuze(regie, stand.Nu);
+        var keuze = Draaiboek.Keuze(regie, examen, stand.Nu);
         var opties = Opties(examen, keuze?.Tijdstip ?? stand.Nu, stand.Nu);
         var leidend = opties.FirstOrDefault(o => o.Advies && o.Mogelijk)
             ?? opties.Where(o => o.Mogelijk).MaxBy(o => o.UiterlijkeKeuzetijd)
@@ -866,7 +885,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
                     Omschrijving(),
                     IncidentDonderdag.Plekken,
                     IncidentDonderdag.Gezien(examen),
-                    Draaiboek.IncidentKeuze(stand.Beeld.Regie, stand.Nu) is not null),
+                    Draaiboek.IncidentKeuze(stand.Beeld.Regie, examen, stand.Nu) is not null),
             ]
             : [];
 
@@ -875,7 +894,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
 
     private static RegieIncidentDto Incident(Examenstand stand, Examen examen)
     {
-        var keuze = Draaiboek.IncidentKeuze(stand.Beeld.Regie, stand.Nu);
+        var keuze = Draaiboek.IncidentKeuze(stand.Beeld.Regie, examen, stand.Nu);
         var groep = Draaiboek.Groepen(examen).First(g => g.Naam == IncidentDonderdag.Groep);
         var netwerk = stand.Netwerk(groep.NetwerkId).Naam;
         var reserve = stand.Netwerk(examen.Netwerken[0]).Naam;
@@ -931,7 +950,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
     {
         var regie = stand.Beeld.Regie;
         if (!Draaiboek.TekortSpeelt(examen)
-            || Draaiboek.Keuze(regie, stand.Nu) is not { } keuze
+            || Draaiboek.Keuze(regie, examen, stand.Nu) is not { } keuze
             || regie.Zaalberichten.FirstOrDefault(z => z.BesluitId == TekortDinsdag.Id && z.Tijdstip <= stand.Nu) is not { } bericht)
         {
             return null;

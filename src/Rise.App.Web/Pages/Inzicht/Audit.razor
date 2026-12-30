@@ -1,0 +1,97 @@
+@page "/inzicht/audit"
+@inherits RisePagina<AuditDto>
+@inject IJSRuntime Script
+
+<PageTitle>@T["Nav_Audit"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Audit_Titel"]</h1>
+    @if (Waarde is { } kop)
+    {
+        <span class="rise-paginakop__acties">
+            <FluentButton Appearance="ButtonAppearance.Outline" OnClick="AfdrukkenAsync">@T["Knop_Afdrukken"]</FluentButton>
+            <JsonDownload Gegevens="Gefilterd(kop)" Bestand="rise-audit.json" Opschrift="@T["Knop_Bestand"]" />
+        </span>
+    }
+</div>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        var rijen = Gefilterd(gegevens);
+
+        <div class="rise-kolom">
+            <FluentCard Class="rise-paneel">
+                <div class="rise-segment" role="group" aria-label="@T["Audit_FilterSoort"]">
+                    <button type="button" aria-pressed="@Gedrukt(null)" @onclick="() => _soort = null">@T["Audit_Alles"]</button>
+                    @foreach (var soort in Enum.GetValues<AuditSoort>())
+                    {
+                        <button type="button" aria-pressed="@Gedrukt(soort)" @onclick="() => _soort = soort">@T.Woord(soort)</button>
+                    }
+                </div>
+                <label class="rise-veld rise-veld--tekst">
+                    <span>@T["Audit_FilterCode"]</span>
+                    <input type="search" autocomplete="off" @bind="_code" @bind:event="oninput" />
+                </label>
+
+                @if (rijen.Count == 0)
+                {
+                    <p>@T["Audit_Leeg"]</p>
+                }
+                else
+                {
+                    <Schuifvlak Naam="@T["Audit_Titel"]">
+                        <table class="rise-tabel">
+                            <caption class="rise-visueel-verborgen">@T["Audit_Titel"]</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">@T["Kolom_Tijdstip"]</th>
+                                    <th scope="col">@T["Kolom_Soort"]</th>
+                                    <th scope="col">@T["Kolom_Code"]</th>
+                                    <th scope="col">@T["Kolom_Gebeurtenis"]</th>
+                                    <th scope="col">@T["Kolom_Examen"]</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var regel in rijen)
+                                {
+                                    <tr>
+                                        <td>@O.DatumTijd(regel.Tijdstip)</td>
+                                        <td>@T.Woord(regel.Soort)</td>
+                                        <td>@(regel.Code ?? T["Certificaat_DoorRise"])</td>
+                                        <td>@T.Bericht(regel.Bericht)</td>
+                                        <td>@regel.Examen</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </Schuifvlak>
+                }
+                <p class="rise-toelichting">@T["Audit_Voet", gegevens.BewaarDagen]</p>
+            </FluentCard>
+        </div>
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    private AuditSoort? _soort;
+    private string? _code;
+
+    protected override string Pad => "api/inzicht/audit";
+
+    private string Gedrukt(AuditSoort? soort) => _soort == soort ? "true" : "false";
+
+    private List<AuditRegelDto> Gefilterd(AuditDto gegevens)
+    {
+        var code = _code?.Trim();
+        return
+        [
+            .. gegevens.Regels.Where(r =>
+                (_soort is null || r.Soort == _soort) &&
+                (string.IsNullOrEmpty(code) || (r.Code?.Contains(code, StringComparison.OrdinalIgnoreCase) ?? false))),
+        ];
+    }
+
+    private async Task AfdrukkenAsync() => await Script.InvokeVoidAsync("print");
+}

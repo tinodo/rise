@@ -1254,6 +1254,101 @@
   <data name="BerichtSoort_RegelAantal" xml:space="preserve"><value>Kies een aantal van 1 tot en met 100.000.</value></data>
   <data name="BerichtSoort_MeldingIncidentHardware" xml:space="preserve"><value>Incident {0}: {1} start niet op een van de hardwareklassen van deze versie.</value></data>
 
+  <!-- Beheer: logboek van de instellingen -->
+  <data name="BerichtSoort_BeheerBudget" xml:space="preserve"><value>Budgetplafond per examen ingesteld op {0}</value></data>
+  <data name="BerichtSoort_BeheerLaagsteDoel" xml:space="preserve"><value>Laagste doel ingesteld op {0} %</value></data>
+  <data name="BerichtSoort_BeheerReserve" xml:space="preserve"><value>Standaardreserve ingesteld op {0} %</value></data>
+  <data name="BerichtSoort_BeheerLogboek" xml:space="preserve"><value>Bewaartermijn logboek: {0} dagen</value></data>
+  <data name="BerichtSoort_BeheerNaamkoppeling" xml:space="preserve"><value>Bewaartermijn naamkoppeling: {0} dagen</value></data>
+  <data name="BerichtSoort_BeheerZoekStudentnummer" xml:space="preserve"><value>Zoeken op studentnummer ingesteld</value></data>
+  <data name="BerichtSoort_BeheerZoekAanmeldnaam" xml:space="preserve"><value>Zoeken op aanmeldnaam ingesteld</value></data>
+  <data name="BerichtSoort_BeheerZoekMedewerkerId" xml:space="preserve"><value>Zoeken op medewerker-ID ingesteld</value></data>
+  <data name="BerichtSoort_BeheerZoekenUit" xml:space="preserve"><value>Zoeken op persoon uitgezet</value></data>
+  <data name="BerichtSoort_BeheerRapportmail" xml:space="preserve"><value>Bewaartermijn rapportmail: {0} dagen</value></data>
+  <data name="BerichtSoort_BeheerAutopilotWaarnemen" xml:space="preserve"><value>Autopilot op Waarnemen gezet</value></data>
+  <data name="BerichtSoort_BeheerAutopilotAdviseren" xml:space="preserve"><value>Autopilot op Adviseren gezet</value></data>
+  <data name="BerichtSoort_BeheerAutopilotHandelen" xml:space="preserve"><value>Autopilot op Handelen binnen grenzen gezet</value></data>
+  <data name="BerichtSoort_BeheerLeesrol" xml:space="preserve"><value>Leesrol voor de examencommissie: {0}, examens van {1} tot en met {2}, geldig tot en met {3}</value></data>
+  <data name="BerichtSoort_BeheerLeesrolIngetrokken" xml:space="preserve"><value>Leesrol ingetrokken voor {0}</value></data>
+  <data name="BerichtSoort_BeheerPrivacy" xml:space="preserve"><value>Privacyverzoek {0} vastgelegd</value></data>
+  <data name="BerichtSoort_BeheerPrivacyAfgehandeld" xml:space="preserve"><value>Privacyverzoek {0} afgehandeld</value></data>
+  <data name="BerichtSoort_BeheerPrivacyAfgewezen" xml:space="preserve"><value>Privacyverzoek {0} afgewezen</value></data>
+  <data name="BerichtSoort_BeheerTaal" xml:space="preserve"><value>Taal en woordkeuze aangepast</value></data>
+
+  <!-- Beheer: eerste start, gezondheid en koppelingen -->
+  <data name="BerichtSoort_StartVerbonden" xml:space="preserve"><value>Verbonden met {0}</value></data>
+  <data name="BerichtSoort_StartOntdekt" xml:space="preserve"><value>{0} regio's, {1} netwerken, quotum in {2} regio's en {3} imageversies gevonden</value></data>
+  <data name="BerichtSoort_StartAangewezen" xml:space="preserve"><value>{0} van {1} netwerken aangewezen</value></data>
+  <data name="BerichtSoort_StartVoorbeeldplan" xml:space="preserve"><value>Voorbeeldplan voor {0} plekken gemaakt</value></data>
+  <data name="BerichtSoort_StartProef" xml:space="preserve"><value>Proef met {0} bureaubladen geslaagd</value></data>
+  <data name="BerichtSoort_KoppelingEigenaren" xml:space="preserve"><value>Het kanaal heeft {0} eigenaren</value></data>
+  <data name="BerichtSoort_KoppelingRegios" xml:space="preserve"><value>Quotum gelezen in {0} regio's</value></data>
+  <data name="BerichtSoort_KoppelingVertraging" xml:space="preserve"><value>Cijfers lopen {0} dagen achter</value></data>
+  <data name="BerichtSoort_GezondNietGemeten" xml:space="preserve"><value>niet gemeten</value></data>
+  <data name="BerichtSoort_GezondVers" xml:space="preserve"><value>vers, bijgewerkt {0}</value></data>
+  <data name="BerichtSoort_GezondOud" xml:space="preserve"><value>{0} minuten oud</value></data>
+  <data name="BerichtSoort_GezondVerweesd" xml:space="preserve"><value>{0} verweesde resources gevonden</value></data>
+
+  <!-- Beheer: uitkomsten en regels -->
+  <data name="BerichtSoort_GedaanVangrails" xml:space="preserve"><value>De vangrails zijn opgeslagen.</value></data>
+  <data name="BerichtSoort_GedaanLeesrol" xml:space="preserve"><value>De leesrol is gegeven.</value></data>
+  <data name="BerichtSoort_GedaanLeesrolIngetrokken" xml:space="preserve"><value>De leesrol is ingetrokken.</value></data>
+  <data name="BerichtSoort_GedaanPrivacy" xml:space="preserve"><value>Het privacyverzoek is vastgelegd.</value></data>
+  <data name="BerichtSoort_GedaanTaal" xml:space="preserve"><value>Taal en woordkeuze zijn opgeslagen.</value></data>
+  <data name="BerichtSoort_RegelAlGedaan" xml:space="preserve"><value>Dit is al gedaan.</value></data>
+  <data name="BerichtSoort_RegelLeesrol" xml:space="preserve"><value>Kies een faculteit, een periode die niet achterstevoren is en een einddatum vanaf vandaag.</value></data>
+  <data name="BerichtSoort_RegelPrivacyCode" xml:space="preserve"><value>Vul een plekcode (A-017) of medewerkercode (M-021) in en een ontvangstdatum tot en met vandaag.</value></data>
+  <data name="BerichtSoort_RegelVangrailDoel" xml:space="preserve"><value>Kies als laagste doel 99 %, 99,5 % of 99,9 %.</value></data>
+  <data name="BerichtSoort_RegelVangrailBedrag" xml:space="preserve"><value>Kies een budget van € 1 tot en met € 100.000.</value></data>
+  <data name="BerichtSoort_RegelVangrailReserve" xml:space="preserve"><value>Kies een reserve van 1 tot en met 25 %.</value></data>
+  <data name="BerichtSoort_RegelVangrailDagen" xml:space="preserve"><value>Kies het aantal dagen binnen de grenzen: logboek 30 tot 3650, naamkoppeling 1 tot 365, rapportmail 1 tot 3650.</value></data>
+  <data name="BerichtSoort_RegelZoekenUit" xml:space="preserve"><value>Zoeken op persoon staat uit. Security en privacy zet het aan in Beheer.</value></data>
+
+  <!-- Inzicht: rapport voor de examencommissie -->
+  <data name="BerichtSoort_RapportTeLaat" xml:space="preserve"><value>{0}: bureaubladen {1} minuten na het klaar-moment gereed</value></data>
+  <data name="BerichtSoort_RapportNietBewezen" xml:space="preserve"><value>{0}: niet bewezen gereed</value></data>
+  <data name="BerichtSoort_RapportAangetoond" xml:space="preserve"><value>{0} van {1} plekken aangetoond</value></data>
+  <data name="BerichtSoort_RapportVanTotaal" xml:space="preserve"><value>{0} van {1} examens: elke student hetzelfde profiel</value></data>
+  <data name="BerichtSoort_RapportExtraTijd" xml:space="preserve"><value>{0} % extra tijd: {1} plekken</value></data>
+  <data name="BerichtSoort_RapportHulpmiddel" xml:space="preserve"><value>Hulpmiddel {0}: {1} plekken</value></data>
+  <data name="BerichtSoort_RapportVierBewijzen" xml:space="preserve"><value>Per plek vastgelegd: eindtijd bevestigd door het toetssysteem, hulpmiddel zichtbaar bij de start, geen sessie eerder beëindigd door RISE en het examen pas na afloop als gesloten gemeld.</value></data>
+  <data name="BerichtSoort_RapportNietAangetoond" xml:space="preserve"><value>Niet aangetoond: {0} plekken (voorziening niet verwerkt)</value></data>
+  <data name="BerichtSoort_RapportBevroren" xml:space="preserve"><value>Profiel en imageversie stonden zeven dagen voor elk examen vast.</value></data>
+  <data name="BerichtSoort_RapportIncidenten" xml:space="preserve"><value>Plekken vervangen: {0} · incidenten: {1}</value></data>
+  <data name="BerichtSoort_RapportIncident" xml:space="preserve"><value>Incident {0} op {1}: opgelost na {2} minuten</value></data>
+  <data name="BerichtSoort_RapportIncidentDeels" xml:space="preserve"><value>Incident {0} op {1}: {2} plekken niet hersteld</value></data>
+  <data name="BerichtSoort_RapportGeenUitstel" xml:space="preserve"><value>Geen examen uitgesteld</value></data>
+  <data name="BerichtSoort_RapportUitgesteld" xml:space="preserve"><value>Uitgestelde examens: {0}</value></data>
+  <data name="BerichtSoort_RapportOpgeruimd" xml:space="preserve"><value>{0} van {1} examens opgeruimd; nog open: {2} plekken</value></data>
+  <data name="BerichtSoort_RapportAzureVerwijderd" xml:space="preserve"><value>Bureaubladen, schijven en netwerkkaarten in Azure verwijderd</value></data>
+  <data name="BerichtSoort_RapportNogOpen" xml:space="preserve"><value>Nog niet alles verwijderd bij {0} examens</value></data>
+  <data name="BerichtSoort_RapportEntraOver" xml:space="preserve"><value>Apparaten die nog in Entra staan: {0}</value></data>
+  <data name="BerichtSoort_RapportBewaard" xml:space="preserve"><value>Het logboek (alleen codes) blijft {0} dagen bewaard.</value></data>
+
+  <!-- Inzicht: opruimbewijs, leren en audit -->
+  <data name="BerichtSoort_CertificaatEntraGebleven" xml:space="preserve"><value>De apparaten staan nog in Entra.</value></data>
+  <data name="BerichtSoort_CertificaatOpslagNietBevestigd" xml:space="preserve"><value>Plekken die blijven staan: {0}. Het toetssysteem heeft hun werk nog niet bevestigd.</value></data>
+  <data name="BerichtSoort_TijdIncidentOpgelost" xml:space="preserve"><value>Incident opgelost, {0} minuten na het eerste signaal</value></data>
+  <data name="BerichtSoort_LeerpuntHardware" xml:space="preserve"><value>{0} start niet op alle hardwareklassen van versie {1}. Test elke klasse in de proefzitting.</value></data>
+  <data name="BerichtSoort_LeerAanleidingTeLaat" xml:space="preserve"><value>{0} was in netwerk {2} {1} minuten te laat gereed.</value></data>
+  <data name="BerichtSoort_LeerVoorstelEerder" xml:space="preserve"><value>Begin in dat netwerk {0} minuten eerder met opbouwen.</value></data>
+  <data name="BerichtSoort_AuditGezocht" xml:space="preserve"><value>Plek {0} opgezocht</value></data>
+  <data name="BerichtSoort_AuditIdentiteit" xml:space="preserve"><value>Identiteit getoond bij plek {0}</value></data>
+  <data name="BerichtSoort_AuditZaalbericht" xml:space="preserve"><value>Bericht aan de zaal verstuurd bij besluit {0}</value></data>
+  <data name="BerichtSoort_AuditAkkoord" xml:space="preserve"><value>Akkoord gegeven voor {0}</value></data>
+  <data name="BerichtSoort_AuditAfgewezen" xml:space="preserve"><value>{0} afgewezen</value></data>
+  <data name="BerichtSoort_AuditIntrekking" xml:space="preserve"><value>Imageversie {0} ingetrokken</value></data>
+  <data name="BerichtSoort_AuditVersiekeuze" xml:space="preserve"><value>Profiel {0} gebruikt nu versie {1}</value></data>
+  <data name="BerichtSoort_AuditVersie" xml:space="preserve"><value>Imageversie {0} aangevraagd</value></data>
+  <data name="BerichtSoort_AuditVerlengvoorstel" xml:space="preserve"><value>Voorstel: {1} minuten extra voor plek {0}</value></data>
+  <data name="BerichtSoort_AuditApparatenOpgeruimd" xml:space="preserve"><value>Apparaten in Entra verwijderd met de rechten van de gebruiker</value></data>
+  <data name="BerichtSoort_AuditOpslagOpnieuw" xml:space="preserve"><value>Bevestiging van de opslag opnieuw gevraagd</value></data>
+  <data name="BerichtSoort_GedaanApparaten" xml:space="preserve"><value>{0} apparaten uit Entra verwijderd, met jouw rechten.</value></data>
+  <data name="BerichtSoort_GedaanOpslagOpnieuw" xml:space="preserve"><value>Het toetssysteem is opnieuw om een bevestiging gevraagd.</value></data>
+  <data name="BerichtSoort_GedaanVoorstelOvergenomen" xml:space="preserve"><value>Het voorstel is overgenomen.</value></data>
+  <data name="BerichtSoort_GedaanVoorstelGenegeerd" xml:space="preserve"><value>Het voorstel is genegeerd.</value></data>
+  <data name="BerichtSoort_GedaanAtelierVoorstel" xml:space="preserve"><value>Voorstel aan het Atelier gedaan</value></data>
+
   <!-- Alleen in de voorbeeldomgeving -->
   <data name="BerichtSoort_VoorbeeldStudentKlaar" xml:space="preserve"><value>Bureaublad staat klaar</value></data>
   <data name="BerichtSoort_VoorbeeldStudentVervangen" xml:space="preserve"><value>Plek wordt vervangen</value></data>
@@ -1261,4 +1356,342 @@
   <data name="BerichtSoort_VoorbeeldRustig" xml:space="preserve"><value>Rustige ochtend</value></data>
   <data name="BerichtSoort_VoorbeeldBesluit" xml:space="preserve"><value>Massale uitval</value></data>
   <data name="BerichtSoort_VoorbeeldIncident" xml:space="preserve"><value>MATLAB start niet</value></data>
+  <data name="BerichtSoort_VoorbeeldInrichten" xml:space="preserve"><value>Inrichten van RISE</value></data>
+  <data name="BerichtSoort_VoorbeeldGezondheid" xml:space="preserve"><value>Examenochtend: RISE is wakker</value></data>
+  <data name="BerichtSoort_VoorbeeldCertificaat" xml:space="preserve"><value>Opruimbewijs direct na het examen</value></data>
+  <data name="BerichtSoort_VoorbeeldOpslag" xml:space="preserve"><value>Eén plek wacht op bevestiging</value></data>
+  <data name="BerichtSoort_VoorbeeldKosten" xml:space="preserve"><value>Kosten na de examenweek</value></data>
+  <data name="BerichtSoort_VoorbeeldRapport" xml:space="preserve"><value>Rapport voor de commissie</value></data>
+  <data name="BerichtSoort_VoorbeeldLeren" xml:space="preserve"><value>Leren na de examenperiode</value></data>
+  <data name="AppVraag_Beheer" xml:space="preserve"><value>Is RISE goed ingesteld en gezond?</value></data>
+  <data name="AppVraag_Inzicht" xml:space="preserve"><value>Is alles opgeruimd, en kan ik dat bewijzen?</value></data>
+  <data name="Audit_Alles" xml:space="preserve"><value>Alles</value></data>
+  <data name="Audit_FilterCode" xml:space="preserve"><value>Medewerkercode</value></data>
+  <data name="Audit_FilterSoort" xml:space="preserve"><value>Soort</value></data>
+  <data name="Audit_Leeg" xml:space="preserve"><value>Niets gevonden.</value></data>
+  <data name="Audit_Titel" xml:space="preserve"><value>Logboek</value></data>
+  <data name="Audit_Voet" xml:space="preserve"><value>Het logboek wordt {0} dagen bewaard en nooit gewijzigd; medewerkercodes, geen namen.</value></data>
+  <data name="Bewijs_Entra" xml:space="preserve"><value>{0} apparaten in Entra</value></data>
+  <data name="Bewijs_Leeg" xml:space="preserve"><value>Nog geen certificaten.</value></data>
+  <data name="Bewijs_NogBezig" xml:space="preserve"><value>nog bezig</value></data>
+  <data name="Bewijs_Tabel" xml:space="preserve"><value>Opruimcertificaten</value></data>
+  <data name="Bewijs_Titel" xml:space="preserve"><value>Bewijs van opruimen</value></data>
+  <data name="Bewijs_Uitleg" xml:space="preserve"><value>Per examen een opruimcertificaat: wat is verwijderd en gecontroleerd.</value></data>
+  <data name="Certificaat_AllesOpgeruimd" xml:space="preserve"><value>Alles is opgeruimd en gecontroleerd</value></data>
+  <data name="Certificaat_AzureOpgeruimd" xml:space="preserve"><value>In Azure is alles opgeruimd; in Entra staan nog {0} apparaten</value></data>
+  <data name="Certificaat_Bevestigd" xml:space="preserve"><value>Werk veilig volgens het toetssysteem</value></data>
+  <data name="Certificaat_Bewaard" xml:space="preserve"><value>Het logboek van dit examen wordt {0} dagen bewaard.</value></data>
+  <data name="Certificaat_DoorRise" xml:space="preserve"><value>RISE</value></data>
+  <data name="Certificaat_EntraBevestig" xml:space="preserve"><value>{0} apparaten uit Entra verwijderen met jouw rechten?</value></data>
+  <data name="Certificaat_EntraJa" xml:space="preserve"><value>Ja, verwijder {0} apparaten</value></data>
+  <data name="Certificaat_EntraKnop" xml:space="preserve"><value>{0} Entra-apparaten opruimen</value></data>
+  <data name="Certificaat_EntraToelichting" xml:space="preserve"><value>RISE verwijdert ze met jouw rechten in Entra; de app zelf heeft daarvoor geen rechten.</value></data>
+  <data name="Certificaat_Geen" xml:space="preserve"><value>geen</value></data>
+  <data name="Certificaat_GeenGebeurtenissen" xml:space="preserve"><value>Geen bijzonderheden.</value></data>
+  <data name="Certificaat_Gekoppeld" xml:space="preserve"><value>Profiel {0}, imageversie {1}.</value></data>
+  <data name="Certificaat_Gemeten" xml:space="preserve"><value>{0} gemeten</value></data>
+  <data name="Certificaat_Ingetrokken" xml:space="preserve"><value>Toegang ingetrokken</value></data>
+  <data name="Certificaat_Leerpunt" xml:space="preserve"><value>Leerpunt</value></data>
+  <data name="Certificaat_NaarRapport" xml:space="preserve"><value>Naar het rapport</value></data>
+  <data name="Certificaat_NietAlles" xml:space="preserve"><value>Nog niet alles is opgeruimd</value></data>
+  <data name="Certificaat_NietBevestigd" xml:space="preserve"><value>niet bevestigd</value></data>
+  <data name="Certificaat_NietVerklaard" xml:space="preserve"><value>Dit certificaat zegt niets over jullie netwerken, over kopieën die een student zelf maakte of over gegevens in het toetssysteem.</value></data>
+  <data name="Certificaat_NogNiet" xml:space="preserve"><value>nog niet</value></data>
+  <data name="Certificaat_Opgeruimd" xml:space="preserve"><value>Azure opgeruimd {0}</value></data>
+  <data name="Certificaat_OpslagOpnieuw" xml:space="preserve"><value>Opnieuw navragen bij het toetssysteem</value></data>
+  <data name="Certificaat_PaginaTitel" xml:space="preserve"><value>Opruimcertificaat</value></data>
+  <data name="Certificaat_Raming" xml:space="preserve"><value>Kosten</value></data>
+  <data name="Certificaat_RamingWaarde" xml:space="preserve"><value>{0} (raming; vaste kosten van RISE lopen door)</value></data>
+  <data name="Certificaat_Tabel" xml:space="preserve"><value>Opgeruimd en gecontroleerd</value></data>
+  <data name="Certificaat_Tijdens" xml:space="preserve"><value>Tijdens het examen</value></data>
+  <data name="Certificaat_Titel" xml:space="preserve"><value>Opruimcertificaat · {0}</value></data>
+  <data name="Certificaat_VoorstelGedaan" xml:space="preserve"><value>Het voorstel staat in het Atelier.</value></data>
+  <data name="Certificaat_VoorstelKnop" xml:space="preserve"><value>Stel dit voor in het Atelier</value></data>
+  <data name="Certificaat_ZonderBevestiging" xml:space="preserve"><value>Zonder bevestiging van het toetssysteem wordt niets verwijderd.</value></data>
+  <data name="Gezondheid_GeenExamens" xml:space="preserve"><value>Er staan geen examens gepland; RISE slaapt.</value></data>
+  <data name="Gezondheid_Gemeten" xml:space="preserve"><value>Gemeten om {0}</value></data>
+  <data name="Gezondheid_NaarMap" xml:space="preserve"><value>Open de examenmap</value></data>
+  <data name="Gezondheid_NietGemeten" xml:space="preserve"><value>niet gemeten</value></data>
+  <data name="Gezondheid_Onderdelen" xml:space="preserve"><value>Onderdelen</value></data>
+  <data name="Gezondheid_Slaapt" xml:space="preserve"><value>RISE slaapt; volgende keer wakker: {0}</value></data>
+  <data name="Gezondheid_Tijdlijn" xml:space="preserve"><value>Examendag van RISE</value></data>
+  <data name="Gezondheid_Uitleg" xml:space="preserve"><value>RISE schaalt naar nul als er niets te doen is en wordt op tijd wakker voor de opbouw. Een wachter los van RISE meldt het als RISE niet wakker wordt.</value></data>
+  <data name="Gezondheid_Uitval" xml:space="preserve"><value>Als RISE uitvalt</value></data>
+  <data name="Gezondheid_UitvalUitleg" xml:space="preserve"><value>De examenmap staat vooraf klaar, ook als RISE niet bereikbaar is.</value></data>
+  <data name="Gezondheid_Wakker" xml:space="preserve"><value>Wakker voor de examens van {0}</value></data>
+  <data name="GezondheidsOnderdeel_Aanmelddienst" xml:space="preserve"><value>Aanmelddienst</value></data>
+  <data name="GezondheidsOnderdeel_Capaciteitsboek" xml:space="preserve"><value>Capaciteitsboek</value></data>
+  <data name="GezondheidsOnderdeel_Planner" xml:space="preserve"><value>Planner</value></data>
+  <data name="GezondheidsOnderdeel_Toetssysteem" xml:space="preserve"><value>Toetssysteem</value></data>
+  <data name="GezondheidsOnderdeel_Wachter" xml:space="preserve"><value>Wachter</value></data>
+  <data name="GezondheidsOnderdeel_WeesScanner" xml:space="preserve"><value>Scanner voor verweesde resources</value></data>
+  <data name="GroepWoord_Groep" xml:space="preserve"><value>Groep</value></data>
+  <data name="GroepWoord_Klas" xml:space="preserve"><value>Klas</value></data>
+  <data name="GroepWoord_Zaal" xml:space="preserve"><value>Zaal</value></data>
+  <data name="AuditSoort_Atelier" xml:space="preserve"><value>Atelier</value></data>
+  <data name="AuditSoort_Beheer" xml:space="preserve"><value>Beheer</value></data>
+  <data name="AuditSoort_Examen" xml:space="preserve"><value>Examen</value></data>
+  <data name="AuditSoort_Opruimen" xml:space="preserve"><value>Opruimen</value></data>
+  <data name="AuditSoort_Regiekamer" xml:space="preserve"><value>Regiekamer</value></data>
+  <data name="Knop_Bestand" xml:space="preserve"><value>Bestand (JSON)</value></data>
+  <data name="Knop_Opslaan" xml:space="preserve"><value>Opslaan</value></data>
+  <data name="Kolom_Aantal" xml:space="preserve"><value>Aantal</value></data>
+  <data name="Kolom_Autopilot" xml:space="preserve"><value>Autopilot</value></data>
+  <data name="Kolom_Betrokkene" xml:space="preserve"><value>Betrokkene</value></data>
+  <data name="Kolom_Controle" xml:space="preserve"><value>Controle</value></data>
+  <data name="Kolom_Dag" xml:space="preserve"><value>Dag</value></data>
+  <data name="Kolom_ExamensVanTot" xml:space="preserve"><value>Examens</value></data>
+  <data name="Kolom_Faculteit" xml:space="preserve"><value>Faculteit</value></data>
+  <data name="Kolom_Gebeurtenis" xml:space="preserve"><value>Gebeurtenis</value></data>
+  <data name="Kolom_Gegevens" xml:space="preserve"><value>Gegevens</value></data>
+  <data name="Kolom_GeldigTot" xml:space="preserve"><value>Geldig tot en met</value></data>
+  <data name="Kolom_Koppeling" xml:space="preserve"><value>Koppeling</value></data>
+  <data name="Kolom_LaatsteSignaal" xml:space="preserve"><value>Laatste signaal</value></data>
+  <data name="Kolom_LaatsteTeken" xml:space="preserve"><value>Laatste teken van leven</value></data>
+  <data name="Kolom_Mag" xml:space="preserve"><value>Mag</value></data>
+  <data name="Kolom_Medewerker" xml:space="preserve"><value>Medewerker</value></data>
+  <data name="Kolom_Mislukt" xml:space="preserve"><value>Mislukt</value></data>
+  <data name="Kolom_Onderdeel" xml:space="preserve"><value>Onderdeel</value></data>
+  <data name="Kolom_Ontvangen" xml:space="preserve"><value>Ontvangen</value></data>
+  <data name="Kolom_Open" xml:space="preserve"><value>Open</value></data>
+  <data name="Kolom_Opgeruimd" xml:space="preserve"><value>Azure opgeruimd</value></data>
+  <data name="Kolom_Reden" xml:space="preserve"><value>Reden</value></data>
+  <data name="Kolom_Resultaat" xml:space="preserve"><value>Resultaat</value></data>
+  <data name="Kolom_Rol" xml:space="preserve"><value>Rol</value></data>
+  <data name="Kolom_Soort" xml:space="preserve"><value>Soort</value></data>
+  <data name="Kolom_Termijn" xml:space="preserve"><value>Antwoorden vóór</value></data>
+  <data name="Kolom_Uitleg" xml:space="preserve"><value>Uitleg</value></data>
+  <data name="KoppelingSoort_Aanmelddienst" xml:space="preserve"><value>Aanmelddienst</value></data>
+  <data name="KoppelingSoort_CostManagement" xml:space="preserve"><value>Azure Cost Management</value></data>
+  <data name="KoppelingSoort_Quotum" xml:space="preserve"><value>Azure-quotum</value></data>
+  <data name="KoppelingSoort_Rapportmail" xml:space="preserve"><value>Rapportmail</value></data>
+  <data name="KoppelingSoort_ResourceGraph" xml:space="preserve"><value>Azure Resource Graph</value></data>
+  <data name="KoppelingSoort_Teams" xml:space="preserve"><value>Teams</value></data>
+  <data name="KoppelingSoort_Toetssysteem" xml:space="preserve"><value>Toetssysteem</value></data>
+  <data name="Koppelingen_Uitleg" xml:space="preserve"><value>Waarmee RISE praat en wanneer dat voor het laatst lukte. Zonder meting is een koppeling onbekend, nooit gezond.</value></data>
+  <data name="Koppelingen_ZoekOp" xml:space="preserve"><value>Zoekkenmerk: {0}</value></data>
+  <data name="Koppelingen_ZoekUit" xml:space="preserve"><value>Zoeken staat uit.</value></data>
+  <data name="Koppelingen_ZoekWijzig" xml:space="preserve"><value>Wijzigen bij Rollen en vangrails</value></data>
+  <data name="Koppelingen_Zoeken" xml:space="preserve"><value>Zoeken door de servicedesk</value></data>
+  <data name="Kosten_AantalExamens" xml:space="preserve"><value>{0} examens</value></data>
+  <data name="Kosten_Bijgewerkt" xml:space="preserve"><value>Bijgewerkt {0}</value></data>
+  <data name="Kosten_BovenPlafond" xml:space="preserve"><value>{0} examens boven het plafond van {1}</value></data>
+  <data name="Kosten_BovenPlafondEen" xml:space="preserve"><value>1 examen boven het plafond van {0}</value></data>
+  <data name="Kosten_Deel" xml:space="preserve"><value>{0} ({1} van {2})</value></data>
+  <data name="Kosten_EenExamen" xml:space="preserve"><value>1 examen</value></data>
+  <data name="Kosten_ExamenDag" xml:space="preserve"><value>{0} · {1}</value></data>
+  <data name="Kosten_Indeling" xml:space="preserve"><value>Indeling</value></data>
+  <data name="Kosten_Kolom_Faculteit" xml:space="preserve"><value>Faculteit</value></data>
+  <data name="Kosten_Kolom_Maand" xml:space="preserve"><value>Maand</value></data>
+  <data name="Kosten_Kolom_Na" xml:space="preserve"><value>Raming na</value></data>
+  <data name="Kosten_Kolom_Vooraf" xml:space="preserve"><value>Raming vooraf</value></data>
+  <data name="Kosten_Kolom_Werkelijk" xml:space="preserve"><value>Werkelijk</value></data>
+  <data name="Kosten_Leeg" xml:space="preserve"><value>Nog geen examens.</value></data>
+  <data name="Kosten_NogNiet" xml:space="preserve"><value>nog niet</value></data>
+  <data name="Kosten_NogNietBevestigd" xml:space="preserve"><value>nog niet bevestigd</value></data>
+  <data name="Kosten_NogNietKop" xml:space="preserve"><value>Nog niet bevestigd</value></data>
+  <data name="Kosten_PerExamen" xml:space="preserve"><value>Per examen</value></data>
+  <data name="Kosten_PerFaculteit" xml:space="preserve"><value>Per faculteit</value></data>
+  <data name="Kosten_PerMaand" xml:space="preserve"><value>Per maand</value></data>
+  <data name="Kosten_RamingNaKop" xml:space="preserve"><value>Raming na afloop</value></data>
+  <data name="Kosten_Tabel" xml:space="preserve"><value>Kosten per examen</value></data>
+  <data name="Kosten_Titel" xml:space="preserve"><value>Kosten · {0}</value></data>
+  <data name="Kosten_Totaal" xml:space="preserve"><value>Totaal</value></data>
+  <data name="Kosten_Uitleg" xml:space="preserve"><value>Raming vooraf, raming na afloop en de werkelijke kosten uit Cost Management, elk met een eigen bron. Dit is geen factuur.</value></data>
+  <data name="Kosten_VanExamens" xml:space="preserve"><value>{0} van {1} examens</value></data>
+  <data name="Kosten_VastKop" xml:space="preserve"><value>Vaste kosten van RISE</value></data>
+  <data name="Kosten_VastToelichting" xml:space="preserve"><value>per maand, ook zonder examens</value></data>
+  <data name="Kosten_Vertraging" xml:space="preserve"><value>Cost Management loopt nu {0} dagen achter; normaal is 8 tot 72 uur.</value></data>
+  <data name="Kosten_Voet" xml:space="preserve"><value>Ramingen gebruiken de lijstprijzen van Azure; de factuur kan anders zijn.</value></data>
+  <data name="Kosten_WerkelijkKop" xml:space="preserve"><value>Werkelijk (Cost Management)</value></data>
+  <data name="Leren_Drempel" xml:space="preserve"><value>Pas vanaf {0} examens en 1000 eigen pogingen verdwijnt het woord raming.</value></data>
+  <data name="Leren_EerstePogingen" xml:space="preserve"><value>Gelukt bij de eerste poging</value></data>
+  <data name="Leren_ExamenDag" xml:space="preserve"><value>{0} · {1}</value></data>
+  <data name="Leren_Gekalibreerd" xml:space="preserve"><value>Gekalibreerd: {0} examens vergeleken</value></data>
+  <data name="Leren_Genegeerd" xml:space="preserve"><value>Genegeerd</value></data>
+  <data name="Leren_Ja" xml:space="preserve"><value>ja, {0}</value></data>
+  <data name="Leren_Kolom_Kans" xml:space="preserve"><value>Voorspelde kans (raming)</value></data>
+  <data name="Leren_Kolom_OpTijd" xml:space="preserve"><value>Op tijd bewezen gereed</value></data>
+  <data name="Leren_Leeg" xml:space="preserve"><value>Nog geen examens om van te leren.</value></data>
+  <data name="Leren_Nee" xml:space="preserve"><value>nee</value></data>
+  <data name="Leren_Negeren" xml:space="preserve"><value>Negeren</value></data>
+  <data name="Leren_NietGekalibreerd" xml:space="preserve"><value>Nog niet gekalibreerd: {0} examens vergeleken</value></data>
+  <data name="Leren_Overgenomen" xml:space="preserve"><value>Overgenomen</value></data>
+  <data name="Leren_Overnemen" xml:space="preserve"><value>Overnemen</value></data>
+  <data name="Leren_Pogingen" xml:space="preserve"><value>Pogingen om een bureaublad te maken</value></data>
+  <data name="Leren_Samenvatting" xml:space="preserve"><value>Gemiddeld voorspeld {0} %; {1} van {2} examens waren op tijd bewezen gereed.</value></data>
+  <data name="Leren_Tabel" xml:space="preserve"><value>Voorspelling en uitkomst per examen</value></data>
+  <data name="Leren_TeLaat" xml:space="preserve"><value>{0}, {1} minuten te laat (klaar-moment {2})</value></data>
+  <data name="Leren_Titel" xml:space="preserve"><value>Leren van examens</value></data>
+  <data name="Leren_Uitleg" xml:space="preserve"><value>Klopt de kans die RISE vooraf gaf, en wat kan beter?</value></data>
+  <data name="Leren_Voorbehoud" xml:space="preserve"><value>De kans is alleen een kans op genoeg bureaubladen, niet op een geslaagd examen.</value></data>
+  <data name="Leren_VoorstelTitel" xml:space="preserve"><value>Voorstel</value></data>
+  <data name="Leren_WatTitel" xml:space="preserve"><value>Wat RISE zag</value></data>
+  <data name="Mag_ApplicatieBeheerder" xml:space="preserve"><value>imageversies en apps aanvragen, testen, goedkeuren en intrekken</value></data>
+  <data name="Mag_Commissie" xml:space="preserve"><value>rapport en certificaten lezen, alleen met een leesrol</value></data>
+  <data name="Mag_Examenleider" xml:space="preserve"><value>examens plannen; tijdens het examen beslissen, plekken vervangen en verlengen</value></data>
+  <data name="Mag_Examenregisseur" xml:space="preserve"><value>live bewaken, plekken zoeken en vervangen, verlengen en besluiten nemen</value></data>
+  <data name="Mag_Examinator" xml:space="preserve"><value>proefzitting doen, images goedkeuren, licentieaantallen opgeven</value></data>
+  <data name="Mag_Netwerkteam" xml:space="preserve"><value>netwerken en capaciteit bekijken; wijzigt niets</value></data>
+  <data name="Mag_Platformbeheerder" xml:space="preserve"><value>RISE beheren: netwerken aanwijzen, instellingen en koppelingen inzien, Entra-apparaten opruimen; keurt niet goed</value></data>
+  <data name="Mag_SecurityPrivacy" xml:space="preserve"><value>vangrails, leesrollen, privacyverzoeken en woordkeuze beheren; goedkeuren; logboek lezen</value></data>
+  <data name="Mag_Servicedesk" xml:space="preserve"><value>plek zoeken, vervangen, identiteit tonen met reden, verlenging voorstellen</value></data>
+  <data name="Mag_Student" xml:space="preserve"><value>eigen bureaublad openen en de stand zien</value></data>
+  <data name="Mag_Studentbegeleider" xml:space="preserve"><value>voorzieningen van studenten vastleggen, met een code</value></data>
+  <data name="Mag_Surveillant" xml:space="preserve"><value>de stand van de eigen groep zien en hulp vragen</value></data>
+  <data name="Mag_Toetscoordinator" xml:space="preserve"><value>examens plannen, wijzigen en annuleren; voorzieningen vastleggen</value></data>
+  <data name="Nav_Audit" xml:space="preserve"><value>Logboek</value></data>
+  <data name="Nav_Bewijs" xml:space="preserve"><value>Bewijs</value></data>
+  <data name="Nav_Gezondheid" xml:space="preserve"><value>Gezondheid</value></data>
+  <data name="Nav_Koppelingen" xml:space="preserve"><value>Koppelingen</value></data>
+  <data name="Nav_Kosten" xml:space="preserve"><value>Kosten</value></data>
+  <data name="Nav_Leren" xml:space="preserve"><value>Leren</value></data>
+  <data name="Nav_Rapporten" xml:space="preserve"><value>Rapporten</value></data>
+  <data name="Nav_Rollen" xml:space="preserve"><value>Rollen en vangrails</value></data>
+  <data name="Nav_Start" xml:space="preserve"><value>Inrichten</value></data>
+  <data name="Nav_Weergave" xml:space="preserve"><value>Taal en weergave</value></data>
+  <data name="OnderdeelStand_Gezond" xml:space="preserve"><value>Gezond</value></data>
+  <data name="OnderdeelStand_Onbekend" xml:space="preserve"><value>Onbekend</value></data>
+  <data name="OnderdeelStand_Verouderd" xml:space="preserve"><value>Verouderd</value></data>
+  <data name="OpruimSoort_Bureaubladen" xml:space="preserve"><value>Bureaubladen</value></data>
+  <data name="OpruimSoort_EntraApparaten" xml:space="preserve"><value>Entra-apparaten</value></data>
+  <data name="OpruimSoort_Netwerkkaarten" xml:space="preserve"><value>Netwerkkaarten</value></data>
+  <data name="OpruimSoort_Resourcegroepen" xml:space="preserve"><value>Resourcegroepen</value></data>
+  <data name="OpruimSoort_Schijven" xml:space="preserve"><value>Schijven</value></data>
+  <data name="OpruimSoort_Verweesd" xml:space="preserve"><value>Verweesde resources</value></data>
+  <data name="PlekWoord_Plek" xml:space="preserve"><value>Plek</value></data>
+  <data name="PlekWoord_Stoel" xml:space="preserve"><value>Stoel</value></data>
+  <data name="PlekWoord_Werkplek" xml:space="preserve"><value>Werkplek</value></data>
+  <data name="PrivacySoort_Correctie" xml:space="preserve"><value>Correctie</value></data>
+  <data name="PrivacySoort_Inzage" xml:space="preserve"><value>Inzage</value></data>
+  <data name="PrivacySoort_Wissen" xml:space="preserve"><value>Wissen</value></data>
+  <data name="PrivacyUitkomst_Afgehandeld" xml:space="preserve"><value>Afgehandeld</value></data>
+  <data name="PrivacyUitkomst_Afgewezen" xml:space="preserve"><value>Afgewezen</value></data>
+  <data name="PrivacyUitkomst_Open" xml:space="preserve"><value>Open</value></data>
+  <data name="Rapport_Aangetoond" xml:space="preserve"><value>{0} aangetoond</value></data>
+  <data name="Rapport_Afgerond" xml:space="preserve"><value>Afgeronde examens</value></data>
+  <data name="Rapport_AlleenLezen" xml:space="preserve"><value>Je leest mee met een leesrol; wijzigen kan niet.</value></data>
+  <data name="Rapport_AllemaalAangetoond" xml:space="preserve"><value>Alle voorzieningen aangetoond</value></data>
+  <data name="Rapport_Certificaten" xml:space="preserve"><value>Opruimcertificaten</value></data>
+  <data name="Rapport_GeenTeLaat" xml:space="preserve"><value>Geen examen was te laat.</value></data>
+  <data name="Rapport_Leeg" xml:space="preserve"><value>Nog geen afgeronde examens in deze periode.</value></data>
+  <data name="Rapport_NaarBewijs" xml:space="preserve"><value>Naar het bewijs</value></data>
+  <data name="Rapport_OpTijd" xml:space="preserve"><value>Op het klaar-moment bewezen gereed</value></data>
+  <data name="Rapport_PaginaTitel" xml:space="preserve"><value>Examenrapport</value></data>
+  <data name="Rapport_PerMail" xml:space="preserve"><value>Dit rapport gaat per kwartaal per mail naar de examencommissie; die mail wordt {0} dagen bewaard.</value></data>
+  <data name="Rapport_Tabel" xml:space="preserve"><value>Samenvatting per onderdeel</value></data>
+  <data name="Rapport_Titel" xml:space="preserve"><value>Examenrapport {0} tot en met {1}</value></data>
+  <data name="Rapport_TitelMaand" xml:space="preserve"><value>Examenrapport {0}</value></data>
+  <data name="Rapport_Uitleg" xml:space="preserve"><value>Voor de examencommissie: alleen aantallen en tijden, geen persoonsgegevens.</value></data>
+  <data name="Rapport_VanExamens" xml:space="preserve"><value>van {0} examens</value></data>
+  <data name="Rapport_VanTotaal" xml:space="preserve"><value>{0} van {1}</value></data>
+  <data name="Rapport_Voorzieningen" xml:space="preserve"><value>Plekken met een voorziening</value></data>
+  <data name="RapportOnderdeel_GelijkeVoorwaarden" xml:space="preserve"><value>Gelijke voorwaarden</value></data>
+  <data name="RapportOnderdeel_Incidenten" xml:space="preserve"><value>Incidenten</value></data>
+  <data name="RapportOnderdeel_Opruimen" xml:space="preserve"><value>Opruimen</value></data>
+  <data name="RapportOnderdeel_Voorzieningen" xml:space="preserve"><value>Voorzieningen</value></data>
+  <data name="RegelStand_Aandacht" xml:space="preserve"><value>Aandacht</value></data>
+  <data name="RegelStand_Fout" xml:space="preserve"><value>Niet in orde</value></data>
+  <data name="RegelStand_Goed" xml:space="preserve"><value>In orde</value></data>
+  <data name="Rol_ApplicatieBeheerder" xml:space="preserve"><value>Applicatiebeheerder</value></data>
+  <data name="Rol_Commissie" xml:space="preserve"><value>Examencommissie</value></data>
+  <data name="Rol_Examenleider" xml:space="preserve"><value>Examenleider</value></data>
+  <data name="Rol_Examenregisseur" xml:space="preserve"><value>Examenregisseur</value></data>
+  <data name="Rol_Examinator" xml:space="preserve"><value>Examinator</value></data>
+  <data name="Rol_Netwerkteam" xml:space="preserve"><value>Netwerkteam</value></data>
+  <data name="Rol_Platformbeheerder" xml:space="preserve"><value>Platformbeheerder</value></data>
+  <data name="Rol_SecurityPrivacy" xml:space="preserve"><value>Security en privacy</value></data>
+  <data name="Rol_Servicedesk" xml:space="preserve"><value>Servicedesk</value></data>
+  <data name="Rol_Student" xml:space="preserve"><value>Student</value></data>
+  <data name="Rol_Studentbegeleider" xml:space="preserve"><value>Studentbegeleider</value></data>
+  <data name="Rol_Surveillant" xml:space="preserve"><value>Surveillant</value></data>
+  <data name="Rol_Toetscoordinator" xml:space="preserve"><value>Toetscoördinator</value></data>
+  <data name="Rollen_Afgehandeld" xml:space="preserve"><value>Afgehandeld</value></data>
+  <data name="Rollen_Afwijzen" xml:space="preserve"><value>Afwijzen</value></data>
+  <data name="Rollen_AlleenLezen" xml:space="preserve"><value>Alleen lezen: wijzigen mag alleen met de rol Security en privacy.</value></data>
+  <data name="Rollen_GeenLeesrollen" xml:space="preserve"><value>Geen leesrollen.</value></data>
+  <data name="Rollen_GeenPrivacy" xml:space="preserve"><value>Geen privacyverzoeken.</value></data>
+  <data name="Rollen_GeenReservering" xml:space="preserve"><value>Reserveren bij Azure (capaciteitsreservering): uit.</value></data>
+  <data name="Rollen_GeenWijzigingen" xml:space="preserve"><value>Nog niets gewijzigd.</value></data>
+  <data name="Rollen_Gegeven" xml:space="preserve"><value>{0} · {1}</value></data>
+  <data name="Rollen_Geven" xml:space="preserve"><value>Leesrol geven</value></data>
+  <data name="Rollen_Intrekken" xml:space="preserve"><value>Intrekken</value></data>
+  <data name="Rollen_Leesrollen" xml:space="preserve"><value>Leesrollen voor de examencommissie</value></data>
+  <data name="Rollen_LeesrollenUitleg" xml:space="preserve"><value>Alleen lezen: één faculteit, één periode en een einddatum.</value></data>
+  <data name="Rollen_Niemand" xml:space="preserve"><value>niemand</value></data>
+  <data name="Rollen_NieuwVerzoek" xml:space="preserve"><value>Nieuw verzoek</value></data>
+  <data name="Rollen_NieuweLeesrol" xml:space="preserve"><value>Nieuwe leesrol</value></data>
+  <data name="Rollen_Nvt" xml:space="preserve"><value>n.v.t.</value></data>
+  <data name="Rollen_Periode" xml:space="preserve"><value>{0} tot en met {1}</value></data>
+  <data name="Rollen_Privacy" xml:space="preserve"><value>Privacyverzoeken</value></data>
+  <data name="Rollen_PrivacyUitleg" xml:space="preserve"><value>Leg een verzoek vast onder de code van de betrokkene, niet onder de naam. De termijn is één maand.</value></data>
+  <data name="Rollen_Toewijzen" xml:space="preserve"><value>Rollen wijs je toe in Microsoft Entra ID; RISE heeft daar geen rechten voor.</value></data>
+  <data name="Rollen_Uitleg" xml:space="preserve"><value>Wie mag wat in RISE, en binnen welke grenzen.</value></data>
+  <data name="Rollen_Vangrails" xml:space="preserve"><value>Vangrails</value></data>
+  <data name="Rollen_VangrailsUitleg" xml:space="preserve"><value>Autopilot handelt alleen in aangewezen netwerken. Alles wat iemand anders zou willen, is zo'n keuze. Een wijziging van een vangrail wordt gelogd met je medewerkercode en de tijd.</value></data>
+  <data name="Rollen_Vastleggen" xml:space="preserve"><value>Vastleggen</value></data>
+  <data name="Rollen_WieMagWat" xml:space="preserve"><value>Wie mag wat</value></data>
+  <data name="Rollen_Wijzigingen" xml:space="preserve"><value>Wijzigingen</value></data>
+  <data name="Rollen_ZoekUit" xml:space="preserve"><value>geen (zoeken staat uit)</value></data>
+  <data name="StandaardTaal_En" xml:space="preserve"><value>Engels</value></data>
+  <data name="StandaardTaal_Nl" xml:space="preserve"><value>Nederlands</value></data>
+  <data name="StartStap_Netwerken" xml:space="preserve"><value>Netwerken aanwijzen</value></data>
+  <data name="StartStap_Ontdekken" xml:space="preserve"><value>Ontdekken</value></data>
+  <data name="StartStap_Plan" xml:space="preserve"><value>Voorbeeldplan</value></data>
+  <data name="StartStap_Proef" xml:space="preserve"><value>Proefdraaien</value></data>
+  <data name="StartStap_Rechten" xml:space="preserve"><value>Rechten geven</value></data>
+  <data name="StartStap_Verbinden" xml:space="preserve"><value>Verbinden</value></data>
+  <data name="StartVoorwaarde_Dienstrooster" xml:space="preserve"><value>Dienstrooster voor besluiten</value></data>
+  <data name="StartVoorwaarde_Netwerken" xml:space="preserve"><value>Netwerken aangewezen</value></data>
+  <data name="StartVoorwaarde_Privacy" xml:space="preserve"><value>Privacyafspraken vastgelegd</value></data>
+  <data name="StartVoorwaarde_Rollen" xml:space="preserve"><value>Rollen toegewezen</value></data>
+  <data name="StartVoorwaarde_Teams" xml:space="preserve"><value>Teams-meldingen</value></data>
+  <data name="StartVoorwaarde_Toestemming" xml:space="preserve"><value>Toestemming van de beheerder</value></data>
+  <data name="Start_Aangewezen" xml:space="preserve"><value>Aangewezen</value></data>
+  <data name="Start_Daarna" xml:space="preserve"><value>Daarna</value></data>
+  <data name="Start_DaarnaUitleg" xml:space="preserve"><value>Stel daarna de rollen en vangrails in; het eerste examen plannen kan al na stap {0}.</value></data>
+  <data name="Start_Geregeld" xml:space="preserve"><value>geregeld</value></data>
+  <data name="Start_GrensBesluit" xml:space="preserve"><value>Elke wijziging die kosten of risico geeft, is een besluit van een persoon.</value></data>
+  <data name="Start_GrensNetwerken" xml:space="preserve"><value>RISE maakt of wijzigt geen netwerken, routes, DNS of IP-adressen.</value></data>
+  <data name="Start_GrensPlaats" xml:space="preserve"><value>RISE maakt bureaubladen alleen in aangewezen netwerken en alleen in toegestane regio's.</value></data>
+  <data name="Start_Grenzen" xml:space="preserve"><value>Wat RISE wel en niet doet</value></data>
+  <data name="Start_Klaar" xml:space="preserve"><value>RISE is ingericht</value></data>
+  <data name="Start_Minuten" xml:space="preserve"><value>{0} min</value></data>
+  <data name="Start_Netwerken" xml:space="preserve"><value>Gevonden netwerken</value></data>
+  <data name="Start_NietAangewezen" xml:space="preserve"><value>Niet aangewezen</value></data>
+  <data name="Start_NogTeRegelen" xml:space="preserve"><value>nog te regelen · {0} min</value></data>
+  <data name="Start_Stap" xml:space="preserve"><value>{0}. {1}</value></data>
+  <data name="Start_TeKlein" xml:space="preserve"><value>Te klein</value></data>
+  <data name="Start_Uitleg" xml:space="preserve"><value>Zes stappen om RISE bij de instelling in te richten.</value></data>
+  <data name="Start_UitlegNetwerken" xml:space="preserve"><value>De instelling wijst subnetten aan; RISE maakt en wijzigt ze niet.</value></data>
+  <data name="Start_UitlegOntdekken" xml:space="preserve"><value>RISE leest welke netwerken, regio's, VM-groottes en quota er zijn; het wijzigt niets.</value></data>
+  <data name="Start_UitlegPlan" xml:space="preserve"><value>Een voorbeeldexamen van 20 plekken: welke regio's en VM-groottes maken het haalbaar.</value></data>
+  <data name="Start_UitlegProef" xml:space="preserve"><value>Twee testbureaubladen per netwerk. Daarna is het eerste netwerk bewezen.</value></data>
+  <data name="Start_UitlegRechten" xml:space="preserve"><value>RISE krijgt alleen wat nodig is: aanmaken en verwijderen in eigen resourcegroepen, quotum en netwerken lezen, en in aangewezen subnetten alleen een netwerkkaart plaatsen.</value></data>
+  <data name="Start_UitlegVerbinden" xml:space="preserve"><value>RISE koppelen aan de tenant en het abonnement van de instelling.</value></data>
+  <data name="Start_Voortgang" xml:space="preserve"><value>Stap {0} van {1} · ongeveer {2} minuten te gaan</value></data>
+  <data name="Start_Voorwaarden" xml:space="preserve"><value>Voor het eerste examen</value></data>
+  <data name="Start_VoorwaardenUitleg" xml:space="preserve"><value>Dit moet geregeld zijn voordat het eerste echte examen kan; het inrichten kan intussen verder.</value></data>
+  <data name="Veld_Autopilot" xml:space="preserve"><value>Autopilot</value></data>
+  <data name="Veld_BetrokkeneCode" xml:space="preserve"><value>Plekcode (A-017) of medewerkercode (M-021)</value></data>
+  <data name="Veld_Budgetplafond" xml:space="preserve"><value>Budgetplafond per examen (€)</value></data>
+  <data name="Veld_ExamensTot" xml:space="preserve"><value>Examens tot en met</value></data>
+  <data name="Veld_ExamensVan" xml:space="preserve"><value>Examens van</value></data>
+  <data name="Veld_LaagsteDoel" xml:space="preserve"><value>Laagste doel voor de kans op genoeg bureaubladen</value></data>
+  <data name="Veld_LogboekDagen" xml:space="preserve"><value>Logboek bewaren (dagen)</value></data>
+  <data name="Veld_NaamkoppelingDagen" xml:space="preserve"><value>Koppeling van code aan naam bewaren (dagen)</value></data>
+  <data name="Veld_RapportmailDagen" xml:space="preserve"><value>Rapportmail bewaren (dagen)</value></data>
+  <data name="Veld_Reserve" xml:space="preserve"><value>Reserve standaard (%)</value></data>
+  <data name="Veld_ZoekKenmerk" xml:space="preserve"><value>Zoekkenmerk servicedesk</value></data>
+  <data name="WakkerStap_Examenmap" xml:space="preserve"><value>Examenmap klaar</value></data>
+  <data name="WakkerStap_Opbouw" xml:space="preserve"><value>Opbouw begint</value></data>
+  <data name="WakkerStap_Proef" xml:space="preserve"><value>Proefcontrole</value></data>
+  <data name="WakkerStap_Start" xml:space="preserve"><value>Start van het examen</value></data>
+  <data name="WakkerStap_WachterZiet" xml:space="preserve"><value>Wachter ziet RISE</value></data>
+  <data name="WakkerStap_Wakker" xml:space="preserve"><value>RISE wordt wakker</value></data>
+  <data name="Weergave_Groep" xml:space="preserve"><value>Woord voor groep</value></data>
+  <data name="Weergave_Plek" xml:space="preserve"><value>Woord voor plek</value></data>
+  <data name="Weergave_Taal" xml:space="preserve"><value>Standaardtaal</value></data>
+  <data name="Weergave_Uitleg" xml:space="preserve"><value>Nederlands of Engels als standaard, en de woorden van de instelling voor groep en plek. Wie zelf een taal kiest, houdt die.</value></data>
+  <data name="Weergave_Voorbeeld" xml:space="preserve"><value>Voorbeeld: {0} 2 · {1} 014</value></data>
 </root>

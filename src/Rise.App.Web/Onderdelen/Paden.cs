@@ -28,6 +28,16 @@ public static class Paden
     public const string AtelierAanvragen = "atelier/aanvragen";
     public const string AtelierProefzitting = "atelier/proefzitting";
     public const string MijnExamen = "mijnexamen";
+    public const string Inzicht = "inzicht";
+    public const string InzichtKosten = "inzicht/kosten";
+    public const string InzichtBewijs = "inzicht/bewijs";
+    public const string InzichtLeren = "inzicht/leren";
+    public const string InzichtAudit = "inzicht/audit";
+    public const string Beheer = "beheer";
+    public const string BeheerRollen = "beheer/rollen";
+    public const string BeheerGezondheid = "beheer/gezondheid";
+    public const string BeheerKoppelingen = "beheer/koppelingen";
+    public const string BeheerTaal = "beheer/taal";
 
     /// <summary>Waar de Regiekamer begint: de regie ziet het overzicht, de servicedesk zoekt, de surveillant zijn groep.</summary>
     public static string RegieStart(GebruikerInfo gebruiker)
@@ -47,6 +57,8 @@ public static class Paden
 
     public static string WatAls(string id) => "rooster/watals/" + Uri.EscapeDataString(id);
 
+    public static string Certificaat(string id) => "inzicht/certificaat/" + Uri.EscapeDataString(id);
+
     /// <summary>De app waar een pad (relatief ten opzichte van de basis) bij hoort.</summary>
     public static RiseApp? AppVan(string pad)
     {
@@ -59,6 +71,8 @@ public static class Paden
             "regie" => RiseApp.Regiekamer,
             "atelier" => RiseApp.Atelier,
             "mijnexamen" => RiseApp.MijnExamen,
+            "inzicht" => RiseApp.Inzicht,
+            "beheer" => RiseApp.Beheer,
             _ => null,
         };
     }

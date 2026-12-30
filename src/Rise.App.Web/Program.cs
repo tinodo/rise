@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.Components.WebAssembly.Hosting;
 using Microsoft.JSInterop;
+using Rise.App.Contracts;
 using Rise.App.Design;
 using Rise.App.Web;
 using Rise.App.Web.Services;
@@ -20,5 +21,13 @@ builder.Services.AddScoped<IRiseGegevens, RiseGegevens>();
 builder.Services.AddScoped<GebruikerInfo>();
 
 var host = builder.Build();
-await TaalStart.ZetAsync(host.Services.GetRequiredService<IJSRuntime>(), taal, host.Services.GetRequiredService<NavigationManager>().Uri);
+
+// De standaardtaal en de woorden van de instelling komen met "wie ben ik". Reageert de API niet snel, dan start de app
+// met de gewone woorden; de woorden gelden zodra het antwoord er is.
+var gebruiker = host.Services.GetRequiredService<GebruikerInfo>();
+var laden = gebruiker.LaadAsync();
+await Task.WhenAny(laden, Task.Delay(TimeSpan.FromSeconds(2)));
+var standaard = gebruiker.Ik?.Weergave?.Taal == StandaardTaal.En ? Taal.En : Taal.Nl;
+
+await TaalStart.ZetAsync(host.Services.GetRequiredService<IJSRuntime>(), taal, host.Services.GetRequiredService<NavigationManager>().Uri, standaard);
 await host.RunAsync();

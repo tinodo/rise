@@ -1,0 +1,100 @@
+@page "/beheer/taal"
+@inherits RisePagina<TaalWeergaveDto>
+
+<PageTitle>@T["Nav_Weergave"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Nav_Weergave"]</h1>
+</div>
+<p class="rise-toelichting">@T["Weergave_Uitleg"]</p>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens && _formulier is { } formulier)
+    {
+        var magBeheren = Gebruiker.Mag(RolToegang.Beheren);
+
+        <div class="rise-kolom">
+            @if (!magBeheren)
+            {
+                <p class="rise-zacht">@T["Rollen_AlleenLezen"]</p>
+            }
+
+            <FluentCard Class="rise-paneel">
+                <fieldset class="rise-keuzes" disabled="@(!magBeheren)">
+                    <legend>@T["Weergave_Taal"]</legend>
+                    @foreach (var taal in Enum.GetValues<StandaardTaal>())
+                    {
+                        <label class="rise-keuze">
+                            <input type="radio" name="standaardtaal" value="@taal" checked="@(formulier.Taal == taal)" @onchange="() => Wijzig(v => v with { Taal = taal })" />
+                            <span>@T.Woord(taal)</span>
+                        </label>
+                    }
+                </fieldset>
+                <fieldset class="rise-keuzes" disabled="@(!magBeheren)">
+                    <legend>@T["Weergave_Groep"]</legend>
+                    @foreach (var woord in Enum.GetValues<GroepWoord>())
+                    {
+                        <label class="rise-keuze">
+                            <input type="radio" name="groepwoord" value="@woord" checked="@(formulier.Groep == woord)" @onchange="() => Wijzig(v => v with { Groep = woord })" />
+                            <span>@T.Woord(woord)</span>
+                        </label>
+                    }
+                </fieldset>
+                <fieldset class="rise-keuzes" disabled="@(!magBeheren)">
+                    <legend>@T["Weergave_Plek"]</legend>
+                    @foreach (var woord in Enum.GetValues<PlekWoord>())
+                    {
+                        <label class="rise-keuze">
+                            <input type="radio" name="plekwoord" value="@woord" checked="@(formulier.Plek == woord)" @onchange="() => Wijzig(v => v with { Plek = woord })" />
+                            <span>@T.Woord(woord)</span>
+                        </label>
+                    }
+                </fieldset>
+                <p role="status">@T["Weergave_Voorbeeld", T.Woord(formulier.Groep), T.Woord(formulier.Plek)]</p>
+                @if (magBeheren)
+                {
+                    <div class="rise-stapknoppen">
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Opdracht || formulier == gegevens)" OnClick="OpslaanAsync">@T["Knop_Opslaan"]</FluentButton>
+                        @if (formulier != gegevens)
+                        {
+                            <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="() => _formulier = gegevens">@T["Akkoord_TochNiet"]</FluentButton>
+                        }
+                    </div>
+                }
+            </FluentCard>
+        </div>
+    }
+</Paginakader>
+
+@code {
+    private TaalWeergaveDto? _formulier;
+    private TaalWeergaveDto? _uitgangspunt;
+
+    protected override string Pad => "api/beheer/taal";
+
+    protected override void Geladen()
+    {
+        if (Waarde is not { } gegevens)
+        {
+            return;
+        }
+
+        // Wie niets heeft aangepast, volgt de server; een half ingevuld formulier blijft staan.
+        if (_formulier is null || _formulier == _uitgangspunt)
+        {
+            _formulier = gegevens;
+        }
+
+        _uitgangspunt = gegevens;
+    }
+
+    private void Wijzig(Func<TaalWeergaveDto, TaalWeergaveDto> wijziging) => _formulier = _formulier is { } nu ? wijziging(nu) : null;
+
+    private async Task OpslaanAsync()
+    {
+        if (_formulier is { } nieuw && await DoeAsync("api/beheer/taal", nieuw) is not null)
+        {
+            Gebruiker.ZetWeergave(nieuw);
+        }
+    }
+}

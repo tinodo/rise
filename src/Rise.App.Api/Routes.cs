@@ -73,6 +73,8 @@ public sealed partial class RiseApi
         RegieRoutes(routes);
         AtelierRoutes(routes);
         MijnExamenRoutes(routes);
+        InzichtRoutes(routes);
+        BeheerRoutes(routes);
         return routes;
     }
 

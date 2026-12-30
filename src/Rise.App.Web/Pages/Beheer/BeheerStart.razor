@@ -1,0 +1,131 @@
+@page "/beheer"
+@inherits RisePagina<BeheerStartDto>
+
+<PageTitle>@T["Nav_Start"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Nav_Start"]</h1>
+</div>
+<p class="rise-toelichting">@T["Start_Uitleg"]</p>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        var klaar = gegevens.Stappen.All(s => s.Stand is StapStand.Gedaan or StapStand.Bewezen);
+        var ontdekt = gegevens.Stappen.Any(s => s.Stap == StartStap.Ontdekken && s.Gedaan is not null);
+
+        <div class="rise-kolommen">
+            <div class="rise-kolom">
+                <FluentCard Class="rise-paneel">
+                    <h2>@(klaar ? T["Start_Klaar"] : T["Start_Voortgang", gegevens.Stap, gegevens.Stappen.Count, gegevens.MinutenTeGaan])</h2>
+                    <ol class="rise-lijst rise-actielijst">
+                        @foreach (var stap in gegevens.Stappen)
+                        {
+                            <li @key="stap.Stap" class="rise-actie" aria-current="@(stap.Stand == StapStand.Nu ? "step" : null)">
+                                <div class="rise-actie__tekst">
+                                    <span class="rise-actie__naam">@T["Start_Stap", (int)stap.Stap + 1, T.Woord(stap.Stap)]</span>
+                                    <span>@Uitleg(stap.Stap)</span>
+                                    @if (stap.Resultaat is { } resultaat)
+                                    {
+                                        <span class="rise-zacht">@T.Bericht(resultaat)</span>
+                                    }
+                                </div>
+                                <div class="rise-actie__knop">
+                                    <Standlabel Stand="stap.Stand" Tekst="@T.Woord(stap.Stand)" />
+                                    <span class="rise-zacht">@T["Start_Minuten", stap.Minuten]</span>
+                                </div>
+                            </li>
+                        }
+                    </ol>
+                </FluentCard>
+
+                @if (ontdekt && gegevens.Netwerken.Count > 0)
+                {
+                    <FluentCard Class="rise-paneel">
+                        <h2>@T["Start_Netwerken"]</h2>
+                        <Schuifvlak Naam="@T["Start_Netwerken"]">
+                            <table class="rise-tabel">
+                                <caption class="rise-visueel-verborgen">@T["Start_Netwerken"]</caption>
+                                <thead>
+                                    <tr>
+                                        <th scope="col">@T["Kolom_Netwerk"]</th>
+                                        <th scope="col">@T["Kolom_Regio"]</th>
+                                        <th scope="col">@T["Kolom_Subnet"]</th>
+                                        <th scope="col">@T["Kolom_Status"]</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    @foreach (var netwerk in gegevens.Netwerken)
+                                    {
+                                        <tr @key="netwerk">
+                                            <th scope="row">@netwerk.Naam</th>
+                                            <td>@netwerk.Regio</td>
+                                            <td>@netwerk.Subnet</td>
+                                            <td>
+                                                @if (netwerk.TeKlein)
+                                                {
+                                                    <span class="rise-badge rise-badge--aandacht">@T["Start_TeKlein"]</span>
+                                                }
+                                                else
+                                                {
+                                                    <span class="rise-badge">@(netwerk.Aangewezen ? T["Start_Aangewezen"] : T["Start_NietAangewezen"])</span>
+                                                }
+                                            </td>
+                                        </tr>
+                                    }
+                                </tbody>
+                            </table>
+                        </Schuifvlak>
+                    </FluentCard>
+                }
+            </div>
+
+            <div class="rise-kolom">
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Start_Voorwaarden"]</h2>
+                    <ul class="rise-voorwaarden">
+                        @foreach (var voorwaarde in gegevens.Voorwaarden)
+                        {
+                            <li @key="voorwaarde.Soort" class="@(voorwaarde.Gedaan ? "rise-voorwaarde rise-voorwaarde--in-orde" : "rise-voorwaarde rise-voorwaarde--ontbreekt")">
+                                <span class="rise-voorwaarde__teken" aria-hidden="true">@(voorwaarde.Gedaan ? "✓" : "!")</span>
+                                <span>@T.Woord(voorwaarde.Soort)</span>
+                                <span class="rise-voorwaarde__toestand">@(voorwaarde.Gedaan ? T["Start_Geregeld"] : T["Start_NogTeRegelen", voorwaarde.Minuten])</span>
+                            </li>
+                        }
+                    </ul>
+                    <p class="rise-toelichting">@T["Start_VoorwaardenUitleg"]</p>
+                </FluentCard>
+
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Start_Grenzen"]</h2>
+                    <ul>
+                        <li>@T["Start_GrensNetwerken"]</li>
+                        <li>@T["Start_GrensPlaats"]</li>
+                        <li>@T["Start_GrensBesluit"]</li>
+                    </ul>
+                </FluentCard>
+
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Start_Daarna"]</h2>
+                    <p>@T["Start_DaarnaUitleg", gegevens.Stappen.Count]</p>
+                    <a href="@Paden.BeheerRollen">@T["Nav_Rollen"]</a>
+                </FluentCard>
+            </div>
+        </div>
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    protected override string Pad => "api/beheer/start";
+
+    private string Uitleg(StartStap stap) => stap switch
+    {
+        StartStap.Verbinden => T["Start_UitlegVerbinden"],
+        StartStap.Rechten => T["Start_UitlegRechten"],
+        StartStap.Ontdekken => T["Start_UitlegOntdekken"],
+        StartStap.Netwerken => T["Start_UitlegNetwerken"],
+        StartStap.Plan => T["Start_UitlegPlan"],
+        _ => T["Start_UitlegProef"],
+    };
+}

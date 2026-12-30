@@ -109,6 +109,60 @@ public interface IAtelierBron
     ValueTask<OpdrachtResultaat> VinkProefAsync(ProefVinkDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
 }
 
+/// <summary>
+/// Inzicht: het rapport, de kosten, de opruimcertificaten, wat RISE leert en het auditlogboek. De commissie leest
+/// alleen haar eigen faculteit en periode; namen van studenten staan nergens in.
+/// </summary>
+public interface IInzichtBron
+{
+    ValueTask<RapportDto> RapportAsync(Gebruiker lezer, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<KostenDto> KostenAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<CertificatenDto> CertificatenAsync(Gebruiker lezer, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<CertificaatDto?> CertificaatAsync(string examenId, Gebruiker lezer, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<LerenDto> LerenAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<AuditDto> AuditAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    /// <summary>De apparaten die in Entra achterbleven, met de rechten van wie op de knop drukt.</summary>
+    ValueTask<OpdrachtResultaat> ApparatenOpruimenAsync(ApparatenOpruimenDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> OpslagOpnieuwAsync(OpslagOpnieuwDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> LeerKeuzeAsync(LeerKeuzeDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> AtelierVoorstelAsync(AtelierVoorstelDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+}
+
+/// <summary>Beheer: inrichten, rollen en vangrails, gezondheid, koppelingen en de woordkeuze van de instelling.</summary>
+public interface IBeheerBron
+{
+    ValueTask<BeheerStartDto> StartAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<RollenDto> RollenAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<GezondheidDto> GezondheidAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<KoppelingenDto> KoppelingenAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<TaalWeergaveDto> WeergaveAsync(CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> VangrailsAsync(VangrailsDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> LeesrolAsync(NieuweLeesrolDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> LeesrolIntrekkenAsync(LeesrolIntrekkenDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> PrivacyAsync(NieuwPrivacyVerzoekDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> PrivacyAfhandelenAsync(PrivacyAfhandelenDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> WeergaveOpslaanAsync(TaalWeergaveDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+}
+
 /// <summary>Mijn examen: alleen wat over het eigen examen van de aangemelde student gaat.</summary>
 public interface IMijnExamenBron
 {

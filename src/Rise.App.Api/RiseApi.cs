@@ -48,6 +48,8 @@ public sealed partial class RiseApi
     private readonly IRegieBron? _regie;
     private readonly IAtelierBron? _atelier;
     private readonly IMijnExamenBron? _mijnExamen;
+    private readonly IInzichtBron? _inzicht;
+    private readonly IBeheerBron? _beheer;
     private readonly SnelheidsBegrenzer _begrenzer;
 
     public RiseApi(
@@ -60,7 +62,9 @@ public sealed partial class RiseApi
         ICapaciteitBron? capaciteit = null,
         IRegieBron? regie = null,
         IAtelierBron? atelier = null,
-        IMijnExamenBron? mijnExamen = null)
+        IMijnExamenBron? mijnExamen = null,
+        IInzichtBron? inzicht = null,
+        IBeheerBron? beheer = null)
     {
         _bron = bron;
         _tijd = tijd;
@@ -72,6 +76,8 @@ public sealed partial class RiseApi
         _regie = regie;
         _atelier = atelier;
         _mijnExamen = mijnExamen;
+        _inzicht = inzicht;
+        _beheer = beheer;
         _begrenzer = new SnelheidsBegrenzer(opties.VerzoekenPerMinuut, TimeSpan.FromMinutes(1), tijd);
     }
 

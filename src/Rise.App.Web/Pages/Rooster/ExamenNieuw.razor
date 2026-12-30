@@ -316,7 +316,8 @@
             _netwerken.UnionWith(keuzes.Netwerken.Where(Kiesbaar).Select(n => n.Naam));
         }
 
-        _doel ??= keuzes.Doelen.Count > 1 ? keuzes.Doelen[1] : keuzes.Doelen.Count == 1 ? keuzes.Doelen[0] : null;
+        // Het standaarddoel van 99,5 % staat voor, tenzij de vangrails het niet toelaten.
+        _doel ??= keuzes.Doelen.Contains(0.995) ? 0.995 : keuzes.Doelen.Count > 0 ? keuzes.Doelen[0] : null;
     }
 
     private bool Bereikbaar(int stap) => Enumerable.Range(1, stap - 1).All(s => Ontbreekt(s).Count == 0);

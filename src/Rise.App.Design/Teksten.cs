@@ -32,7 +32,7 @@ public interface ITeksten
     string Lijst(IEnumerable<string> delen);
 }
 
-public sealed class Teksten(TaalKeuze keuze) : ITeksten
+public sealed class Teksten(TaalKeuze keuze, Woordkeuze? woorden = null) : ITeksten
 {
     // De talen staan als aparte taalbestanden in dit assembly, niet als satellietassembly's: zo hangt de taal niet af
     // van cultuurgegevens of van welke bestanden de browser bij het starten ophaalt.
@@ -76,8 +76,16 @@ public sealed class Teksten(TaalKeuze keuze) : ITeksten
         where TEnum : struct, Enum =>
         string.Create(CultureInfo.InvariantCulture, $"{typeof(TEnum).Name}_{waarde}");
 
-    private string Zoek(string sleutel) =>
-        (Taal == Taal.En ? Engels : Nederlands).GetString(sleutel, CultureInfo.InvariantCulture)
-        ?? Nederlands.GetString(sleutel, CultureInfo.InvariantCulture)
-        ?? sleutel;
+    private string Zoek(string sleutel)
+    {
+        var tekst = (Taal == Taal.En ? Engels : Nederlands).GetString(sleutel, CultureInfo.InvariantCulture)
+            ?? Nederlands.GetString(sleutel, CultureInfo.InvariantCulture)
+            ?? sleutel;
+
+        // Op de pagina waar je de woorden kiest, moeten de keuzes zelf de gewone woorden houden.
+        var keuzeTekst = sleutel.StartsWith("GroepWoord_", StringComparison.Ordinal)
+            || sleutel.StartsWith("PlekWoord_", StringComparison.Ordinal)
+            || sleutel.StartsWith("Weergave_", StringComparison.Ordinal);
+        return woorden is null || keuzeTekst ? tekst : woorden.Pas(tekst, Taal);
+    }
 }

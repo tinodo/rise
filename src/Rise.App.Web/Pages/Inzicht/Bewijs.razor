@@ -1,0 +1,65 @@
+@page "/inzicht/bewijs"
+@inherits RisePagina<CertificatenDto>
+
+<PageTitle>@T["Nav_Bewijs"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Bewijs_Titel"]</h1>
+</div>
+<p class="rise-toelichting">@T["Bewijs_Uitleg"]</p>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        <div class="rise-kolom">
+            <FluentCard Class="rise-paneel">
+                @if (gegevens.Certificaten.Count == 0)
+                {
+                    <p>@T["Bewijs_Leeg"]</p>
+                }
+                else
+                {
+                    <Schuifvlak Naam="@T["Bewijs_Tabel"]">
+                        <table class="rise-tabel">
+                            <caption class="rise-visueel-verborgen">@T["Bewijs_Tabel"]</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">@T["Kolom_Examen"]</th>
+                                    <th scope="col">@T["Kolom_Dag"]</th>
+                                    <th scope="col">@T["Kolom_Opgeruimd"]</th>
+                                    <th scope="col" class="rise-tabel__getal">@T["Kolom_Mislukt"]</th>
+                                    <th scope="col" class="rise-tabel__getal">@T["Kolom_Open"]</th>
+                                    <th scope="col">@T["Kolom_Status"]</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var certificaat in gegevens.Certificaten)
+                                {
+                                    <tr @key="certificaat.Id">
+                                        <th scope="row"><a href="@Paden.Certificaat(certificaat.Id)">@certificaat.Naam</a></th>
+                                        <td>@O.DatumKort(certificaat.Dag)</td>
+                                        <td>@(certificaat.Opgeruimd is { } opgeruimd ? O.DatumTijd(opgeruimd) : T["Bewijs_NogBezig"])</td>
+                                        <td class="rise-tabel__getal">@O.Aantal(certificaat.Mislukt)</td>
+                                        <td class="rise-tabel__getal">@O.Aantal(certificaat.Open)</td>
+                                        <td>
+                                            <Standlabel Stand="certificaat.Stand" Tekst="@T.Woord(certificaat.Stand)" />
+                                            @if (certificaat.EntraGebleven > 0)
+                                            {
+                                                <div class="rise-zacht">@T["Bewijs_Entra", certificaat.EntraGebleven]</div>
+                                            }
+                                        </td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </Schuifvlak>
+                }
+            </FluentCard>
+        </div>
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    protected override string Pad => "api/inzicht/bewijs";
+}

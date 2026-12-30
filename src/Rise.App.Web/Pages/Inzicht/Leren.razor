@@ -1,0 +1,105 @@
+@page "/inzicht/leren"
+@inherits RisePagina<LerenDto>
+
+<PageTitle>@T["Nav_Leren"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Leren_Titel"]</h1>
+</div>
+<p class="rise-toelichting">@T["Leren_Uitleg"]</p>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        <div class="rise-kolom">
+            <FluentCard Class="rise-paneel">
+                <h2>@(gegevens.Gekalibreerd ? T["Leren_Gekalibreerd", gegevens.Examens.Count] : T["Leren_NietGekalibreerd", gegevens.Examens.Count])</h2>
+                @if (gegevens.Examens.Count == 0)
+                {
+                    <p>@T["Leren_Leeg"]</p>
+                }
+                else
+                {
+                    <Schuifvlak Naam="@T["Leren_Tabel"]">
+                        <table class="rise-tabel">
+                            <caption class="rise-visueel-verborgen">@T["Leren_Tabel"]</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">@T["Kolom_Examen"]</th>
+                                    <th scope="col" class="rise-tabel__getal">@T["Leren_Kolom_Kans"]</th>
+                                    <th scope="col">@T["Leren_Kolom_OpTijd"]</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var examen in gegevens.Examens)
+                                {
+                                    <tr>
+                                        <th scope="row">@T["Leren_ExamenDag", examen.Naam, O.DatumKort(examen.Dag)]</th>
+                                        <td class="rise-tabel__getal">@T["Procent", O.Procent(examen.Kans)]</td>
+                                        <td>@OpTijdTekst(examen)</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </Schuifvlak>
+                    <p>@T["Leren_Samenvatting", O.Procent(gegevens.GemiddeldeKans), gegevens.OpTijd, gegevens.Examens.Count]</p>
+                }
+                @if (!gegevens.Gekalibreerd)
+                {
+                    <p class="rise-toelichting">@T["Leren_Drempel", gegevens.Drempel]</p>
+                }
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Leren_WatTitel"]</h2>
+                <dl class="rise-feiten">
+                    <dt>@T["Leren_Pogingen"]</dt>
+                    <dd>@O.Aantal(gegevens.Pogingen)</dd>
+                    <dt>@T["Leren_EerstePogingen"]</dt>
+                    <dd>@T["Procent", O.Procent(gegevens.EerstePogingen)]</dd>
+                </dl>
+                <p class="rise-toelichting">@T["Leren_Voorbehoud"]</p>
+            </FluentCard>
+
+            @if (gegevens.Voorstel is { } voorstel)
+            {
+                <FluentCard Class="rise-paneel">
+                    <h2>@T["Leren_VoorstelTitel"]</h2>
+                    <p>@T.Bericht(voorstel.Aanleiding)</p>
+                    <p><strong>@T.Bericht(voorstel.Voorstel)</strong></p>
+                    @if (voorstel.Overgenomen is { } overgenomen)
+                    {
+                        <p class="rise-zacht">@(overgenomen ? T["Leren_Overgenomen"] : T["Leren_Genegeerd"])</p>
+                    }
+                    else if (Gebruiker.Mag(RolToegang.InzichtBeheren))
+                    {
+                        <div class="rise-stapknoppen">
+                            <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@Opdracht" OnClick="() => KiesAsync(true)">@T["Leren_Overnemen"]</FluentButton>
+                            <FluentButton Appearance="ButtonAppearance.Subtle" Disabled="@Opdracht" OnClick="() => KiesAsync(false)">@T["Leren_Negeren"]</FluentButton>
+                        </div>
+                    }
+                </FluentCard>
+            }
+        </div>
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    protected override string Pad => "api/inzicht/leren";
+
+    private string OpTijdTekst(LeerExamenDto examen)
+    {
+        if (examen.Bewezen is not { } bewezen)
+        {
+            return T["Leren_Nee"];
+        }
+
+        var teLaat = (int)Math.Ceiling((bewezen - examen.KlaarMoment).TotalMinutes);
+        return teLaat <= 0
+            ? T["Leren_Ja", O.TijdKort(bewezen)]
+            : T["Leren_TeLaat", O.TijdKort(bewezen), teLaat, O.TijdKort(examen.KlaarMoment)];
+    }
+
+    private async Task KiesAsync(bool overnemen) => await DoeAsync("api/inzicht/leren/voorstel", new LeerKeuzeDto(overnemen));
+}

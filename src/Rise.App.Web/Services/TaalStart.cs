@@ -8,9 +8,9 @@ public static class TaalStart
     /// <summary>
     /// Bepaalt de taal van de pagina en zet het lang-attribuut. Een geldige <c>?taal=nl</c> of <c>?taal=en</c> in het adres
     /// gaat voor (zo kan de keuze ook als de opslag van de browser geblokkeerd is), dan de keuze in de opslag. Staat er
-    /// niets of is de opslag niet te gebruiken, dan geldt Nederlands.
+    /// niets of is de opslag niet te gebruiken, dan geldt de standaardtaal van de instelling, en anders Nederlands.
     /// </summary>
-    public static async Task ZetAsync(IJSRuntime js, TaalKeuze keuze, string? adres = null)
+    public static async Task ZetAsync(IJSRuntime js, TaalKeuze keuze, string? adres = null, Taal standaard = Taal.Nl)
     {
         ArgumentNullException.ThrowIfNull(js);
         ArgumentNullException.ThrowIfNull(keuze);
@@ -23,11 +23,12 @@ public static class TaalStart
         {
             try
             {
-                keuze.Huidig = TaalCodes.Uit(await js.InvokeAsync<string?>("localStorage.getItem", TaalKeuze.OpslagSleutel));
+                var opgeslagen = await js.InvokeAsync<string?>("localStorage.getItem", TaalKeuze.OpslagSleutel);
+                keuze.Huidig = string.IsNullOrWhiteSpace(opgeslagen) ? standaard : TaalCodes.Uit(opgeslagen);
             }
             catch (JSException)
             {
-                keuze.Huidig = Taal.Nl;
+                keuze.Huidig = standaard;
             }
         }
 

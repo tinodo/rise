@@ -22,16 +22,15 @@
 }
 
 @code {
-    // Alleen de apps die er zijn; de andere verschijnen als ze gebouwd zijn.
-    private IReadOnlyList<RiseApp> Apps =>
-        [.. (Gebruiker.Ik?.Apps ?? []).Where(a =>
-            a is RiseApp.Rooster or RiseApp.Regiekamer or RiseApp.Capaciteit or RiseApp.Atelier or RiseApp.MijnExamen)];
+    private IReadOnlyList<RiseApp> Apps => Gebruiker.Ik?.Apps ?? [];
 
     private string Pad(RiseApp app) => app switch
     {
         RiseApp.Regiekamer => Paden.RegieStart(Gebruiker),
         RiseApp.Capaciteit => Paden.Capaciteit,
         RiseApp.Atelier => Paden.Atelier,
+        RiseApp.Inzicht => Paden.Inzicht,
+        RiseApp.Beheer => Paden.Beheer,
         RiseApp.MijnExamen => Paden.MijnExamen,
         _ => Paden.Rooster,
     };
@@ -42,6 +41,8 @@
         RiseApp.Regiekamer => T["AppVraag_Regiekamer"],
         RiseApp.Capaciteit => T["AppVraag_Capaciteit"],
         RiseApp.Atelier => T["AppVraag_Atelier"],
+        RiseApp.Inzicht => T["AppVraag_Inzicht"],
+        RiseApp.Beheer => T["AppVraag_Beheer"],
         RiseApp.MijnExamen => T["AppVraag_MijnExamen"],
         _ => string.Empty,
     };

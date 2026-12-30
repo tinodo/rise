@@ -60,6 +60,20 @@ public sealed record Beleid(string Naam, IReadOnlySet<string> ToegestaneRollen, 
 
     public static readonly Beleid MijnExamenLezen = Lezen(RiseApp.MijnExamen);
 
+    public static readonly Beleid InzichtLezen = Lezen(RiseApp.Inzicht);
+
+    public static readonly Beleid InzichtCijfers = Schrijven("inzicht.cijfers", RolToegang.InzichtCijfers);
+
+    public static readonly Beleid InzichtAudit = Schrijven("inzicht.audit", RolToegang.InzichtAudit);
+
+    public static readonly Beleid InzichtBeheren = Schrijven("inzicht.beheren", RolToegang.InzichtBeheren);
+
+    public static readonly Beleid ApparatenOpruimen = Schrijven("inzicht.apparaten", RolToegang.ApparatenOpruimen);
+
+    public static readonly Beleid BeheerLezen = Lezen(RiseApp.Beheer);
+
+    public static readonly Beleid Beheren = Schrijven("beheer.beheren", RolToegang.Beheren);
+
     public bool ElkeGebruiker { get; init; }
 
     public static Beleid Lezen(RiseApp app) =>

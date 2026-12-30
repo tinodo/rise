@@ -65,6 +65,19 @@ public sealed class TaalStartTests : UiTestBasis
     }
 
     [TestMethod]
+    [DataRow(null, Taal.En)]
+    [DataRow("nl", Taal.Nl)]
+    public async Task De_standaardtaal_van_de_instelling_geldt_alleen_zonder_eigen_keuze(string? opgeslagen, Taal verwacht)
+    {
+        JSInterop.Setup<string?>("localStorage.getItem", TaalKeuze.OpslagSleutel).SetResult(opgeslagen);
+        var keuze = new TaalKeuze();
+
+        await TaalStart.ZetAsync(Services.GetRequiredService<IJSRuntime>(), keuze, standaard: Taal.En);
+
+        Assert.AreEqual(verwacht, keuze.Huidig);
+    }
+
+    [TestMethod]
     public async Task Een_opslag_die_niet_te_gebruiken_is_geeft_nederlands_en_geen_crash()
     {
         JSInterop.Setup<string?>("localStorage.getItem", TaalKeuze.OpslagSleutel).SetException(new JSException("De opslag is geblokkeerd."));

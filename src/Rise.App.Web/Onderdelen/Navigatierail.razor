@@ -94,5 +94,52 @@
                 </NavLink>
             }
         }
+        else if (app == RiseApp.Inzicht)
+        {
+            <NavLink href="@Paden.Inzicht" Match="NavLinkMatch.All">
+                <FluentIcon Value="@(new Icons.Regular.Size20.DocumentText())" /><span>@T["Nav_Rapporten"]</span>
+            </NavLink>
+            if (Gebruiker.Mag(RolToegang.InzichtCijfers))
+            {
+                <NavLink href="@Paden.InzichtKosten">
+                    <FluentIcon Value="@(new Icons.Regular.Size20.Money())" /><span>@T["Nav_Kosten"]</span>
+                </NavLink>
+            }
+
+            <NavLink href="@Paden.InzichtBewijs">
+                <FluentIcon Value="@(new Icons.Regular.Size20.ShieldCheckmark())" /><span>@T["Nav_Bewijs"]</span>
+            </NavLink>
+            if (Gebruiker.Mag(RolToegang.InzichtCijfers))
+            {
+                <NavLink href="@Paden.InzichtLeren">
+                    <FluentIcon Value="@(new Icons.Regular.Size20.Lightbulb())" /><span>@T["Nav_Leren"]</span>
+                </NavLink>
+            }
+
+            if (Gebruiker.Mag(RolToegang.InzichtAudit))
+            {
+                <NavLink href="@Paden.InzichtAudit">
+                    <FluentIcon Value="@(new Icons.Regular.Size20.History())" /><span>@T["Nav_Audit"]</span>
+                </NavLink>
+            }
+        }
+        else if (app == RiseApp.Beheer)
+        {
+            <NavLink href="@Paden.Beheer" Match="NavLinkMatch.All">
+                <FluentIcon Value="@(new Icons.Regular.Size20.Rocket())" /><span>@T["Nav_Start"]</span>
+            </NavLink>
+            <NavLink href="@Paden.BeheerRollen">
+                <FluentIcon Value="@(new Icons.Regular.Size20.PersonLock())" /><span>@T["Nav_Rollen"]</span>
+            </NavLink>
+            <NavLink href="@Paden.BeheerGezondheid">
+                <FluentIcon Value="@(new Icons.Regular.Size20.HeartPulse())" /><span>@T["Nav_Gezondheid"]</span>
+            </NavLink>
+            <NavLink href="@Paden.BeheerKoppelingen">
+                <FluentIcon Value="@(new Icons.Regular.Size20.PlugConnected())" /><span>@T["Nav_Koppelingen"]</span>
+            </NavLink>
+            <NavLink href="@Paden.BeheerTaal">
+                <FluentIcon Value="@(new Icons.Regular.Size20.LocalLanguage())" /><span>@T["Nav_Weergave"]</span>
+            </NavLink>
+        }
     </nav>
 }

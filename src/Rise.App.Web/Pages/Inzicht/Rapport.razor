@@ -1,0 +1,108 @@
+@page "/inzicht"
+@inherits RisePagina<RapportDto>
+@inject IJSRuntime Script
+
+<PageTitle>@T["Rapport_PaginaTitel"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@(Waarde is { } kop ? Titel(kop) : T["Rapport_PaginaTitel"])</h1>
+    <span class="rise-paginakop__acties">
+        <FluentButton Appearance="ButtonAppearance.Outline" OnClick="AfdrukkenAsync">@T["Knop_Afdrukken"]</FluentButton>
+    </span>
+</div>
+<p class="rise-toelichting">@T["Rapport_Uitleg"]</p>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        <div class="rise-kolom">
+            <div class="rise-kpi4">
+                <FluentCard Class="rise-kpi">
+                    <div class="rise-kpi__label">@T["Rapport_Afgerond"]</div>
+                    <div class="rise-kpi__waarde">@O.Aantal(gegevens.Afgerond)</div>
+                    <div class="rise-kpi__toelichting">@T["Rapport_VanExamens", gegevens.Examens]</div>
+                </FluentCard>
+                <FluentCard Class="rise-kpi">
+                    <div class="rise-kpi__label">@T["Rapport_OpTijd"]</div>
+                    <div class="@(gegevens.TeLaat.Count > 0 ? "rise-kpi__waarde rise-kpi__waarde--waarschuwing" : "rise-kpi__waarde")">@T["Rapport_VanTotaal", gegevens.OpTijd, gegevens.Examens]</div>
+                    <div class="rise-kpi__toelichting">
+                        @if (gegevens.TeLaat.Count == 0)
+                        {
+                            @T["Rapport_GeenTeLaat"]
+                        }
+                        @foreach (var teLaat in gegevens.TeLaat)
+                        {
+                            <div>@T.Bericht(teLaat)</div>
+                        }
+                    </div>
+                </FluentCard>
+                <FluentCard Class="rise-kpi">
+                    <div class="rise-kpi__label">@T["Rapport_Voorzieningen"]</div>
+                    <div class="@(gegevens.Aangetoond < gegevens.PlekkenMetVoorziening ? "rise-kpi__waarde rise-kpi__waarde--waarschuwing" : "rise-kpi__waarde")">@O.Aantal(gegevens.PlekkenMetVoorziening)</div>
+                    <div class="rise-kpi__toelichting">@(gegevens.Aangetoond == gegevens.PlekkenMetVoorziening ? T["Rapport_AllemaalAangetoond"] : T["Rapport_Aangetoond", gegevens.Aangetoond])</div>
+                </FluentCard>
+                <FluentCard Class="rise-kpi">
+                    <div class="rise-kpi__label">@T["Rapport_Certificaten"]</div>
+                    <div class="rise-kpi__waarde">@O.Aantal(gegevens.Certificaten)</div>
+                    <div class="rise-kpi__toelichting"><a href="@Paden.InzichtBewijs">@T["Rapport_NaarBewijs"]</a></div>
+                </FluentCard>
+            </div>
+
+            <FluentCard Class="rise-paneel">
+                @if (gegevens.Regels.Count == 0)
+                {
+                    <p>@T["Rapport_Leeg"]</p>
+                }
+                else
+                {
+                    <Schuifvlak Naam="@T["Rapport_Tabel"]">
+                        <table class="rise-tabel">
+                            <caption class="rise-visueel-verborgen">@T["Rapport_Tabel"]</caption>
+                            <thead>
+                                <tr>
+                                    <th scope="col">@T["Kolom_Onderdeel"]</th>
+                                    <th scope="col">@T["Kolom_Resultaat"]</th>
+                                    <th scope="col">@T["Kolom_Opmerking"]</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var regel in gegevens.Regels)
+                                {
+                                    <tr @key="regel.Onderdeel">
+                                        <th scope="row">@T.Woord(regel.Onderdeel)</th>
+                                        <td>
+                                            <Standlabel Stand="regel.Stand" Tekst="@T.Woord(regel.Stand)" />
+                                            <div>@T.Bericht(regel.Resultaat)</div>
+                                        </td>
+                                        <td>
+                                            @foreach (var opmerking in regel.Opmerkingen)
+                                            {
+                                                <div>@T.Bericht(opmerking)</div>
+                                            }
+                                        </td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </Schuifvlak>
+                }
+                @if (gegevens.AlleenLezen)
+                {
+                    <p class="rise-toelichting">@T["Rapport_AlleenLezen"]</p>
+                }
+                <p class="rise-toelichting">@T["Rapport_PerMail", O.Aantal(gegevens.RapportmailDagen)]</p>
+            </FluentCard>
+        </div>
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    protected override string Pad => "api/inzicht/rapport";
+
+    private string Titel(RapportDto rapport) => (rapport.Van.Year, rapport.Van.Month) == (rapport.Tot.Year, rapport.Tot.Month)
+        ? T["Rapport_TitelMaand", O.MaandJaar(rapport.Van)]
+        : T["Rapport_Titel", O.MaandJaar(rapport.Van), O.MaandJaar(rapport.Tot)];
+
+    private async Task AfdrukkenAsync() => await Script.InvokeVoidAsync("print");
+}

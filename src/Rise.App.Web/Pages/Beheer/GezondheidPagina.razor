@@ -1,0 +1,95 @@
+@page "/beheer/gezondheid"
+@inherits RisePagina<GezondheidDto>
+
+<PageTitle>@T["Nav_Gezondheid"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Nav_Gezondheid"]</h1>
+    @if (Waarde is { } kop)
+    {
+        <span class="rise-leeftijd">@T["Gezondheid_Gemeten", O.TijdKort(kop.GemetenOp)]</span>
+    }
+</div>
+<p class="rise-toelichting">@T["Gezondheid_Uitleg"]</p>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        var huidige = gegevens.Tijdlijn.FirstOrDefault(s => !s.Gedaan);
+
+        <div class="rise-kolom">
+            <FluentCard Class="rise-paneel">
+                <h2>
+                    @if (gegevens.Wakker && gegevens.Examendag is { } vandaag)
+                    {
+                        @T["Gezondheid_Wakker", O.DagMaand(vandaag)]
+                    }
+                    else if (gegevens.VolgendeWakker is { } volgende)
+                    {
+                        @T["Gezondheid_Slaapt", O.DatumTijd(volgende)]
+                    }
+                    else
+                    {
+                        @T["Gezondheid_GeenExamens"]
+                    }
+                </h2>
+                @if (gegevens.Tijdlijn.Count > 0)
+                {
+                    <ol class="rise-tijdlijn" aria-label="@T["Gezondheid_Tijdlijn"]">
+                        @foreach (var stap in gegevens.Tijdlijn)
+                        {
+                            var stand = stap.Gedaan ? StapStand.Gedaan : StapStand.Gepland;
+                            <li class="rise-tijdlijn__stap" data-stand="@stand" aria-current="@(stap == huidige ? "step" : null)" @key="stap.Stap">
+                                <span class="rise-tijdlijn__naam">@T.Woord(stap.Stap)</span>
+                                <span class="rise-tijdlijn__moment">@O.TijdKort(stap.Tijdstip)</span>
+                                <span class="rise-tijdlijn__stand">@T.Woord(stand)</span>
+                            </li>
+                        }
+                    </ol>
+                }
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Gezondheid_Onderdelen"]</h2>
+                <Schuifvlak Naam="@T["Gezondheid_Onderdelen"]">
+                    <table class="rise-tabel">
+                        <caption class="rise-visueel-verborgen">@T["Gezondheid_Onderdelen"]</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@T["Kolom_Onderdeel"]</th>
+                                <th scope="col">@T["Kolom_Status"]</th>
+                                <th scope="col">@T["Kolom_LaatsteTeken"]</th>
+                                <th scope="col">@T["Kolom_Gegevens"]</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var onderdeel in gegevens.Onderdelen)
+                            {
+                                <tr @key="onderdeel.Soort">
+                                    <th scope="row">@T.Woord(onderdeel.Soort)</th>
+                                    <td><Standlabel Stand="onderdeel.Stand" Tekst="@T.Woord(onderdeel.Stand)" /></td>
+                                    <td>@(onderdeel.LaatsteTeken is { } teken ? O.DatumTijd(teken) : T["Gezondheid_NietGemeten"])</td>
+                                    <td>@(onderdeel.Gegevens is { } bericht ? T.Bericht(bericht) : "–")</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </Schuifvlak>
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Gezondheid_Uitval"]</h2>
+                <p>@T["Gezondheid_UitvalUitleg"]</p>
+                @if (Gebruiker.Ik?.Apps.Contains(RiseApp.Regiekamer) == true)
+                {
+                    <a href="@Paden.Examenmap">@T["Gezondheid_NaarMap"]</a>
+                }
+            </FluentCard>
+        </div>
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    protected override string Pad => "api/beheer/gezondheid";
+}

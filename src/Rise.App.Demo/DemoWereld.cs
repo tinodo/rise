@@ -8,7 +8,9 @@ internal sealed record Momentopname(
     IReadOnlyDictionary<string, DateTimeOffset> Aanwijzingen,
     IReadOnlyList<Netwerkverzoek> Netwerkverzoeken,
     RegieStaat Regie,
-    AtelierStaat Atelier);
+    AtelierStaat Atelier,
+    BeheerStaat Beheer,
+    InzichtStaat Inzicht);
 
 /// <summary>De wereld zelf; alleen aanpassen binnen <see cref="DemoWereld.Wijzig{T}"/>.</summary>
 internal sealed class Wereldstaat
@@ -35,6 +37,8 @@ internal sealed class Wereldstaat
 
     public Atelierboek Atelier { get; } = new();
 
+    public Beheerboek Beheer { get; } = new();
+
     public string NieuwExamenId() => $"c-{++_examen}";
 
     public string NieuweVoorzieningId() => $"v-{++_voorziening}";
@@ -50,7 +54,9 @@ internal sealed class Wereldstaat
         new Dictionary<string, DateTimeOffset>(Aanwijzingen, StringComparer.Ordinal),
         [.. Netwerkverzoeken],
         Regie.Kopie(),
-        Atelier.Kopie());
+        Atelier.Kopie(),
+        Beheer.Kopie(),
+        Beheer.Inzicht());
 
     // Donderdagochtend wordt één bureaublad vervangen: de plek die Mijn examen als voorbeeldstudent volgt.
     private static Regieboek Beginregie()

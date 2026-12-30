@@ -48,6 +48,17 @@ public sealed class Opmaak(Taal taal)
     public string DatumKort(DateOnly dag) =>
         $"{G.DagenKort[(int)dag.DayOfWeek]} {dag.Day.ToString(CultureInfo.InvariantCulture)} {G.MaandenKort[dag.Month - 1]}";
 
+    /// <summary>14 januari 2027 / 14 January 2027</summary>
+    public string DatumJaar(DateOnly dag) => $"{DagMaand(dag)} {dag.Year.ToString(CultureInfo.InvariantCulture)}";
+
+    /// <summary>januari 2027 / January 2027</summary>
+    public string MaandJaar(DateOnly dag) =>
+        $"{G.Maanden[dag.Month - 1]} {dag.Year.ToString(CultureInfo.InvariantCulture)}";
+
+    /// <summary>do 14 jan 13:20, in de tijdzone van de waarde zelf.</summary>
+    public string DatumTijd(DateTimeOffset moment) =>
+        $"{DatumKort(DateOnly.FromDateTime(moment.DateTime))} {TijdKort(moment)}";
+
     /// <summary>09:00</summary>
     public string Tijd(TimeOnly tijd) => tijd.ToString("HH:mm", CultureInfo.InvariantCulture);
 

@@ -1,0 +1,54 @@
+@page "/beheer/koppelingen"
+@inherits RisePagina<KoppelingenDto>
+
+<PageTitle>@T["Nav_Koppelingen"]</PageTitle>
+
+<div class="rise-paginakop">
+    <h1>@T["Nav_Koppelingen"]</h1>
+</div>
+<p class="rise-toelichting">@T["Koppelingen_Uitleg"]</p>
+
+<Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
+    @if (Waarde is { } gegevens)
+    {
+        <div class="rise-kolom">
+            <FluentCard Class="rise-paneel">
+                <Schuifvlak Naam="@T["Nav_Koppelingen"]">
+                    <table class="rise-tabel">
+                        <caption class="rise-visueel-verborgen">@T["Nav_Koppelingen"]</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col">@T["Kolom_Koppeling"]</th>
+                                <th scope="col">@T["Kolom_Status"]</th>
+                                <th scope="col">@T["Kolom_LaatsteSignaal"]</th>
+                                <th scope="col">@T["Kolom_Uitleg"]</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var koppeling in gegevens.Koppelingen)
+                            {
+                                <tr @key="koppeling.Soort">
+                                    <th scope="row">@T.Woord(koppeling.Soort)</th>
+                                    <td><Standlabel Stand="koppeling.Stand" Tekst="@T.Woord(koppeling.Stand)" /></td>
+                                    <td>@(koppeling.LaatsteSignaal is { } signaal ? O.DatumTijd(signaal) : T["Gezondheid_NietGemeten"])</td>
+                                    <td>@(koppeling.Uitleg is { } bericht ? T.Bericht(bericht) : string.Empty)</td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </Schuifvlak>
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Koppelingen_Zoeken"]</h2>
+                <p>@(gegevens.ZoekKenmerk is { } kenmerk ? T["Koppelingen_ZoekOp", T.Woord(kenmerk)] : T["Koppelingen_ZoekUit"])</p>
+                <a href="@Paden.BeheerRollen">@T["Koppelingen_ZoekWijzig"]</a>
+            </FluentCard>
+        </div>
+        <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
+    }
+</Paginakader>
+
+@code {
+    protected override string Pad => "api/beheer/koppelingen";
+}
