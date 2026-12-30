@@ -31,6 +31,7 @@ public sealed class DemoMijnExamen(DemoWereld wereld) : IMijnExamenBron
         }
 
         var toestand = stand.Vandaag < examen.Dag ? StudentStand.GeenExamen : Toestand(plek, stand.Nu);
+        // Een bureaublad wordt pas vervangen als het toetssysteem het werk heeft bevestigd.
         var vervangen = toestand == StudentStand.WordtVervangen;
         return new(
             stand.Nu,
@@ -42,7 +43,6 @@ public sealed class DemoMijnExamen(DemoWereld wereld) : IMijnExamenBron
             plek.Code,
             plek.Stoel.Groep,
             toestand is StudentStand.Klaar or StudentStand.Bezig ? VerbindLink : null,
-            // Een bureaublad wordt pas vervangen als het toetssysteem het werk heeft bevestigd.
             vervangen,
             vervangen ? DemoRegie.Duren(stand)[plek.Stoel.NetwerkId] : null,
             Momenten);
