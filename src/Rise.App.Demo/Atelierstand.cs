@@ -39,9 +39,21 @@ internal sealed class Atelierstand(AtelierStaat staat, IReadOnlyList<Examen> gep
         }
 
         yield return (ProefPunt.Voorbeeldopgave, null);
-        yield return (ProefPunt.GeenInternet, null);
+        if (profiel.Regels?.Contains(ProfielRegel.GeenInternet) != false)
+        {
+            yield return (ProefPunt.GeenInternet, null);
+        }
+
         yield return (ProefPunt.Opslaan, null);
     }
+
+    public IReadOnlyList<Profiel> Profielen =>
+        [.. staat.Profielen.Where(p => p.Aangemaakt is not { } op || op <= nu)];
+
+    public Profiel? ZoekProfiel(string? id) => Profielen.FirstOrDefault(p => p.Id == id);
+
+    /// <summary>Het profiel van een examen; dat verwijst altijd naar een bestaand profiel.</summary>
+    public Profiel Profiel(string id) => staat.Profielen.First(p => p.Id == id);
 
     public CatalogusApp? App(string profielApp) => staat.Apps.FirstOrDefault(a => a.Is(profielApp));
 
@@ -171,7 +183,7 @@ internal sealed class Atelierstand(AtelierStaat staat, IReadOnlyList<Examen> gep
         Status(versie) is VersieStatus.InOpbouw or VersieStatus.WachtOpAkkoord or VersieStatus.Repliceren;
 
     public IReadOnlyList<Profiel> Gebruikers(string versie) =>
-        [.. Voorbeeldinstelling.Profielen.Where(p => VersieVan(p) == versie)];
+        [.. Profielen.Where(p => VersieVan(p) == versie)];
 
     /// <summary>De vorige goedgekeurde, niet ingetrokken versie: daar kan een profiel op terugvallen.</summary>
     public string? Vorige(string versie)
@@ -197,12 +209,12 @@ internal sealed class Atelierstand(AtelierStaat staat, IReadOnlyList<Examen> gep
     public int Nodig(string licentie, Examen examen, IReadOnlyList<Examen>? wereld = null) =>
         examen.Plekken + (wereld ?? gepubliceerd)
             .Where(a => a.Id != examen.Id && a.Begin < examen.Eind && examen.Begin < a.Eind
-                && Licenties(Voorbeeldinstelling.Profiel(a.ProfielId)).Contains(licentie))
+                && Licenties(Profiel(a.ProfielId)).Contains(licentie))
             .Sum(a => a.Plekken);
 
     public Licentietekort? OntbrekendeLicentie(Examen examen, IReadOnlyList<Examen>? wereld = null)
     {
-        foreach (var licentie in Licenties(Voorbeeldinstelling.Profiel(examen.ProfielId)))
+        foreach (var licentie in Licenties(Profiel(examen.ProfielId)))
         {
             var nodig = Nodig(licentie, examen, wereld);
             var opgave = Opgave(licentie);

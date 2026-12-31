@@ -1,0 +1,145 @@
+@inject ITeksten T
+
+<div class="rise-kolom">
+    <h2>@T["Atelier_NieuwProfiel"]</h2>
+    <p class="rise-toelichting">@T["Atelier_NieuwProfielUitleg"]</p>
+
+    <FluentCard Class="rise-paneel">
+        <div class="rise-kolommen rise-kolommen--gelijk">
+            <label class="rise-veld">
+                <span>@T["Veld_Naam"]</span>
+                <input type="text" maxlength="@Grenzen.MaxNaam" value="@_naam" @oninput="@(e => _naam = e.Value as string ?? string.Empty)" />
+            </label>
+            <label class="rise-veld">
+                <span>@T["Veld_Profielimage"]</span>
+                <select value="@Image?.Versie" @onchange="@(e => _versie = e.Value as string)">
+                    @foreach (var image in Images)
+                    {
+                        <option @key="image.Versie" value="@image.Versie">@image.Versie</option>
+                    }
+                </select>
+            </label>
+        </div>
+
+        @if (Image is { } gekozenImage)
+        {
+            <fieldset class="rise-keuzes">
+                <legend>@T["Atelier_KiesApps"]</legend>
+                @foreach (var app in gekozenImage.Apps)
+                {
+                    <label class="rise-keuze" @key="app.Naam">
+                        <input type="checkbox" checked="@_apps.Contains(app.Naam)" @onchange="@(e => Zet(_apps, app.Naam, e.Value is true))" />
+                        <span>
+                            @app.Naam
+                            @if (app.VoertCodeUit)
+                            {
+                                <span class="rise-badge">@T["Atelier_CodeUit"]</span>
+                            }
+                            @if (app.Licentie != LicentieVorm.Geen)
+                            {
+                                <span class="rise-zacht">@T["Atelier_AppLicentie", T.Woord(app.Licentie)]</span>
+                            }
+                            @if (app.Licentieserver)
+                            {
+                                <span class="rise-zacht">@(app.Poort is { } poort ? T["Atelier_LicentieserverPoort", poort] : T["Atelier_LicentieserverKort"])</span>
+                            }
+                        </span>
+                    </label>
+                }
+            </fieldset>
+        }
+    </FluentCard>
+
+    <FluentCard Class="rise-paneel">
+        <h3>@T["Atelier_Student"]</h3>
+        @if (GekozenApps.Count == 0)
+        {
+            <p class="rise-zacht">@T["Atelier_KiesEenApp"]</p>
+        }
+        else
+        {
+            <StudentTekst Apps="GekozenApps" Regels="GekozenRegels" />
+        }
+        <fieldset class="rise-keuzes">
+            <legend>@T["Atelier_Regels"]</legend>
+            @foreach (var regel in Enum.GetValues<ProfielRegel>())
+            {
+                <label class="rise-keuze" @key="regel">
+                    <input type="checkbox" checked="@_regels.Contains(regel)" @onchange="@(e => Zet(_regels, regel, e.Value is true))" />
+                    <span>@T.Woord(regel)</span>
+                </label>
+            }
+        </fieldset>
+    </FluentCard>
+
+    <FluentCard Class="rise-paneel">
+        <h3>@T["Atelier_KiesHardware"]</h3>
+        <fieldset class="rise-keuzes">
+            <legend class="rise-visueel-verborgen">@T["Atelier_KiesHardware"]</legend>
+            <label class="rise-keuze">
+                <input type="checkbox" checked="@_gpu" @onchange="@(e => _gpu = e.Value is true)" />
+                <span>@T["Atelier_MetGpuKeuze"]</span>
+            </label>
+        </fieldset>
+        @if (Maat is { } maat)
+        {
+            <p class="rise-zacht">@T["Atelier_Hardware", maat.Vcpu, maat.GeheugenGb, maat.Gpu ? T["Atelier_MetGpu"] : T["Atelier_ZonderGpu"], maat.SchijfGb]</p>
+        }
+        @if (_gpu)
+        {
+            <p class="rise-toelichting">@T["Atelier_GpuZonderPool"]</p>
+        }
+    </FluentCard>
+
+    <div class="rise-stapknoppen">
+        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Bezig || string.IsNullOrWhiteSpace(_naam) || GekozenApps.Count == 0)" OnClick="MaakAsync">@T["Atelier_ProfielMaken"]</FluentButton>
+        <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="() => Sluit.InvokeAsync()">@T["Knop_Sluiten"]</FluentButton>
+    </div>
+</div>
+
+@code {
+    private readonly HashSet<string> _apps = new(StringComparer.Ordinal);
+    private readonly HashSet<ProfielRegel> _regels = [.. Enum.GetValues<ProfielRegel>()];
+    private string _naam = string.Empty;
+    private string? _versie;
+    private bool _gpu;
+
+    [Parameter, EditorRequired]
+    public IReadOnlyList<ImageKeuzeDto> Images { get; set; } = [];
+
+    [Parameter, EditorRequired]
+    public IReadOnlyList<HardwareKeuzeDto> Hardware { get; set; } = [];
+
+    [Parameter]
+    public bool Bezig { get; set; }
+
+    [Parameter, EditorRequired]
+    public EventCallback<NieuwProfielDto> Maak { get; set; }
+
+    [Parameter]
+    public EventCallback Sluit { get; set; }
+
+    private ImageKeuzeDto? Image => Images.FirstOrDefault(i => i.Versie == _versie) ?? Images.FirstOrDefault();
+
+    private HardwareKeuzeDto? Maat => Hardware.FirstOrDefault(h => h.Gpu == _gpu);
+
+    // Alleen wat in de gekozen imageversie zit: een profiel versmalt het image.
+    private IReadOnlyList<string> GekozenApps => [.. Image?.Apps.Select(a => a.Naam).Where(_apps.Contains) ?? []];
+
+    private IReadOnlyList<ProfielRegel> GekozenRegels => [.. Enum.GetValues<ProfielRegel>().Where(_regels.Contains)];
+
+    private static void Zet<T1>(HashSet<T1> keuzes, T1 waarde, bool aan)
+    {
+        if (aan)
+        {
+            keuzes.Add(waarde);
+        }
+        else
+        {
+            keuzes.Remove(waarde);
+        }
+    }
+
+    private Task MaakAsync() =>
+        Maak.InvokeAsync(new(_naam.Trim(), Image?.Versie, GekozenApps, GekozenRegels, _gpu));
+}

@@ -399,11 +399,11 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
     private static KostenExamenDto Kostenregel(Examenstand stand, Examen examen, int plafond)
     {
         var vooraf = Math.Round(
-            examen.Plekken * ((examen.DuurMinuten / 60m) + 1) * DemoRooster.PrijsPerUurVan(examen),
+            examen.Plekken * ((examen.DuurMinuten / 60m) + 1) * DemoRooster.PrijsPerUurVan(stand.Gpu(examen)),
             0,
             MidpointRounding.AwayFromZero);
         var klaar = stand.Opruimklaar(examen);
-        decimal? na = klaar <= stand.Nu ? RamingNa(examen) : null;
+        decimal? na = klaar <= stand.Nu ? RamingNa(examen, stand.Gpu(examen)) : null;
 
         // Een kleine vaste afwijking per examen: wat Cost Management meldt is nooit precies de raming.
         decimal? werkelijk = na is { } raming && klaar.AddDays(VertragingDagen) <= stand.Nu
@@ -422,8 +422,8 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
     }
 
     /// <summary>De raming na afloop: de bureaubladen tijdens het examen en een half uur eromheen.</summary>
-    private static decimal RamingNa(Examen examen) =>
-        examen.Plekken * ((examen.DuurMinuten / 60m) + 0.5m) * (Examenstand.Gpu(examen) ? 0.90m : 0.20m);
+    private static decimal RamingNa(Examen examen, bool gpu) =>
+        examen.Plekken * ((examen.DuurMinuten / 60m) + 0.5m) * (gpu ? 0.90m : 0.20m);
 
     /// <summary>De apparaten van een opgeruimd examen blijven in Entra tot iemand ze met eigen rechten verwijdert.</summary>
     private static int EntraGebleven(Examenstand stand, Opruiming opruiming) =>
@@ -432,7 +432,7 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
     private static CertificaatDto Certificaat(Examenstand stand, Opruiming opruiming, bool zonderPersonen)
     {
         var examen = opruiming.Examen;
-        var profiel = Voorbeeldinstelling.Profiel(examen.ProfielId);
+        var profiel = stand.Atelier.Profiel(examen.ProfielId);
         var entra = EntraGebleven(stand, opruiming);
         DateTimeOffset? controle = opruiming.Begonnen ? opruiming.Controle : null;
         var regelStand = opruiming.Schoon ? RegelStand.Goed : RegelStand.Aandacht;
@@ -457,7 +457,7 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
             opruiming.Ingetrokken,
             opruiming.Bevestigd,
             opruiming.Bevestigd is null ? OpslagStand.NietBevestigd : OpslagStand.Bevestigd,
-            RamingNa(examen),
+            RamingNa(examen, stand.Gpu(examen)),
             [
                 new(OpruimSoort.Bureaubladen, opruiming.Verwijderd, controle, regelStand, uitleg),
                 new(OpruimSoort.Schijven, opruiming.Verwijderd, controle, regelStand, uitleg),
@@ -492,7 +492,7 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
             return null;
         }
 
-        var versie = stand.Atelier.VersieVan(Voorbeeldinstelling.Profiel(examen.ProfielId), IncidentDonderdag.Gezien(examen));
+        var versie = stand.Atelier.VersieVan(stand.Atelier.Profiel(examen.ProfielId), IncidentDonderdag.Gezien(examen));
         return BerichtDto.Van(BerichtSoort.LeerpuntHardware, Incidentapp, versie);
     }
 
@@ -617,7 +617,7 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
 
         foreach (var akkoord in atelier.Akkoorden)
         {
-            var onderwerp = Voorbeeldinstelling.ZoekProfiel(akkoord.Onderwerp)?.Naam ?? akkoord.Onderwerp;
+            var onderwerp = stand.Atelier.ZoekProfiel(akkoord.Onderwerp)?.Naam ?? akkoord.Onderwerp;
             var soort = akkoord.Gegeven ? BerichtSoort.AuditAkkoord : BerichtSoort.AuditAfgewezen;
             yield return new(akkoord.Tijdstip, BerichtDto.Van(soort, onderwerp), akkoord.Persoon, Soort: AuditSoort.Atelier);
         }
@@ -633,7 +633,7 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
 
         foreach (var keuze in atelier.Keuzes)
         {
-            var profiel = Voorbeeldinstelling.ZoekProfiel(keuze.ProfielId)?.Naam ?? keuze.ProfielId;
+            var profiel = stand.Atelier.ZoekProfiel(keuze.ProfielId)?.Naam ?? keuze.ProfielId;
             yield return new(
                 keuze.Tijdstip,
                 BerichtDto.Van(BerichtSoort.AuditVersiekeuze, profiel, keuze.Versie),
@@ -644,6 +644,15 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
         foreach (var versie in atelier.Versies)
         {
             yield return new(versie.Aangevraagd, BerichtDto.Van(BerichtSoort.AuditVersie, versie.Versie), versie.Door, Soort: AuditSoort.Atelier);
+        }
+
+        foreach (var profiel in atelier.Profielen.Where(p => p.Aangemaakt is not null))
+        {
+            yield return new(
+                profiel.Aangemaakt!.Value,
+                BerichtDto.Van(BerichtSoort.AuditProfielGemaakt, profiel.Naam),
+                profiel.AangemaaktDoor,
+                Soort: AuditSoort.Atelier);
         }
 
         foreach (var wijziging in beeld.Beheer.Wijzigingen)

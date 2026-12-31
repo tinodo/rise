@@ -632,6 +632,7 @@
   <data name="BerichtSoort_TeGroot" xml:space="preserve"><value>Dit examen vraagt meer plekken dan alle netwerken samen kunnen leveren.</value></data>
   <data name="BerichtSoort_SchakelNetwerk" xml:space="preserve"><value>Netwerk {0} levert {1} van de {2} plekken zonder GPU.</value></data>
   <data name="BerichtSoort_SchakelGpu" xml:space="preserve"><value>GPU-plekken komen uit de GPU-pool; het quotum bepaalt hoeveel er zijn.</value></data>
+  <data name="BerichtSoort_GeenGpuPool" xml:space="preserve"><value>Voor dit profiel is nog geen GPU-pool; vraag eerst GPU-quotum aan.</value></data>
 
   <!-- Berichten: opties, met effect, duur en kosten -->
   <data name="BerichtSoort_OptieNetwerkAanwijzen" xml:space="preserve"><value>Netwerk {0} aanwijzen</value></data>
@@ -1049,6 +1050,18 @@
   <data name="Atelier_Licentieserver" xml:space="preserve"><value>Een licentieserver moet bereikbaar zijn.</value></data>
   <data name="Atelier_Student" xml:space="preserve"><value>Wat kan een student?</value></data>
   <data name="Atelier_StudentTekst" xml:space="preserve"><value>Een student werkt met {0}. Verder geldt: {1}.</value></data>
+  <data name="Atelier_StudentZonderRegels" xml:space="preserve"><value>Een student werkt met {0}. Er gelden geen extra beperkingen.</value></data>
+  <data name="Atelier_GeenRegels" xml:space="preserve"><value>geen extra regels</value></data>
+  <data name="Atelier_NieuwProfiel" xml:space="preserve"><value>Nieuw profiel</value></data>
+  <data name="Atelier_NieuwProfielUitleg" xml:space="preserve"><value>Een profiel versmalt het image: je kiest uit de apps die erin zitten en zet daar regels op. Nieuwe software vraagt een nieuwe imageversie.</value></data>
+  <data name="Veld_Profielimage" xml:space="preserve"><value>Imageversie</value></data>
+  <data name="Atelier_KiesApps" xml:space="preserve"><value>Apps uit deze versie</value></data>
+  <data name="Atelier_KiesEenApp" xml:space="preserve"><value>Kies minstens één app.</value></data>
+  <data name="Atelier_Regels" xml:space="preserve"><value>Regels</value></data>
+  <data name="Atelier_KiesHardware" xml:space="preserve"><value>Hardware</value></data>
+  <data name="Atelier_MetGpuKeuze" xml:space="preserve"><value>Met GPU</value></data>
+  <data name="Atelier_GpuZonderPool" xml:space="preserve"><value>Voor dit profiel is nog geen GPU-pool. Examens met dit profiel kunnen pas starten als er GPU-quotum is.</value></data>
+  <data name="Atelier_ProfielMaken" xml:space="preserve"><value>Profiel maken</value></data>
   <data name="Atelier_Goedkeuringen" xml:space="preserve"><value>Goedkeuringen</value></data>
   <data name="Atelier_NaarProef" xml:space="preserve"><value>Naar de proefzitting</value></data>
   <data name="Atelier_Maat" xml:space="preserve"><value>{0} vCPU, {1} GB</value></data>
@@ -1236,6 +1249,7 @@
   <data name="BerichtSoort_GedaanLicentieAantal" xml:space="preserve"><value>{0}-licenties: {1} vastgelegd.</value></data>
   <data name="BerichtSoort_GedaanProefGestart" xml:space="preserve"><value>De proefzitting met versie {0} is gestart.</value></data>
   <data name="BerichtSoort_GedaanProefPunt" xml:space="preserve"><value>Het punt is vastgelegd.</value></data>
+  <data name="BerichtSoort_GedaanProfielGemaakt" xml:space="preserve"><value>Profiel {0} is gemaakt. Het heeft nog akkoorden en een proefzitting nodig.</value></data>
   <data name="BerichtSoort_RegelVersieBezig" xml:space="preserve"><value>Versie {0} is nog in behandeling. Vraag daarna pas een nieuwe aan.</value></data>
   <data name="BerichtSoort_RegelNietKlaarVoorAkkoord" xml:space="preserve"><value>De imageversie is nog niet getest of is ingetrokken; akkoord kan nog niet.</value></data>
   <data name="BerichtSoort_RegelAlBesloten" xml:space="preserve"><value>Hierover is al besloten.</value></data>
@@ -1252,6 +1266,8 @@
   <data name="BerichtSoort_RegelAppBestaat" xml:space="preserve"><value>{0} staat al in de lijst.</value></data>
   <data name="BerichtSoort_RegelPoort" xml:space="preserve"><value>Kies een poort van 1 tot en met 65535.</value></data>
   <data name="BerichtSoort_RegelAantal" xml:space="preserve"><value>Kies een aantal van 1 tot en met 100.000.</value></data>
+  <data name="BerichtSoort_RegelProfielVelden" xml:space="preserve"><value>Vul een naam in, kies een imageversie en minstens één app die erin zit.</value></data>
+  <data name="BerichtSoort_RegelProfielBestaat" xml:space="preserve"><value>Er is al een profiel met de naam {0}.</value></data>
   <data name="BerichtSoort_MeldingIncidentHardware" xml:space="preserve"><value>Incident {0}: {1} start niet op een van de hardwareklassen van deze versie.</value></data>
 
   <!-- Beheer: logboek van de instellingen -->
@@ -1343,6 +1359,7 @@
   <data name="BerichtSoort_AuditVerlengvoorstel" xml:space="preserve"><value>Voorstel: {1} minuten extra voor plek {0}</value></data>
   <data name="BerichtSoort_AuditApparatenOpgeruimd" xml:space="preserve"><value>Apparaten in Entra verwijderd met de rechten van de gebruiker</value></data>
   <data name="BerichtSoort_AuditOpslagOpnieuw" xml:space="preserve"><value>Bevestiging van de opslag opnieuw gevraagd</value></data>
+  <data name="BerichtSoort_AuditProfielGemaakt" xml:space="preserve"><value>Profiel {0} gemaakt</value></data>
   <data name="BerichtSoort_GedaanApparaten" xml:space="preserve"><value>{0} apparaten uit Entra verwijderd, met jouw rechten.</value></data>
   <data name="BerichtSoort_GedaanOpslagOpnieuw" xml:space="preserve"><value>Het toetssysteem is opnieuw om een bevestiging gevraagd.</value></data>
   <data name="BerichtSoort_GedaanVoorstelOvergenomen" xml:space="preserve"><value>Het voorstel is overgenomen.</value></data>

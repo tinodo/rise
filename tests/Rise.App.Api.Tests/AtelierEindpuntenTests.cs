@@ -194,6 +194,50 @@ public sealed class AtelierEindpuntenTests
         Assert.AreEqual("Stata", aanvragen.Apps.Single().Naam);
     }
 
+    [TestMethod]
+    public async Task Een_nieuw_profiel_is_meteen_in_het_rooster_te_kiezen()
+    {
+        var api = Maak();
+        var app = await Huidige(api);
+        var profiel = new NieuwProfielDto("Statistiek met R", Huidig, [app], null, true);
+
+        var uitkomst = await Gedaan(api, "/api/atelier/profielen", profiel, Rollen.ApplicatieBeheerder);
+        var beeld = await Ok<AtelierProfielenDto>(api, Lees("/api/atelier/profielen"));
+        var keuzes = await Ok<RoosterKeuzesDto>(api, Lees("/api/rooster/keuzes", Rollen.Toetscoordinator));
+
+        var nieuw = beeld.Profielen.Single(p => p.Id == uitkomst.Id);
+        Assert.AreEqual((true, false, 28, Huidig), (nieuw.Gpu, nieuw.GpuPool, nieuw.GeheugenGb, nieuw.ImageVersie));
+        CollectionAssert.AreEqual(new[] { app }, nieuw.Apps.Select(a => a.Naam).ToArray());
+        Assert.IsTrue(nieuw.Regels.Count == 0);
+        Assert.IsTrue(keuzes.Profielen.Any(p => p.Id == uitkomst.Id && p.VraagtGpu));
+    }
+
+    [TestMethod]
+    public async Task Een_profiel_vraagt_een_eigen_naam_apps_uit_de_versie_en_een_beheerder()
+    {
+        var api = Maak();
+        var app = await Huidige(api);
+        var profiel = new NieuwProfielDto("Statistiek met R", Huidig, [app], null, false);
+        Task<ApiAntwoord> Vraag(NieuwProfielDto opdracht, string rol = Rollen.ApplicatieBeheerder) =>
+            Doe(api, "/api/atelier/profielen", opdracht, rol).AsTask();
+
+        var bestaand = (await Ok<AtelierProfielenDto>(api, Lees("/api/atelier/profielen"))).Profielen[0].Naam;
+        var dubbel = await Vraag(profiel with { Naam = bestaand.ToUpperInvariant() });
+        var zonderApp = await Vraag(profiel with { Apps = [] });
+        var vreemdeApp = await Vraag(profiel with { Apps = ["Onbekend 1"] });
+        var nietOveral = await Vraag(profiel with { ImageVersie = Nieuw });
+        var lezer = await Vraag(profiel, Rollen.SecurityPrivacy);
+
+        Geweigerd(dubbel, BerichtSoort.RegelProfielBestaat);
+        Geweigerd(zonderApp, BerichtSoort.RegelProfielVelden);
+        Geweigerd(vreemdeApp, BerichtSoort.RegelProfielVelden);
+        Geweigerd(nietOveral, BerichtSoort.RegelVersieNietKiesbaar);
+        Assert.AreEqual(403, lezer.Status);
+    }
+
+    private static async Task<string> Huidige(RiseApi api) =>
+        (await Ok<AtelierProfielenDto>(api, Lees("/api/atelier/profielen"))).Images.Single(i => i.Versie == Huidig).Apps[0].Naam;
+
     private static Task<T> Haal<T>(RiseApi api, string pad, string moment, string rol = Rollen.Platformbeheerder) =>
         Ok<T>(api, Op(Lees(pad, rol), moment));
 

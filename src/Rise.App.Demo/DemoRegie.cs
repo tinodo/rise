@@ -531,7 +531,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
             Klok(begin),
             Klok(begin.AddMinutes(examen.DuurMinuten)),
             examen.Studenten,
-            Examenstand.Gpu(examen),
+            stand.Gpu(examen),
             fase,
             bewijs.NaarDto(),
             Tel(lopende.Plekken));
@@ -900,7 +900,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
         var reserve = stand.Netwerk(examen.Netwerken[0]).Naam;
         var fout = IncidentDonderdag.Plekken;
         var goed = groep.Plekken - fout;
-        var versie = stand.Atelier.VersieVan(Voorbeeldinstelling.Profiel(examen.ProfielId), examen.Begin);
+        var versie = stand.Atelier.VersieVan(stand.Atelier.Profiel(examen.ProfielId), examen.Begin);
         return new(
             IncidentDonderdag.Id,
             Omschrijving(),

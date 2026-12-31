@@ -1,6 +1,7 @@
 @page "/atelier"
 @inherits RisePagina<AtelierProfielenDto>
 @using System.Globalization
+@inject NavigationManager Navigatie
 
 <PageTitle>@T["Atelier_Titel"]</PageTitle>
 
@@ -25,7 +26,7 @@
                     @foreach (var profiel in gegevens.Profielen)
                     {
                         <li @key="profiel.Id">
-                            <a href="@($"{Paden.Atelier}?profiel={Uri.EscapeDataString(profiel.Id)}")" aria-current="@(profiel.Id == gekozen?.Id ? "page" : null)">
+                            <a href="@($"{Paden.Atelier}?profiel={Uri.EscapeDataString(profiel.Id)}")" aria-current="@(!_nieuw && profiel.Id == gekozen?.Id ? "page" : null)" @onclick="() => _nieuw = false">
                                 <span class="rise-profielen__naam">@profiel.Naam</span>
                                 <span class="rise-zacht">@Maat(profiel)</span>
                                 <span class="rise-zacht">@(profiel.Examens == 1 ? T["Atelier_AantalExamens_Een"] : T["Atelier_AantalExamens", profiel.Examens])</span>
@@ -37,8 +38,16 @@
                         </li>
                     }
                 </ul>
+                @if (Gebruiker.Mag(RolToegang.AtelierBeheren))
+                {
+                    <FluentButton Class="rise-profielen__nieuw" Appearance="ButtonAppearance.Outline" Disabled="_nieuw" OnClick="() => _nieuw = true">@T["Atelier_NieuwProfiel"]</FluentButton>
+                }
             </nav>
-            @if (gekozen is not null)
+            @if (_nieuw && Gebruiker.Mag(RolToegang.AtelierBeheren))
+            {
+                <NieuwProfielFormulier Images="gegevens.Images" Hardware="gegevens.Hardware" Bezig="Opdracht" Maak="MaakAsync" Sluit="() => _nieuw = false" />
+            }
+            else if (gekozen is not null)
             {
                 <div class="rise-kolom" @key="gekozen.Id">
                     <div class="rise-kopregel">
@@ -97,8 +106,12 @@
                         {
                             <p class="rise-zacht" @key="licentie.Naam">@LicentieTekst(licentie)</p>
                         }
-                        <p>@string.Join(" · ", gekozen.Regels.Select(r => T.Woord(r)))</p>
+                        <p>@(gekozen.Regels.Count == 0 ? T["Atelier_GeenRegels"] : string.Join(" · ", gekozen.Regels.Select(r => T.Woord(r))))</p>
                         <p class="rise-zacht">@T["Atelier_Hardware", gekozen.Vcpu, gekozen.GeheugenGb, gekozen.Gpu ? T["Atelier_MetGpu"] : T["Atelier_ZonderGpu"], gekozen.SchijfGb]</p>
+                        @if (gekozen.Gpu && !gekozen.GpuPool)
+                        {
+                            <p class="rise-ontbreekt">@T["Atelier_GpuZonderPool"]</p>
+                        }
                         @if (gekozen.LicentieserverNodig)
                         {
                             <p class="rise-zacht">@T["Atelier_Licentieserver"]</p>
@@ -107,7 +120,7 @@
 
                     <FluentCard Class="rise-paneel">
                         <h3>@T["Atelier_Student"]</h3>
-                        <p>@T["Atelier_StudentTekst", T.Lijst(gekozen.Apps.Select(a => a.Naam)), T.Lijst(gekozen.Regels.Select(r => T.Woord(r)))]</p>
+                        <StudentTekst Apps="@([.. gekozen.Apps.Select(a => a.Naam)])" Regels="gekozen.Regels" />
                     </FluentCard>
 
                     <FluentCard Class="rise-paneel">
@@ -125,6 +138,7 @@
 @code {
     private string _aantal = string.Empty;
     private string? _vorige;
+    private bool _nieuw;
 
     [SupplyParameterFromQuery(Name = "profiel")]
     public string? Profiel { get; set; }
@@ -140,6 +154,16 @@
         {
             _vorige = Profiel;
             _aantal = string.Empty;
+            _nieuw = false;
+        }
+    }
+
+    private async Task MaakAsync(NieuwProfielDto opdracht)
+    {
+        if (await DoeAsync("api/atelier/profielen", opdracht) is { Id: { } id })
+        {
+            _nieuw = false;
+            Navigatie.NavigateTo(Navigatie.GetUriWithQueryParameter("profiel", id));
         }
     }
 

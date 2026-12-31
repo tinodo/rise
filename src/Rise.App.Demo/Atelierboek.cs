@@ -60,7 +60,8 @@ internal sealed record AtelierStaat(
     IReadOnlyList<Versiekeuze> Keuzes,
     IReadOnlyList<Akkoordregel> Akkoorden,
     IReadOnlyList<Proef> Proeven,
-    IReadOnlyList<Proefvink> Vinken);
+    IReadOnlyList<Proefvink> Vinken,
+    IReadOnlyList<Profiel> Profielen);
 
 internal sealed class Atelierboek
 {
@@ -80,6 +81,8 @@ internal sealed class Atelierboek
 
     public List<Proefvink> Vinken { get; } = [.. Atelierbegin.Vinken];
 
+    public List<Profiel> Profielen { get; } = [.. Voorbeeldinstelling.Profielen];
+
     public AtelierStaat Kopie() => new(
         [.. Apps],
         [.. Licenties],
@@ -88,7 +91,8 @@ internal sealed class Atelierboek
         [.. Keuzes],
         [.. Akkoorden],
         [.. Proeven],
-        [.. Vinken]);
+        [.. Vinken],
+        [.. Profielen]);
 }
 
 /// <summary>Het verzonnen verleden en de afgesproken proefzittingen van de voorbeeldinstelling.</summary>

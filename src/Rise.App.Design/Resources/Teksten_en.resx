@@ -632,6 +632,7 @@
   <data name="BerichtSoort_TeGroot" xml:space="preserve"><value>This exam needs more seats than all networks together can provide.</value></data>
   <data name="BerichtSoort_SchakelNetwerk" xml:space="preserve"><value>Network {0} provides {1} of the {2} seats without GPU.</value></data>
   <data name="BerichtSoort_SchakelGpu" xml:space="preserve"><value>GPU seats come from the GPU pool; the quota sets how many there are.</value></data>
+  <data name="BerichtSoort_GeenGpuPool" xml:space="preserve"><value>There is no GPU pool for this profile yet; request GPU quota first.</value></data>
 
   <!-- Messages: options, with effect, duration and cost -->
   <data name="BerichtSoort_OptieNetwerkAanwijzen" xml:space="preserve"><value>Designate network {0}</value></data>
@@ -1049,6 +1050,18 @@
   <data name="Atelier_Licentieserver" xml:space="preserve"><value>A licence server must be reachable.</value></data>
   <data name="Atelier_Student" xml:space="preserve"><value>What can a student do?</value></data>
   <data name="Atelier_StudentTekst" xml:space="preserve"><value>A student works with {0}. These rules also apply: {1}.</value></data>
+  <data name="Atelier_StudentZonderRegels" xml:space="preserve"><value>A student works with {0}. No extra restrictions apply.</value></data>
+  <data name="Atelier_GeenRegels" xml:space="preserve"><value>no extra rules</value></data>
+  <data name="Atelier_NieuwProfiel" xml:space="preserve"><value>New profile</value></data>
+  <data name="Atelier_NieuwProfielUitleg" xml:space="preserve"><value>A profile narrows the image: you choose from the apps it contains and add rules. New software needs a new image version.</value></data>
+  <data name="Veld_Profielimage" xml:space="preserve"><value>Image version</value></data>
+  <data name="Atelier_KiesApps" xml:space="preserve"><value>Apps in this version</value></data>
+  <data name="Atelier_KiesEenApp" xml:space="preserve"><value>Choose at least one app.</value></data>
+  <data name="Atelier_Regels" xml:space="preserve"><value>Rules</value></data>
+  <data name="Atelier_KiesHardware" xml:space="preserve"><value>Hardware</value></data>
+  <data name="Atelier_MetGpuKeuze" xml:space="preserve"><value>With GPU</value></data>
+  <data name="Atelier_GpuZonderPool" xml:space="preserve"><value>There is no GPU pool for this profile yet. Exams with this profile can only start once there is GPU quota.</value></data>
+  <data name="Atelier_ProfielMaken" xml:space="preserve"><value>Create profile</value></data>
   <data name="Atelier_Goedkeuringen" xml:space="preserve"><value>Approvals</value></data>
   <data name="Atelier_NaarProef" xml:space="preserve"><value>Go to the trial session</value></data>
   <data name="Atelier_Maat" xml:space="preserve"><value>{0} vCPU, {1} GB</value></data>
@@ -1236,6 +1249,7 @@
   <data name="BerichtSoort_GedaanLicentieAantal" xml:space="preserve"><value>{0} licences: {1} recorded.</value></data>
   <data name="BerichtSoort_GedaanProefGestart" xml:space="preserve"><value>The trial session with version {0} has started.</value></data>
   <data name="BerichtSoort_GedaanProefPunt" xml:space="preserve"><value>The item has been recorded.</value></data>
+  <data name="BerichtSoort_GedaanProfielGemaakt" xml:space="preserve"><value>Profile {0} has been created. It still needs approvals and a trial session.</value></data>
   <data name="BerichtSoort_RegelVersieBezig" xml:space="preserve"><value>Version {0} is still in progress. Request a new one after that.</value></data>
   <data name="BerichtSoort_RegelNietKlaarVoorAkkoord" xml:space="preserve"><value>The image version has not been tested yet or has been revoked; it cannot be approved yet.</value></data>
   <data name="BerichtSoort_RegelAlBesloten" xml:space="preserve"><value>This has already been decided.</value></data>
@@ -1252,6 +1266,8 @@
   <data name="BerichtSoort_RegelAppBestaat" xml:space="preserve"><value>{0} is already in the list.</value></data>
   <data name="BerichtSoort_RegelPoort" xml:space="preserve"><value>Choose a port from 1 to 65535.</value></data>
   <data name="BerichtSoort_RegelAantal" xml:space="preserve"><value>Choose a number from 1 to 100,000.</value></data>
+  <data name="BerichtSoort_RegelProfielVelden" xml:space="preserve"><value>Enter a name, choose an image version and at least one app that is in it.</value></data>
+  <data name="BerichtSoort_RegelProfielBestaat" xml:space="preserve"><value>There is already a profile called {0}.</value></data>
   <data name="BerichtSoort_MeldingIncidentHardware" xml:space="preserve"><value>Incident {0}: {1} does not start on one of the hardware classes of this version.</value></data>
 
   <!-- Administration: log of the settings -->
@@ -1343,6 +1359,7 @@
   <data name="BerichtSoort_AuditVerlengvoorstel" xml:space="preserve"><value>Proposal: {1} extra minutes for seat {0}</value></data>
   <data name="BerichtSoort_AuditApparatenOpgeruimd" xml:space="preserve"><value>Devices removed from Entra with the user's rights</value></data>
   <data name="BerichtSoort_AuditOpslagOpnieuw" xml:space="preserve"><value>Storage confirmation requested again</value></data>
+  <data name="BerichtSoort_AuditProfielGemaakt" xml:space="preserve"><value>Profile {0} created</value></data>
   <data name="BerichtSoort_GedaanApparaten" xml:space="preserve"><value>{0} devices removed from Entra, with your rights.</value></data>
   <data name="BerichtSoort_GedaanOpslagOpnieuw" xml:space="preserve"><value>The test system has been asked for a confirmation again.</value></data>
   <data name="BerichtSoort_GedaanVoorstelOvergenomen" xml:space="preserve"><value>The proposal has been accepted.</value></data>

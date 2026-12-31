@@ -19,6 +19,8 @@ public sealed partial class RiseApi
 
         AtelierOpdracht<NieuweVersieDto>(routes, "/api/atelier/versies", Beleid.AtelierBeheren,
             (a, o, c) => a.VraagVersieAsync(o, c.Gebruiker, c.Nu, c.Annuleren));
+        AtelierOpdracht<NieuwProfielDto>(routes, "/api/atelier/profielen", Beleid.AtelierBeheren,
+            (a, o, c) => a.MaakProfielAsync(o, c.Gebruiker, c.Nu, c.Annuleren));
         AtelierOpdracht<AkkoordOpdrachtDto>(routes, "/api/atelier/akkoord", Beleid.AtelierGoedkeuren,
             (a, o, c) => a.KeurAsync(o, c.Gebruiker, c.Nu, c.Annuleren));
         AtelierOpdracht<IntrekkenDto>(routes, "/api/atelier/versies/intrekken", Beleid.AtelierIntrekken,

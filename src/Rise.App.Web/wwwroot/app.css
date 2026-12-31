@@ -394,6 +394,7 @@ div.rise-keuzes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
 .rise-smal { max-width: 720px; }
 .rise-kiezer { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); gap: 14px; align-items: start; }
 .rise-profielen { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.rise-profielen__nieuw { margin-top: 10px; }
 .rise-profielen a {
     display: grid;
     gap: 2px;

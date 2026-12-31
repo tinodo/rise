@@ -1,0 +1,15 @@
+@inject ITeksten T
+
+<p>@Tekst</p>
+
+@code {
+    [Parameter, EditorRequired]
+    public IReadOnlyList<string> Apps { get; set; } = [];
+
+    [Parameter, EditorRequired]
+    public IReadOnlyList<ProfielRegel> Regels { get; set; } = [];
+
+    private string Tekst => Regels.Count == 0
+        ? T["Atelier_StudentZonderRegels", T.Lijst(Apps)]
+        : T["Atelier_StudentTekst", T.Lijst(Apps), T.Lijst(Regels.Select(r => T.Woord(r)))];
+}

@@ -107,6 +107,8 @@ public interface IAtelierBron
     ValueTask<OpdrachtResultaat> StartProefAsync(ProefStartDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
 
     ValueTask<OpdrachtResultaat> VinkProefAsync(ProefVinkDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> MaakProfielAsync(NieuwProfielDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
 }
 
 /// <summary>
