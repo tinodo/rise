@@ -182,8 +182,8 @@ Invoke-ImageTest -Name 'Tekstwaarden: een keuzebeleid met tekst gebruikt de teke
         elseif ($setting.name -ceq 'AutoLaunchProtocolsFromOrigins') {
             Assert-True ($text -cmatch '^\[.*\]$') "${where}: een JSON-lijst"
         }
-        elseif (@('InitialProgram', 'WorkDirectory') -ccontains $setting.name) {
-            Assert-True ($text -cmatch '^[A-Za-z]:\\') "${where}: een volledig pad"
+        elseif ($setting.name -ceq 'Shell') {
+            Assert-True ($text -cmatch '^"[A-Za-z]:\\[^"]+\.exe"$') "${where}: een volledig pad tussen aanhalingstekens"
         }
         elseif ($setting.name -ceq 'blockedextensions') {
             Assert-True ($text -cmatch '^[a-z0-9]+(;[a-z0-9]+)*$') "${where}: extensies gescheiden door ;"
@@ -200,7 +200,7 @@ Invoke-ImageTest -Name 'Tekstwaarden: een keuzebeleid met tekst gebruikt de teke
     Assert-True ($checked -ge 25) 'er zijn tekstwaarden gecontroleerd'
 }
 
-Invoke-ImageTest -Name 'Office en shell: per gebruiker voor niet-beheerders; het startprogramma niet op machineniveau' -Action {
+Invoke-ImageTest -Name 'Office en shell: per gebruiker voor niet-beheerders; de RISE-shell niet op machineniveau' -Action {
     $privacy = 'Software\Policies\Microsoft\Office\16.0\common\privacy'
     Assert-Equal '2' ([string] (Get-RegistryValue 'nonadmin' $privacy 'disconnectedstate')) 'verbonden ervaringen uit (omgekeerde waarde: 2 is uit)'
     foreach ($name in 'usercontentdisabled', 'downloadcontentdisabled', 'controllerconnectedservicesenabled') {
@@ -216,15 +216,16 @@ Invoke-ImageTest -Name 'Office en shell: per gebruiker voor niet-beheerders; het
     $packager = $script:Settings | Where-Object { $_.name -ceq 'PackagerPrompt' }
     foreach ($setting in @($packager)) { Assert-True ($setting.note -match 'betwist|open|onzeker|discussie') "PackagerPrompt is als betwist gemarkeerd ($($setting.key))" }
 
-    $shellKey = 'Software\Policies\Microsoft\Windows NT\Terminal Services'
-    Assert-Equal 'C:\Program Files\RISE\Shell\RiseShell.exe' ([string] (Get-RegistryValue 'nonadmin' $shellKey 'InitialProgram')) 'startprogramma'
-    Assert-Equal 'C:\Program Files\RISE\Shell' ([string] (Get-RegistryValue 'nonadmin' $shellKey 'WorkDirectory')) 'werkmap'
-    Assert-Equal '1' ([string] (Get-RegistryValue 'nonadmin' $shellKey 'fInheritInitialProgram')) 'gebruikt het ingestelde programma'
-    foreach ($setting in $script:Machine) {
-        Assert-True (@('InitialProgram', 'WorkDirectory', 'fInheritInitialProgram') -cnotcontains $setting.name) "het startprogramma staat niet op machineniveau ($($setting.name))"
-    }
     $explorer = 'Software\Microsoft\Windows\CurrentVersion\Policies\Explorer'
     $system = 'Software\Microsoft\Windows\CurrentVersion\Policies\System'
+    Assert-Equal '"C:\Program Files\RISE\Shell\RiseShell.exe"' ([string] (Get-RegistryValue 'nonadmin' $system 'Shell')) 'de RISE-shell is de shell van de student'
+    # 'Start a program on connection' (TS InitialProgram) wordt op Windows 11 niet uitgevoerd: niet terugzetten.
+    foreach ($setting in $script:Settings) {
+        Assert-True (@('InitialProgram', 'WorkDirectory', 'fInheritInitialProgram') -cnotcontains $setting.name) "geen startprogramma van Remote Desktop ($($setting.name))"
+    }
+    foreach ($setting in $script:Machine) {
+        Assert-True (-not ($setting.name -ceq 'Shell' -and $setting.key -ieq $system)) 'de RISE-shell staat niet op machineniveau'
+    }
     Assert-Equal '1' ([string] (Get-RegistryValue 'nonadmin' $system 'DisableTaskMgr')) 'Taakbeheer uit'
     Assert-Equal '1' ([string] (Get-RegistryValue 'nonadmin' $explorer 'NoRun')) 'Uitvoeren uit'
     Assert-Equal '2' ([string] (Get-RegistryValue 'nonadmin' $system 'DisableRegistryTools')) 'registertools uit'

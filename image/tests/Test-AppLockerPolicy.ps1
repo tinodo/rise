@@ -15,6 +15,7 @@ $policyRoot = Join-Path (Get-ImageRoot) 'policy'
 $workspace = New-TestWorkspace
 
 $everyone = 'S-1-1-0'
+$system = 'S-1-5-18'
 $administrators = 'S-1-5-32-544'
 $microsoft = 'O=MICROSOFT CORPORATION, L=REDMOND, S=WASHINGTON, C=US'
 
@@ -413,19 +414,36 @@ try {
         Assert-Equal 3 $appRules.Count 'precies de applicaties van het profiel'
     }
 
-    Invoke-ImageTest -Name 'Packaged apps: beheerders en de apps van het profiel, de collectie is nooit leeg' -Action {
+    Invoke-ImageTest -Name 'Packaged apps: beheerders, de platformpakketten en de apps van het profiel, de collectie is nooit leeg' -Action {
         $rules = @(Get-Rules -Doc $doc -Collection 'Appx')
-        Assert-Equal 2 $rules.Count 'beheerders en een app'
-        $app = @($rules | Where-Object { $_.GetAttribute('UserOrGroupSid') -eq $everyone })
-        Assert-Equal 1 $app.Count 'een regel voor Everyone'
+        Assert-Equal 3 $rules.Count 'beheerders, een platformpakket en een app'
+        $app = @($rules | Where-Object { $_.GetAttribute('UserOrGroupSid') -eq $everyone -and $_.GetAttribute('Name') -notlike 'Platform:*' })
+        Assert-Equal 1 $app.Count 'een regel van het profiel voor Everyone'
         $condition = $app[0].SelectSingleNode('Conditions/FilePublisherCondition')
         Assert-Equal 'CN=VENDOR, O=VENDOR, C=NL' $condition.GetAttribute('PublisherName') 'uitgever van de packaged app'
         Assert-Equal 'Vendor.Packaged' $condition.GetAttribute('ProductName') 'naam van het pakket'
         Assert-Equal 1 @($rules | Where-Object { $_.GetAttribute('UserOrGroupSid') -eq $administrators }).Count 'beheerders mogen alle packaged apps'
         $empty = Get-AppLockerDocument -Xml (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @())
         $emptyRules = @(Get-Rules -Doc $empty -Collection 'Appx')
-        Assert-Equal 1 $emptyRules.Count 'zonder packaged apps blijft de regel voor beheerders'
-        Assert-Equal $administrators $emptyRules[0].GetAttribute('UserOrGroupSid') 'de regel is voor beheerders'
+        Assert-Equal 'Beheerders: alle packaged apps,Platform: Microsoft.AAD.BrokerPlugin' (($emptyRules | ForEach-Object { $_.GetAttribute('Name') } | Sort-Object) -join ',') 'zonder packaged apps: beheerders en het platform'
+    }
+
+    Invoke-ImageTest -Name 'Platform: de vaste onderdelen staan er ook zonder applicaties, op uitgever en vaste naam, voor iedereen of alleen voor SYSTEM' -Action {
+        $empty = Get-AppLockerDocument -Xml (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @())
+        foreach ($document in $doc, $empty) {
+            $platformRules = @(@(Get-Rules -Doc $document -Collection 'Exe') + @(Get-Rules -Doc $document -Collection 'Appx') | Where-Object { $_.GetAttribute('Name') -like 'Platform:*' })
+            $actual = @($platformRules | ForEach-Object {
+                    $condition = $_.SelectSingleNode('Conditions/FilePublisherCondition')
+                    $_.GetAttribute('UserOrGroupSid') + '|' + $_.GetAttribute('Action') + '|' + $condition.GetAttribute('PublisherName') + '|' + $condition.GetAttribute('ProductName') + '|' + $condition.GetAttribute('BinaryName')
+                } | Sort-Object)
+            $expected = @(
+                "$system|Allow|$microsoft|*|DEFENDERAIPLATFORMHOST.EXE"
+                "$system|Allow|$microsoft|*|DEFENDERSESSIONHELPER.EXE"
+                "$everyone|Allow|$microsoft|*|RDPSTARTUPLAUNCHER.EXE"
+                "$everyone|Allow|CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US|Microsoft.AAD.BrokerPlugin|*"
+            ) | Sort-Object
+            Assert-Equal ($expected -join "`n") ($actual -join "`n") 'precies de vaste platformregels'
+        }
     }
 
     Invoke-ImageTest -Name 'Script en Windows Installer: alleen beheerders, voor studenten geen toestemmingsregel' -Action {
@@ -511,6 +529,15 @@ try {
             @{ Name = 'tool-wildcard-path'; Pattern = 'verwacht een volledig pad'; Edit = { param($data) $data.toolRules.tools[0] | Add-Member -NotePropertyName paths -NotePropertyValue @('%WINDIR%\System32\*.exe') -Force } }
             @{ Name = 'tool-pattern-elsewhere'; Pattern = 'verwacht een volledig pad'; Edit = { param($data) $data.toolRules.tools[0] | Add-Member -NotePropertyName paths -NotePropertyValue @('%WINDIR%\*\cmd.exe') -Force } }
             @{ Name = 'tool-pattern-two-wildcards'; Pattern = 'verwacht een volledig pad'; Edit = { param($data) $data.toolRules.tools[0] | Add-Member -NotePropertyName paths -NotePropertyValue @('%WINDIR%\WinSxS\*\*.exe') -Force } }
+            @{ Name = 'platform-any-publisher'; Pattern = 'vaste publisher'; Edit = { param($data) $data.platform.exe[0].publisher = '*' } }
+            @{ Name = 'platform-no-account'; Pattern = 'account everyone of system'; Edit = { param($data) $data.platform.exe[0].account = 'Users' } }
+            @{ Name = 'platform-wildcard-binary'; Pattern = 'vaste binaryName'; Edit = { param($data) $data.platform.exe[0].binaryName = '*' } }
+            @{ Name = 'platform-tool-binary'; Pattern = 'staat ook het hulpprogramma'; Edit = { param($data) $data.platform.exe[0].binaryName = 'CMD.EXE' } }
+            @{ Name = 'platform-tool-file'; Pattern = 'hulpprogramma dat studenten niet mogen starten'; Edit = { param($data) $data.platform.exe[0].file = 'powershell.exe' } }
+            @{ Name = 'platform-duplicate'; Pattern = 'twee keer'; Edit = { param($data) $data.platform.exe[1].binaryName = $data.platform.exe[0].binaryName } }
+            @{ Name = 'platform-unknown-origin'; Pattern = 'origin'; Edit = { param($data) $data.platform.exe[0].origin = 'bestaat-niet' } }
+            @{ Name = 'platform-bad-evidence'; Pattern = 'evidence'; Edit = { param($data) $data.platform.packagedApps[0].evidence = 'gokje' } }
+            @{ Name = 'platform-wildcard-package'; Pattern = 'vaste packageName'; Edit = { param($data) $data.platform.packagedApps[0].packageName = 'Microsoft.*' } }
         )
         foreach ($case in $cases) {
             $root = New-PolicyRootCopy -Name $case.Name -Edit $case.Edit

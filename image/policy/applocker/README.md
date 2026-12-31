@@ -6,7 +6,7 @@ Applicatiecontrole (App Control for Business) is de harde grens van het image vo
 
 | Bestand | Wat het is |
 | --- | --- |
-| `applocker.json` | Vaste gegevens: de SID's, de standaardregel voor de map Windows met de mappen waarin gebruikers kunnen schrijven (uitzonderingen op pad), de hulpprogramma's die studenten niet mogen starten (uitgever, originele bestandsnaam, productnaam, bron en bewijsstatus), de vorm van het verbod en de lijst met bronnen (`bronnen`). |
+| `applocker.json` | Vaste gegevens: de SID's, de vaste platformregels (`platform`), de standaardregel voor de map Windows met de mappen waarin gebruikers kunnen schrijven (uitzonderingen op pad), de hulpprogramma's die studenten niet mogen starten (uitgever, originele bestandsnaam, productnaam, bron en bewijsstatus), de vorm van het verbod en de lijst met bronnen (`bronnen`). |
 | `..\..\payload\scripts\lib\RiseAppControl.psm1` | De builder `Get-RiseAppLockerXml`, de functies om het beleid te zetten en te lezen, en `Get-RiseWritableWindowsFolders` (leest alleen ACL's). |
 
 Op de VM staat `applocker.json` onder `C:\RISE\policy\applocker\`. De module leest het via `-PolicyRoot` (`C:\RISE\policy`).
@@ -34,14 +34,27 @@ Get-RiseAppLockerState                       # service en effectief beleid, voor
 
 | Collectie | Regels |
 | --- | --- |
-| Exe | Everyone mag de map Windows (`%WINDIR%\*`), met als uitzondering de hulpprogramma's uit `applocker.json` (op uitgever en originele bestandsnaam) en de mappen onder Windows waarin gebruikers kunnen schrijven (op pad). Beheerders mogen alles. Daarna één regel per applicatie van het profiel en één voor de RISE-shell (hash). De standaardregel voor `Program Files` ontbreekt. |
+| Exe | Everyone mag de map Windows (`%WINDIR%\*`), met als uitzondering de hulpprogramma's uit `applocker.json` (op uitgever en originele bestandsnaam) en de mappen onder Windows waarin gebruikers kunnen schrijven (op pad). Beheerders mogen alles. Daarna de vaste platformprogramma's (op uitgever en originele bestandsnaam, voor Everyone of alleen voor SYSTEM, zie `platform`), één regel per applicatie van het profiel en één voor de RISE-shell (hash). De standaardregel voor `Program Files` ontbreekt. |
 | Script | Alleen beheerders. Voor studenten is er geen toestemmingsregel. |
 | Msi (Windows Installer) | Alleen beheerders. |
-| Appx (packaged apps) | Beheerders mogen alles. Voor Everyone alleen de packaged apps van het profiel. |
+| Appx (packaged apps) | Beheerders mogen alles. Voor Everyone alleen de vaste platformpakketten en de packaged apps van het profiel. |
 | Dll | `NotConfigured`: DLL-regels staan uit. App Control beoordeelt de DLL's. |
 | Services | Geen handhaving (geen `RuleCollectionExtensions`). SYSTEM en de extensies blijven ongemoeid. |
 
 Learn zegt: bestaat er voor een collectie geen regel, dan mag alles in die collectie draaien ([Understanding AppLocker rule behavior](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/applocker/understanding-applocker-rule-behavior)). Daarom staat er in elke collectie die aan staat minstens de regel voor beheerders, ook in Appx. Een lege collectie is dus nooit het gevolg van een fout.
+
+## Vaste onderdelen (`platform`)
+
+Een paar onderdelen van Azure Virtual Desktop, Microsoft Defender en Windows moeten starten, maar staan niet in de map Windows of zijn een packaged app. Gemeten bij de eerste aanmeldingen op een sessiehost (31 december 2026, image 2026.12.18):
+
+| Onderdeel | Voor wie | Waarom |
+| --- | --- | --- |
+| `rdpstartuplauncher.exe` (`Microsoft RDInfra\StackSxS`) | Iedereen | Azure Virtual Desktop start het bij het aanmelden. |
+| `DefenderSessionHelper.exe` (`ProgramData\Microsoft\Windows Defender\Platform`) | Alleen SYSTEM | Defender beschermt het klembord in de sessie. |
+| `DefenderAiPlatformHost.exe` (zelfde map) | Alleen SYSTEM | Onderdeel van Defender dat bij elke opstart start. |
+| `Microsoft.AAD.BrokerPlugin` (packaged app) | Iedereen | Aanmelden met een werk- of schoolaccount (Web Account Manager), ook voor Office. |
+
+Deze regels staan los van het examenprofiel; programma's op uitgever Microsoft en originele bestandsnaam, pakketten op uitgever en naam. Processen van SYSTEM met een ingeperkt token vallen niet onder de beheerdersregel; daarom krijgen de Defender-onderdelen een eigen regel die alleen voor SYSTEM geldt, zodat een student ze niet kan starten. De generator weigert een platformregel met een jokerteken in uitgever, bestandsnaam of pakketnaam, een ander account dan `everyone` of `system`, en een regel die een hulpprogramma uit `toolRules` zou toestaan. Op dezelfde meting geweigerd en bewust niet toegestaan: `explorer.exe` (de RISE-shell is het bureaublad van een student), `MicrosoftWindows.Client.CBS` (Windows-onderdelen zoals zoeken en delen van de taakbalk), `wlrmdr.exe`, de hulpprogramma's van Office `opushutil.exe` en `actionsserver.exe`, en `Microsoft.AccountsControl` (accountkiezer; alleen toevoegen als aanmelden in Office het nodig blijkt te hebben). `cmd.exe` als SYSTEM werd ook geweigerd: dat past bij de eigen opstartcontrole van RISE, die precies die weigering verwacht.
 
 ## Hulpprogramma's die studenten niet mogen starten
 
@@ -201,9 +214,9 @@ Gemeten met de live toetsen `Live-AppLocker-Windows.ps1` en `Live-AppLocker-Stud
 ## Open punten
 
 1. **Beheerders zonder verhoging.** AppLocker behandelt een beheerder die niet verhoogd draait als gewone gebruiker (UAC). Voor zo'n proces geldt dan de regel voor Everyone. Het ontwerp gaat uit van SYSTEM en verhoogde processen; dit is niet gemeten.
-2. **Packaged apps van Windows zelf.** Voor studenten staat er alleen een regel voor de apps van het profiel. Onderdelen van Windows die als packaged app draaien (bijvoorbeeld de invoerlaag) kunnen daardoor geweigerd worden. Proef 4 meet dit; de uitgevers en pakketnamen komen dan in `-Apps`.
+2. **Packaged apps van Windows zelf.** Voor studenten staan er alleen regels voor de platformpakketten en de apps van het profiel. Andere onderdelen van Windows die als packaged app draaien, worden geweigerd. Bij de eerste aanmeldingen op een sessiehost (31 december 2026) waren dat `Microsoft.AAD.BrokerPlugin` (nu een platformregel), `Microsoft.AccountsControl` en `MicrosoftWindows.Client.CBS` (bewust niet toegestaan). Of Office onder de shell zonder accountkiezer kan aanmelden, en hoe de invoerlaag zich gedraagt, is nog niet gemeten.
 3. **Beschrijfbare mappen die later ontstaan.** De uitzonderingen op pad dekken de mappen uit `applocker.json` en wat de scan van de bouw vond. Een map onder Windows die daarna ontstaat (eerste start, een extensie, een stap na de lockdown) is geen uitzondering. Dat gat is niet gedicht: er is geen controle na de eerste start. Padregels zijn bovendien een bekende zwakte; App Control (de eerste laag) weigert nog steeds wat het niet vertrouwt. Niet onderzocht: de omwegen die de lijst van de derde noemt buiten beschrijfbare mappen (alternate data streams, harde koppelingen, de beschrijfbare `AppCache.dat`-bestanden onder `System32\AppLocker`).
-4. **Andere Windows-builds.** De vingerafdruk bleef gelijk na het teruglezen op de runner (Windows Server 2025, build 26100) en op de VM met het image (Windows 11, build 26200.10251): daar was de probe-check `appLockerRulesMatch` waar en had het effectieve beleid Appx 1, Exe 5 (8 met het Office-pakket), Msi 1 en Script 1 regels [GEMETEN run 52459684480 en 52470506762]. Op nog een andere build is het niet gemeten. Wijkt het af, dan faalt `Set-RiseAppLockerPolicy -Apply` met een duidelijke melding. De originele namen en de beschrijfbare mappen zijn gemeten op build 26300 (werkplek) en 26100 (runner); de beschrijfbare mappen onder Windows op de multi-session-image van de VM zijn niet gemeten (alleen de platformpaden, zie `image/payload/README.md`).
+4. **Andere Windows-builds.** De vingerafdruk bleef gelijk na het teruglezen op de runner (Windows Server 2025, build 26100) en op de VM met het image (Windows 11, build 26200.10251): daar was de probe-check `appLockerRulesMatch` waar en had het effectieve beleid Appx 1, Exe 5 (8 met het Office-pakket), Msi 1 en Script 1 regels [GEMETEN run 52459684480 en 52470506762]; de platformregels van 31 december 2026 komen daar nog bij. Op nog een andere build is het niet gemeten. Wijkt het af, dan faalt `Set-RiseAppLockerPolicy -Apply` met een duidelijke melding. De originele namen en de beschrijfbare mappen zijn gemeten op build 26300 (werkplek) en 26100 (runner); de beschrijfbare mappen onder Windows op de multi-session-image van de VM zijn niet gemeten (alleen de platformpaden, zie `image/payload/README.md`).
 5. **Kindprocessen.** `-Apps` moet de kindprocessen van de pakketten noemen. De module kan ze niet raden.
 6. **Toegankelijkheid en geblokkeerde Windows-programma's.** De review noemt `osk.exe`, `narrator.exe`, `magnify.exe`, `utilman.exe` en `sethc.exe`. Sinds 25 december 2026 zijn `osk`, `narrator` en `magnifier` een instelling van het profiel (standaard uit, zie 'Toegankelijkheid'); `utilman.exe` en `sethc.exe` blijven altijd geweigerd. Of de eigenaar de hulpmiddelen voor een examen wil toestaan en welke, is een besluit per examen; het ontwerp en de risico's staan hierboven. Hetzelfde geldt voor `dfsvc.exe` (ClickOnce), `explorer.exe` en `notepad.exe`: een examen dat die van Windows nodig heeft, kan ze niet als applicatie kiezen. Niet in de lijst, bewust: `rundll32.exe` en de programma's die een studentsessie zelf start (zie hierboven). Of de lijst een sessie van een student echt laat opstarten, is alleen op een VM met handhaving te meten.
 7. **Een applicatie met dezelfde hash als een hulpprogramma.** De generator vergelijkt alleen uitgever, productnaam, bestandsnaam en pad. Een applicatie met een `Hash` die gelijk is aan die van een hulpprogramma wordt niet herkend: die hash is offline niet te vergelijken.

@@ -617,7 +617,7 @@ function Read-RiseAppLockerData {
     $sids = Get-RiseValue $data 'sids' $null
     $tools = Get-RiseValue $data 'toolRules' $null
     $windows = Get-RiseValue $data 'windowsFolder' $null
-    foreach ($required in @(@('sids.everyone', (Get-RiseValue $sids 'everyone' '')), @('sids.administrators', (Get-RiseValue $sids 'administrators' '')), @('windowsFolder.path', (Get-RiseValue $windows 'path' '')), @('toolRules.publisher', (Get-RiseValue $tools 'publisher' '')))) {
+    foreach ($required in @(@('sids.everyone', (Get-RiseValue $sids 'everyone' '')), @('sids.administrators', (Get-RiseValue $sids 'administrators' '')), @('sids.system', (Get-RiseValue $sids 'system' '')), @('windowsFolder.path', (Get-RiseValue $windows 'path' '')), @('toolRules.publisher', (Get-RiseValue $tools 'publisher' '')))) {
         if ([string]::IsNullOrWhiteSpace([string] $required[1])) { throw ('applocker.json: ' + $required[0] + ' ontbreekt.') }
     }
     $mode = [string] (Get-RiseValue $tools 'mode' '')
@@ -661,6 +661,41 @@ function Read-RiseAppLockerData {
             if ($accessibilityIds.ContainsKey($accessibilityId)) { throw "applocker.json: de accessibilityId $accessibilityId staat bij twee hulpprogramma's." }
             $accessibilityIds[$accessibilityId] = $file
         }
+    }
+
+    # Vaste onderdelen (platform): toestemmingsregels die niet van het profiel afhangen, voor Everyone of (account system) alleen voor SYSTEM.
+    $platform = Get-RiseValue $data 'platform' $null
+    $platformExe = @(Get-RiseValue $platform 'exe' @())
+    $platformPackages = @(Get-RiseValue $platform 'packagedApps' @())
+    $platformNames = @{}
+    foreach ($entry in $platformExe) {
+        $file = [string] (Get-RiseValue $entry 'file' '')
+        if ([string]::IsNullOrWhiteSpace($file)) { throw 'applocker.json: een platformprogramma mist file.' }
+        $binaryName = [string] (Get-RiseValue $entry 'binaryName' '')
+        if ([string]::IsNullOrWhiteSpace($binaryName) -or $binaryName -match '[\*\?\\/]') { throw "applocker.json: platform $file heeft geen vaste binaryName (originele bestandsnaam, zonder pad en zonder jokerteken)." }
+        $entryPublisher = [string] (Get-RiseValue $entry 'publisher' '')
+        if ([string]::IsNullOrWhiteSpace($entryPublisher) -or $entryPublisher -match '[\*\?]') { throw "applocker.json: platform $file mist een vaste publisher." }
+        if (@('everyone', 'system') -cnotcontains [string] (Get-RiseValue $entry 'account' '')) { throw "applocker.json: platform $file heeft geen account everyone of system." }
+        if (@($list | Where-Object { ([string] $_.file) -ieq $file }).Count -gt 0) { throw "applocker.json: platform $file is een hulpprogramma dat studenten niet mogen starten." }
+        $overlap = @(Find-RiseAlToolOverlap -Publisher $entryPublisher -Product '*' -Binary $binaryName -ToolPublisher ([string] $tools.publisher) -Tools $list)
+        if ($overlap.Count -gt 0) { throw "applocker.json: platform $file staat ook het hulpprogramma $($overlap[0].file) toe." }
+        if ($platformNames.ContainsKey('exe|' + $binaryName.ToLowerInvariant())) { throw "applocker.json: platform $binaryName staat er twee keer." }
+        $platformNames['exe|' + $binaryName.ToLowerInvariant()] = $true
+    }
+    foreach ($entry in $platformPackages) {
+        $packageName = [string] (Get-RiseValue $entry 'packageName' '')
+        if ([string]::IsNullOrWhiteSpace($packageName) -or $packageName -match '[\*\?]') { throw 'applocker.json: een platformpakket mist een vaste packageName.' }
+        $entryPublisher = [string] (Get-RiseValue $entry 'publisher' '')
+        if ([string]::IsNullOrWhiteSpace($entryPublisher) -or $entryPublisher -match '[\*\?]') { throw "applocker.json: platform $packageName mist een vaste publisher." }
+        if ($platformNames.ContainsKey('appx|' + $packageName.ToLowerInvariant())) { throw "applocker.json: platform $packageName staat er twee keer." }
+        $platformNames['appx|' + $packageName.ToLowerInvariant()] = $true
+    }
+    foreach ($entry in @($platformExe + $platformPackages)) {
+        $name = [string] (Get-RiseValue $entry 'packageName' (Get-RiseValue $entry 'file' ''))
+        $origin = [string] (Get-RiseValue $entry 'origin' '')
+        if ($sourceKeys.Count -gt 0 -and ($origin -eq '' -or $sourceKeys -notcontains $origin)) { throw "applocker.json: platform $name heeft origin '$origin', dat niet in bronnen staat." }
+        $evidence = [string] (Get-RiseValue $entry 'evidence' '')
+        if ($sourceKeys.Count -gt 0 -and $evidenceKinds -cnotcontains $evidence) { throw "applocker.json: platform $name heeft evidence '$evidence'; verwacht gemeten, afgeleid, richtlijn of derde." }
     }
 
     # Mappen onder de map Windows waarin gebruikers kunnen schrijven: uitzonderingen op de toestemmingsregel voor Windows.
@@ -982,10 +1017,11 @@ function Get-RiseAppLockerXml {
     .DESCRIPTION
     Exe: de map Windows voor Everyone (met als uitzondering de hulpprogramma's uit applocker.json, op uitgever en
     originele bestandsnaam, en de mappen onder Windows waarin gebruikers kunnen schrijven, op pad), alles voor beheerders,
-    en een toestemmingsregel per applicatie in -Apps (hash, anders
+    de vaste platformprogramma's (applocker.json, platform), en een toestemmingsregel per applicatie in -Apps (hash, anders
     uitgever, anders het volledige pad) en voor de RISE-shell op hash. De standaardregel voor Program Files ontbreekt.
-    Script en Windows Installer: alleen beheerders. Packaged apps: beheerders en de apps van het profiel; omdat de
-    beheerdersregel er altijd staat is de collectie nooit leeg en geldt voor studenten: alleen wat een regel noemt.
+    Script en Windows Installer: alleen beheerders. Packaged apps: beheerders, de vaste platformpakketten en de apps van
+    het profiel; omdat de beheerdersregel er altijd staat is de collectie nooit leeg en geldt voor studenten: alleen wat
+    een regel noemt.
     DLL-regels staan uit en de handhaving voor services staat uit (geen RuleCollectionExtensions).
     -Apps: objecten met Path en optioneel Hash (SHA-256, AppLocker-hash), Publisher (PublisherName van AppLocker),
     ProductName en BinaryName. Een packaged app heeft PackageName en Publisher. Neem ook de kindprocessen van de
@@ -1117,6 +1153,10 @@ function Get-RiseAppLockerXml {
     foreach ($packaged in @($packagedApps | Sort-Object PackageName, Publisher)) {
         Add-RiseAlRule -Collection $appx -Kind Publisher -Key ('appx/app/' + $packaged.PackageName.ToLowerInvariant() + '/' + $packaged.Publisher.ToLowerInvariant()) -Name ('Profiel: ' + $packaged.PackageName) -Description 'Packaged app van het profiel.' -Sid $everyone -Action Allow -Publisher $packaged.Publisher -Product $packaged.PackageName -Binary '*' -Low '0.0.0.0' -High '*'
     }
+    $platform = Get-RiseValue $data 'platform' $null
+    foreach ($packaged in @(Get-RiseValue $platform 'packagedApps' @())) {
+        Add-RiseAlRule -Collection $appx -Kind Publisher -Key ('appx/platform/' + ([string] $packaged.packageName).ToLowerInvariant()) -Name ('Platform: ' + $packaged.packageName) -Description 'Vast onderdeel van elke studentsessie (applocker.json, platform).' -Sid $everyone -Action Allow -Publisher ([string] $packaged.publisher) -Product ([string] $packaged.packageName) -Binary '*' -Low '0.0.0.0' -High '*'
+    }
 
     # DLL-regels staan uit: applicatiecontrole beoordeelt de DLL's.
     [void] (Add-RiseAlElement -Parent $root -Name 'RuleCollection' -Attributes ([ordered]@{ Type = 'Dll'; EnforcementMode = 'NotConfigured' }))
@@ -1151,6 +1191,12 @@ function Get-RiseAppLockerXml {
     foreach ($folder in $folderExceptionList) { $exceptions += [pscustomobject]@{ Path = [string] $folder.path } }
     Add-RiseAlRule -Collection $exe -Kind Path -Key 'exe/windows' -Name ([string] (Get-RiseValue $data.windowsFolder 'naam' 'Standaardregel: alle bestanden in de map Windows')) -Description 'Everyone mag programma''s in de map Windows starten, behalve de hulpprogramma''s die studenten niet mogen gebruiken en de mappen onder Windows waarin gebruikers kunnen schrijven.' -Sid $everyone -Action Allow -Path ([string] $data.windowsFolder.path) -Exceptions $exceptions
     Add-RiseAlRule -Collection $exe -Kind Path -Key 'exe/administrators' -Name 'Standaardregel: alle bestanden voor beheerders' -Description 'Beheerders mogen alles starten.' -Sid $administrators -Action Allow -Path '*'
+
+    foreach ($entry in @(Get-RiseValue $platform 'exe' @())) {
+        $binary = ([string] $entry.binaryName).ToUpperInvariant()
+        $platformSid = if ([string] $entry.account -ceq 'system') { [string] $data.sids.system } else { $everyone }
+        Add-RiseAlRule -Collection $exe -Kind Publisher -Key ('exe/platform/' + $binary.ToLowerInvariant()) -Name ('Platform: ' + $entry.file) -Description 'Vast onderdeel, op uitgever en originele bestandsnaam (applocker.json, platform).' -Sid $platformSid -Action Allow -Publisher ([string] $entry.publisher) -Product '*' -Binary $binary
+    }
 
     foreach ($app in @($exeApps | Sort-Object Path)) {
         $name = 'Profiel: ' + $app.Leaf

@@ -465,8 +465,8 @@
       },
       {
         "name": "Schedule",
-        "reason": "Taakplanner: de taken RISE First Boot en RISE Boot Canary draaien erdoor (de tweede bij elke opstart).",
-        "source": "image/payload/README.md (Install-FirstBootTask, Install-BootCanaryTask)",
+        "reason": "Taakplanner: de taken RISE First Boot, RISE Boot Canary en RISE Update Guard draaien erdoor (de laatste twee bij elke opstart).",
+        "source": "image/payload/README.md (Install-FirstBootTask, Install-BootCanaryTask, Install-UpdateGuardTask)",
         "evidence": "BRON"
       },
       {

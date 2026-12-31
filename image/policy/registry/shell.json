@@ -67,27 +67,11 @@
     },
     {
       "scope": "nonadmin",
-      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
-      "name": "fInheritInitialProgram",
-      "type": "DWord",
-      "value": 1,
-      "note": "Start a program on connection, per gebruiker (TS_START_PROGRAM_1). Besluit 2, bijlage B; in-box ADMX [BRON]. Werking in AVD met Entra-aanmelding: proef 1. De variant per computer (TS_START_PROGRAM_2) geldt ook voor beheerders: niet gebruikt."
-    },
-    {
-      "scope": "nonadmin",
-      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
-      "name": "InitialProgram",
+      "key": "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+      "name": "Shell",
       "type": "String",
-      "value": "C:\\Program Files\\RISE\\Shell\\RiseShell.exe",
-      "note": "Pad van de RISE-shell: vast pad onder Program Files, waar alleen beheerders kunnen schrijven. Besluit 2; in-box ADMX [BRON]. De shell is gebouwd en start als student onder de gehandhaafde lijst [GEMETEN runs 52459684480 en 52470506762]; in een AVD-sessie niet gemeten."
-    },
-    {
-      "scope": "nonadmin",
-      "key": "SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
-      "name": "WorkDirectory",
-      "type": "String",
-      "value": "C:\\Program Files\\RISE\\Shell",
-      "note": "Werkmap van de RISE-shell. Besluit 2 en bijlage B; in-box ADMX TerminalServer.admx [BRON]."
+      "value": "\"C:\\Program Files\\RISE\\Shell\\RiseShell.exe\"",
+      "note": "De RISE-shell is de shell van de student in plaats van Verkenner: beleid 'Custom User Interface', ADMX WinLogon.admx [BRON]. Tussen aanhalingstekens (spaties), onder Program Files. InitialProgram werkte op Windows 11 niet: aanmelden bleef op 'Welkom' hangen [GEMETEN 31-12-2026]."
     },
     {
       "scope": "nonadmin",

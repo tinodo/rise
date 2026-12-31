@@ -2341,6 +2341,123 @@ function Test-RiseHostUpdatesOff {
     return $true
 }
 
+# De bewaker (taak 'RISE Update Guard', bin\update-guard.ps1): elke dienst en taak van Get-RiseHostUpdateState die niet op Disabled staat, weer uit. Nodig omdat
+# Windows wuauserv na de eerste start weer op Handmatig zet (vermoedelijk WaaSMedic; gemeten op 2026-12-31, ongeveer 11 minuten na het opstarten van een test-VM).
+# Zonder -Apply is het een plan. Op de bouw-VM (state\build-vm.marker) en voor een geslaagde eerste start doet ze niets. Providers (tests): ServiceReader en
+# TaskReader (zie Get-RiseHostUpdateState), Service (de provider van Set-RiseServiceDisabled) en DisableTask (param($Path, $Name)). Wat Windows niet laat
+# uitzetten (beschermde diensten en taken), komt in Failed; de probe-check hostUpdatesOff meldt het dan.
+function Invoke-RiseUpdateGuard {
+    [CmdletBinding()]
+    param([switch] $Apply, [AllowNull()][hashtable] $Providers)
+    $changed = New-Object System.Collections.Generic.List[string]
+    $failed = New-Object System.Collections.Generic.List[string]
+    $skipped = ''
+    if (Test-RiseBuildMarker) { $skipped = 'build-vm' }
+    elseif (([string] (Get-RisePropertyValue (Read-RiseJsonSafe -Path (Get-RisePath -Name FirstBootFile)) 'result')) -cne 'success') { $skipped = 'first-boot-incomplete' }
+    if ($skipped) { return [pscustomobject]@{ Skipped = $skipped; Changed = [string[]] @(); Failed = [string[]] @() } }
+
+    $readers = @{}
+    $serviceProvider = $null
+    $disableTask = { param($Path, $Name) [void] (Disable-ScheduledTask -TaskPath $Path -TaskName $Name -ErrorAction Stop) }
+    if ($null -ne $Providers) {
+        foreach ($key in 'ServiceReader', 'TaskReader') {
+            if ($Providers.ContainsKey($key)) { $readers[$key] = $Providers[$key] }
+        }
+        if ($Providers.ContainsKey('Service')) { $serviceProvider = $Providers['Service'] }
+        if ($Providers.ContainsKey('DisableTask')) { $disableTask = $Providers['DisableTask'] }
+    }
+    $state = Get-RiseHostUpdateState @readers
+    foreach ($service in $state.Services) {
+        if ($service.StartType -ieq 'Disabled') { continue }
+        $result = Set-RiseServiceDisabled -Name $service.Name -Apply:$Apply -Provider $serviceProvider
+        $line = 'dienst ' + $service.Name + ' (' + $result.Before + ')'
+        if ($result.Ok) { [void] $changed.Add($line) }
+        elseif ($result.Failure) { [void] $failed.Add($line + ' is nu ' + $result.After + ' (' + $result.Failure + ')') }
+        else { [void] $failed.Add($line + ' is nu ' + $result.After) }
+    }
+    foreach ($task in $state.Tasks) {
+        if ($task.State -ieq 'Disabled') { continue }
+        $line = 'taak ' + $task.Name + ' (' + $task.State + ')'
+        if (-not $Apply) { [void] $changed.Add($line); continue }
+        $cut = $task.Name.LastIndexOf('\') + 1
+        try {
+            & $disableTask $task.Name.Substring(0, $cut) $task.Name.Substring($cut)
+            [void] $changed.Add($line)
+        }
+        catch {
+            [void] $failed.Add($line + ': ' + (ConvertTo-RiseAscii -Text $_.Exception.Message -MaxLength 200))
+        }
+    }
+    return [pscustomobject]@{ Skipped = ''; Changed = [string[]] $changed.ToArray(); Failed = [string[]] $failed.ToArray() }
+}
+
+# De taak 'RISE Update Guard': als SYSTEM update-guard.ps1 -Apply, bij het opstarten (en daarna elk kwartier) en zodra het opstarttype van Windows Update, de
+# Update Orchestrator of Edge Update verandert (Service Control Manager, gebeurtenis 7040; param4 is de naam van de dienst). Queue: de wijziging van de bewaker
+# zelf geeft weer een 7040, en die volgende ronde vindt dan niets meer te doen.
+function New-RiseUpdateGuardTaskXml {
+    [CmdletBinding()]
+    param(
+        [string] $ScriptPath = 'C:\RISE\bin\update-guard.ps1',
+        [string] $PowerShellPath
+    )
+    if (-not $PowerShellPath) {
+        $windows = $env:SystemRoot
+        if ([string]::IsNullOrEmpty($windows)) { $windows = 'C:\Windows' }
+        $PowerShellPath = Join-Path $windows 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    }
+    $arguments = New-RiseScriptCommandLine -ScriptPath $ScriptPath -ScriptArguments '-Apply'
+    $watched = @('wuauserv', 'UsoSvc', 'edgeupdate', 'edgeupdatem' | ForEach-Object { "Data[@Name='param4']='$_'" }) -join ' or '
+    $query = '<QueryList><Query Id="0" Path="System"><Select Path="System">*[System[Provider[@Name=''Service Control Manager''] and EventID=7040]] and *[EventData[' + $watched + ']]</Select></Query></QueryList>'
+    $lines = @(
+        '<?xml version="1.0" encoding="UTF-16"?>',
+        '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+        '  <RegistrationInfo>',
+        '    <Description>RISE: de host doet geen updates. Zet de diensten en taken van Windows Update, Edge Update en de Office-updates weer uit als Windows ze aanzet.</Description>',
+        '  </RegistrationInfo>',
+        '  <Triggers>',
+        '    <BootTrigger>',
+        '      <Enabled>true</Enabled>',
+        '      <Repetition>',
+        '        <Interval>PT15M</Interval>',
+        '        <StopAtDurationEnd>false</StopAtDurationEnd>',
+        '      </Repetition>',
+        '      <Delay>PT1M</Delay>',
+        '    </BootTrigger>',
+        '    <EventTrigger>',
+        '      <Enabled>true</Enabled>',
+        ('      <Subscription>' + [System.Security.SecurityElement]::Escape($query) + '</Subscription>'),
+        '    </EventTrigger>',
+        '  </Triggers>',
+        '  <Principals>',
+        '    <Principal id="Author">',
+        '      <UserId>S-1-5-18</UserId>',
+        '      <RunLevel>HighestAvailable</RunLevel>',
+        '    </Principal>',
+        '  </Principals>',
+        '  <Settings>',
+        '    <MultipleInstancesPolicy>Queue</MultipleInstancesPolicy>',
+        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>',
+        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>',
+        '    <AllowHardTerminate>true</AllowHardTerminate>',
+        '    <StartWhenAvailable>true</StartWhenAvailable>',
+        '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>',
+        '    <AllowStartOnDemand>true</AllowStartOnDemand>',
+        '    <Enabled>true</Enabled>',
+        '    <Hidden>false</Hidden>',
+        '    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>',
+        '    <Priority>7</Priority>',
+        '  </Settings>',
+        '  <Actions Context="Author">',
+        '    <Exec>',
+        ('      <Command>' + [System.Security.SecurityElement]::Escape($PowerShellPath) + '</Command>'),
+        ('      <Arguments>' + [System.Security.SecurityElement]::Escape($arguments) + '</Arguments>'),
+        '    </Exec>',
+        '  </Actions>',
+        '</Task>'
+    )
+    return ($lines -join "`r`n")
+}
+
 #endregion
 
 $script:RiseChecks = @(
