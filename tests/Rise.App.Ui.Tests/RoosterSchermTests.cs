@@ -35,7 +35,7 @@ public sealed class RoosterSchermTests : UiTestBasis
 
         Knop(cut, "Examen annuleren").Click();
         Assert.IsTrue(cut.Markup.Contains("Dit examen annuleren?", StringComparison.Ordinal), "Geen vraag om bevestiging.");
-        Knop(cut, "Ja, examen annuleren").Click();
+        Knop(cut, "Ja, annuleren").Click();
 
         cut.WaitForState(() => cut.FindAll(".rise-melding[role=status]").Count > 0);
         Assert.IsTrue(cut.FindAll("fluent-button").All(b => b.TextContent.Trim() != "Examen annuleren"), "Een geannuleerd examen kun je niet nog eens annuleren.");
@@ -81,7 +81,7 @@ public sealed class RoosterSchermTests : UiTestBasis
         var regels = cut.FindAll("table.rise-tabel tbody tr").Count;
         Assert.AreEqual(0, cut.FindAll("tr[data-fout]").Count, "Het voorbeeld hoort foutloos te zijn.");
 
-        cut.FindAll("fluent-button").First(b => b.TextContent.Trim().StartsWith("Importeer", StringComparison.Ordinal)).Click();
+        cut.FindAll("fluent-button").First(b => b.TextContent.Contains("importeren als concept", StringComparison.Ordinal)).Click();
 
         cut.WaitForState(() => cut.FindAll(".rise-melding[role=status]").Count > 0);
         Assert.IsTrue(Melding(cut).Contains(regels.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal), Melding(cut));

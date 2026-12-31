@@ -189,8 +189,6 @@ a { color: var(--colorBrandForegroundLink, #006783); }
 .rise-schuif { position: relative; overflow-x: auto; }
 .rise-schuif:focus-visible { outline: 2px solid var(--colorStrokeFocus2, #005a70); outline-offset: 2px; }
 
-.rise-voetnoten { list-style: none; margin: 16px 0 0; padding: 0; display: grid; gap: 4px; font: 400 12px/16px var(--fontFamilyBase, system-ui); color: var(--colorNeutralForeground2, #424242); }
-
 .rise-lijst { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
 .rise-lijst--ringen li { display: flex; align-items: center; gap: 12px; }
 .rise-lijst__naam { min-width: 160px; font-weight: 600; }

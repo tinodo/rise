@@ -25,15 +25,6 @@
 <Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
     @if (Waarde is { } overzicht)
     {
-        <p class="rise-toelichting">
-            @T["Rooster_Raming_Toelichting"]
-            @if (!overzicht.Examens.Any(e => e.Bewijs == BewijsStand.Bewezen))
-            {
-                @(" ")
-                @T["Rooster_NogNietsBewezen"]
-            }
-        </p>
-
         <div class="rise-kolommen">
             <div class="rise-kolom">
                 <FluentCard Class="rise-paneel">

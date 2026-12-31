@@ -49,25 +49,14 @@ public sealed class AgendaPaginaTests : UiTestBasis
         Assert.AreEqual("0", Kpi(cut, "beschikbaar"));
         Assert.AreEqual("+260", Kpi(cut, "voorwaardelijk"));
         var tekst = Tekst(cut);
-        StringAssert.Contains(tekst, "Vraag, 09:00 tot 12:00");
+        StringAssert.Contains(tekst, "Nodig van 09:00 tot 12:00");
         StringAssert.Contains(tekst, "Statistiek 1 630, Wiskunde B 252");
         StringAssert.Contains(tekst, "West 380 + Noord 340");
-        StringAssert.Contains(tekst, "de vraag is groter dan het aanbod");
-        StringAssert.Contains(tekst, "Naar schatting 98 beschikbaar als Zweden is aangewezen en bewezen én het quotum met minstens 120 vCPU is verhoogd");
-        StringAssert.Contains(tekst, "Adressen en quotum in Netwerk West. West levert 380 van de 720; Noord 340.");
-        StringAssert.Contains(tekst, "Zonder GPU samen 882");
-        StringAssert.Contains(tekst, "bijgewerkt 11:02:20 (± 1 min oud)");
-    }
-
-    [TestMethod]
-    public void Aanbod_is_een_raming_en_voorwaardelijk_aanbod_staat_er_apart_bij()
-    {
-        Opzet((tijd, _) => Voorbeeld.Ok(tijd.GetUtcNow().AddSeconds(-20)));
-
-        var tekst = Tekst(Render<Agenda>());
-
-        StringAssert.Contains(tekst, "blijft een raming");
-        StringAssert.Contains(tekst, "Voorwaardelijk aanbod telt nooit mee in \"nu beschikbaar\"");
+        StringAssert.Contains(tekst, "er is meer nodig dan beschikbaar is");
+        StringAssert.Contains(tekst, "Ongeveer 98 extra als Zweden is vrijgegeven en getest en de Azure-limiet met minstens 120 vCPU is verhoogd");
+        StringAssert.Contains(tekst, "IP-adressen en Azure-limiet in netwerk West. Dit netwerk levert 380 van de 720; Noord 340.");
+        StringAssert.Contains(tekst, "Totaal zonder GPU 882");
+        StringAssert.Contains(tekst, "bijgewerkt 11:02:20 (ongeveer 1 min geleden)");
     }
 
     [TestMethod]
@@ -90,9 +79,9 @@ public sealed class AgendaPaginaTests : UiTestBasis
         Assert.AreEqual("?", Kpi(cut, "beschikbaar"));
         Assert.AreEqual("?", Kpi(cut, "voorwaardelijk"));
         var tekst = Tekst(cut);
-        StringAssert.Contains(tekst, "Onbekend: geen verse gegevens. Laatste waarde van 11:02:20.");
-        StringAssert.Contains(tekst, "Geen verse gegevens van de engine.");
-        Assert.AreEqual(0, cut.FindAll(".rise-weer, .rise-kolommen, .rise-tabel, .rise-voetnoten").Count, "Grafiek, panelen en tabel horen bij verouderde gegevens niet te staan.");
+        StringAssert.Contains(tekst, "Onbekend: geen recente gegevens. Laatste waarde van 11:02:20.");
+        StringAssert.Contains(tekst, "Er zijn geen recente gegevens, dit zijn oude waarden van 11:02:20. De getallen zijn daarom verborgen.");
+        Assert.AreEqual(0, cut.FindAll(".rise-weer, .rise-kolommen, .rise-tabel").Count, "Grafiek, panelen en tabel horen bij verouderde gegevens niet te staan.");
         foreach (var afgeleid in new[] { "882", "720", "630", "252", "380", "340", "260", "98 vrij", "Statistiek", "Wiskunde", "Zweden", "West", "Noord", "vCPU" })
         {
             Assert.IsFalse(tekst.Contains(afgeleid, StringComparison.Ordinal), $"Verouderde gegevens tonen nog '{afgeleid}'.");
@@ -168,7 +157,7 @@ public sealed class AgendaPaginaTests : UiTestBasis
 
         var tekst = Tekst(Render<Agenda>());
 
-        StringAssert.Contains(tekst, "Naar schatting 98 beschikbaar als Noord is bewezen én Zweden is aangewezen en bewezen én het quotum van Zweden met minstens 120 vCPU is verhoogd");
+        StringAssert.Contains(tekst, "Ongeveer 98 extra als Noord is getest en Zweden is vrijgegeven en getest en de Azure-limiet van Zweden met minstens 120 vCPU is verhoogd");
     }
 
     [TestMethod]
@@ -181,7 +170,7 @@ public sealed class AgendaPaginaTests : UiTestBasis
 
         var tekst = Tekst(Render<Agenda>());
 
-        StringAssert.Contains(tekst, "vrij in een soort plekken; tekort van 162 in een andere soort");
+        StringAssert.Contains(tekst, "nog vrij, maar 162 te weinig van een ander soort pc");
     }
 
     [TestMethod]
@@ -192,15 +181,15 @@ public sealed class AgendaPaginaTests : UiTestBasis
 
         var tekst = Tekst(Render<Agenda>());
 
-        StringAssert.Contains(tekst, "Voor GPU-plekken bepaalt de pool het aanbod, niet een netwerk.");
-        Assert.IsFalse(tekst.Contains("in Netwerk West", StringComparison.Ordinal));
+        StringAssert.Contains(tekst, "Het aantal GPU-pc's hangt af van de GPU-pool, niet van een netwerk.");
+        Assert.IsFalse(tekst.Contains("in netwerk West", StringComparison.Ordinal));
     }
 
     [TestMethod]
-    [DataRow("zonder-gpu", "Aanbod op bewezen netwerken", "aanbod op bewezen netwerken", true, false)]
-    [DataRow("met-gpu", "Boekbare GPU-plekken", "boekbare GPU-plekken (pool, zonder buffer)", false, true)]
-    [DataRow("alles", "Aanbod: bewezen netwerken en GPU-pool", "aanbod: bewezen netwerken en GPU-pool", true, true)]
-    public void Aanbod_heet_per_soort_plekken_anders_zodat_gpu_uit_de_pool_niet_voor_een_netwerk_doorgaat(string profiel, string naam, string legenda, bool netwerkVoetnoot, bool gpuVoetnoot)
+    [DataRow("zonder-gpu", "Capaciteit", "capaciteit")]
+    [DataRow("met-gpu", "GPU-capaciteit", "GPU-capaciteit (zonder reserve)")]
+    [DataRow("alles", "Capaciteit totaal", "capaciteit totaal")]
+    public void Aanbod_heet_per_soort_plekken_anders_zodat_gpu_uit_de_pool_niet_voor_een_netwerk_doorgaat(string profiel, string naam, string legenda)
     {
         Opzet((t, vraag) => Voorbeeld.Ok(t.GetUtcNow().AddSeconds(-10), filter: vraag.Filter));
         Services.GetRequiredService<NavigationManager>().NavigateTo("/agenda?profiel=" + profiel);
@@ -210,9 +199,6 @@ public sealed class AgendaPaginaTests : UiTestBasis
         Assert.AreEqual(naam, cut.Find("[data-kpi=aanbod]").ParentElement!.QuerySelector(".rise-kpi__label")!.ChildNodes[0].TextContent.Trim());
         Assert.AreEqual(legenda, cut.Find(".rise-weer__legenda span:nth-child(2)").TextContent.Trim());
         Assert.AreEqual(naam, cut.FindAll(".rise-weer__tabel thead th")[2].TextContent.Trim());
-        var voetnoot = cut.Find(".rise-voetnoten li").TextContent;
-        Assert.AreEqual(netwerkVoetnoot, voetnoot.Contains("De proef per netwerk bewijst het pad", StringComparison.Ordinal));
-        Assert.AreEqual(gpuVoetnoot, voetnoot.Contains("GPU-plekken komen uit de pool van het examenprofiel", StringComparison.Ordinal));
     }
 
     [TestMethod]
@@ -226,7 +212,7 @@ public sealed class AgendaPaginaTests : UiTestBasis
         kapot = true;
         tijd.Verstrijk(TimeSpan.FromSeconds(5));
 
-        cut.WaitForAssertion(() => StringAssert.Contains(Tekst(cut), "De agenda kon niet worden ververst. Probeer het zo opnieuw."));
+        cut.WaitForAssertion(() => StringAssert.Contains(Tekst(cut), "De agenda kon niet worden vernieuwd. Probeer het zo opnieuw."));
         Assert.IsFalse(Tekst(cut).Contains("De server is niet bereikbaar", StringComparison.Ordinal), "Een fout in de pagina zelf is geen onbereikbare server.");
         Assert.AreEqual("882", Kpi(cut, "vraag"));
     }
@@ -241,7 +227,7 @@ public sealed class AgendaPaginaTests : UiTestBasis
         var cut = Render<Agenda>();
 
         Assert.AreEqual("882", Kpi(cut, "vraag"));
-        StringAssert.Contains(Tekst(cut), "(± 1 min oud)");
+        StringAssert.Contains(Tekst(cut), "(ongeveer 1 min geleden)");
     }
 
     [TestMethod]
@@ -254,7 +240,7 @@ public sealed class AgendaPaginaTests : UiTestBasis
         Assert.AreEqual(0, cut.FindAll("[data-kpi]").Count);
         var tekst = Tekst(cut);
         StringAssert.Contains(tekst, "Geen toegang");
-        StringAssert.Contains(tekst, "Je hebt hiervoor geen rol. Vraag het aan Security en privacy.");
+        StringAssert.Contains(tekst, "Je hebt hiervoor geen rechten. Vraag ze aan bij Security en privacy.");
         Assert.IsFalse(tekst.Contains("882", StringComparison.Ordinal));
     }
 
@@ -266,8 +252,8 @@ public sealed class AgendaPaginaTests : UiTestBasis
         var cut = Render<Agenda>();
 
         Assert.AreEqual(0, cut.FindAll("[data-kpi]").Count);
-        StringAssert.Contains(Tekst(cut), "Aanmelden nodig");
-        StringAssert.Contains(Tekst(cut), "Meld je aan met je account van de eigen organisatie.");
+        StringAssert.Contains(Tekst(cut), "Log eerst in");
+        StringAssert.Contains(Tekst(cut), "Log in met het account van je organisatie.");
     }
 
     [TestMethod]
@@ -300,7 +286,7 @@ public sealed class AgendaPaginaTests : UiTestBasis
         kapot = true;
         tijd.Verstrijk(TimeSpan.FromSeconds(5));
 
-        cut.WaitForAssertion(() => StringAssert.Contains(Tekst(cut), "Verversen lukt niet"));
+        cut.WaitForAssertion(() => StringAssert.Contains(Tekst(cut), "Vernieuwen lukt niet"));
         Assert.AreEqual("882", Kpi(cut, "vraag"));
     }
 
@@ -312,8 +298,8 @@ public sealed class AgendaPaginaTests : UiTestBasis
         var cut = Render<Agenda>();
 
         Assert.AreEqual(0, cut.FindAll("[data-kpi]").Count);
-        StringAssert.Contains(Tekst(cut), "Verversen lukt niet");
-        StringAssert.Contains(Tekst(cut), "Er zijn nog geen gegevens van de engine.");
+        StringAssert.Contains(Tekst(cut), "Vernieuwen lukt niet");
+        StringAssert.Contains(Tekst(cut), "Er zijn nog geen gegevens.");
     }
 
     [TestMethod]
@@ -329,8 +315,7 @@ public sealed class AgendaPaginaTests : UiTestBasis
         Assert.AreEqual(0, cut.FindAll("[data-kpi]").Count);
         var tekst = Tekst(cut);
         StringAssert.Contains(tekst, "Onbekend");
-        StringAssert.Contains(tekst, "De schemaversie van de engine (2) is niet bekend.");
-        StringAssert.Contains(tekst, "liever niets dan een verkeerd getal");
+        StringAssert.Contains(tekst, "De gegevens hebben een onbekende versie (2).");
     }
 
     [TestMethod]

@@ -37,10 +37,10 @@ public sealed class OntwerpPaginaTests : UiTestBasis
 
         cut.WaitForAssertion(() => Assert.AreEqual(1, LiveKaart(cut).QuerySelectorAll(".rise-ring").Length));
         var ring = LiveKaart(cut).QuerySelector(".rise-ring")!;
-        Assert.AreEqual("Verwachting 91,4 procent, doel 99,5 procent, onder doel, raming", ring.GetAttribute("aria-label"));
+        Assert.AreEqual("Kans 91,4%, gewenst 99,5%, risico (schatting)", ring.GetAttribute("aria-label"));
         Assert.AreEqual("91,4", ring.QuerySelector(".rise-ring__getal")!.TextContent);
-        Assert.AreEqual("% (raming)", LiveKaart(cut).QuerySelector(".rise-ring__raming")!.TextContent);
-        Assert.AreEqual("Onder doel", LiveKaart(cut).QuerySelector(".rise-status__woord")!.TextContent);
+        Assert.AreEqual("% (schatting)", LiveKaart(cut).QuerySelector(".rise-ring__raming")!.TextContent);
+        Assert.AreEqual("Risico", LiveKaart(cut).QuerySelector(".rise-status__woord")!.TextContent);
         Assert.AreEqual(1, LiveKaart(cut).QuerySelectorAll(".rise-ring__doel").Length, "Het doel staat als streepje op de ring.");
     }
 
@@ -56,7 +56,7 @@ public sealed class OntwerpPaginaTests : UiTestBasis
         tijd.Verstrijk(TimeSpan.FromSeconds(5));
 
         cut.WaitForAssertion(() => Assert.AreEqual("?", LiveKaart(cut).QuerySelector(".rise-ring__getal")!.TextContent));
-        Assert.AreEqual("Geen verwachting: onbekend", LiveKaart(cut).QuerySelector(".rise-ring")!.GetAttribute("aria-label"));
+        Assert.AreEqual("Kans niet bekend: onbekend", LiveKaart(cut).QuerySelector(".rise-ring")!.GetAttribute("aria-label"));
         Assert.AreEqual(0, LiveKaart(cut).QuerySelectorAll(".rise-ring__raming").Length);
     }
 
@@ -99,7 +99,7 @@ public sealed class OntwerpPaginaTests : UiTestBasis
         var cut = Render<Ontwerp>();
 
         var woorden = cut.FindAll(".rise-paneel")[0].QuerySelectorAll(".rise-status__woord").Select(w => w.TextContent).ToArray();
-        CollectionAssert.AreEqual(new[] { "Op doel", "Onder doel", "Voorwaarde ontbreekt", "Onhaalbaar", "Onbekend" }, woorden);
+        CollectionAssert.AreEqual(new[] { "In orde", "Risico", "Nog niet compleet", "Niet haalbaar", "Onbekend" }, woorden);
         Assert.AreEqual(1, cut.FindAll(".rise-groen").Count, "Alleen het bewezen voorbeeld is groen.");
     }
 }
