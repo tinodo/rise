@@ -499,4 +499,5 @@ Invoke-ImageTest -Name 'De secties: een deel dat niet te lezen is, is NIET gemet
     Assert-Equal '' (Get-LayersStatusText -Layers $null) 'zonder lagen geen zin'
 }
 
+Remove-Item -LiteralPath (New-Session).WorkDirectory -Recurse -Force -ErrorAction SilentlyContinue
 Write-TestSummary

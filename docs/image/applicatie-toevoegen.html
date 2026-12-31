@@ -24,7 +24,7 @@
 
 <main class="wrap">
 <h1>Een applicatie toevoegen</h1>
-<p class="lead">Niet elke instelling gebruikt dezelfde applicaties. MATLAB is een voorbeeld: veel gebruikt, maar niet overal. Een instelling voegt zelf een applicatie aan het <a href="index.html">examenimage</a> toe met een pakket. De pipeline maakt de regels en weigert een pakket dat de beveiliging zou verzwakken. Dit is hoe het werkt volgens het ontwerp en de code. Het is in Azure gebouwd en gemeten met twee pakketten: het voorbeeldpakket <code>rise-testapp</code> (versie 2026.12.12) en Office (<code>rise-office</code>, versie 2026.12.13) [GEMETEN run 52459684480 en 52470506762]; samen staan ze in de referentiebouw, versie 2026.12.17, de aanbevolen versie [GEMETEN run 52798503683]. MATLAB is niet gemeten: er is geen licentie, dus er is alleen het beschreven voorbeeld.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup><sup class="ref"><a href="#b-code-image">[code-image]</a></sup><sup class="ref"><a href="#b-meting-azure">[meting-azure]</a></sup></p>
+<p class="lead">Niet elke instelling gebruikt dezelfde applicaties. MATLAB is een voorbeeld: veel gebruikt, maar niet overal. Een instelling voegt zelf een applicatie aan het <a href="index.html">examenimage</a> toe met een pakket. De pipeline maakt de regels en weigert een pakket dat de beveiliging zou verzwakken. Dit is hoe het werkt volgens het ontwerp en de code. Het is in Azure gebouwd en gemeten met twee pakketten: het voorbeeldpakket <code>rise-testapp</code> (versie 2026.12.12) en Office (<code>rise-office</code>, versie 2026.12.13) [GEMETEN run 52459684480 en 52470506762]; samen staan ze in de referentiebouw; de aanbevolen versie daarvan is 2026.12.18 [GEMETEN run 52903238650]. MATLAB is niet gemeten: er is geen licentie, dus er is alleen het beschreven voorbeeld.<sup class="ref"><a href="#b-ontwerp-image">[ontwerp-image]</a></sup><sup class="ref"><a href="#b-code-image">[code-image]</a></sup><sup class="ref"><a href="#b-meting-azure">[meting-azure]</a></sup></p>
 
 <div class="kort">
 <h2>Kort antwoord</h2>
@@ -127,7 +127,7 @@
 </ul>
 
 <h3 id="office-bouwen">Een bouw met Office proberen</h3>
-<p>Er zijn twee configuraties voor een bouw met Office: <code>image/config/rise-smoke-office-audit.json</code> (applicatiecontrole in audit, de verbodsbasis gehandhaafd; deze eerst, want ze laat zien welke bestanden en kindprocessen nog een regel nodig hebben) en <code>image/config/rise-smoke-enforced-office.json</code> (alles gehandhaafd). Beide noemen <code>rise-testapp</code> en <code>rise-office</code> en hebben een bouwtijd van 180 minuten in plaats van 120, omdat de installatie van Office tot 80 minuten mag duren. Het testprofiel van de pijplijn neemt Word, Excel en PowerPoint over uit de startbestanden van het pakket. Beide zijn gedraaid: de auditbouw (run 52445160859) en de gehandhaafde bouw (run 52470506762, versie 2026.12.13: alles groen, 57,3 minuten, geschat EUR 0,70) [GEMETEN]. De referentiebouw <code>image/config/rise-exam-reference.json</code> neemt Office ook mee, met Windows Update, NVMe en twee regio’s: versie 2026.12.17, alles groen in 67,4 minuten, geschat EUR 0,74 [GEMETEN run 52798503683].</p>
+<p>Er zijn twee configuraties voor een bouw met Office: <code>image/config/rise-smoke-office-audit.json</code> (applicatiecontrole in audit, de verbodsbasis gehandhaafd; deze eerst, want ze laat zien welke bestanden en kindprocessen nog een regel nodig hebben) en <code>image/config/rise-smoke-enforced-office.json</code> (alles gehandhaafd). Beide noemen <code>rise-testapp</code> en <code>rise-office</code> en hebben een bouwtijd van 180 minuten in plaats van 120, omdat de installatie van Office tot 80 minuten mag duren. Het testprofiel van de pijplijn neemt Word, Excel en PowerPoint over uit de startbestanden van het pakket. Beide zijn gedraaid: de auditbouw (run 52445160859) en de gehandhaafde bouw (run 52470506762, versie 2026.12.13: alles groen, 57,3 minuten, geschat EUR 0,70) [GEMETEN]. De referentiebouw <code>image/config/rise-exam-reference.json</code> neemt Office ook mee, met Windows Update, NVMe en twee regio’s: versie 2026.12.17, alles groen, de bouw duurde 67,4 minuten, geschat EUR 0,74 [GEMETEN run 52798503683].</p>
 
 <h3 id="office-onbekend">Wat nog niet gemeten is</h3>
 <ul>
@@ -163,12 +163,12 @@
 <ul class="bronnen">
 <li id="b-ontwerp-image">Ontwerp van het veilige examenimage (projectdocument, versie 1.1 van 21 december 2026): <span>het pakket</span>, <span>wat de pipeline weigert</span> en <span>MATLAB als voorbeeld</span>.</li>
 <li id="b-code-image">Code en tests van het examenimage: de map <code>image</code> in de repository van RISE, met <code>image/packs</code>, <code>image/tools</code> en <code>image/policy</code>.</li>
-<li id="b-meting-azure">Metingen op VM’s in Azure op 29 en 30 december 2026: de samenvattingen van de bouwruns van de pipeline (GitHub Actions, workflow <code>image-build.yml</code>; de nummers staan bij de metingen).</li>
+<li id="b-meting-azure">Metingen op VM’s in Azure op 29 tot en met 31 december 2026: de samenvattingen van de bouwruns van de pipeline (GitHub Actions, workflow <code>image-build.yml</code>; de nummers staan bij de metingen).</li>
 </ul>
 </main>
 
 <footer>
-<p>Laatst bijgewerkt op 30 december 2026.</p>
+<p>Laatst bijgewerkt op 31 december 2026.</p>
 </footer>
 </body>
 </html>
