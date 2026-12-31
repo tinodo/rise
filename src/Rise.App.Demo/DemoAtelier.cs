@@ -63,9 +63,9 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
         var stand = Stand(nu);
         var atelier = stand.Atelier;
         var versies = atelier.Versies;
+        // Een nieuw profiel vraagt om akkoorden voordat er een examen op staat.
         var komende = atelier.Profielen
             .Select(p => (Profiel: p, Examens: atelier.Komende(p.Id).ToList()))
-            // Een nieuw profiel vraagt om akkoorden voordat er een examen op staat.
             .Where(p => p.Examens.Count > 0 || p.Profiel.Aangemaakt is not null)
             .OrderBy(p => atelier.Vriesdatum(p.Profiel.Id) ?? DateOnly.MaxValue)
             .ThenBy(p => p.Profiel.Naam, StringComparer.Ordinal)
