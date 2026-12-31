@@ -16,12 +16,12 @@ on:
           - uitrollen
           - opruimen
       toegang:
-        description: 'Wie de demo mag openen. alleen-genodigden: wie in de portal is uitgenodigd met de rol rise_demo (GitHub).'
+        description: 'Wie de demo mag openen. entra: wie inlogt met Entra ID (elk Microsoft-account). openbaar: iedereen met het adres.'
         required: true
-        default: alleen-genodigden
+        default: entra
         type: choice
         options:
-          - alleen-genodigden
+          - entra
           - openbaar
 
 permissions:
@@ -156,7 +156,7 @@ jobs:
             code=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 30 "https://${RISE_APP_ADRES}/api/health" || true)
             echo "poging ${poging}: ${code}"
             case "${RISE_APP_TOEGANG}:${code}" in
-              openbaar:200 | alleen-genodigden:302 | alleen-genodigden:401)
+              openbaar:200 | entra:302 | entra:401)
                 echo 'De demo antwoordt zoals verwacht. Het adres staat in de portal.' >> "$GITHUB_STEP_SUMMARY"
                 exit 0
                 ;;
