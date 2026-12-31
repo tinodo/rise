@@ -1013,7 +1013,9 @@ Invoke-RiseTest -Name 'Proof: Nederlandse tekst bevat de verboden woorden niet' 
         'deploy\proofs\Invoke-ImageRegionsProof.ps1',
         '.github\workflows\proof-image-regions.yml',
         'deploy\network\New-RiseExamNetwork.ps1',
-        '.github\workflows\exam-network.yml'
+        '.github\workflows\exam-network.yml',
+        'deploy\app\static-web-app.bicep',
+        '.github\workflows\app-demo.yml'
     )) {
         $text = [System.IO.File]::ReadAllText((Join-Path $script:Repository $file))
         Assert-True -Condition ($text -notmatch '(?i)\bdus\b|bovendien|verlopen') `

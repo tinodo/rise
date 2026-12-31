@@ -54,17 +54,18 @@ Controles in GitHub, geen ervan raakt Azure. `codeql.yml` bouwt en scant de engi
 
 ## De app
 
-Rond de engine komt een webapp om examens te plannen, te volgen en te beheren. Er zijn vijf onderdelen: het Rooster (examens invoeren of importeren, zien wat actie vraagt, wat-als), Capaciteit (vraag tegen aanbod per uur, netwerken, netwerkverzoek, quotum), de Regiekamer (wat er nu gebeurt, de examenzaal met plekken, besluiten, toezicht per groep, een muurbeeld, een zakcockpit voor de telefoon en de examenmap), het Atelier (examenprofielen, imageversies met de akkoorden die ze nodig hebben, apps en licentieaantallen, de proefzitting en aanvragen) en Mijn examen (wat de student ziet: de toestand, de tijd, de plek, de knop om te verbinden en wat er gebeurt als zijn bureaublad vervangen wordt). Een versie aanvragen of goedkeuren in het Atelier bouwt nog geen image; dat doet de imagepijplijn. De app draait lokaal op een nagespeelde gegevensstroom en verzonnen voorbeeldgegevens (`src\Rise.App.Host.Dev\Fixtures`, `src\Rise.App.Demo`). Ze doet niets in Azure, gebruikt geen Azure SDK (de architectuurtest bewaakt dat), kent nog geen aanmelding met Entra (de ontwikkelhost geeft een vaste ontwikkelaar met een rol) en schrijft niets naar de engine: wat je in de app doet, verandert alleen de voorbeeldgegevens in het geheugen.
+Rond de engine komt een webapp om examens te plannen, te volgen en te beheren. Er zijn vijf onderdelen: het Rooster (examens invoeren of importeren, zien wat actie vraagt, wat-als), Capaciteit (vraag tegen aanbod per uur, netwerken, netwerkverzoek, quotum), de Regiekamer (wat er nu gebeurt, de examenzaal met plekken, besluiten, toezicht per groep, een muurbeeld, een zakcockpit voor de telefoon en de examenmap), het Atelier (examenprofielen, imageversies met de akkoorden die ze nodig hebben, apps en licentieaantallen, de proefzitting en aanvragen) en Mijn examen (wat de student ziet: de toestand, de tijd, de plek, de knop om te verbinden en wat er gebeurt als zijn bureaublad vervangen wordt). Een versie aanvragen of goedkeuren in het Atelier bouwt nog geen image; dat doet de imagepijplijn. De app draait lokaal of als demo in Azure op een nagespeelde gegevensstroom en verzonnen voorbeeldgegevens (`src\Rise.App.Host.Dev\Fixtures`, `src\Rise.App.Demo`). Ze doet niets met je Azure-omgeving, gebruikt geen Azure SDK (de architectuurtest bewaakt dat), kent nog geen aanmelding met Entra (de host geeft een vaste ontwikkelaar met een rol) en schrijft niets naar de engine: wat je in de app doet, verandert alleen de voorbeeldgegevens in het geheugen.
 
 | Map | Inhoud |
 |---|---|
 | `src\Rise.App.Contracts` | De afspraken met de engine en de browser: de feed van schemaversie 1 (met `schemas\engine-feed-v1.schema.json`, door een test vergeleken met de code) en de antwoorden van de API. De app leest de feed streng: een ontbrekend verplicht veld, een getal of een onbekende code waar een code hoort geeft "geen gegevens" in plaats van een gok. |
 | `src\Rise.App.Domain` | De rekenkern zonder Azure: de agenda, de negens van de verwachtingsring, de statustaal, het bewijs in drie lagen en het tijdsbudget van een besluit. |
-| `src\Rise.App.Api` | De eindpunten als gewone C#: beleid per eindpunt, snelheidsbegrenzing, beveiligingskoppen en ETag. Nog geen host. |
+| `src\Rise.App.Api` | De eindpunten als gewone C#: beleid per eindpunt, snelheidsbegrenzing, beveiligingskoppen, ETag en de vertaling naar HTTP die beide hosts delen. |
 | `src\Rise.App.Design` | Fluent UI Blazor-componenten van RISE: statuslabel, verwachtingsring, bewijspoort, capaciteitsweer, de leeftijd van een live waarde en de taalknop. Ook de taalbestanden (`Resources`) en de opmaak van datums en getallen per taal. |
 | `src\Rise.App.Web` | De Blazor WebAssembly-app met de pagina's van de vijf onderdelen en de pagina Ontwerp. |
-| `src\Rise.App.Demo` | De voorbeeldwereld achter de ontwikkelhost: verzonnen examens, plekken, netwerken, incidenten en imageversies, met vaste voorbeeldmomenten om elk scherm te bekijken. |
+| `src\Rise.App.Demo` | De voorbeeldwereld achter beide hosts: verzonnen examens, plekken, netwerken, incidenten en imageversies, met vaste voorbeeldmomenten om elk scherm te bekijken. |
 | `src\Rise.App.Host.Dev` | Alleen voor ontwikkeling: speelt de feed na, bedient de API en serveert de app op `http://127.0.0.1:5088`. Hij heeft een vaste ontwikkelaar en een kop om rollen te kiezen, dus nooit buiten je eigen machine bereikbaar maken. |
+| `src\Rise.App.Host.Swa` | De host van de demo in Azure: de API als functions (isolated worker) van een Static Web App, op de voorbeeldwereld en met een vaste voorbeeldgebruiker. |
 
 Bouwen, testen en starten. De workflow `app-ci.yml` doet de eerste drie stappen en meldt de grootte van de webapp in de samenvatting van de run; hij gebruikt geen Azure.
 
@@ -81,8 +82,23 @@ Wat nog niet af is:
 
 - Een taal per instelling of per gebruiker (uit Entra) en woorden die een instelling zelf aanpast ("groep", "plek"). De taal volgt nu alleen de keuze in de browser.
 - De engine publiceert de feed nog niet. Het schema is een voorstel aan de engine; zolang de engine het niet levert, speelt de ontwikkelhost een bestand na. Tijden in de feed dragen de offset van de organisatie; de app toont ze zoals ze zijn.
-- De aanmelding met Entra, de opslag, de Functions-host en schrijfacties naar de engine bestaan niet. De app heeft daarom geen enkel recht in Azure nodig.
+- De aanmelding met Entra, de opslag en schrijfacties naar de engine bestaan niet. De app heeft daarom geen enkel recht op je examenomgeving nodig.
 - De grootte en de starttijd van de webapp zijn alleen op de ontwikkelmachine gemeten, via localhost. Het zijn geen beloftes voor productie.
+
+### De demo in Azure
+
+De workflow `app-demo.yml` (handmatig, alleen op `main`) zet de app op voorbeeldgegevens op een gratis Azure Static Web App in West Europe, met de API als meegeleverde functions. Er zijn geen vaste kosten en niets draait als niemand kijkt. De job zonder Azure test en bouwt; de Azure-job wacht op de goedkeuring in de environment `azure-proof`, maakt de resourcegroep `rg-rise-app-demo-we` en publiceert. Het openbare log toont geen adres: dat staat in de portal bij de statische web-app.
+
+| Invoer | Keuze |
+|---|---|
+| `actie` | `uitrollen`, of `opruimen` (verwijdert de resourcegroep van de demo, alleen met de tag `rise-owner=rise`). |
+| `toegang` | `alleen-genodigden` (standaard): alles, ook de API, vraagt de rol `rise_demo`. Nodig jezelf en anderen uit in de portal (Role management, provider GitHub, rol `rise_demo`; op Free hooguit 25 uitnodigingen). `openbaar`: iedereen met het adres. |
+
+Wat anders is dan op de ontwikkelmachine:
+
+- De voorbeeldgegevens staan in het geheugen van de functions. Een koude start of een tweede instantie begint opnieuw, dus wat je in de demo verandert kan verdwijnen.
+- Iedereen is dezelfde voorbeeldgebruiker. De app-instellingen `Demo:Rollen` (standaard `Platformbeheerder,ApplicatieBeheerder,SecurityPrivacy,Examinator`; `-` is geen rol) en `Api:TijdreizenToegestaan` (standaard aan) stel je in de portal in.
+- Het ontwerp van de app gaat uit van Flex Consumption met zone-redundantie. Voor de demo zijn het de gratis meegeleverde functions; de API zelf blijft dezelfde C#.
 
 ## Eisen in plaats van maten
 

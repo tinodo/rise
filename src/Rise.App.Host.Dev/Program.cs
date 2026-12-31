@@ -25,21 +25,7 @@ builder.Services.AddSingleton(diensten =>
         return new RiseApi(new ReplayFeedBron(diensten.GetRequiredService<IOptions<ReplayOpties>>(), tijd), tijd, opties);
     }
 
-    var wereld = new DemoWereld();
-    var klok = new DemoKlok(tijd);
-    return new RiseApi(
-        new DemoFeedBron(wereld, klok, tijd),
-        tijd,
-        opties,
-        klok,
-        new DemoRooster(wereld),
-        new DemoSchil(wereld),
-        new DemoCapaciteit(wereld),
-        new DemoRegie(wereld),
-        new DemoAtelier(wereld),
-        new DemoMijnExamen(wereld),
-        new DemoInzicht(wereld),
-        new DemoBeheer(wereld));
+    return Voorbeeldomgeving.Api(tijd, opties);
 });
 
 var app = builder.Build();
