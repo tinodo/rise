@@ -164,6 +164,8 @@
   <data name="Shell_Hulp" xml:space="preserve"><value>Help</value></data>
   <data name="Shell_Hulp_Zoeken" xml:space="preserve"><value>Zoek op examen, groep, netwerk of plekcode.</value></data>
   <data name="Shell_Hulp_Handleiding" xml:space="preserve"><value>Handleiding</value></data>
+  <data name="Shell_Account" xml:space="preserve"><value>Ingelogd als {0}</value></data>
+  <data name="Shell_Uitloggen" xml:space="preserve"><value>Uitloggen</value></data>
   <data name="Shell_Tijd_Gekozen" xml:space="preserve"><value>Gekozen moment</value></data>
   <data name="Shell_Tijd_Moment" xml:space="preserve"><value>Bekijk een ander moment</value></data>
   <data name="Shell_Tijd_Terug" xml:space="preserve"><value>Terug naar nu</value></data>

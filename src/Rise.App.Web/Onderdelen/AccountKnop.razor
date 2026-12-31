@@ -1,0 +1,31 @@
+@inherits SchilOnderdeel
+@inject Aanmelding Aanmelding
+
+@if (_account is { } account)
+{
+    <details class="rise-uitklap rise-account" @key="Navigatie.Uri">
+        <summary aria-label="@T["Shell_Account", account.Naam]">
+            <FluentAvatar Name="@account.Naam" />
+        </summary>
+        <div class="rise-uitklap__inhoud">
+            <h2>@account.Naam</h2>
+            @if (account.Gebruikersnaam != account.Naam)
+            {
+                <p class="rise-zacht">@account.Gebruikersnaam</p>
+            }
+
+            @* target="_top": anders vangt de router van Blazor de link af en komt het verzoek niet bij Static Web Apps. *@
+            <p><a href="/.auth/logout?post_logout_redirect_uri=/uitgelogd.html" target="_top">@T["Shell_Uitloggen"]</a></p>
+        </div>
+    </details>
+}
+else if (Gebruiker.Ik is not null)
+{
+    <FluentAvatar />
+}
+
+@code {
+    private Account? _account;
+
+    protected override async Task OnInitializedAsync() => _account = await Aanmelding.LeesAsync();
+}

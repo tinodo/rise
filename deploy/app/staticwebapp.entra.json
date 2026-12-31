@@ -8,6 +8,10 @@
       "statusCode": 404
     },
     {
+      "route": "/uitgelogd.html",
+      "allowedRoles": ["anonymous", "authenticated"]
+    },
+    {
       "route": "/*",
       "allowedRoles": ["authenticated"]
     }

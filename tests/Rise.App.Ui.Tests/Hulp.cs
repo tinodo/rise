@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Net;
+using System.Text;
 using System.Text.Json;
 using AngleSharp.Dom;
 using Bunit;
@@ -200,7 +202,18 @@ internal static class DemoDiensten
         ctx.Services.AddSingleton(tijdkeuze);
         ctx.Services.AddSingleton<IRiseGegevens>(gegevens);
         ctx.Services.AddSingleton(sp => new GebruikerInfo(gegevens, sp.GetService<Woordkeuze>()));
+        ctx.Services.AddSingleton(Aanmelding("""{"clientPrincipal":null}"""));
         return ctx;
+    }
+
+    /// <summary>Een aanmelding die dit antwoord van /.auth/me krijgt.</summary>
+    public static Aanmelding Aanmelding(string antwoord) =>
+        new(new HttpClient(new VastAntwoord(antwoord)) { BaseAddress = new Uri("http://localhost/") });
+
+    private sealed class VastAntwoord(string json) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
     }
 }
 
