@@ -19,12 +19,12 @@ public sealed record ListedExamResource(
     string? AttachedToId = null);
 
 /// <summary>Een session host in de host pool van het examen.</summary>
+/// <param name="Id">Volledige ARM-ID.</param>
+/// <param name="Sessions">Actieve en verbroken sessies.</param>
 public sealed record ListedSessionHost(
-    /// <summary>Volledige ARM-ID.</summary>
     string Id,
     string ComputerName,
     string? VirtualMachineId,
-    /// <summary>Actieve en verbroken sessies.</summary>
     int Sessions);
 
 /// <summary>Wat er in Azure staat op de plekken waar een examen VM's mag hebben.</summary>
@@ -34,12 +34,14 @@ public sealed record ExamInventory(
     bool HostPoolFound = true);
 
 /// <summary>Wat van één examen is, en wat zijn naam draagt maar niet zijn tags.</summary>
+/// <param name="Untagged">
+/// VM's en netwerkkaarten met de naam van het examen zonder de tags; niet aanraken.
+/// </param>
 public sealed record ExamHoldings(
     IReadOnlyList<ListedExamResource> VirtualMachines,
     IReadOnlyList<ListedExamResource> NetworkInterfaces,
     IReadOnlyList<ListedExamResource> OsDisks,
     IReadOnlyList<ListedSessionHost> SessionHosts,
-    /// <summary>VM's en netwerkkaarten met de naam van het examen zonder de tags; niet aanraken.</summary>
     IReadOnlyList<ListedExamResource> Untagged)
 {
     private const string PurposeTag = "purpose";

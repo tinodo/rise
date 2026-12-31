@@ -269,9 +269,9 @@ public sealed class AzureExamCleanupGateway : IExamCleanupGateway
         var name = Text(item, "name")
             ?? throw new InvalidDataException("A session host has no name.");
         var properties = Child(item, "properties");
+        // The name is <host pool>/<computer name>, sometimes with a domain suffix.
         return new ListedSessionHost(
             id,
-            // The name is <host pool>/<computer name>, sometimes with a domain suffix.
             name.Split('/')[^1].Split('.')[0],
             Text(properties, "resourceId"),
             Child(properties, "sessions") is { ValueKind: JsonValueKind.Number } sessions
