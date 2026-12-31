@@ -148,7 +148,7 @@ public sealed record EngineHostFirewallConfig
     /// <summary>Resource ID of the firewall policy of the hub.</summary>
     public required string PolicyId { get; init; }
 
-    /// <summary>The egress manifest of the image version (image/egress).</summary>
+    /// <summary>The egress manifest of the image version (image/egress); "{version}" stands for that version.</summary>
     public required string EgressManifest { get; init; }
 
     public int PriorityFrom { get; init; } = 1000;

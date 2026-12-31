@@ -38,9 +38,9 @@ on:
         default: true
         type: boolean
       image:
-        description: 'Het gallery-image van RISE (gallery:<groep>/<gallery>/<definitie>/<versie>). De motor gebruikt de scripts uit dat image; een Marketplace-image kan niet.'
+        description: 'Het gallery-image van RISE (gallery:<groep>/<gallery>/<definitie>/<versie>; latest-tested is de nieuwste versie die voor de tests slaagde). De motor gebruikt de scripts uit dat image; een Marketplace-image kan niet.'
         required: true
-        default: gallery:rg-rise-gallery-primary/rise_exam_primary/rise-win11-exam/2026.12.13
+        default: gallery:rg-rise-gallery-primary/rise_exam_primary/rise-win11-exam/latest-tested
         type: string
       avd_region:
         description: De regio van de AVD-objecten (host pool, application group, workspace), bijvoorbeeld northeurope of uksouth. Een mens wijst die aan.

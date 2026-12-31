@@ -140,6 +140,19 @@ public sealed class EngineHostTests
     }
 
     [TestMethod]
+    public async Task Run_WithVersionInTheManifestPath_ReadsTheManifestOfTheImageVersion()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        folder.SetFirewall(edit: firewall => firewall["egressManifest"] = "egress-{version}.json");
+        File.Move(folder.PathOf("egress.json"), folder.PathOf("egress-1.0.0.json"));
+        folder.Egress = new FakeEgress((_, _) => Findings());
+
+        var run = await folder.RunAsync("--action", "check");
+
+        Assert.AreEqual(EngineHostRun.Ready, run.ExitCode, run.Error + run.Output);
+    }
+
+    [TestMethod]
     [DataRow("policyId", "not-a-policy", "firewall.policyId")]
     [DataRow("onOpenSubnet", "ignore", "firewall.onOpenSubnet")]
     [DataRow("priorityFrom", "3000", "firewall.priorityFrom")]
