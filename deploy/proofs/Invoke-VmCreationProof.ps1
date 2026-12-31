@@ -38,7 +38,8 @@ The image of the VMs: a Marketplace URN (publisher:offer:sku:version), for examp
 MicrosoftWindowsDesktop:windows-11:win11-25h2-ent:latest, or the names of a gallery image
 version, gallery:<resource group>/<gallery>/<definition>/<version>, for example
 gallery:rg-rise-gallery-primary/rise_exam_primary/rise-win11-exam/2026.12.1. The group must
-begin with rg-rise-gallery-. The proof builds the resource ID itself, with the subscription
+begin with rg-rise-gallery-. The version of a gallery image can be latest-tested: the newest
+version that passed its tests. The proof builds the resource ID itself, with the subscription
 of the pipeline, and only reads the gallery. Azure says which disk controllers (SCSI, NVMe)
 the image supports and where a gallery version has a replica; nobody chooses that.
 
@@ -310,7 +311,7 @@ $state = [pscustomobject]@{
     Passed = $false
     RequiredVms = $RequiredVms
     ReadyVms = 0
-    Image = $Image
+    Image = $Image -replace '/latest-tested$', "/$(($imageReference -split '/')[-1])"
     RiseProfile = $riseProfileId
     Rounds = @()
     RegionsUsed = @()

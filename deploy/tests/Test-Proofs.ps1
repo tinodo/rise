@@ -221,6 +221,12 @@ function global:az {
             "Fake az: onbekende URL."
             return
         }
+        'sig image-version list' {
+            if ($fake.ContainsKey('ImageVersions')) {
+                ConvertTo-Json -InputObject @($fake.ImageVersions) -Depth 8 -Compress
+                return
+            }
+        }
         'sig image-version show' {
             if ($fake.ContainsKey('ImageVersion')) {
                 $fake.ImageShows++
@@ -720,6 +726,51 @@ Invoke-RiseTest -Name 'Proof: de image en de schijfcontroller van een VM komen u
         Assert-True -Condition ($thrown -notlike "*$secret*" -and $thrown -notlike "*$script:TestSubscription*") `
             -Message 'de melding herhaalt de invoer niet'
     }
+}
+
+Invoke-RiseTest -Name 'Proof: latest-tested kiest de nieuwste geslaagde imageversie op publicatiedatum, niet op naam' -Action {
+    Reset-ProofFake
+    $names = 'gallery:rg-rise-gallery-primary/rise_exam_primary/rise-win11-exam/latest-tested'
+    Assert-Equal 'gallery' (Test-ProofImageInput -Image $names) 'latest-tested is een geldige invoer'
+    $version = {
+        param($Name, $Published, $Tests = 'passed', $State = 'Succeeded')
+        $tags = @{}
+        if ($Tests) { $tags['rise-tests'] = $Tests }
+        @{ name = $Name; tags = $tags; provisioningState = $State; publishingProfile = @{ publishedDate = $Published } }
+    }
+    $global:PROOF_FAKE.ImageVersions = @(
+        & $version '2026.12.9' '2026-10-01T10:00:00+00:00'
+        & $version '2026.12.18' '2026-10-20T10:00:00+00:00'
+        & $version '2026.12.10' '2026-10-05T10:00:00+00:00'
+        & $version '2026.12.19' '2026-10-21T10:00:00+00:00' 'failed'
+        & $version '2026.12.20' '2026-10-22T10:00:00+00:00' 'audit'
+        & $version '2026.12.21' '2026-10-23T10:00:00+00:00' ''
+        & $version '2026.12.22' '2026-10-24T10:00:00+00:00' 'passed' 'Deleting'
+    )
+
+    $id = Resolve-ProofImage -Image $names -SubscriptionId $script:TestSubscription
+    Assert-True -Condition ($id.EndsWith('/images/rise-win11-exam/versions/2026.12.18')) -Message 'de nieuwste geslaagde versie'
+    $list = @($global:PROOF_FAKE.Calls | Where-Object { ($_[0..2] -join ' ') -eq 'sig image-version list' })
+    Assert-Equal 1 $list.Count 'een keer gelezen'
+    Assert-Equal $script:TestSubscription (Get-FakeOption -Words $list[0] -Name '--subscription') 'in het abonnement van de pipeline'
+
+    $global:PROOF_FAKE.ImageVersions = @(& $version '2026.12.19' '2026-10-21T10:00:00+00:00' 'failed')
+    $thrown = $null
+    try { [void] (Resolve-ProofImage -Image $names -SubscriptionId $script:TestSubscription) }
+    catch { $thrown = $_.Exception.Message }
+    Assert-True -Condition ($thrown -like '*rise-tests*') -Message 'zonder geslaagde versie stopt de proef'
+
+    $global:PROOF_FAKE.FailPrefix = 'sig image-version list'
+    $global:PROOF_FAKE.FailText = "(AuthorizationFailed) /subscriptions/$script:TestSubscription"
+    $thrown = $null
+    try { [void] (Resolve-ProofImage -Image $names -SubscriptionId $script:TestSubscription) }
+    catch { $thrown = $_.Exception.Message }
+    Assert-True -Condition ($thrown -like 'De versies van het image zijn niet te lezen*') -Message 'een leesfout stopt de proef'
+    Assert-True -Condition ($thrown -notlike "*$script:TestSubscription*") -Message 'de melding noemt geen abonnement'
+
+    Reset-ProofFake
+    [void] (Resolve-ProofImage -Image ($names -replace 'latest-tested$', '2026.12.1') -SubscriptionId $script:TestSubscription)
+    Assert-Equal 0 $global:PROOF_FAKE.Calls.Count 'een exacte versie vraagt niets aan Azure'
 }
 
 Invoke-RiseTest -Name 'Proof: een gallery-image gaat met namen de workflow in, krijgt zijn ID in de pipeline en blijft uit het log' -Action {

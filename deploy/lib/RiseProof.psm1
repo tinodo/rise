@@ -616,8 +616,9 @@ function New-ProofPassword {
 
 $script:ProofMarketplaceImagePattern = '^(?<publisher>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<offer>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<sku>[A-Za-z0-9][A-Za-z0-9._-]{0,63}):(?<version>[A-Za-z0-9][A-Za-z0-9._-]{0,31})$'
 # The input form of a gallery image: names only, no subscription (the proof adds it).
-# The group must be one of the image gallery groups of RISE, and the version is exact.
-$script:ProofGalleryInputPattern = '(?i)^gallery:(?<group>rg-rise-gallery-[a-z0-9-]{1,60})/(?<gallery>[A-Za-z0-9][A-Za-z0-9._]{0,79})/(?<definition>[A-Za-z0-9][A-Za-z0-9._-]{0,79})/(?<version>[0-9]+\.[0-9]+\.[0-9]+)$'
+# The group must be one of the image gallery groups of RISE, and the version is exact or
+# 'latest-tested' (Resolve-ProofGalleryVersion picks it). 'latest' alone is never accepted.
+$script:ProofGalleryInputPattern = '(?i)^gallery:(?<group>rg-rise-gallery-[a-z0-9-]{1,60})/(?<gallery>[A-Za-z0-9][A-Za-z0-9._]{0,79})/(?<definition>[A-Za-z0-9][A-Za-z0-9._-]{0,79})/(?<version>[0-9]+\.[0-9]+\.[0-9]+|latest-tested)$'
 # The resource ID of that gallery image version, as the plan names it.
 $script:ProofGalleryIdPattern = '(?i)^/subscriptions/(?<sub>[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})/resourceGroups/rg-rise-gallery-[a-z0-9-]{1,60}/providers/Microsoft\.Compute/galleries/[A-Za-z0-9][A-Za-z0-9._]{0,79}/images/[A-Za-z0-9][A-Za-z0-9._-]{0,79}/versions/[0-9]+\.[0-9]+\.[0-9]+$'
 
@@ -662,7 +663,7 @@ function Test-ProofImageInput {
     if ($Image -match $script:ProofGalleryInputPattern) {
         return 'gallery'
     }
-    throw 'Een image is een Marketplace-URN (uitgever:aanbod:sku:versie) of de namen van een gallery-versie (gallery:<groep>/<gallery>/<definitie>/<versie>, met een groep die met rg-rise-gallery- begint en een exacte versie).'
+    throw 'Een image is een Marketplace-URN (uitgever:aanbod:sku:versie) of de namen van een gallery-versie (gallery:<groep>/<gallery>/<definitie>/<versie>, met een groep die met rg-rise-gallery- begint en een exacte versie of latest-tested).'
 }
 
 function Resolve-ProofImage {
@@ -682,13 +683,15 @@ function Resolve-ProofImage {
     if ((Test-ProofImageInput -Image $Image) -eq 'marketplace') {
         return $Image
     }
-    [void] ($Image -match $script:ProofGalleryInputPattern)
+    $parts = Resolve-ProofGalleryVersion `
+        -Parts (Get-ProofGalleryParts -Image $Image) `
+        -SubscriptionId $SubscriptionId
     return (
         "/subscriptions/$($SubscriptionId.Trim().ToLowerInvariant())" +
-        "/resourceGroups/$($Matches['group'])" +
-        "/providers/Microsoft.Compute/galleries/$($Matches['gallery'])" +
-        "/images/$($Matches['definition'])" +
-        "/versions/$($Matches['version'])")
+        "/resourceGroups/$($parts.ResourceGroup)" +
+        "/providers/Microsoft.Compute/galleries/$($parts.Gallery)" +
+        "/images/$($parts.Definition)" +
+        "/versions/$($parts.Version)")
 }
 
 function Get-ProofGalleryParts {
@@ -709,6 +712,51 @@ function Get-ProofGalleryParts {
         Gallery = $Matches['gallery']
         Definition = $Matches['definition']
         Version = $Matches['version']
+    }
+}
+
+function Resolve-ProofGalleryVersion {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [pscustomobject] $Parts,
+
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId
+    )
+
+    if ($Parts.Version -ne 'latest-tested') {
+        return $Parts
+    }
+    # The contract of the image pipeline (image/build/README.md, 'rise-tests'): only a
+    # version that passed its tests may be chosen, the newest by publish date and not by name.
+    $list = Invoke-RiseAzJson -AllowFailure -SubscriptionId $SubscriptionId -Arguments @(
+        'sig', 'image-version', 'list',
+        '--resource-group', $Parts.ResourceGroup,
+        '--gallery-name', $Parts.Gallery,
+        '--gallery-image-definition', $Parts.Definition,
+        '--output', 'json')
+    if (-not $list.Success) {
+        throw "De versies van het image zijn niet te lezen: $(Get-ProofFailureReason -Text $list.FailureText)."
+    }
+    $newest = @($list.Data) |
+        Where-Object {
+            [string] (Get-ProofValue (Get-ProofValue $_ 'tags') 'rise-tests') -eq 'passed' -and
+            [string] (Get-ProofValue $_ 'provisioningState') -eq 'Succeeded' -and
+            [string] (Get-ProofValue $_ 'name') -match '^[0-9]+\.[0-9]+\.[0-9]+$'
+        } |
+        Sort-Object -Property {
+            [datetimeoffset] (Get-ProofValue (Get-ProofValue $_ 'publishingProfile') 'publishedDate' ([datetimeoffset]::MinValue))
+        } |
+        Select-Object -Last 1
+    if ($null -eq $newest) {
+        throw 'Geen versie van het image is geslaagd voor de tests (tag rise-tests: passed).'
+    }
+    return [pscustomobject]@{
+        ResourceGroup = $Parts.ResourceGroup
+        Gallery = $Parts.Gallery
+        Definition = $Parts.Definition
+        Version = [string] (Get-ProofValue $newest 'name')
     }
 }
 
@@ -3222,6 +3270,7 @@ Export-ModuleMember -Function @(
     'Register-ProofSecretMask',
     'Remove-ProofAvdObjects',
     'Remove-ProofGroups',
+    'Resolve-ProofGalleryVersion',
     'Resolve-ProofImage',
     'Set-ProofQuotaOverstatement',
     'Test-ProofImageInput'

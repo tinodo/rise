@@ -116,14 +116,30 @@ public static partial class EngineHostComposer
     }
 
     /// <summary>Reads what the firewall rules need; null without a central firewall.</summary>
-    public static EngineHostEgressFiles? ReadEgressFiles(EngineHostConfig config)
+    public static EngineHostEgressFiles? ReadEgressFiles(EngineHostConfig config, RequirementsPlanInput? input = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         return config.Firewall is not { } firewall
             ? null
             : new(
-                ReadJson(firewall.EgressManifest, EgressCompiler.ParseManifest),
+                ReadJson(ManifestPath(firewall.EgressManifest, input), EgressCompiler.ParseManifest),
                 ReadJson(config.ProfileFile, EgressCompiler.ParseProfile));
+    }
+
+    // "{version}" in the path is the image version of the run, so the setting survives a new image.
+    private static string ManifestPath(string path, RequirementsPlanInput? input)
+    {
+        if (!path.Contains("{version}", StringComparison.Ordinal))
+        {
+            return path;
+        }
+
+        var version = input?.Images is { Count: 1 } images
+            ? GalleryVersion().Match(images[0].Reference)
+            : Match.Empty;
+        return version.Success
+            ? path.Replace("{version}", version.Groups["version"].Value, StringComparison.Ordinal)
+            : throw Invalid("images.json in the catalog names exactly one gallery image version.");
     }
 
     /// <summary>

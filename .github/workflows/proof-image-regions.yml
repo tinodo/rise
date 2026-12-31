@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: 'De image-versie (gallery:<groep>/<gallery>/<definitie>/<versie>).'
+        description: 'De image-versie (gallery:<groep>/<gallery>/<definitie>/<versie>; latest-tested is de nieuwste versie die voor de tests slaagde).'
         required: true
-        default: gallery:rg-rise-gallery-primary/rise_exam_primary/rise-win11-exam/2026.12.13
+        default: gallery:rg-rise-gallery-primary/rise_exam_primary/rise-win11-exam/latest-tested
         type: string
       regions:
         description: Regio's die erbij moeten, komma-gescheiden.

@@ -11,6 +11,7 @@ nothing and only waits. Runs only in the pipeline: a manual start of the workflo
 
 .PARAMETER Image
 The gallery image version as gallery:<resource group>/<gallery>/<definition>/<version>.
+The version can be latest-tested: the newest version that passed its tests.
 
 .PARAMETER Regions
 The regions to add, separated by commas.
@@ -55,7 +56,7 @@ $subscriptionId = $subscription.ToString('D').ToLowerInvariant()
 Import-Module (Join-Path $script:RepositoryRoot 'deploy\lib\RiseCommon.psm1') -Force
 Import-Module (Join-Path $script:RepositoryRoot 'deploy\lib\RiseProof.psm1') -Force
 
-$parts = Get-ProofGalleryParts -Image $Image
+$parts = Resolve-ProofGalleryVersion -Parts (Get-ProofGalleryParts -Image $Image) -SubscriptionId $subscriptionId
 $requested = @(Get-ProofRegionList -Regions $Regions -Minimum 1)
 $allowed = @(Get-ProofAllowedLocations -SubscriptionId $subscriptionId)
 if (@($requested | Where-Object { $_ -notin $allowed }).Count -gt 0) {

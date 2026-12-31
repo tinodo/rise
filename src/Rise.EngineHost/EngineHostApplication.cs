@@ -87,15 +87,16 @@ public static class EngineHostApplication
             }
             else
             {
+                var input = RequirementsInputReader.Read(
+                    config.Requirements,
+                    config.Subnets,
+                    config.Catalog,
+                    config.Evidence);
                 var setup = EngineHostComposer.Compose(
                     config,
-                    RequirementsInputReader.Read(
-                        config.Requirements,
-                        config.Subnets,
-                        config.Catalog,
-                        config.Evidence),
+                    input,
                     EngineHostComposer.ReadUserData(config.ProfileFile),
-                    EngineHostComposer.ReadEgressFiles(config)) with
+                    EngineHostComposer.ReadEgressFiles(config, input)) with
                 {
                     CheckOnly = action == "check",
                 };

@@ -26,6 +26,7 @@ The regions the plan may use, separated by commas. Each gets its own test networ
 
 .PARAMETER Image
 The gallery image of RISE as gallery:<resource group>/<gallery>/<definition>/<version>: the engine needs its scripts.
+The version can be latest-tested: the newest version that passed its tests.
 
 .PARAMETER AvdRegion
 The region of the AVD objects (host pool, application group and workspace). A person chooses it.
@@ -164,6 +165,7 @@ Register-ProofSecretMask -Value $token.AccessToken
 $tokenExpiryUtc = Get-ProofTokenExpiry -AccessToken $token.AccessToken
 
 $imageReference = Resolve-ProofImage -Image $Image -SubscriptionId $subscriptionId
+Write-ProofLog "== Image: versie $(($imageReference -split '/')[-1])"
 $deleteAfter = [datetime]::UtcNow.AddDays(1).ToString(
     'yyyy-MM-dd',
     [System.Globalization.CultureInfo]::InvariantCulture)
