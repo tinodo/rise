@@ -385,6 +385,7 @@ try {
         $global:TestSfcCalls = 0
         $global:TestRunnerExit = 0
         $global:TestSfcExit = 0
+        $global:TestSfcLog = @()
         $global:TestInstallEffect = { }
     }
     function Get-FakeProvider {
@@ -396,11 +397,13 @@ try {
     }
     $runner = { param($PackDirectory, $TimeoutMinutes) $global:TestRunnerCalls++; & $global:TestInstallEffect; return $global:TestRunnerExit }
     $sfc = { $global:TestSfcCalls++; return $global:TestSfcExit }
+    $sfcEvidence = { param($Since) return [pscustomobject]@{ Log = $global:TestSfcLog; State = 'RebootPending nee' } }
+    $sfcViolation = '2026-12-31 03:20:11, Info                  CSI    000000f2 [SR] Cannot repair member file [l:24{12}]"utc.app.json" of Microsoft-Windows-Unified-Telemetry-Client, version 10.0.26100.1'
     function Get-PackParameters {
         param([object] $Case, [hashtable] $Extra = @{}, [switch] $RealRunner)
         $parameters = @{
             Packs = @('demo'); Root = $Case.Root; StagingRoot = $Case.Staging; Provider = (Get-FakeProvider)
-            PackRunner = $runner; SfcRunner = $sfc; Downloader = $script:Downloader
+            PackRunner = $runner; SfcRunner = $sfc; SfcEvidence = $sfcEvidence; SfcRetrySeconds = 0; Downloader = $script:Downloader
         }
         # Zonder PackRunner draait het script zijn echte uitvoerder: install.ps1 in een eigen Windows PowerShell-proces.
         if ($RealRunner) { $parameters.Remove('PackRunner') }
@@ -575,8 +578,11 @@ try {
         Reset-FakeMachine
         $case = New-PackCase 'psfc'
         $global:TestSfcExit = 1
+        $global:TestSfcLog = @($sfcViolation)
         $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true })
-        Assert-True ($result.Error -match 'sfc /verifyonly meldt schendingen') 'sfc meldt schendingen'
+        Assert-True ($result.Error -match '^sfc /verifyonly meldt schendingen \(exitcode 1\)') "sfc meldt schendingen (fout: '$($result.Error)')"
+        Assert-Equal 1 $global:TestSfcCalls 'bij een genoemd bestand volgt geen tweede poging'
+        Assert-True ($result.Output -match '(?m)^SFC: \[SR\] Cannot repair member file "utc\.app\.json" of Microsoft-Windows-Unified-Telemetry-Client') "het bestand staat in de uitvoer`n$($result.Output)"
         Assert-True (Test-Path -LiteralPath (Join-Path $case.Staging 'packs')) 'de pakketbestanden blijven staan'
         Reset-FakeMachine
         $missing = New-Case 'pmissing'
@@ -587,6 +593,89 @@ try {
         $case = New-PackCase 'pdir' -Pack @{ installDir = 'C:\Tools\Demo' }
         Assert-True ((Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true })).Error -match 'buiten Program Files') 'installatie buiten Program Files'
         Assert-True ((Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true; Packs = @('Demo App') })).Error -match 'Ongeldige pakketnaam') 'een ongeldige pakketnaam'
+    }
+
+    Invoke-ImageTest -Name 'Pakketten: eindigt sfc /verifyonly zonder een bestand te noemen, dan volgt een nieuwe poging; alleen een schone controle telt als geslaagd' -Action {
+        Reset-FakeMachine
+        $case = New-PackCase 'psfcretry'
+        $once = { $global:TestSfcCalls++; if ($global:TestSfcCalls -eq 1) { return 1 }; return 0 }
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true; SfcRunner = $once })
+        Assert-Equal '' $result.Error ('de tweede poging slaagt: ' + $result.Output)
+        Assert-Equal 2 $global:TestSfcCalls 'twee pogingen'
+        Assert-True ($result.Output -match 'poging 1 van 3\); over 0 seconden opnieuw') 'de uitvoer zegt dat er opnieuw wordt geprobeerd'
+        $warnings = @($result.Output -split "\r?\n" | Where-Object { $_ -cmatch '^WAARSCHUWING: sfc /verifyonly slaagde pas bij poging 2;' })
+        Assert-Equal 2 $warnings.Count 'als WAARSCHUWING bij de controle en nog een keer aan het eind, zodat de samenvatting haar houdt'
+        Assert-True ($result.Output -match 'OK: sfc /verifyonly vond geen schendingen\.') 'de schone controle'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $case.Staging 'packs'))) 'de pakketbestanden zijn verwijderd'
+
+        Reset-FakeMachine
+        $case = New-PackCase 'psfcnever'
+        $global:TestSfcExit = 1
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true })
+        Assert-True ($result.Error -match '^sfc /verifyonly kon de systeembestanden niet controleren \(exitcode 1, 3 keer geprobeerd\)') "de build stopt (fout: '$($result.Error)')"
+        Assert-Equal 3 $global:TestSfcCalls 'drie pogingen'
+        Assert-True ($result.Output -match '(?m)^SFC: CBS\.log: 0 keer \[SR\] Verify complete, 0 regel\(s\) over een bestand; onderhoud: RebootPending nee\r?$') "wat CBS.log en het onderhoud zeiden`n$($result.Output)"
+        Assert-True (Test-Path -LiteralPath (Join-Path $case.Staging 'packs')) 'de pakketbestanden blijven staan'
+
+        # CBS.log zegt dat de controle wel is afgemaakt: dan is het geen "kon niet controleren", ook zonder genoemd bestand.
+        Reset-FakeMachine
+        $case = New-PackCase 'psfccomplete'
+        $global:TestSfcExit = 1
+        $global:TestSfcLog = @('2026-12-31 03:20:11, Info                  CSI    000000f3 [SR] Verify complete')
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true })
+        Assert-True ($result.Error -match '^sfc /verifyonly meldt schendingen \(exitcode 1\)') "(fout: '$($result.Error)')"
+        Assert-Equal 3 $global:TestSfcCalls 'ook dan drie pogingen: CBS.log noemt geen bestand'
+
+        # sfc zegt zelf dat er schendingen zijn: meteen stoppen, ook als CBS.log niets noemt.
+        Reset-FakeMachine
+        $case = New-PackCase 'psfcsays'
+        $says = { $global:TestSfcCalls++; $script:SfcLines.Add('Windows Resource Protection found integrity violations.'); return 1 }
+        $result = Invoke-Script -Script $packsScript -Parameters (Get-PackParameters $case @{ Apply = $true; SfcRunner = $says })
+        Assert-True ($result.Error -match '^sfc /verifyonly meldt schendingen \(exitcode 1\)') "(fout: '$($result.Error)')"
+        Assert-Equal 1 $global:TestSfcCalls 'geen tweede poging'
+        Assert-True ($result.Output -match '(?m)^SFC: sfc zei: Windows Resource Protection found integrity violations\.\r?$') 'de tekst van sfc staat in de uitvoer'
+    }
+
+    Invoke-ImageTest -Name 'Pakketten: de uitvoer van sfc (UTF-16LE) en de regels van CBS.log sinds de start van de controle worden gelezen, ook terwijl Windows het logboek openhoudt' -Action {
+        . $packsScript | Out-Null
+
+        $text = "`r`nBeginning system scan.  This process will take some time.`r`n`r`nVerification 40% complete.`r`nWindows Resource Protection could not perform the requested operation.`r`n"
+        $unicode = [System.Text.Encoding]::Unicode.GetBytes($text)
+        foreach ($bytes in $unicode, ([byte[]] (@(0xFF, 0xFE) + $unicode)), [System.Text.Encoding]::ASCII.GetBytes($text)) {
+            $lines = @(ConvertFrom-RiseSfcOutput -Bytes $bytes)
+            Assert-Equal 3 $lines.Count 'drie regels zonder lege regels'
+            Assert-Equal 'Windows Resource Protection could not perform the requested operation.' $lines[2] 'de tekst is leesbaar'
+        }
+        Assert-Equal 0 @(ConvertFrom-RiseSfcOutput -Bytes ([byte[]] @())).Count 'geen uitvoer'
+
+        $case = New-Case 'cbs'
+        New-Item -ItemType Directory -Path (Join-Path $case.Directory 'Logs\CBS') | Out-Null
+        $log = Join-Path $case.Directory 'Logs\CBS\CBS.log'
+        $old = '2026-12-31 02:59:59, Info                  CSI    00000001 [SR] Cannot repair member file [l:14{7}]"oud.dll" of X'
+        $hashes = '2026-12-31 03:00:00, Info                  CSI    00000002 Hashes for file member \SystemRoot\WinSxS\x\a.dll do not match.'
+        [System.IO.File]::WriteAllText($log, (@($old, 'korte regel [SR]', $hashes, '2026-12-31 03:00:05, Info                  CBS    Iets anders', $sfcViolation) -join "`r`n") + "`r`n")
+        $writer = [System.IO.File]::Open($log, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+        try {
+            $evidence = Get-RiseSfcEvidence -Since ([datetime] '2026-12-31 03:00:00') -Windows $case.Directory
+        }
+        finally {
+            $writer.Dispose()
+        }
+        Assert-Equal 2 @($evidence.Log).Count "alleen [SR]- en hashregels sinds de start: $($evidence.Log -join ' / ')"
+        Assert-True ($evidence.State -match '^RebootPending (ja|nee), RebootInProgress (ja|nee), PackagesPending (ja|nee), pending\.xml nee, TiWorker (ja|nee)$') "de toestand: $($evidence.State)"
+        Assert-Equal 2 @($evidence.Log | Where-Object { $_ -match $script:RiseSfcViolation }).Count 'beide regels tellen als genoemd bestand'
+        $missing = Get-RiseSfcEvidence -Since (Get-Date) -Windows (Join-Path $case.Directory 'bestaat-niet')
+        Assert-True (@($missing.Log).Count -eq 1 -and $missing.Log[0] -like 'CBS.log niet gelezen:*') 'een ontbrekend logboek is een regel, geen fout'
+
+        $many = @($sfcViolation + ('x' * 400)) + @(1..10 | ForEach-Object { $sfcViolation -replace 'utc\.app', "bestand$_" })
+        $report = @(Get-RiseSfcReport -Output @('a', 'b', 'c', 'Verification 100% complete.', 'd') -Evidence $evidence -Violations $many)
+        Assert-Equal 'SFC: sfc zei: c,SFC: sfc zei: d' (@($report | Where-Object { $_ -like 'SFC: sfc zei:*' }) -join ',') 'de laatste twee regels zonder voortgang'
+        $named = @($report | Where-Object { $_ -match '^SFC: \[SR\] ' })
+        Assert-Equal 3 $named.Count 'hoogstens drie bestanden'
+        Assert-Equal 6 $report.Count 'zes regels: samen met de zes van het omhulsel past dat in de laatste 12'
+        Assert-True ($report[-1] -match '^SFC: CBS\.log: 0 keer .*, 11 regel\(s\) over een bestand; onderhoud: RebootPending ') "de samenvatting staat onderaan: $($report[-1])"
+        Assert-True (@($report | Where-Object { $_.Length -gt 220 }).Count -eq 0) 'korte regels: de pijplijn kort langere regels in'
+        Assert-True ($named[0] -notmatch '2026-12-31|\[l:') "zonder tijdstip en lengtes: $($named[0])"
     }
 
     Invoke-ImageTest -Name 'Pakketten: zonder PackRunner draait de echte uitvoerder install.ps1 in een eigen proces; de regels komen in de uitvoer, de afsluitcode is een getal en een andere code dan 0 laat de build mislukken' -Action {
