@@ -1,0 +1,104 @@
+# Deze workflow maakt het netwerk van de examen-VM's: per regio een virtueel netwerk met een subnet (deploy\network).
+# Azure Virtual Network Manager (AVNM) peert die netwerken met de hub en stuurt het internetverkeer naar de centrale
+# firewall; de workflow controleert dat. Zonder apply verandert er niets in Azure. Hij draait alleen na een handmatige
+# start op main; de Azure-job wacht op de goedkeuring van de eigenaar in de environment azure-proof.
+name: Exam network
+
+on:
+  workflow_dispatch:
+    inputs:
+      networks:
+        description: 'Netwerken als regio=adresbereik, komma-gescheiden. Kies bereiken die nergens anders gebruikt worden.'
+        required: true
+        type: string
+      resource_group:
+        description: De resourcegroep van de netwerken.
+        required: true
+        default: rg-rise-exam-network
+        type: string
+      apply:
+        description: Maak wat ontbreekt. Zonder dit vinkje wordt alleen gecontroleerd.
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rise-azure-exam-network
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Controle zonder Azure
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the inputs
+        shell: pwsh
+        env:
+          RISE_EXAM_NETWORKS: ${{ inputs.networks }}
+          RISE_EXAM_RESOURCE_GROUP: ${{ inputs.resource_group }}
+        run: |
+          ./deploy/network/New-RiseExamNetwork.ps1 `
+            -Networks $env:RISE_EXAM_NETWORKS `
+            -ResourceGroup $env:RISE_EXAM_RESOURCE_GROUP `
+            -ValidateOnly
+
+      - name: Test the network script without Azure
+        shell: pwsh
+        run: |
+          az bicep build --file ./deploy/network/exam-network.bicep --stdout | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw 'exam-network.bicep compileert niet.'
+          }
+          ./deploy/tests/Test-Network.ps1
+
+  network:
+    name: Examennetwerk
+    needs: check
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    environment: azure-proof
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Sign in to Azure
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Check or make the exam networks
+        timeout-minutes: 52
+        shell: pwsh
+        env:
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          RISE_EXAM_NETWORKS: ${{ inputs.networks }}
+          RISE_EXAM_RESOURCE_GROUP: ${{ inputs.resource_group }}
+          RISE_EXAM_APPLY: ${{ inputs.apply }}
+        run: |
+          ./deploy/network/New-RiseExamNetwork.ps1 `
+            -Networks $env:RISE_EXAM_NETWORKS `
+            -ResourceGroup $env:RISE_EXAM_RESOURCE_GROUP `
+            -SubscriptionId $env:AZURE_SUBSCRIPTION_ID `
+            -Apply:($env:RISE_EXAM_APPLY -eq 'true')

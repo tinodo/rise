@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -31,7 +32,138 @@ public sealed class EngineHostTests
         Assert.IsTrue(run.Compute!.ExistingVmCount is >= 4 and <= 12);
         Assert.IsTrue(new FileInfo(folder.PathOf("host-test-events.jsonl")).Length > 0);
         Assert.IsFalse(File.ReadAllText(folder.PathOf("report.json")).Contains(Subscription, StringComparison.Ordinal));
+        StringAssert.Contains(run.Output, "does not limit the internet");
     }
+
+    [TestMethod]
+    public async Task Run_WithACentralFirewall_WritesTheRulesBeforeTheFirstVm()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        folder.SetFirewall();
+        var vmsAtWrite = new List<long>();
+        folder.Egress = new FakeEgress((_, write) =>
+        {
+            if (write)
+            {
+                vmsAtWrite.Add(folder.Compute!.ExistingVmCount);
+            }
+
+            return Findings();
+        });
+
+        var run = await folder.RunAsync();
+
+        Assert.AreEqual(EngineHostRun.Ready, run.ExitCode, run.Error + run.Output);
+        CollectionAssert.AreEqual(new[] { false, true }, folder.Egress.Calls.Select(call => call.Write).ToArray());
+        CollectionAssert.AreEqual(new[] { 0L }, vmsAtWrite);
+        var request = folder.Egress.Calls[^1].Request;
+        Assert.AreEqual("host-test", request.ExamId);
+        CollectionAssert.AreEquivalent(
+            new[] { "germanywestcentral", "northeurope", "swedencentral" },
+            request.Subnets.Select(subnet => subnet.Region).ToArray());
+        Assert.IsTrue(request.Rules.Network.Count > 0);
+        StringAssert.Contains(run.Output, "/germanywestcentral");
+    }
+
+    [TestMethod]
+    public async Task Run_WithAnOpenSubnet_MakesVmsOnlyInTheOtherRegions()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        folder.SetFirewall();
+        folder.Egress = new FakeEgress((request, _) => request.Subnets.Any(subnet => subnet.Region == "germanywestcentral")
+            ? Findings(new ExamEgressFinding("NoRouteTable", "The exam subnet has no route table.", true, "germanywestcentral"))
+            : Findings());
+
+        var run = await folder.RunAsync("--report", folder.PathOf("report.json"));
+
+        Assert.AreEqual(EngineHostRun.Ready, run.ExitCode, run.Error + run.Output);
+        var written = folder.Egress.Calls.Single(call => call.Write).Request;
+        Assert.IsFalse(written.Subnets.Any(subnet => subnet.Region == "germanywestcentral"));
+        Assert.IsFalse(run.Output.Contains("/germanywestcentral", StringComparison.Ordinal), "No pool of the plan is there.");
+        Assert.IsTrue(Array.Exists(folder.PlanRisks(), risk => risk.StartsWith("No VMs in germanywestcentral", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    [DataRow("refuse", "germanywestcentral")]
+    [DataRow("excludeRegion", null)]
+    public async Task Run_WithAnOpenNetworkThatCannotBeAvoided_CreatesNothing(string onOpenSubnet, string? region)
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        folder.SetFirewall(edit: firewall => firewall["onOpenSubnet"] = onOpenSubnet);
+        folder.Egress = new FakeEgress((_, _) =>
+            Findings(new ExamEgressFinding("ForeignAllow", "A rule collection allows traffic.", true, region)));
+
+        var run = await folder.RunAsync();
+
+        Assert.AreEqual(EngineHostRun.NotReady, run.ExitCode, run.Error + run.Output);
+        Assert.AreEqual(0, run.Compute!.ExistingVmCount);
+        Assert.IsFalse(folder.Egress.Calls.Any(call => call.Write));
+        StringAssert.Contains(run.Output, "ForeignAllow (blocking)");
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task Run_WhenTheFirewallCannotBeReadOrWritten_AbortsWithoutVms(bool failOnWrite)
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        folder.SetFirewall();
+        folder.Egress = new FakeEgress((_, write) => write == failOnWrite
+            ? new(false, azureErrorCode: "AuthorizationFailed", azureErrorMessage: "The hub could not be read.")
+            : Findings());
+
+        var run = await folder.RunAsync("--report", folder.PathOf("report.json"));
+
+        Assert.AreEqual(EngineHostRun.Unexpected, run.ExitCode, run.Error + run.Output);
+        Assert.AreEqual(0, run.Compute!.ExistingVmCount);
+        Assert.IsTrue(Array.Exists(folder.PlanRisks(), risk => risk.StartsWith("NotStarted: the network", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    public async Task Run_ActionCheck_ReadsTheNetworkAndChangesNothing()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        folder.SetFirewall();
+        folder.Egress = new FakeEgress((_, _) => Findings(
+            new ExamEgressFinding("InboundAllowed", "Inbound traffic is allowed.", false, "northeurope")));
+
+        var run = await folder.RunAsync("--action", "check", "--report", folder.PathOf("report.json"));
+
+        Assert.AreEqual(EngineHostRun.Ready, run.ExitCode, run.Error + run.Output);
+        Assert.IsTrue(folder.Egress.Calls.Count > 0 && folder.Egress.Calls.All(call => !call.Write));
+        Assert.AreEqual(0, run.Compute!.ExistingVmCount);
+        Assert.IsFalse(File.Exists(folder.PathOf("host-test-events.jsonl")));
+        using var report = JsonDocument.Parse(File.ReadAllText(folder.PathOf("report.json")));
+        Assert.AreEqual("Checked", report.RootElement.GetProperty("outcome").GetString());
+        Assert.IsTrue(Array.Exists(folder.PlanRisks(), risk => risk.Contains("InboundAllowed (warning)", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    [DataRow("policyId", "not-a-policy", "firewall.policyId")]
+    [DataRow("onOpenSubnet", "ignore", "firewall.onOpenSubnet")]
+    [DataRow("priorityFrom", "3000", "firewall.priorityFrom")]
+    [DataRow("egressManifest", "egress-other.json", "image version")]
+    public async Task Run_WithAMistakeInTheFirewallSettings_IsAConfigurationError(
+        string field,
+        string value,
+        string expected)
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 8);
+        folder.SetFirewall(edit: firewall =>
+            firewall[field] = field == "priorityFrom" ? int.Parse(value, CultureInfo.InvariantCulture) : value);
+        File.WriteAllText(
+            folder.PathOf("egress-other.json"),
+            """{ "schemaVersion": 1, "imageVersion": "2.0.0", "endpoints": [] }""");
+
+        var run = await folder.RunAsync();
+
+        Assert.AreEqual(EngineHostRun.ConfigurationError, run.ExitCode, run.Error + run.Output);
+        StringAssert.Contains(run.Error, expected);
+        Assert.IsNull(run.Compute);
+    }
+
+    private static PortCallResult<IReadOnlyList<ExamEgressFinding>> Findings(params ExamEgressFinding[] findings) =>
+        new(true, findings);
 
     [TestMethod]
     public async Task Run_BelowTheTargetProbability_IsReleasedWithAWarning()
@@ -242,12 +374,14 @@ public sealed class EngineHostTests
     public void AzurePorts_AreBuiltWithoutCallingAzure()
     {
         using var folder = new DemoFolder(requiredVms: 4, maxVms: 8);
+        folder.SetFirewall();
 
         var ports = AzureEnginePorts.Create(folder.Compose(), folder.PathOf("events.jsonl"));
 
         using var resources = ports.Resources;
         Assert.IsNotNull(ports.Ports.HostSteps);
         Assert.IsInstanceOfType<AzureComputeGateway>(ports.Ports.Compute);
+        Assert.IsInstanceOfType<AzureExamEgressGateway>(ports.Ports.Egress);
     }
 
     private static PoolCapacityAnswer[] Answers(EngineHostSetup setup, DateTimeOffset nowUtc) =>
@@ -321,6 +455,24 @@ public sealed class EngineHostTests
 
         public GuestFaultProfile? GuestFaults { get; set; }
 
+        public FakeEgress? Egress { get; set; }
+
+        public SimulatedAzure? Compute { get; private set; }
+
+        public void SetFirewall(Action<JsonObject>? edit = null)
+        {
+            File.WriteAllText(
+                PathOf("egress.json"),
+                """{ "schemaVersion": 1, "imageVersion": "1.0.0", "endpoints": [] }""");
+            var firewall = new JsonObject
+            {
+                ["policyId"] = $"/subscriptions/{Subscription}/resourceGroups/rg-hub/providers/Microsoft.Network/firewallPolicies/pol-hub",
+                ["egressManifest"] = "egress.json",
+            };
+            edit?.Invoke(firewall);
+            Set("config.json", "firewall", firewall);
+        }
+
         public void Set(string file, string field, JsonNode value)
         {
             var node = JsonNode.Parse(File.ReadAllText(PathOf(file)))!;
@@ -347,7 +499,8 @@ public sealed class EngineHostTests
             return EngineHostComposer.Compose(
                 config,
                 RequirementsInputReader.Read(config.Requirements, config.Subnets, config.Catalog, config.Evidence),
-                EngineHostComposer.ReadUserData(config.ProfileFile));
+                EngineHostComposer.ReadUserData(config.ProfileFile),
+                EngineHostComposer.ReadEgressFiles(config));
         }
 
         public async Task<HostRunResult> RunAsync(params string[] extra)
@@ -363,6 +516,7 @@ public sealed class EngineHostTests
                 (setup, eventsPath) =>
                 {
                     compute = new SimulatedAzure(clock, Answers(setup, Start));
+                    Compute = compute;
                     var guests = new SimulatedGuestWorld(clock, compute, setup.Config.TenantId.ToString("D"), GuestFaults);
                     return new EngineHostPorts(new EnginePorts(
                         clock,
@@ -373,7 +527,8 @@ public sealed class EngineHostTests
                         new SimulatedProbeGateway(clock, compute),
                         new SimulatedIdentityGateway(clock, compute, ScenarioFaults.None),
                         new JsonLinesEventSink(eventsPath),
-                        new HostStepPorts(guests, guests, guests, guests)));
+                        new HostStepPorts(guests, guests, guests, guests),
+                        Egress: Egress));
                 },
                 (wait, _) =>
                 {
@@ -385,6 +540,29 @@ public sealed class EngineHostTests
         }
 
         public void Dispose() => Directory.Delete(path, recursive: true);
+    }
+
+    private sealed class FakeEgress(
+        Func<ExamEgressRequest, bool, PortCallResult<IReadOnlyList<ExamEgressFinding>>> answer) : IExamEgressGateway
+    {
+        public List<(bool Write, ExamEgressRequest Request)> Calls { get; } = [];
+
+        public Task<PortCallResult<IReadOnlyList<ExamEgressFinding>>> CheckAsync(
+            ExamEgressRequest request,
+            CancellationToken cancellationToken) => Call(request, write: false);
+
+        public Task<PortCallResult<IReadOnlyList<ExamEgressFinding>>> EnsureAsync(
+            ExamEgressRequest request,
+            CancellationToken cancellationToken) => Call(request, write: true);
+
+        public Task<PortCallResult<bool>> RemoveAsync(string examId, CancellationToken cancellationToken) =>
+            Task.FromResult(new PortCallResult<bool>(true, true));
+
+        private Task<PortCallResult<IReadOnlyList<ExamEgressFinding>>> Call(ExamEgressRequest request, bool write)
+        {
+            Calls.Add((write, request));
+            return Task.FromResult(answer(request, write));
+        }
     }
 
     private sealed class RecordingCompute : IComputeGateway

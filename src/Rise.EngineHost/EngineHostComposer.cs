@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Rise.Azure;
 using Rise.Core;
+using Rise.Core.Network;
 using Rise.Core.Ports;
 using Rise.Core.Selection;
 using Rise.Plan;
@@ -19,7 +20,15 @@ public sealed record EngineHostSetup(
     IReadOnlyDictionary<string, decimal> FallbackPricesPerVmSize,
     string HostPoolResourceId,
     AzureAvdExamObjects ExamObjects,
-    AvdExamObjectsRequest ExamObjectsRequest);
+    AvdExamObjectsRequest ExamObjectsRequest,
+    ExamEgressRequest? Egress = null)
+{
+    /// <summary>Only check the network and make the plan; change nothing.</summary>
+    public bool CheckOnly { get; init; }
+}
+
+/// <summary>What the central firewall rules of an exam follow from.</summary>
+public sealed record EngineHostEgressFiles(EgressManifest Manifest, EgressProfile Profile);
 
 /// <summary>Builds the engine input of one run. Reads and changes nothing in Azure.</summary>
 public static partial class EngineHostComposer
@@ -29,7 +38,8 @@ public static partial class EngineHostComposer
     public static EngineHostSetup Compose(
         EngineHostConfig config,
         RequirementsPlanInput input,
-        string userDataBase64)
+        string userDataBase64,
+        EngineHostEgressFiles? egress = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(input);
@@ -97,7 +107,19 @@ public static partial class EngineHostComposer
             new AvdExamObjectsRequest(
                 config.ExamId,
                 config.DisplayName ?? config.ExamId,
-                config.Avd.Redirection.ToRedirection()));
+                config.Avd.Redirection.ToRedirection()),
+            config.Firewall is null ? null : Egress(config, image, egress, scopes));
+    }
+
+    /// <summary>Reads what the firewall rules need; null without a central firewall.</summary>
+    public static EngineHostEgressFiles? ReadEgressFiles(EngineHostConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        return config.Firewall is not { } firewall
+            ? null
+            : new(
+                ReadJson(firewall.EgressManifest, EgressCompiler.ParseManifest),
+                ReadJson(config.ProfileFile, EgressCompiler.ParseProfile));
     }
 
     /// <summary>The plan for the capacity answers of this moment; the deadline counts from here.</summary>
@@ -214,6 +236,43 @@ public static partial class EngineHostComposer
 
     private static TimeSpan? Minutes(double? value) =>
         value is { } minutes ? TimeSpan.FromMinutes(minutes) : null;
+
+    private static T ReadJson<T>(string path, Func<JsonElement, T> parse)
+    {
+        using var document = JsonDocument.Parse(File.ReadAllBytes(path));
+        PlanJson.RejectDuplicateProperties(document.RootElement, path);
+        return parse(document.RootElement);
+    }
+
+    // One set of rules for every subnet the run may use, so a replacement VM can go to another region.
+    private static ExamEgressRequest Egress(
+        EngineHostConfig config,
+        ImageInfo image,
+        EngineHostEgressFiles? files,
+        IReadOnlyList<AzureDeploymentScope> scopes)
+    {
+        if (files is null)
+        {
+            throw Invalid("the egress manifest and the profile are needed for the firewall rules.");
+        }
+
+        var version = GalleryVersion().Match(image.Reference).Groups["version"].Value;
+        if (!version.Equals(files.Manifest.ImageVersion, StringComparison.OrdinalIgnoreCase))
+        {
+            throw Invalid($"the egress manifest is for image version '{files.Manifest.ImageVersion}', the run uses '{version}'.");
+        }
+
+        var compilation = EgressCompiler.Compile(files.Manifest, files.Profile);
+        if (compilation.Problems.Count > 0)
+        {
+            throw Invalid(string.Join(" ", compilation.Problems));
+        }
+
+        return new ExamEgressRequest(
+            config.ExamId,
+            compilation.Rules,
+            [.. scopes.Select(scope => new ExamEgressSubnet(scope.Region, scope.SubnetResourceId))]);
+    }
 
     private static AzureDeploymentScope Scope(
         EngineHostConfig config,

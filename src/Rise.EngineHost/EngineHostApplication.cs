@@ -9,7 +9,8 @@ public sealed record EngineHostPorts(EnginePorts Ports, IDisposable? Resources =
 /// <summary>The command line of rise-engine.</summary>
 public static class EngineHostApplication
 {
-    public const string Usage = "Usage: rise-engine --config <file> [--events <file>] [--report <file>]";
+    public const string Usage =
+        "Usage: rise-engine --config <file> [--action rollout|check] [--events <file>] [--report <file>]";
 
     public static async Task<int> RunAsync(
         IReadOnlyList<string> args,
@@ -41,6 +42,13 @@ public static class EngineHostApplication
                 throw new ArgumentException($"--config is required. {Usage}");
             }
 
+            var action = options.GetValueOrDefault("--action") ?? "rollout";
+            var checkOnly = "check".Equals(action, StringComparison.OrdinalIgnoreCase);
+            if (!checkOnly && !"rollout".Equals(action, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException($"'--action' is rollout or check. {Usage}");
+            }
+
             var configPath = Path.GetFullPath(configFile);
             var config = EngineHostConfigReader.Read(configPath);
             setup = EngineHostComposer.Compose(
@@ -50,13 +58,20 @@ public static class EngineHostApplication
                     config.Subnets,
                     config.Catalog,
                     config.Evidence),
-                EngineHostComposer.ReadUserData(config.ProfileFile));
+                EngineHostComposer.ReadUserData(config.ProfileFile),
+                EngineHostComposer.ReadEgressFiles(config)) with
+            {
+                CheckOnly = checkOnly,
+            };
             eventsPath = Path.GetFullPath(options.GetValueOrDefault("--events")
                 ?? Path.Combine(Path.GetDirectoryName(configPath)!, $"{config.ExamId}-events.jsonl"));
 
             // Fails before any VM exists when the events cannot be written.
-            using (File.Open(eventsPath, FileMode.OpenOrCreate, FileAccess.ReadWrite))
+            if (!checkOnly)
             {
+                using (File.Open(eventsPath, FileMode.OpenOrCreate, FileAccess.ReadWrite))
+                {
+                }
             }
 
             reportPath = options.TryGetValue("--report", out var report) ? Path.GetFullPath(report) : null;
@@ -102,7 +117,7 @@ public static class EngineHostApplication
         for (var index = 0; index < args.Count; index += 2)
         {
             var name = args[index];
-            if (name is not ("--config" or "--events" or "--report"))
+            if (name is not ("--config" or "--action" or "--events" or "--report"))
             {
                 throw new ArgumentException($"Unknown argument '{name}'. {Usage}");
             }

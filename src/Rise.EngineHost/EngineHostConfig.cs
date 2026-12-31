@@ -99,6 +99,11 @@ public sealed record EngineHostConfig
 
     public required EngineHostAvdConfig Avd { get; init; }
 
+    /// <summary>
+    /// The central Azure Firewall that limits the internet of the exam subnets. Without it RISE limits nothing.
+    /// </summary>
+    public EngineHostFirewallConfig? Firewall { get; init; }
+
     /// <summary>Resource group for the VMs per region; default the group of the subnet.</summary>
     public IReadOnlyDictionary<string, string>? VmResourceGroups { get; init; }
 
@@ -133,6 +138,31 @@ public sealed record EngineHostAvdConfig
     public string? Workspace { get; init; }
 
     public EngineHostRedirectionConfig Redirection { get; init; } = new();
+}
+
+public sealed record EngineHostFirewallConfig
+{
+    /// <summary>Resource ID of the firewall policy of the hub.</summary>
+    public required string PolicyId { get; init; }
+
+    /// <summary>The egress manifest of the image version (image/egress).</summary>
+    public required string EgressManifest { get; init; }
+
+    public int PriorityFrom { get; init; } = 1000;
+
+    public int PriorityTo { get; init; } = 1999;
+
+    /// <summary>Rule collections of the policy ("group/collection") that may allow traffic of exam subnets.</summary>
+    public IReadOnlyList<string> AcceptedRules { get; init; } = [];
+
+    /// <summary>Service tags that may go around the firewall; default WindowsVirtualDesktop.</summary>
+    public IReadOnlyList<string>? AllowedDirectServiceTags { get; init; }
+
+    /// <summary>
+    /// What happens when the network of a subnet cannot be closed: "excludeRegion" runs in the other regions,
+    /// "refuse" starts nothing.
+    /// </summary>
+    public string OnOpenSubnet { get; init; } = "excludeRegion";
 }
 
 /// <summary>What a student may move between the own device and the exam. Nothing by default.</summary>
@@ -247,6 +277,9 @@ public static partial class EngineHostConfigReader
             Catalog = Resolve(folder, config.Catalog),
             Evidence = config.Evidence is null ? null : Resolve(folder, config.Evidence),
             ProfileFile = Resolve(folder, config.ProfileFile),
+            Firewall = config.Firewall is null
+                ? null
+                : config.Firewall with { EgressManifest = Resolve(folder, config.Firewall.EgressManifest) },
         };
     }
 
@@ -289,6 +322,24 @@ public static partial class EngineHostConfigReader
         Require(config.Loop.MaxActionsPerTick > 0, "loop.maxActionsPerTick is at least 1.");
         Require(config.Loop.MaxConcurrentCalls > 0, "loop.maxConcurrentCalls is at least 1.");
         Require(config.Loop.MaxConsecutiveTickErrors > 0, "loop.maxConsecutiveTickErrors is at least 1.");
+        if (config.Firewall is { } firewall)
+        {
+            Require(
+                FirewallPolicyPattern().IsMatch(firewall.PolicyId),
+                "firewall.policyId is the resource ID of a firewall policy.");
+            Require(
+                !string.IsNullOrWhiteSpace(firewall.EgressManifest),
+                "firewall.egressManifest names the egress manifest of the image version.");
+            Require(
+                firewall.PriorityFrom >= 100
+                && firewall.PriorityTo <= 65_000
+                && firewall.PriorityFrom <= firewall.PriorityTo,
+                "firewall.priorityFrom and firewall.priorityTo are a range within 100 to 65000.");
+            Require(
+                "excludeRegion".Equals(firewall.OnOpenSubnet, StringComparison.OrdinalIgnoreCase)
+                || "refuse".Equals(firewall.OnOpenSubnet, StringComparison.OrdinalIgnoreCase),
+                "firewall.onOpenSubnet is 'excludeRegion' or 'refuse'.");
+        }
     }
 
     private static void Require(bool valid, string message)
@@ -301,4 +352,9 @@ public static partial class EngineHostConfigReader
 
     [GeneratedRegex("^[A-Za-z0-9-]{1,40}$", RegexOptions.CultureInvariant)]
     private static partial Regex ExamIdPattern();
+
+    [GeneratedRegex(
+        @"^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Network/firewallPolicies/[^/]+\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex FirewallPolicyPattern();
 }

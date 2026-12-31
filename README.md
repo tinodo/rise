@@ -122,11 +122,13 @@ dotnet run --project src\Rise.Sim\Rise.Sim.csproj -c Release -- --fuzz --seeds 2
 
 ## De engine-host
 
-`rise-engine` (`src\Rise.EngineHost`) draait de engine voor één examen. Hij leest dezelfde invoer als `rise-plan --requirements` (eisen, aangewezen subnetten en catalogus) en een configuratiebestand. Hij vraagt de capaciteit op, maakt het plan, zet de AVD-objecten klaar, maakt de VM's met extra VM's en voert in elke VM de stappen uit (Entra-join, eerste start, herstart, afdwingen en registreren). Is het plan niet uitvoerbaar of niet vrijgegeven, dan maakt hij niets. Hij stopt als er genoeg sessiehosts klaar zijn en geen plek meer in herstel is, of op de deadline, en schrijft een rapport.
+`rise-engine` (`src\Rise.EngineHost`) draait de engine voor één examen. Hij leest dezelfde invoer als `rise-plan --requirements` (eisen, aangewezen subnetten en catalogus) en een configuratiebestand. Hij vraagt de capaciteit op, maakt het plan, sluit het netwerk (als er een centrale firewall in de configuratie staat, zie hieronder), zet de AVD-objecten klaar, maakt de VM's met extra VM's en voert in elke VM de stappen uit (Entra-join, eerste start, herstart, afdwingen en registreren). Is het plan niet uitvoerbaar of niet vrijgegeven, dan maakt hij niets. Hij stopt als er genoeg sessiehosts klaar zijn en geen plek meer in herstel is, of op de deadline, en schrijft een rapport.
 
 ```text
-dotnet run --project src\Rise.EngineHost\Rise.EngineHost.csproj -c Release -- --config <bestand> [--events <bestand>] [--report <bestand>]
+dotnet run --project src\Rise.EngineHost\Rise.EngineHost.csproj -c Release -- --config <bestand> [--action rollout|check] [--events <bestand>] [--report <bestand>]
 ```
+
+Met `--action check` controleert hij het netwerk, vraagt hij de capaciteit op en maakt hij het plan, en verandert hij niets. De uitkomst is dan `Checked`.
 
 Hij meldt zich aan met het token in `RISE_ARM_ACCESS_TOKEN`, of anders met de aanmelding van de machine (zoals Azure CLI of een managed identity). Net als `rise-run` draai je hem niet vanaf een werkplek tegen Azure.
 
@@ -140,15 +142,36 @@ Het configuratiebestand (JSON, onbekende velden worden geweigerd, paden gelden v
 | `tenantId`, `owner`, `deleteAfter` | De Entra-tenant van de VM's en de tags `owner` en `delete-after` (UTC). |
 | `maxVms` | De harde bovengrens aan VM's die de run tegelijk heeft. Een VM telt mee tot Azure het verwijderen bevestigt, dus vervangingen kunnen na verwijderen weer. |
 | `avd` | `resourceGroup` en `location` (metadata) van de AVD-objecten, en optioneel `subscriptionId`, `hostPool`, `applicationGroup`, `workspace` en `redirection`. Alle omleidingen (klembord, schijven, printers, enzovoort) staan uit. |
+| `firewall` | Optioneel: de centrale Azure Firewall die het internet van de examensubnetten beperkt. `policyId` (resource-ID van het firewallbeleid in de hub), `egressManifest` (het bestand `image/egress/<versie>.json` van de imageversie), `priorityFrom` en `priorityTo` (1000 tot 1999: de prioriteiten van de regelgroepen van RISE), `acceptedRules` (andere regelverzamelingen, als `groep/verzameling`, die examenverkeer mogen toestaan), `allowedDirectServiceTags` (servicetags die buiten de firewall om mogen; standaard alleen `WindowsVirtualDesktop`) en `onOpenSubnet` (`excludeRegion` = alleen in de andere regio's starten; `refuse` = niets starten). Zonder dit veld beperkt RISE het internet niet. |
 | Overige | `vmResourceGroups`, `deadlineMinutes` (45), `leadTimeMinutes` (25: hoe lang één VM nodig heeft tot hij klaar is), `rolloutStart` (`now` = meteen; `planned` = pas op de geplande start), `startWhenLate` (true: ook starten als er minder tijd is dan `leadTimeMinutes`), `belowTargetAction` (`warn` = starten met een waarschuwing als de slaagkans onder het doel ligt; `block` = niets maken), `diskGiB` (128), `batchSizeFraction` (1), `waitForReserves` (true: wacht ook op de reserves), `recoverDegradedHosts` (true: valt een klare host even weg, bijvoorbeeld door een gemiste heartbeat, en komt hij terug, dan is hij weer klaar; false: vervangen), `degradedMinutes` (10: zo lang mag een klare host weg zijn voordat hij wordt vervangen), `keepAvailableHosts` (true: meldt AVD een klare host als goed, dan blijft hij klaar, ook als een VM-bewerking is mislukt of nog loopt; false: zo'n VM telt als mislukt), `keepHostsWithSessions` (true: zitten er gebruikers op een host die wordt vervangen, dan blijft hij staan en krijgt een mens een melding; false: toch vervangen), `replaceUnknownFailures` (true: mislukt een VM om een reden die RISE niet kent, dan krijgt de plek een nieuwe VM in een andere maat, zone of regio en krijgt een mens een melding; false: alleen de melding), `rolloutAttemptFactor` (1,25: zoveel VM-aanvragen mag de engine doen als veelvoud van het aantal geplande VM's, reserves en geweigerde aanvragen meegeteld), `hostReplacementMinutes` (30), `hostSteps` (tijdslimieten), `avdReadiness` (`acceptNeedsAssistance`, standaard uit; `maximumHeartbeatAgeMinutes`, standaard leeg: de engine volgt de status die AVD meldt), `waveStop` (aan) en `loop` (een tik per 10 seconden). |
 
-Het programma maakt geen resourcegroepen, netwerken of uitgaand verkeer: die moeten er zijn, en elk subnet heeft een uitgaand pad nodig. Het verwijdert nooit een resourcegroep, weigert een VM als er al `maxVms` VM's bestaan en weigert een andere subscription dan die van de subnetten en de AVD-objecten. De uitkomst is `Ready` (afsluitcode 0), `NotReady` of `NotFeasible` (2), `Aborted` (1), een fout in de configuratie (3) of `Cancelled` (130). Het rapport noemt geen subscription- of tenant-ID's; het bestand met gebeurtenissen kan wel resource-ID's bevatten, dus publiceer dat niet ongefilterd.
+Het programma maakt geen resourcegroepen of netwerken: die moeten er zijn, en elk subnet heeft een uitgaand pad nodig. Zonder `firewall` in de configuratie raakt het het uitgaande verkeer niet aan; met `firewall` schrijft het per examen één regelgroep in het firewallbeleid. Het verwijdert nooit een resourcegroep, weigert een VM als er al `maxVms` VM's bestaan en weigert voor VM's en AVD-objecten een andere subscription dan die van de subnetten en de AVD-objecten. De uitkomst is `Ready` of `Checked` (afsluitcode 0), `NotReady` of `NotFeasible` (2), `Aborted` (1), een fout in de configuratie (3) of `Cancelled` (130). Het rapport noemt geen subscription- of tenant-ID's; het bestand met gebeurtenissen kan wel resource-ID's bevatten, dus publiceer dat niet ongefilterd.
 
 Wat nog niet kan:
 
 - De toestand staat alleen in het geheugen. Stopt het proces, dan weet een nieuwe run niets van de oude VM's. Ruim ze op via de tags (`rise-exam`, `delete-after`).
-- Na de run blijven de klare VM's staan; het programma ruimt ze niet op. De Entra-apparaten van de VM's verwijdert een mens.
+- Na de run blijven de klare VM's en de regelgroep in de firewall staan; het programma ruimt ze niet op. De Entra-apparaten van de VM's verwijdert een mens.
 - Studenten krijgen nog geen recht op de app-groep; daarvoor is een recht nodig om rollen toe te wijzen.
+
+### Het internet beperken (centrale firewall)
+
+Met `firewall` in de configuratie mogen de VM's van een examen alleen naar wat het examen nodig heeft: de sites en `network.endpoints` uit het examenprofiel, plus wat het image zelf nodig heeft (`egressManifest`). Het gaat zo:
+
+1. Eerst leest hij het netwerk, zonder iets te wijzigen. Een regio waarvan een subnet niet dicht genoeg is, doet niet mee. Blijft er niets over, of staat `onOpenSubnet` op `refuse`, dan is de uitkomst `NotFeasible`. Is het netwerk niet te lezen, dan `Aborted`.
+2. Nadat het plan is vrijgegeven, en vóór de eerste VM, schrijft hij één regelgroep `rise-exam-…` in het firewallbeleid, voor alle subnetten van de run.
+
+Elk examensubnet moet hieraan voldoen:
+
+- alleen IPv4, zonder service endpoints en zonder eigen DNS-servers;
+- een NSG die uitgaand verkeer naar privéadressen (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 en 100.64.0.0/10) weigert, zonder eerdere regel die dat toestaat. Inkomend verkeer uit het virtuele netwerk hoort hij ook te weigeren; doet hij dat niet, dan krijg je een waarschuwing;
+- een routetabel met BGP-propagatie uit en 0.0.0.0/0 naar het privéadres van de firewall. Andere routes gaan naar privéadressen, naar `None` of naar de firewall; alleen de servicetags van `allowedDirectServiceTags` mogen rechtstreeks het internet op;
+- in het beleid geen regelverzameling van een ander die verkeer van het subnet toestaat, behalve die uit `acceptedRules`.
+
+De identiteit van de engine heeft leesrechten nodig op de examensubnetten, hun virtuele netwerken, NSG's en routetabellen, op het firewallbeleid, de firewall en de IP-groepen, en schrijfrechten op de regelgroepen van het beleid. Die rechten geeft een mens; de engine wijst geen rollen toe.
+
+### Het examennetwerk
+
+`deploy\network` maakt per regio een NSG en een virtueel netwerk met één subnet voor de examen-VM's. Routes, peering en NAT maakt het niet: die regelt Azure Virtual Network Manager (AVNM). Uitrollen gaat met de pipeline `exam-network`; hoe, staat in `deploy\README.md`. Zet de resource-ID's van de subnetten (`az network vnet subnet show --query id -o tsv`) in het subnetbestand van de engine, allemaal met hetzelfde `egressPath`, omdat ze dezelfde firewall delen.
 
 ## Proeven in Azure
 

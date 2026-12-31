@@ -19,12 +19,28 @@ public static class AzureEnginePorts
             .ToArray();
         var subscription = subscriptions[0];
         var token = Environment.GetEnvironmentVariable(RiseArmCredentialFactory.AccessTokenEnvironmentVariable);
-        var client = new ArmHttpClient(
+        ArmHttpClient Client(string? allowedSubscription) => new(
             RiseArmCredentialFactory.Create(subscription, token),
-            allowedSubscriptionId: subscriptions.Length == 1 ? subscription : null,
+            allowedSubscriptionId: allowedSubscription,
             refreshCredentialFactory: string.IsNullOrWhiteSpace(token)
                 ? () => RiseArmCredentialFactory.Create(subscription, accessToken: null)
                 : null);
+        var client = Client(subscriptions.Length == 1 ? subscription : null);
+        ArmHttpClient? hub = null;
+        AzureExamEgressGateway? egress = null;
+        if (setup.Config.Firewall is { } firewall)
+        {
+            // The central firewall is in the hub, often another subscription than the exam VMs.
+            hub = Client(null);
+            egress = new AzureExamEgressGateway(
+                hub,
+                new AzureExamEgressSettings(
+                    firewall.PolicyId,
+                    firewall.PriorityFrom,
+                    firewall.PriorityTo,
+                    firewall.AcceptedRules,
+                    firewall.AllowedDirectServiceTags));
+        }
 
         var profiles = new AzureSkuProfileStore();
         var capacity = new AzureCapacityProvider(
@@ -70,8 +86,20 @@ public static class AzureEnginePorts
             new DisabledIdentityGateway(),
             new JsonLinesEventSink(eventsPath),
             hostSteps,
-            (pool, code, message) => capacity.InvalidateAfterFailure(pool, code, message));
-        return new EngineHostPorts(ports, client);
+            (pool, code, message) => capacity.InvalidateAfterFailure(pool, code, message),
+            egress);
+        return new EngineHostPorts(ports, new Clients(client, hub));
+    }
+
+    private sealed class Clients(params IDisposable?[] items) : IDisposable
+    {
+        public void Dispose()
+        {
+            foreach (var item in items)
+            {
+                item?.Dispose();
+            }
+        }
     }
 
     // With host steps the proof of a host comes from the steps, so the engine asks for no probe.
