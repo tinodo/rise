@@ -7,6 +7,8 @@
 // applicatie komen uit pack.json en zijn vast. De shell start alleen die vaste paden met die vaste argumenten.
 // Een uitzondering is de platformapplicatie edge: het profiel noemt het id, het pad staat vast in de shell en Edge
 // krijgt nooit argumenten (de startpagina en de lijst met websites komen uit het beleid van Edge).
+// De hulpmiddelen voor toegankelijkheid die het profiel aanzet (magnifier, narrator, osk) krijgen ook een knop: een
+// vast pad in System32, zonder argumenten, gestart met ShellExecute (hun manifest heeft uiAccess="true").
 //
 // Gebruik:
 //   RiseShell.exe                          toont de balk; een extra argument geeft afsluitcode 2
@@ -107,7 +109,7 @@ namespace Rise.Shell
                 }
                 return 1;
             }
-            Application.Run(new ShellForm(result.Apps));
+            Application.Run(new ShellForm(result.Apps, result.Tools));
             return 0;
         }
     }
@@ -246,12 +248,14 @@ namespace Rise.Shell
         public string FullPath;
         public string WorkingDirectory;
         public string[] Arguments;
+        public bool Accessibility;
     }
 
     internal sealed class LoadResult
     {
         public readonly List<string> Reasons = new List<string>();
         public readonly List<AppEntry> Apps = new List<AppEntry>();
+        public readonly List<AppEntry> Tools = new List<AppEntry>();
         public string ProfileId = "";
 
         public bool Ok
@@ -447,7 +451,35 @@ namespace Rise.Shell
                 if (checkFiles && !File.Exists(entryForApp.FullPath)) { result.Fail("start-file-missing"); continue; }
                 result.Apps.Add(entryForApp);
             }
+            foreach (string tool in AccessibilityIds)
+            {
+                if (!accessibility.Contains(tool)) { continue; }
+                AppEntry button = AccessibilityTool(tool);
+                if (checkFiles && !File.Exists(button.FullPath)) { result.Fail("start-file-missing"); continue; }
+                result.Tools.Add(button);
+            }
             return result;
+        }
+
+        private static AppEntry AccessibilityTool(string id)
+        {
+            string displayName;
+            string file;
+            switch (id)
+            {
+                case "magnifier": displayName = "Vergrootglas"; file = "magnify.exe"; break;
+                case "narrator": displayName = "Verteller"; file = "narrator.exe"; break;
+                case "osk": displayName = "Schermtoetsenbord"; file = "osk.exe"; break;
+                default: throw new ArgumentOutOfRangeException("id");
+            }
+            AppEntry tool = new AppEntry();
+            tool.Id = id;
+            tool.DisplayName = displayName;
+            tool.FullPath = Path.Combine(Environment.SystemDirectory, file);
+            tool.WorkingDirectory = Environment.SystemDirectory;
+            tool.Arguments = new string[0];
+            tool.Accessibility = true;
+            return tool;
         }
 
         private static Dictionary<string, object> ReadObject(string path, string kind, LoadResult result)
@@ -1053,15 +1085,13 @@ namespace Rise.Shell
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SystemParametersInfo(uint action, uint param, ref Rect rect, uint flags);
 
-        private readonly List<AppEntry> apps;
         private readonly Label status = new Label();
         private Rect originalWorkArea;
         private bool workAreaChanged;
         private bool allowClose;
 
-        public ShellForm(List<AppEntry> apps)
+        public ShellForm(List<AppEntry> apps, List<AppEntry> tools)
         {
-            this.apps = apps;
             Text = "RISE";
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -1075,9 +1105,12 @@ namespace Rise.Shell
             panel.Padding = new Padding(6, 6, 6, 6);
             foreach (AppEntry app in apps)
             {
-                Button button = NewButton(app.DisplayName);
-                AppEntry captured = app;
-                button.Click += delegate { Launch(captured); };
+                panel.Controls.Add(NewLaunchButton(app));
+            }
+            for (int i = 0; i < tools.Count; i++)
+            {
+                Button button = NewLaunchButton(tools[i]);
+                if (i == 0) { button.Margin = new Padding(18, 0, 6, 0); }
                 panel.Controls.Add(button);
             }
             status.ForeColor = Color.White;
@@ -1177,17 +1210,50 @@ namespace Rise.Shell
             }
         }
 
-        // Alleen het vaste pad en de vaste argumenten uit pack.json. Een programma dat geblokkeerd wordt,
-        // geeft een fout die hier als korte melding verschijnt.
+        private Button NewLaunchButton(AppEntry entry)
+        {
+            Button button = NewButton(entry.DisplayName);
+            button.Click += delegate { Launch(entry); };
+            return button;
+        }
+
+        // ShellExecute leest de koppeling van .exe uit HKEY_CLASSES_ROOT, waar HKCU voorgaat. Staat daar iets eigens,
+        // dan start de shell het hulpmiddel niet (anders start de knop wat de gebruiker heeft opgegeven).
+        internal static bool ExeAssociationOverridden(Microsoft.Win32.RegistryKey classes)
+        {
+            foreach (string name in new string[] { ".exe", "exefile" })
+            {
+                using (Microsoft.Win32.RegistryKey key = classes.OpenSubKey(name))
+                {
+                    if (key != null) { return true; }
+                }
+            }
+            return false;
+        }
+
+        // Alleen het vaste pad en de vaste argumenten uit pack.json, of een vast hulpmiddel voor toegankelijkheid.
+        // Een programma dat geblokkeerd wordt, geeft een fout die hier als korte melding verschijnt.
         private void Launch(AppEntry app)
         {
             status.Text = "";
             try
             {
+                if (app.Accessibility)
+                {
+                    using (Microsoft.Win32.RegistryKey classes = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Classes"))
+                    {
+                        if (classes != null && ExeAssociationOverridden(classes))
+                        {
+                            status.Text = app.DisplayName + " kan niet starten. Meld dit aan de surveillant.";
+                            return;
+                        }
+                    }
+                }
                 ProcessStartInfo info = new ProcessStartInfo(app.FullPath);
                 info.Arguments = JoinArguments(app.Arguments);
                 info.WorkingDirectory = app.WorkingDirectory;
-                info.UseShellExecute = false;
+                // Alleen de hulpmiddelen starten via ShellExecute: CreateProcess start een programma met uiAccess niet (fout 740).
+                info.UseShellExecute = app.Accessibility;
                 Process.Start(info);
             }
             catch (Win32Exception ex)

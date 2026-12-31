@@ -21,6 +21,11 @@
         "type": "string",
         "pattern": "^image/config/[A-Za-z0-9][A-Za-z0-9._-]{0,80}\\.json$"
       }
+    },
+    "buildResourceGroup": {
+      "description": "Optioneel: een vooraf gemaakte, vaste bouwgroep (met de tags rise-owner=rise en rise-purpose=image-build). De onderhoudsrun bouwt en test dan in die groep, leegt haar daarna en maakt of verwijdert geen resource group, zodat de identiteit van een run zonder goedkeuring dat recht niet nodig heeft.",
+      "type": "string",
+      "pattern": "^rg-rise-imagebuild-[a-z0-9-]{1,40}$"
     }
   }
 }

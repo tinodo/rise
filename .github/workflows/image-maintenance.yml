@@ -7,9 +7,10 @@ name: Image maintenance (maandelijks)
 # niet gekozen: GitHub kan een geplande run vertragen of laten vallen op het begin van elk uur (GitHub Docs, Events that trigger workflows, schedule). Een geplande workflow draait alleen vanaf de
 # standaardbranch (main) en wordt in een openbare repository uitgezet na 60 dagen zonder activiteit in de repository (zie docs/image/onderhoud.html).
 # Een handmatige start (workflow_dispatch) doet hetzelfde; met dry_run blijft het bij het plan en de controles zonder Azure.
-# De Azure-taak gebruikt dezelfde aanmelding (OpenID Connect, drie geheimen van de environment), dezelfde tijden en dezelfde wachtrij (rise-azure) als image-build.yml en start pas na goedkeuring in de
-# environment azure-proof, tenzij de repositoryvariabele RISE_MAINTENANCE_ENVIRONMENT een andere environment noemt (bijvoorbeeld een voor runs zonder goedkeuring). Deze workflow maakt geen environment,
-# geen identiteit en geen rol: een andere environment heeft eigen geheimen en een eigen federatieve referentie nodig, en dat is een wijziging van de identiteit.
+# De Azure-taak gebruikt dezelfde aanmelding (OpenID Connect, drie geheimen van de environment), dezelfde tijden en dezelfde wachtrij (rise-azure) als image-build.yml. De repositoryvariabele
+# RISE_MAINTENANCE_ENVIRONMENT noemt de environment; zonder die variabele is het azure-proof, met goedkeuring per run. De eigenaar koos (30 december 2026) voor azure-maintenance: alleen main,
+# geen goedkeuring, met een eigen identiteit die alleen in de vaste bouwgroep en in de gallery mag schrijven. Daarvoor noemt rise-maintenance.json die vaste bouwgroep (buildResourceGroup): de run
+# bouwt en test erin, leegt haar daarna en maakt of verwijdert geen resource group. Deze workflow maakt geen environment, geen identiteit en geen rol.
 # Na een geslaagde bouw met tests (de tag rise-tests=passed staat dan op de versie) zet een aparte taak zonder Azure en zonder environment het egress-manifest van de versie op main.
 # Deze workflow uploadt geen artifacts: de repository is publiek en iedereen kan ze lezen.
 
@@ -58,6 +59,7 @@ jobs:
               -PreflightOnly `
               -Mode build `
               -Config $item.config `
+              -BuildResourceGroup $item.buildResourceGroup `
               -Repository $env:GITHUB_REPOSITORY `
               -CommitSha $env:GITHUB_SHA `
               -Ref $env:GITHUB_REF `
@@ -94,6 +96,7 @@ jobs:
     env:
       AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       INPUT_CONFIG: ${{ matrix.config }}
+      INPUT_BUILD_GROUP: ${{ matrix.buildResourceGroup }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -130,6 +133,7 @@ jobs:
             RunId = $env:GITHUB_RUN_ID
             RunAttempt = [int] $env:GITHUB_RUN_ATTEMPT
             WorkDirectory = (Join-Path $env:RUNNER_TEMP 'rise-build')
+            BuildResourceGroup = $env:INPUT_BUILD_GROUP
           }
           ./image/build/Invoke-ImageBuild.ps1 @arguments
 
@@ -138,7 +142,7 @@ jobs:
         shell: pwsh
         timeout-minutes: 80
         run: |
-          ./image/build/Invoke-ImageCleanup.ps1 -Mode Run -RunId $env:GITHUB_RUN_ID -RunAttempt ([int] $env:GITHUB_RUN_ATTEMPT)
+          ./image/build/Invoke-ImageCleanup.ps1 -Mode Run -RunId $env:GITHUB_RUN_ID -RunAttempt ([int] $env:GITHUB_RUN_ATTEMPT) -BuildResourceGroup $env:INPUT_BUILD_GROUP
 
   egress:
     name: Egress-manifest

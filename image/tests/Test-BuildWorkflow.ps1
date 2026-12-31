@@ -447,11 +447,20 @@ Invoke-ImageTest -Name 'Onderhoud: de Azure-taak heeft dezelfde maskering, aanme
     Assert-Equal (@(Get-StepMatching -Steps $azureSteps -Pattern 'actions/checkout@') -join "`n") ($checkout -join "`n") 'het uitchecken is gelijk'
     $buildInBuild = @($azureSteps | Where-Object { ($_ -join "`n") -match 'Invoke-ImageBuild\.ps1' -and ($_ -join "`n") -match "if: \`$\{\{ inputs\.mode == 'build' \}\}" })
     Assert-Equal 1 $buildInBuild.Count 'de buildstap van image-build.yml'
-    Assert-Equal ((Get-RunScript -Block $buildInBuild[0]) -join "`n") ((Get-RunScript -Block $build) -join "`n") 'de bouwstap roept Invoke-ImageBuild.ps1 met dezelfde argumenten aan'
+    # Het enige verschil: het onbewaakte onderhoud bouwt in de vaste bouwgroep; image-build.yml maakt een eigen groep per run.
+    $maintenanceBuildScript = @(Get-RunScript -Block $build)
+    $groupLine = @($maintenanceBuildScript | Where-Object { $_ -match '^\s+BuildResourceGroup = \$env:INPUT_BUILD_GROUP\s*$' })
+    Assert-Equal 1 $groupLine.Count 'de bouwstap van het onderhoud geeft de vaste bouwgroep door'
+    Assert-Equal ((Get-RunScript -Block $buildInBuild[0]) -join "`n") (@($maintenanceBuildScript | Where-Object { $_ -ne $groupLine[0] }) -join "`n") 'de bouwstap roept Invoke-ImageBuild.ps1 verder met dezelfde argumenten aan'
     Assert-True (($build -join "`n") -match '(?m)^        id: build\s*$') 'de bouwstap heeft id build (de uitvoer image_version)'
     Assert-True (($build -join "`n") -notmatch '(?m)^\s+if:') 'de bouwstap heeft geen voorwaarde: elke taak bouwt zijn configuratie'
     $cleanupInBuild = Get-StepMatching -Steps $azureSteps -Pattern 'Invoke-ImageCleanup\.ps1 -Mode Run '
-    Assert-Equal ((Get-RunScript -Block $cleanupInBuild) -join "`n") ((Get-RunScript -Block $cleanup) -join "`n") 'de opruimstap draait hetzelfde script'
+    $maintenanceCleanupScript = (Get-RunScript -Block $cleanup) -join "`n"
+    Assert-True ($maintenanceCleanupScript.Contains(' -BuildResourceGroup $env:INPUT_BUILD_GROUP')) 'de opruimstap van het onderhoud geeft de vaste bouwgroep door'
+    Assert-Equal ((Get-RunScript -Block $cleanupInBuild) -join "`n") ($maintenanceCleanupScript.Replace(' -BuildResourceGroup $env:INPUT_BUILD_GROUP', '')) 'de opruimstap draait verder hetzelfde script'
+    Assert-True (($maintenanceAzure -join "`n") -match '(?m)^      INPUT_BUILD_GROUP: \$\{\{ matrix\.buildResourceGroup \}\}\s*$') 'de vaste bouwgroep komt uit de matrix, als omgevingsvariabele'
+    $leftovers = (Get-StepMatching -Steps $azureSteps -Pattern '-Mode Leftovers') -join "`n"
+    Assert-True ($leftovers.Contains('./image/config/rise-maintenance.json') -and $leftovers.Contains('-BuildResourceGroup $maintenance.buildResourceGroup')) 'de herstelrun leegt ook de vaste bouwgroep uit rise-maintenance.json'
     Assert-True (($cleanup -join "`n") -match "(?m)^        if: \`$\{\{ always\(\) && steps\.login\.outcome == 'success' \}\}\s*$") 'de opruimstap draait altijd na een geslaagde aanmelding'
     Assert-Equal ($cleanup -join "`n") ($maintenanceSteps[$maintenanceSteps.Count - 1] -join "`n") 'en is de laatste stap'
     Assert-Equal 1 @($maintenanceSteps | Where-Object { ($_ -join "`n") -match '(?m)^\s+if: .*(always|cancelled)\(\)' }).Count 'alleen de opruimstap heeft always()'

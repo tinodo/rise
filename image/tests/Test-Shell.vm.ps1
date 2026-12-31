@@ -60,7 +60,11 @@ try {
         $text = [IO.File]::ReadAllText($sourceFile)
         $code = (($text -split "`r?`n") | Where-Object { $_.TrimStart() -notlike '//*' }) -join "`n"
         Assert-True ($code -notmatch '(?i)WebBrowser|WebView|WebClient|HttpClient|HttpWebRequest|Assembly\.(Load|LoadFrom|LoadFile)|LoadLibrary|cmd\.exe|powershell') 'geen browser, geen netwerk, geen assembly laden, geen scripthost'
-        Assert-True ($text -notmatch '(?i)UseShellExecute\s*=\s*true') 'UseShellExecute is nooit true'
+        # ShellExecute alleen voor de vaste hulpmiddelen voor toegankelijkheid (uiAccess): alle andere programma's met CreateProcess.
+        $shellExecute = [regex]::Matches($text, '\bUseShellExecute\s*=\s*([^;]+);')
+        Assert-Equal 1 $shellExecute.Count 'een plek waar UseShellExecute wordt gezet'
+        Assert-Equal 'app.Accessibility' $shellExecute[0].Groups[1].Value.Trim() 'ShellExecute alleen voor een hulpmiddel'
+        Assert-Equal 1 ([regex]::Matches($text, '\bAccessibility\s*=\s*true').Count) 'een plek die een hulpmiddel maakt'
         Assert-True ($text -match '(?s)if \(!result\.Ok\)\s*\{[^}]*if \(Environment\.UserInteractive\)\s*\{\s*MessageBox\.Show\(') 'de melding over een ongeldig profiel is alleen in een interactieve sessie (anders geeft MessageBox een uitzondering en crasht de shell in sessie 0)'
         Assert-Equal 1 ([regex]::Matches($text, 'Process\.Start\(').Count) 'een plek waar een programma start'
         Assert-True ($text -match 'new ProcessStartInfo\(app\.FullPath\)') 'het pad komt uit het pakket'
@@ -392,6 +396,59 @@ try {
         Assert-Equal 'FAIL accessibility-outside-ceiling' (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).Output 'aanzetten buiten het plafond'
         Set-RootFile $root 'policy\ceiling.json' ('{"schemaVersion":1,' + $packs + ',"accessibility":["utilman"]}')
         Assert-Equal 'FAIL ceiling-invalid' (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).Output 'utilman in het plafond'
+    }
+
+    Invoke-ImageTest -Name 'De balk krijgt een knop voor elk hulpmiddel dat het profiel aanzet: een vast pad in System32 zonder argumenten' -Action {
+        $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe))
+        $load = $assembly.GetType('Rise.Shell.Loader', $true).GetMethod('Load', [Reflection.BindingFlags]'Public,Static')
+        $root = [string] (New-ShellRoot)
+        Set-RootFile $root 'policy\ceiling.json' '{"schemaVersion":1,"packs":[{"name":"rise-testapp","apps":["rise-testapp"]}],"sites":[],"accessibility":["magnifier","narrator","osk"]}'
+        $expected = @(
+            @{ Id = 'magnifier'; Name = 'Vergrootglas'; File = 'magnify.exe' },
+            @{ Id = 'narrator'; Name = 'Verteller'; File = 'narrator.exe' },
+            @{ Id = 'osk'; Name = 'Schermtoetsenbord'; File = 'osk.exe' }
+        )
+        Set-RootFile $root 'state\profile.json' '{"schemaVersion":1,"profileId":"x","packs":["rise-testapp"],"apps":["rise-testapp"],"sites":[],"accessibility":{"osk":true,"narrator":true,"magnifier":true}}'
+        $all = $load.Invoke($null, [object[]] @($root, $false))
+        Assert-Equal 0 $all.Reasons.Count 'geldig'
+        Assert-Equal 'magnifier,narrator,osk' (($all.Tools | ForEach-Object { $_.Id }) -join ',') 'vaste volgorde'
+        for ($i = 0; $i -lt $expected.Count; $i++) {
+            $tool = $all.Tools[$i]
+            Assert-Equal $expected[$i].Name $tool.DisplayName 'naam op de knop'
+            Assert-Equal (Join-Path ([Environment]::SystemDirectory) $expected[$i].File) $tool.FullPath 'vast pad in System32'
+            Assert-Equal ([Environment]::SystemDirectory) $tool.WorkingDirectory 'werkmap'
+            Assert-Equal 0 $tool.Arguments.Count 'geen argumenten'
+            Assert-True $tool.Accessibility 'een hulpmiddel'
+        }
+        Assert-Equal 'rise-testapp' (($all.Apps | ForEach-Object { $_.Id }) -join ',') 'de applicaties zijn alleen die van het profiel'
+        Assert-True (-not $all.Apps[0].Accessibility) 'een applicatie start niet via ShellExecute'
+        Assert-Equal 'OK profile=x apps=1' (Invoke-Shell -Exe $exe -Arguments @('--validate', '--root', $root)).Output '--validate telt de hulpmiddelen niet mee'
+
+        Set-RootFile $root 'state\profile.json' '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[],"accessibility":{"magnifier":false,"osk":true}}'
+        Assert-Equal 'osk' (($load.Invoke($null, [object[]] @($root, $false)).Tools | ForEach-Object { $_.Id }) -join ',') 'alleen wat aan staat'
+        Set-RootFile $root 'state\profile.json' '{"schemaVersion":1,"profileId":"x","packs":[],"apps":[],"sites":[]}'
+        Assert-Equal 0 $load.Invoke($null, [object[]] @($root, $false)).Tools.Count 'zonder accessibility geen knoppen'
+    }
+
+    Invoke-ImageTest -Name 'Een eigen koppeling voor .exe in HKCU: dan start de balk geen hulpmiddel' -Action {
+        $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe))
+        $overridden = $assembly.GetType('Rise.Shell.ShellForm', $true).GetMethod('ExeAssociationOverridden', [Reflection.BindingFlags]'NonPublic,Static')
+        $path = 'Software\RISE-test-' + [guid]::NewGuid().ToString('N')
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($path)
+        try {
+            Assert-True (-not $overridden.Invoke($null, [object[]] @($key))) 'een lege Classes-sleutel'
+            $key.CreateSubKey('.txt').Close()
+            Assert-True (-not $overridden.Invoke($null, [object[]] @($key))) 'een andere extensie maakt niet uit'
+            foreach ($name in '.exe', 'exefile') {
+                $key.CreateSubKey($name).Close()
+                Assert-True $overridden.Invoke($null, [object[]] @($key)) "$name is zelf aangepast"
+                $key.DeleteSubKeyTree($name)
+            }
+        }
+        finally {
+            $key.Close()
+            [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($path)
+        }
     }
 
     # Het netwerk van het profiel (network.endpoints) en het veld examNetwork van het plafond: de shell mag nooit weigeren wat Test-RiseProfile aanneemt (dan wordt de VM nooit gereed: shellValidates)

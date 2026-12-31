@@ -40,9 +40,11 @@ function Get-ConfigText {
 }
 
 function Get-MaintenanceJson {
-    param([bool] $Enabled = $true, [string[]] $Configs = @())
+    param([bool] $Enabled = $true, [string[]] $Configs = @(), [string] $BuildGroup = '')
 
-    return (ConvertTo-Json -InputObject ([ordered]@{ schemaVersion = 1; enabled = $Enabled; configs = @($Configs) }) -Compress)
+    $document = [ordered]@{ schemaVersion = 1; enabled = $Enabled; configs = @($Configs) }
+    if ($BuildGroup) { $document.buildResourceGroup = $BuildGroup }
+    return (ConvertTo-Json -InputObject $document -Compress)
 }
 
 # Het plan voor een enkele configuratie (een kopie van een bouwconfiguratie van de repository, met een wijziging).
@@ -150,6 +152,28 @@ try {
         }
         finally {
             Remove-TestWorkspace -Path $off
+        }
+    }
+
+    Invoke-ImageTest -Name 'Onderhoud: een vaste bouwgroep staat in het plan, in elke taak van de matrix en in de samenvatting; een andere groep wordt geweigerd' -Action {
+        $root = New-MaintenanceRoot -MaintenanceJson (Get-MaintenanceJson -Configs @('image/config/een.json') -BuildGroup 'rg-rise-imagebuild-we') -Config @{ 'een.json' = (Get-ConfigText) }
+        try {
+            $plan = Get-MaintenancePlan -RepositoryRoot $root
+            Assert-Equal 0 @($plan.Problems).Count "een geldige bouwgroep ($(@($plan.Problems) -join ' | '))"
+            Assert-Equal '{"include":[{"config":"image/config/een.json","slot":1,"buildResourceGroup":"rg-rise-imagebuild-we"}]}' (ConvertTo-MaintenanceMatrixJson -Plan $plan) 'de matrix noemt de bouwgroep'
+            Assert-True ((@(Get-MaintenanceSummaryLine -Plan $plan -RepositoryRoot $root) -join "`n") -match 'rg-rise-imagebuild-we \(vast') 'en de samenvatting ook'
+        }
+        finally {
+            Remove-TestWorkspace -Path $root
+        }
+        foreach ($bad in 'rg-rise-gallery-primary', 'rg-rise-imagebuild-WE', 'rg-rise-imagebuild-') {
+            $other = New-MaintenanceRoot -MaintenanceJson (Get-MaintenanceJson -Configs @('image/config/een.json') -BuildGroup $bad) -Config @{ 'een.json' = (Get-ConfigText) }
+            try {
+                Assert-True (@((Get-MaintenancePlan -RepositoryRoot $other).Problems).Count -ge 1) "geweigerd: $bad"
+            }
+            finally {
+                Remove-TestWorkspace -Path $other
+            }
         }
     }
 
@@ -414,6 +438,28 @@ try {
         $vm = (Get-Content -LiteralPath (Join-Path $buildRoot 'VmBuild.Lib.ps1') | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"
         Assert-True ($vm -match "-ExcludeFromLatest \`$true") 'elke nieuwe versie krijgt excludeFromLatest aan'
         Assert-True ($vm -notmatch '-ExcludeFromLatest \$false') 'en nergens uit'
+    }
+
+    Invoke-ImageTest -Name 'Onbewaakt onderhoud: de eigen rollen schrijven alleen in de vaste bouwgroep en de gallery, lezen verder alleen, en kunnen geen rechten of resource groups maken of verwijderen' -Action {
+        $roles = @((Get-Content -LiteralPath (Join-Path (Get-ImageRoot) 'setup\maintenance-roles.json') -Raw | ConvertFrom-Json).roles)
+        Assert-Equal 'buildResourceGroup,galleryResourceGroups,subscription' (@($roles.scope | Sort-Object) -join ',') 'een rol per scope'
+        foreach ($role in $roles) {
+            Assert-True ($role.description -cmatch '^RISE-OWNED: ') "$($role.name): de beschrijving begint met RISE-OWNED (anders laat de afbraak van de kern de groep staan)"
+            foreach ($action in $role.actions) {
+                Assert-True ($action -notmatch '\*' -or $action -match '/read$') "$($role.name): een jokerteken alleen bij lezen ($action)"
+                Assert-True ($action -notmatch '^Microsoft\.(Authorization|ManagedIdentity)/' -or $action -match '/read$') "$($role.name): geen rechten of identiteiten wijzigen ($action)"
+                Assert-True ($action -notmatch '^Microsoft\.Resources/subscriptions/resourceGroups/(write|delete|moveResources/action)$') "$($role.name): geen resource group maken, wijzigen of verwijderen ($action)"
+            }
+        }
+        $subscriptionRole = @($roles | Where-Object { $_.scope -eq 'subscription' })[0]
+        Assert-Equal 0 @($subscriptionRole.actions | Where-Object { $_ -notmatch '/read$' }).Count 'op het abonnement alleen lezen'
+        $gallery = @($roles | Where-Object { $_.scope -eq 'galleryResourceGroups' })[0]
+        Assert-Equal 0 @($gallery.actions | Where-Object { $_ -match '/delete$|share' }).Count 'in de gallery niets verwijderen en niets delen'
+        . (Join-Path $buildRoot 'ImageBuild.Azure.ps1')
+        $build = @($roles | Where-Object { $_.scope -eq 'buildResourceGroup' })[0]
+        foreach ($type in $script:BuildGroupDeleteTypes) {
+            Assert-True ($build.actions -ccontains "$type/delete") "de bouwrol mag verwijderen wat het legen verwijdert: $type"
+        }
     }
 }
 finally {

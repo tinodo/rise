@@ -326,7 +326,7 @@ function Get-AzGroupProvenanceProblem {
             $problems.Add("de tag rise-purpose ontbreekt (verwacht: $Purpose)")
         }
         elseif ($actual -cne $Purpose) {
-            $shownPurpose = if (@('gallery', 'image-network') -ccontains $actual) { $actual } else { '(andere waarde, niet getoond)' }
+            $shownPurpose = if (@('gallery', 'image-network', 'image-build') -ccontains $actual) { $actual } else { '(andere waarde, niet getoond)' }
             $problems.Add("de tag rise-purpose is $shownPurpose en moet $Purpose zijn")
         }
     }
@@ -350,7 +350,9 @@ function Assert-AzChainGroup {
     $detail = Get-AzGroupDetail -Name $Name
     if (-not $detail.Found) {
         if ($detail.NotFound) {
-            throw "De resource group '$Name' voor $What bestaat niet. De eenmalige installatie (deploy/bootstrap) maakt die groep, met de tags rise-owner en rise-purpose=$Purpose erop. Zie image/build/README.md."
+            # De vaste bouwgroep hoort niet bij deploy/bootstrap: de eigenaar maakt hem een keer aan voor het onbewaakte onderhoud.
+            $maker = if ($Purpose -ceq 'image-build') { 'De eenmalige inrichting van het onbewaakte onderhoud' } else { 'De eenmalige installatie (deploy/bootstrap)' }
+            throw "De resource group '$Name' voor $What bestaat niet. $maker maakt die groep, met de tags rise-owner en rise-purpose=$Purpose erop. Zie image/build/README.md."
         }
         throw "De resource group '$Name' voor $What is niet te lezen: $($detail.Error)"
     }
@@ -556,10 +558,10 @@ function Get-AzResourceSummary {
     $items = [System.Collections.Generic.List[object]]::new()
     foreach ($item in @(ConvertFrom-AzJson -Raw $result.Raw)) {
         if ($null -eq $item) { continue }
-        # Alleen het type telt (zie Format-AzResourceSummary); een type heeft altijd de vorm Microsoft.Provider/soort.
+        # Getoond wordt alleen het type (zie Format-AzResourceSummary); een type heeft altijd de vorm Microsoft.Provider/soort. De naam is er voor het legen van de vaste bouwgroep.
         $type = [string] $item.type
         if ($type -notmatch '^[A-Za-z0-9.]+(/[A-Za-z0-9.]+)+$') { $type = '(onbekend type)' }
-        $items.Add([pscustomobject]@{ Type = $type })
+        $items.Add([pscustomobject]@{ Type = $type; Name = [string] (Get-AzObjectValue -InputObject $item -Name 'name') })
     }
     return [pscustomobject]@{ Readable = $true; Items = @($items) }
 }
@@ -885,6 +887,99 @@ function Remove-AzRunResourceGroup {
     [void] (Invoke-AzSafe -Arguments @('group', 'delete', '--name', $Name, '--yes', '--no-wait') -Description 'resource group van deze run verwijderen')
     $wait = Wait-AzResourceGroupGone -Name $Name -TimeoutMinutes $WaitMinutes -Sleep $Sleep -Clock $Clock
     return (-not $wait.TimedOut)
+}
+
+# De vaste bouwgroep van het onbewaakte onderhoud (buildResourceGroup in rise-maintenance.json). De identiteit daarvan kan geen resource group maken of verwijderen: de pipeline leegt de groep en
+# verwijdert hem nooit. De volgorde: eerst de VM (met zijn schijf en NIC), dan wat daarvan achterblijft en dan het netwerk, want het netwerk verwijst naar de NAT gateway en de NSG en de NAT gateway
+# naar zijn IP-adres. Een verwijdering die mislukt, probeert de volgende ronde opnieuw: Azure houdt een NIC of netwerk soms nog enkele minuten vast nadat de VM weg is.
+$script:BuildGroupDeleteTypes = @(
+    'Microsoft.Compute/virtualMachines'
+    'Microsoft.Compute/disks'
+    'Microsoft.Network/networkInterfaces'
+    'Microsoft.Network/virtualNetworks'
+    'Microsoft.Network/natGateways'
+    'Microsoft.Network/publicIPAddresses'
+    'Microsoft.Network/networkSecurityGroups'
+)
+$script:BuildGroupClearRounds = 5
+$script:BuildGroupClearPauseSeconds = 45
+
+# Elke opdracht staat voluit (geen samengestelde lijst): Test-AzFlags leest de woorden en de vlaggen uit de broncode.
+function Remove-AzBuildGroupResource {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $Type,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    $text = 'resource uit de vaste bouwgroep verwijderen'
+    switch ($Type) {
+        'Microsoft.Compute/virtualMachines' { return (Invoke-AzSafe -Arguments @('vm', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--yes', '--output', 'none') -AllowFailure -Quiet -Description $text) }
+        'Microsoft.Compute/disks' { return (Invoke-AzSafe -Arguments @('disk', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--yes', '--output', 'none') -AllowFailure -Quiet -Description $text) }
+        'Microsoft.Network/networkInterfaces' { return (Invoke-AzSafe -Arguments @('network', 'nic', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--output', 'none') -AllowFailure -Quiet -Description $text) }
+        'Microsoft.Network/virtualNetworks' { return (Invoke-AzSafe -Arguments @('network', 'vnet', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--output', 'none') -AllowFailure -Quiet -Description $text) }
+        'Microsoft.Network/natGateways' { return (Invoke-AzSafe -Arguments @('network', 'nat', 'gateway', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--output', 'none') -AllowFailure -Quiet -Description $text) }
+        'Microsoft.Network/publicIPAddresses' { return (Invoke-AzSafe -Arguments @('network', 'public-ip', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--output', 'none') -AllowFailure -Quiet -Description $text) }
+        'Microsoft.Network/networkSecurityGroups' { return (Invoke-AzSafe -Arguments @('network', 'nsg', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--output', 'none') -AllowFailure -Quiet -Description $text) }
+        default { throw "Voor het type $Type heeft de pipeline geen verwijderopdracht." }
+    }
+}
+
+# Cleared is pas waar als er niets meer in de groep staat dat de pipeline maakt. Een ander type blijft staan en komt in Unknown. Een groep zonder de tags van de inrichting wordt niet aangeraakt.
+function Clear-AzBuildResourceGroup {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Name,
+
+        [scriptblock] $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds }
+    )
+
+    if ($Name -cnotmatch $script:BuildResourceGroupPattern) {
+        throw 'De pipeline leegt alleen een vaste bouwgroep waarvan de naam met rg-rise-imagebuild- begint.'
+    }
+    [void] (Assert-AzChainGroup -Name $Name -Purpose 'image-build' -What 'de vaste bouwgroep')
+    $deleted = [System.Collections.Generic.List[string]]::new()
+    $remaining = @()
+    $unknown = @()
+    for ($round = 1; $true; $round++) {
+        if ($round -gt 1) { & $Sleep $script:BuildGroupClearPauseSeconds }
+        $summary = Get-AzResourceSummary -ResourceGroup $Name
+        if (-not $summary.Readable) {
+            throw "De resources in de vaste bouwgroep $Name zijn niet te lezen; de pipeline gebruikt de groep niet."
+        }
+        # Een onderliggende resource (een extensie of een Run Command van een VM) verdwijnt met zijn ouder.
+        $items = @($summary.Items | Where-Object { $_.Type -notmatch '^[^/]+/[^/]+/' })
+        $remaining = @($items | Where-Object { $script:BuildGroupDeleteTypes -contains $_.Type })
+        $unknown = @($items | Where-Object { $script:BuildGroupDeleteTypes -notcontains $_.Type })
+        if ($remaining.Count -eq 0 -or $round -gt $script:BuildGroupClearRounds) { break }
+        foreach ($type in $script:BuildGroupDeleteTypes) {
+            foreach ($item in @($remaining | Where-Object { $_.Type -ieq $type })) {
+                $answer = Remove-AzBuildGroupResource -ResourceGroup $Name -Type $type -Name $item.Name
+                if ($answer.Success -or $answer.NotFound) {
+                    $label = "$(Get-SafeName -Value $item.Name) ($type)"
+                    if (-not $deleted.Contains($label)) { $deleted.Add($label) }
+                }
+                else {
+                    Write-SafeLine "$(Get-SafeName -Value $item.Name) ($type) is nog niet verwijderd: $($answer.SafeError)"
+                }
+            }
+        }
+    }
+    $remainingLabels = @($remaining | ForEach-Object { "$(Get-SafeName -Value $_.Name) ($($_.Type))" })
+    $unknownLabels = @($unknown | ForEach-Object { "$(Get-SafeName -Value $_.Name) ($($_.Type))" })
+    return [pscustomobject]@{
+        Cleared = ($remaining.Count -eq 0)
+        Deleted = @($deleted)
+        Remaining = $remainingLabels
+        Unknown = $unknownLabels
+    }
 }
 
 # Een uitrol in een resource group. Het parameterbestand staat in de werkmap. -RemoveParameterFile haalt het weg zodra de uitrol

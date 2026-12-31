@@ -8,6 +8,8 @@ $script:ConfigSchemaPath = Join-Path $script:ImageBuildImageRoot 'schemas\image-
 
 $script:TemplateName = 'it-rise'
 $script:RunResourceGroupPrefix = 'rg-riseproof-image-'
+# De vaste bouwgroep van het onbewaakte onderhoud (buildResourceGroup in rise-maintenance.json): de pipeline maakt of verwijdert hem niet, ze leegt hem alleen.
+$script:BuildResourceGroupPattern = '^rg-rise-imagebuild-[a-z0-9-]{1,40}$'
 $script:AibIdentityResourceGroup = 'rg-rise-aib-we'
 $script:AibIdentityName = 'id-rise-aib'
 $script:PayloadScriptRelativePath = 'image/build/vm/Install-Payload.ps1'
@@ -1861,9 +1863,20 @@ function New-ImageBuildParameters {
 
         # Per gallery (op de naam van de gallery) de feature DiskControllerTypes uit Resolve-DiskControllerFeature, samengevoegd met wat de definitie al heeft.
         # Een gallery zonder invoer krijgt wat de configuratie vraagt, zonder iets over de definitie te weten.
-        [System.Collections.IDictionary] $DiskControllerFeature = @{}
+        [System.Collections.IDictionary] $DiskControllerFeature = @{},
+
+        # Alleen voor de bouwmethode vm: de vaste bouwgroep in plaats van een groep per run.
+        [string] $BuildResourceGroup = ''
     )
 
+    if ($BuildResourceGroup) {
+        if ($BuildResourceGroup -cnotmatch $script:BuildResourceGroupPattern) {
+            throw 'De vaste bouwgroep heet rg-rise-imagebuild-<naam> met kleine letters, cijfers en streepjes; de opgegeven naam heeft die vorm niet.'
+        }
+        if ((Get-BuildMethod -Config $Config) -ne 'vm') {
+            throw 'Een vaste bouwgroep kan alleen met de bouwmethode vm: Image Builder maakt zijn eigen resources.'
+        }
+    }
     if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
         throw 'De repository heeft de vorm eigenaar/naam.'
     }
@@ -1887,7 +1900,8 @@ function New-ImageBuildParameters {
     $utc = $Now.ToUniversalTime()
     $created = $utc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
     $deleteAfter = $utc.AddHours($DeleteAfterHours).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
-    $runResourceGroup = Get-RunResourceGroupName -RunId $RunId -RunAttempt $RunAttempt
+    # Met een vaste bouwgroep is dat de groep waarin de bouw-VM en de test-VM's staan.
+    $runResourceGroup = if ($BuildResourceGroup) { $BuildResourceGroup } else { Get-RunResourceGroupName -RunId $RunId -RunAttempt $RunAttempt }
 
     $projectTags = [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise' }
     $runGroupTags = [ordered]@{

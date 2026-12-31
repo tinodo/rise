@@ -18,8 +18,8 @@ Set-StrictMode -Version Latest
 #      klaar voor het net afgaat, dan haalt de pipeline het net weg (Disarm-SafetyNet.ps1): een net dat later afgaat, zou de firewall veranderen van een VM die nog wordt
 #      getest. Een net dat WEL afging en de verbinding herstelde (of waarvan niet vast te stellen is wat het deed), maakt de VM niet meer representatief: de test van de
 #      versie telt dan nooit als geslaagd; een net dat afging en niets deed, laat de uitkomst zoals ze is.
-# Het net wijzigt alleen de wegwerp test-VM van de run. Assert-ExperimentTarget (FirstBootDiagnose.Lib.ps1) bewaakt dat: alleen de resource group van de run en een naam
-# vm-risetest-N. De orchestrator verwijdert de VM altijd, en de opruimstap van de run ruimt wat dan nog staat.
+# Het net wijzigt alleen de wegwerp test-VM van de run. Assert-ExperimentTarget (FirstBootDiagnose.Lib.ps1) bewaakt dat: alleen de resource group van de run (of de
+# vaste bouwgroep) en een naam vm-risetest-N. De orchestrator verwijdert de VM altijd, en de opruimstap van de run ruimt wat dan nog staat.
 
 $script:SafetyNetTaskName = 'RISE-TestSafetyNet'
 $script:SafetyNetRestoreTaskName = 'RISE-TestSafetyNet-Restore'

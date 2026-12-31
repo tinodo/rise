@@ -214,7 +214,8 @@ function Get-ProbeDiagnoseLine {
     return @($lines)
 }
 
-# De experimenten wijzigen een VM. Ze mogen alleen de test-VM van deze run raken: de resource group van de run en een naam vm-risetest-N.
+# De experimenten wijzigen een VM. Ze mogen alleen de test-VM van deze run raken: de resource group van de run (of de vaste bouwgroep, als de run die gebruikt)
+# en een naam vm-risetest-N.
 function Assert-ExperimentTarget {
     [CmdletBinding()]
     param(
@@ -222,8 +223,12 @@ function Assert-ExperimentTarget {
         [object] $Session
     )
 
-    if ([string] $Session.ResourceGroup -notmatch '^rg-riseproof-image-[A-Za-z0-9-]+$') {
-        throw "Een experiment mag alleen in de resource group van de run draaien (rg-riseproof-image-...), niet in '$(Get-SafeName -Value ([string] $Session.ResourceGroup))'."
+    $group = [string] $Session.ResourceGroup
+    $property = $Session.PSObject.Properties['BuildResourceGroup']
+    $fixed = if ($null -ne $property) { [string] $property.Value } else { '' }
+    $isFixedGroup = $fixed -ne '' -and $group -ceq $fixed -and $group -cmatch $script:BuildResourceGroupPattern
+    if ($group -notmatch '^rg-riseproof-image-[A-Za-z0-9-]+$' -and -not $isFixedGroup) {
+        throw "Een experiment mag alleen in de resource group van de run draaien (rg-riseproof-image-... of de vaste bouwgroep van de run), niet in '$(Get-SafeName -Value $group)'."
     }
     if ([string] $Session.VmName -notmatch '^vm-risetest-[0-9]+$') {
         throw "Een experiment mag alleen een test-VM raken (vm-risetest-N), niet '$(Get-SafeName -Value ([string] $Session.VmName))'."
