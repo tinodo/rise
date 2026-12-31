@@ -118,7 +118,7 @@
   <data name="Profiel_Naam_MetGpu" xml:space="preserve"><value>with GPU</value></data>
   <data name="Profiel_Naam_Alles" xml:space="preserve"><value>all profiles</value></data>
   <data name="Paneel_Weer_Kop" xml:space="preserve"><value>Demand and supply per hour {0}</value></data>
-  <data name="Paneel_Weer_Toelichting" xml:space="preserve"><value>Available is what can be built in time. Hatched: extra, possible once the conditions are met.</value></data>
+  <data name="Paneel_Weer_Toelichting" xml:space="preserve"><value>Available is what can be built in time. Conditional supply is extra, possible once the conditions are met.</value></data>
   <data name="Paneel_Beperking_Kop" xml:space="preserve"><value>Binding constraint</value></data>
   <data name="Beperking_Geen" xml:space="preserve"><value>No network is ready to use yet.</value></data>
   <data name="Beperking_Gpu" xml:space="preserve"><value>For GPU seats the pool determines the supply, not a network.</value></data>

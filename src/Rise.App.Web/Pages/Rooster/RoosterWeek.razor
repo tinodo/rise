@@ -21,11 +21,11 @@
             <div class="rise-kolom rise-week">
                 @foreach (var dag in Dagen(overzicht))
                 {
-                    <section class="rise-dag @(Krap(overzicht, dag) ? "rise-dag--krap" : null)" aria-labelledby="@($"dag-{dag:yyyy-MM-dd}")">
+                    <section class="rise-dag" aria-labelledby="@($"dag-{dag:yyyy-MM-dd}")">
                         <h2 id="@($"dag-{dag:yyyy-MM-dd}")">@O.DatumKort(dag)</h2>
                         @if (Krap(overzicht, dag))
                         {
-                            <p class="rise-dag__krap">@T["Week_Krap"]</p>
+                            <span class="rise-badge rise-badge--aandacht">@T["Week_Krap"]</span>
                         }
 
                         @foreach (var examen in overzicht.Examens.Where(e => e.Dag == dag))
