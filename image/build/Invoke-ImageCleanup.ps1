@@ -6,7 +6,9 @@ param(
     [int] $RunAttempt = 1,
     [int] $OlderThanHours = 3,
     [int] $WaitMinutes = 20,
-    [int] $CancelWaitMinutes = 15
+    [int] $CancelWaitMinutes = 15,
+    # De vaste bouwgroep van het onderhoud (buildResourceGroup in rise-maintenance.json): wordt geleegd, nooit verwijderd.
+    [string] $BuildResourceGroup = ''
 )
 
 Set-StrictMode -Version Latest
@@ -18,6 +20,8 @@ $ErrorActionPreference = 'Stop'
 # rise-created-utc die ouder is dan het gevraagde aantal uren. Een tag is te wijzigen: daarom verwijdert Mode Run alleen een groep met
 # de tags rise-owner=rise en rise-run=<dit run-ID>, en Mode Leftovers alleen een groep waarvan de tag rise-run bij de naam past.
 # Elke stap controleert achteraf of het object weg is. Blijft er iets staan, dan mislukt de stap.
+# Met een vaste bouwgroep (-BuildResourceGroup) maakt een run geen eigen groep: Mode Run leegt de vaste groep en Mode Leftovers ook. De
+# groep zelf blijft staan. Alleen taken in de wachtrij rise-azure gebruiken haar, dus er bouwt op dat moment niemand in.
 
 . (Join-Path $PSScriptRoot 'ImageBuild.Azure.ps1')
 
@@ -189,6 +193,35 @@ function New-CleanupSummaryLine {
     return @($lines)
 }
 
+# Leegt de vaste bouwgroep van het onderhoud. Problem is leeg als er niets meer in staat dat de pipeline maakt (of als de groep niet bestaat).
+function Clear-CleanupBuildGroup {
+    param(
+        [Parameter(Mandatory)] [string] $Name,
+        [scriptblock] $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds }
+    )
+
+    $detail = Get-AzGroupDetail -Name $Name
+    if (-not $detail.Found) {
+        if ($detail.NotFound) {
+            return [pscustomobject]@{ Notes = @("De vaste bouwgroep $Name bestaat niet. Er was niets op te ruimen."); Problem = '' }
+        }
+        return [pscustomobject]@{ Notes = @("De vaste bouwgroep $Name is niet te lezen: $($detail.Error). Er is niets verwijderd."); Problem = "de vaste bouwgroep $Name is niet te lezen" }
+    }
+    try {
+        $result = Clear-AzBuildResourceGroup -Name $Name -Sleep $Sleep
+    }
+    catch {
+        return [pscustomobject]@{ Notes = @("De vaste bouwgroep $Name is niet geleegd: $(ConvertTo-SafeText -Text $_.Exception.Message)"); Problem = "de vaste bouwgroep $Name is niet geleegd" }
+    }
+    $notes = [System.Collections.Generic.List[string]]::new()
+    $deleted = @($result.Deleted)
+    $notes.Add("Vaste bouwgroep $Name (blijft staan): $($deleted.Count) resource(s) verwijderd$(if ($deleted.Count -gt 0) { ': ' + ($deleted -join ', ') } else { '' })")
+    foreach ($item in @($result.Remaining)) { $notes.Add("NIET opgeruimd in de vaste bouwgroep: $item") }
+    foreach ($item in @($result.Unknown)) { $notes.Add("Blijft staan in de vaste bouwgroep (een type dat de pipeline niet maakt): $item") }
+    $problem = if ($result.Cleared) { '' } else { "in de vaste bouwgroep $Name staat nog: $(@($result.Remaining) -join ', ')" }
+    return [pscustomobject]@{ Notes = @($notes); Problem = $problem }
+}
+
 function Invoke-RunCleanup {
     param(
         [Parameter(Mandatory)] [string] $RunId,
@@ -197,8 +230,28 @@ function Invoke-RunCleanup {
         [int] $CancelWaitMinutes = $script:CleanupCancelWaitMinutes,
         [int] $ActivityDelaySeconds = 90,
         [scriptblock] $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds },
-        [scriptblock] $Clock = { [DateTime]::UtcNow }
+        [scriptblock] $Clock = { [DateTime]::UtcNow },
+        [string] $BuildResourceGroup = ''
     )
+
+    if ($BuildResourceGroup) {
+        $started = & $Clock
+        $cleared = Clear-CleanupBuildGroup -Name $BuildResourceGroup -Sleep $Sleep
+        $notes = @($cleared.Notes)
+        $activity = $null
+        try {
+            & $Sleep $ActivityDelaySeconds
+            $activity = Get-AzUsedOperation -ResourceGroup @($BuildResourceGroup) -StartUtc $started -EndUtc (& $Clock)
+        }
+        catch {
+            $notes += "Het activiteitenlogboek is niet gelezen: $(ConvertTo-SafeText -Text $_.Exception.Message)"
+        }
+        Add-StepSummary -Line (New-CleanupSummaryLine -Title 'Opruimen van deze run' -Outcome @() -Note $notes -Activity $activity)
+        if ($cleared.Problem) {
+            throw "Er is iets achtergebleven na het opruimen: $($cleared.Problem)."
+        }
+        return
+    }
 
     $group = Get-RunResourceGroupName -RunId $RunId -RunAttempt $RunAttempt
     $notes = @()
@@ -240,7 +293,8 @@ function Invoke-LeftoverCleanup {
         [int] $WaitMinutes = $script:CleanupTemplateWaitMinutes,
         [int] $CancelWaitMinutes = $script:CleanupCancelWaitMinutes,
         [scriptblock] $Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds },
-        [scriptblock] $Clock = { [DateTime]::UtcNow }
+        [scriptblock] $Clock = { [DateTime]::UtcNow },
+        [string] $BuildResourceGroup = ''
     )
 
     if ($OlderThanHours -lt 0 -or $OlderThanHours -gt 720) {
@@ -313,8 +367,17 @@ function Invoke-LeftoverCleanup {
             })
     }
 
+    # De vaste bouwgroep heeft geen leeftijdsgrens: de herstelrun loopt in dezelfde wachtrij als de bouw, dus wat erin staat, is achtergebleven.
+    $buildGroupProblem = ''
+    if ($BuildResourceGroup) {
+        $cleared = Clear-CleanupBuildGroup -Name $BuildResourceGroup -Sleep $Sleep
+        foreach ($note in @($cleared.Notes)) { $notes.Add($note) }
+        $buildGroupProblem = $cleared.Problem
+    }
+
     Add-StepSummary -Line (New-CleanupSummaryLine -Title "Herstelrun: opruimen van wat ouder is dan $OlderThanHours uur" -Outcome @($outcomes) -Note @($notes))
     $left = @($outcomes | ForEach-Object { @($_.Remaining) } | Where-Object { $_ })
+    if ($buildGroupProblem) { $left += $buildGroupProblem }
     if ($left.Count -gt 0) {
         throw "Er is iets achtergebleven na het opruimen: $($left -join '; ')."
     }
@@ -325,7 +388,7 @@ if ($MyInvocation.InvocationName -eq '.') {
 }
 
 switch ($Mode) {
-    'Run' { Invoke-RunCleanup -RunId $RunId -RunAttempt $RunAttempt -WaitMinutes $WaitMinutes -CancelWaitMinutes $CancelWaitMinutes }
-    'Leftovers' { Invoke-LeftoverCleanup -OlderThanHours $OlderThanHours -WaitMinutes $WaitMinutes -CancelWaitMinutes $CancelWaitMinutes }
+    'Run' { Invoke-RunCleanup -RunId $RunId -RunAttempt $RunAttempt -WaitMinutes $WaitMinutes -CancelWaitMinutes $CancelWaitMinutes -BuildResourceGroup $BuildResourceGroup }
+    'Leftovers' { Invoke-LeftoverCleanup -OlderThanHours $OlderThanHours -WaitMinutes $WaitMinutes -CancelWaitMinutes $CancelWaitMinutes -BuildResourceGroup $BuildResourceGroup }
     default { throw 'Gebruik: Invoke-ImageCleanup.ps1 -Mode Run|Leftovers' }
 }

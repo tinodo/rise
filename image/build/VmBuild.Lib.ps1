@@ -2850,7 +2850,8 @@ function Invoke-VmImageBuild {
         # De bouw-VM gaat weg, ook na een fout: de VM en zijn schijf kosten geld en de opruimstap volgt pas daarna.
         $removed = Remove-AzVirtualMachine -ResourceGroup $group -Name $vmName
         if (-not $removed) {
-            $Facts.Warnings = @($Facts.Warnings) + 'De bouw-VM is niet expliciet verwijderd; de opruimstap verwijdert de groep van de run.'
+            $later = if ([string] (Get-OptionalProperty -InputObject $Context -Name 'BuildResourceGroup' -Default '') -ne '') { 'maakt de vaste bouwgroep leeg' } else { 'verwijdert de groep van de run' }
+            $Facts.Warnings = @($Facts.Warnings) + "De bouw-VM is niet expliciet verwijderd; de opruimstap $later."
         }
         $minutes = [math]::Round(((& $clock) - $started).TotalMinutes, 1)
         $Facts.DurationMinutes = $minutes

@@ -43,6 +43,7 @@ function Invoke-TestVmCycle {
     $appControlInfo = Get-AppControlMode -Config $Context.Config
     $session = [pscustomobject]@{
         ResourceGroup = $group
+        BuildResourceGroup = [string] (Get-OptionalProperty -InputObject $Context -Name 'BuildResourceGroup' -Default '')
         VmName = $Plan.VmName
         WorkDirectory = $Context.WorkDirectory
         Mode = $Mode
@@ -682,7 +683,7 @@ function Invoke-TestVmCycle {
 }
 
 # Het haakpunt dat de orchestrator aanroept nadat de imageversies bestaan. Context heeft Config, ImageVersion, Versions (gallery, versie
-# en Ok per gallery), WorkDirectory, RepositoryRoot, RunId, RunResourceGroup, RunTags (de tags van de run), TestVmTemplate (het
+# en Ok per gallery), WorkDirectory, RepositoryRoot, RunId, RunResourceGroup, RunTags (de tags van de run), optioneel BuildResourceGroup (de vaste bouwgroep, als de run die gebruikt), TestVmTemplate (het
 # gecompileerde test-vm.bicep), TestVmSink (lijst die de orchestrator leest, ook na een onverwachte fout), Sleep en Clock, en optioneel
 # Experiments (alleen mode test: na een mislukte eerste start mag de diagnose de test-VM herstarten en de taak starten; standaard false) en
 # PayloadOverlay ({RepositoryRoot, Files, CommitSha}: de bestanden van het manifest voor de overlay van de payload; alleen gebruikt met Experiments en postBuild.payloadOverlay: na een
@@ -723,6 +724,7 @@ function Invoke-PostBuildTests {
         RunAttempt = [int] (Get-OptionalProperty -InputObject $Context -Name 'RunAttempt' -Default 1)
         RunResourceGroup = $Context.RunResourceGroup
         RunTags = $Context.RunTags
+        BuildResourceGroup = [string] (Get-OptionalProperty -InputObject $Context -Name 'BuildResourceGroup' -Default '')
         TestVmTemplate = $Context.TestVmTemplate
         Experiments = [bool] (Get-OptionalProperty -InputObject $Context -Name 'Experiments' -Default $false)
         PayloadOverlay = Get-OptionalProperty -InputObject $Context -Name 'PayloadOverlay' -Default $null

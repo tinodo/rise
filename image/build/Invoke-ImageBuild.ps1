@@ -10,6 +10,8 @@ param(
     [ValidateSet('build', 'check', 'test')]
     [string] $Mode = 'build',
     [string] $Version = '',
+    # De vaste bouwgroep van het onbewaakte onderhoud (alleen mode build, bouwmethode vm). Leeg: de run maakt zijn eigen groep en ruimt die op.
+    [string] $BuildResourceGroup = '',
     [switch] $PreflightOnly
 )
 
@@ -100,6 +102,7 @@ function New-ImageBuildContext {
         [string] $RepositoryRoot = (Get-ImageRepositoryRoot),
         [string] $Mode = 'build',
         [string] $Version = '',
+        [string] $BuildResourceGroup = '',
         [scriptblock] $Bicep = { param($File, $Out) Invoke-BicepBuild -BicepFile $File -OutFile $Out },
         [scriptblock] $GitHead = { param($Root) Get-GitHeadSha -RepositoryRoot $Root },
         [scriptblock] $GitClean = { param($Root) Test-GitWorkingTreeClean -RepositoryRoot $Root },
@@ -123,6 +126,7 @@ function New-ImageBuildContext {
         RepositoryRoot = $RepositoryRoot
         Mode = $Mode
         Version = $Version
+        BuildResourceGroup = $BuildResourceGroup
         Bicep = $Bicep
         GitHead = $GitHead
         GitClean = $GitClean
@@ -309,7 +313,8 @@ function Invoke-ImageBuildPreflight {
 
     $probe = New-ImageBuildParameters -Config $config -RunId $Context.RunId -RunAttempt $Context.RunAttempt -Repository $Context.Repository `
         -CommitSha $Context.CommitSha -ImageVersion '2000.1.1' -ManifestJson $manifest.Json -PayloadScriptSha256 $payloadSha `
-        -PostPackSteps $steps -VmScripts $vmScripts -Now (& $Context.Clock)
+        -PostPackSteps $steps -VmScripts $vmScripts -Now (& $Context.Clock) `
+        -BuildResourceGroup ([string] (Get-OptionalProperty -InputObject $Context -Name 'BuildResourceGroup' -Default ''))
     Write-SafeLine "Parameters gecontroleerd voor resource group $($probe.RunResourceGroup)."
     if ($method -eq 'vm') {
         $names = @($probe.Steps | ForEach-Object { [string] $_['name'] })
@@ -701,7 +706,7 @@ function New-BuildSummaryLine {
         $lines.Add('- Welke acties de run echt gebruikte, staat in de lijst uit het activiteitenlogboek hieronder. Of de groep verdwijnt als het sjabloon wordt verwijderd, meet de opruimstap.')
     }
     if (@($Facts.Locks).Count -gt 0) {
-        $lockScope = if ($method -eq 'vm') { 'van de galleries' } else { 'van de galleries en van het bouwnetwerk' }
+        $lockScope = if ($method -eq 'vm') { 'van de galleries (en van de vaste bouwgroep, als de run die gebruikt)' } else { 'van de galleries en van het bouwnetwerk' }
         $lines.Add("- Sloten op de resource groups $lockScope, alleen gelezen (de pipeline maakt of verwijdert nooit een slot; geen sloten is geen fout):")
         foreach ($line in @(Format-AzLockLine -Summary @($Facts.Locks))) { $lines.Add("  $line") }
     }
@@ -721,12 +726,13 @@ function Invoke-ImageBuildAzure {
     $vmScripts = Get-OptionalProperty -InputObject $Preflight -Name 'VmScripts'
     $networkGroup = if ($method -eq 'aib' -and $config.network.mode -eq 'own') { [string] $config.network.resourceGroup } else { '' }
     $testVmSink = [System.Collections.Generic.List[object]]::new()
+    $fixedGroup = [string] (Get-OptionalProperty -InputObject $Context -Name 'BuildResourceGroup' -Default '')
     $facts = [ordered]@{
         Config = Split-Path -Leaf $Context.Config
         ImageVersion = '(nog niet bepaald)'
         Location = $config.galleries[0].location
         BuildMethod = $method
-        NetworkMode = $(if ($method -eq 'aib') { [string] $config.network.mode } else { 'eigen netwerk van de bouw-VM in de groep van de run (NAT gateway, geen openbaar IP op de NIC)' })
+        NetworkMode = $(if ($method -eq 'aib') { [string] $config.network.mode } else { "eigen netwerk van de bouw-VM in $(if ($fixedGroup) { 'de vaste bouwgroep' } else { 'de groep van de run' }) (NAT gateway, geen openbaar IP op de NIC)" })
         BuildVmSize = $config.buildVm.size
         BuildStarted = $false
         RunState = 'niet gestart'
@@ -764,7 +770,7 @@ function Invoke-ImageBuildAzure {
     Clear-AzDeploymentValidation
     $now = & $Context.Clock
     $templateName = $script:TemplateName
-    $runGroup = Get-RunResourceGroupName -RunId $Context.RunId -RunAttempt $Context.RunAttempt
+    $runGroup = if ($fixedGroup) { $fixedGroup } else { Get-RunResourceGroupName -RunId $Context.RunId -RunAttempt $Context.RunAttempt }
     $collectActivity = $false
     Set-RunDeadline -Utc $Context.DeadlineUtc
     try {
@@ -777,11 +783,15 @@ function Invoke-ImageBuildAzure {
         if ($networkGroup) {
             [void] (Assert-AzChainGroup -Name $networkGroup -Purpose 'image-network' -What 'het bouwnetwerk')
         }
+        if ($fixedGroup) {
+            [void] (Assert-AzChainGroup -Name $fixedGroup -Purpose 'image-build' -What 'de vaste bouwgroep')
+        }
 
         # Meetpunt P-12: alleen lezen. De pipeline maakt of verwijdert nooit een slot, en haar rol kan het ook niet.
         $lockGroups = [System.Collections.Generic.List[string]]::new()
         foreach ($gallery in $config.galleries) { $lockGroups.Add($gallery.resourceGroup) }
         if ($networkGroup) { $lockGroups.Add($networkGroup) }
+        if ($fixedGroup) { $lockGroups.Add($fixedGroup) }
         $facts.Locks = @(@($lockGroups | Select-Object -Unique) | ForEach-Object { Get-AzLockSummary -ResourceGroup $_ })
 
         # Alleen lezen, voordat er iets is gemaakt: de versies in de galleries (het versienummer van deze run) en de feature DiskControllerTypes van de definities (een GET met az rest, zie Get-LiveDiskControllerFeature:
@@ -820,7 +830,7 @@ function Invoke-ImageBuildAzure {
 
         $parameters = New-ImageBuildParameters -Config $config -RunId $Context.RunId -RunAttempt $Context.RunAttempt -Repository $Context.Repository `
             -CommitSha $Context.CommitSha -ImageVersion $version -ManifestJson $Preflight.Manifest.Json -PayloadScriptSha256 $Preflight.PayloadSha `
-            -PostPackSteps $Preflight.PostPackSteps -VmScripts $vmScripts -Now $now -DiskControllerFeature $diskFeatures
+            -PostPackSteps $Preflight.PostPackSteps -VmScripts $vmScripts -Now $now -DiskControllerFeature $diskFeatures -BuildResourceGroup $fixedGroup
 
         $collectActivity = $true
         # Elke uitrol wordt eerst gevalideerd (deployment group validate): een sjabloonfout stopt de run voordat er iets is gemaakt.
@@ -835,8 +845,21 @@ function Invoke-ImageBuildAzure {
                 -TemplateFile $Preflight.Compiled['gallery'] -Parameters $gallery.Parameters -WorkDirectory $Context.WorkDirectory
         }
 
-        # De groep van de run is van deze run: New-AzRunResourceGroup maakt hem alleen als hij nog niet bestaat en controleert de tags.
-        New-AzRunResourceGroup -Parameters $parameters -RunId $Context.RunId
+        if ($fixedGroup) {
+            # De vaste bouwgroep bestaat al en de pipeline maakt of verwijdert hem nooit. De namen van de VM's zijn elke run gelijk,
+            # dus er mag niets van een eerdere run in staan: een overgebleven VM zou worden bijgewerkt in plaats van nieuw gemaakt.
+            $emptied = Clear-AzBuildResourceGroup -Name $fixedGroup -Sleep $Context.Sleep
+            if (-not $emptied.Cleared) {
+                throw "De vaste bouwgroep $fixedGroup is niet leeg te maken (over: $($emptied.Remaining -join ', ')). De pipeline bouwt niet in een groep met resten."
+            }
+            if (@($emptied.Unknown).Count -gt 0) {
+                $facts.Warnings = @($facts.Warnings) + "In de vaste bouwgroep $fixedGroup staan resources van een onbekend type, die de pipeline laat staan: $($emptied.Unknown -join ', ')."
+            }
+        }
+        else {
+            # De groep van de run is van deze run: New-AzRunResourceGroup maakt hem alleen als hij nog niet bestaat en controleert de tags.
+            New-AzRunResourceGroup -Parameters $parameters -RunId $Context.RunId
+        }
 
         if ($method -eq 'vm') {
             $facts.Versions = @(Invoke-VmImageBuild -Context $Context -Preflight $Preflight -Parameters $parameters -Facts $facts)
@@ -857,6 +880,7 @@ function Invoke-ImageBuildAzure {
                     RunAttempt = $Context.RunAttempt
                     RunResourceGroup = $parameters.RunResourceGroup
                     RunTags = $parameters.RunResourceGroupTags
+                    BuildResourceGroup = $fixedGroup
                     TestVmTemplate = $Preflight.Compiled['test-vm']
                     TestVmSink = $testVmSink
                     Sleep = $Context.Sleep
@@ -1254,6 +1278,9 @@ function Invoke-ImageBuildMain {
 
     # De invoer 'version' hoort alleen bij mode test: een exacte naam, nooit latest. Dit staat vooraan, ook in de offline controle van de workflow.
     Assert-ImageBuildInput -Mode $Mode -Version ([string] (Get-OptionalProperty -InputObject $Context -Name 'Version' -Default ''))
+    if ($Mode -ne 'build' -and [string] (Get-OptionalProperty -InputObject $Context -Name 'BuildResourceGroup' -Default '') -ne '') {
+        throw 'De vaste bouwgroep (-BuildResourceGroup) hoort alleen bij mode build.'
+    }
     if ($Mode -eq 'check' -and -not $PreflightOnly) {
         Invoke-ImageCheck -Context $Context
         return
@@ -1279,7 +1306,7 @@ if ($MyInvocation.InvocationName -eq '.') {
 }
 
 $context = New-ImageBuildContext -Config $Config -Repository $Repository -CommitSha $CommitSha -Ref $Ref -RunId $RunId `
-    -RunAttempt $RunAttempt -WorkDirectory $WorkDirectory -Mode $Mode -Version $Version
+    -RunAttempt $RunAttempt -WorkDirectory $WorkDirectory -Mode $Mode -Version $Version -BuildResourceGroup $BuildResourceGroup
 try {
     Invoke-ImageBuildMain -Context $context -Mode $Mode -PreflightOnly:$PreflightOnly
 }

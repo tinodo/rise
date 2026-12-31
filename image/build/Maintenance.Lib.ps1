@@ -59,7 +59,7 @@ function Get-MaintenancePlan {
     $problems = [System.Collections.Generic.List[string]]::new()
     $warnings = [System.Collections.Generic.List[string]]::new()
     $items = [System.Collections.Generic.List[object]]::new()
-    $plan = [ordered]@{ Path = $Path; Enabled = $false; Items = @(); Problems = @(); Warnings = @() }
+    $plan = [ordered]@{ Path = $Path; Enabled = $false; BuildResourceGroup = ''; Items = @(); Problems = @(); Warnings = @() }
     $full = Join-Path $RepositoryRoot ($Path -replace '/', '\')
     if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
         $plan.Problems = @("Het onderhoudsbestand $Path bestaat niet.")
@@ -74,6 +74,7 @@ function Get-MaintenancePlan {
     }
     $document = $text | ConvertFrom-Json
     $plan.Enabled = ($document.enabled -eq $true)
+    $plan.BuildResourceGroup = [string] (Get-OptionalProperty -InputObject $document -Name 'buildResourceGroup' -Default '')
     if ($plan.Enabled) {
         $slot = 0
         foreach ($configPath in @($document.configs)) {
@@ -98,12 +99,16 @@ function Get-MaintenancePlan {
 }
 
 # De matrix voor de Azure-taken (strategy.matrix): per configuratie het pad en een volgnummer (slot, 1 of 2). Het volgnummer geeft elke taak een eigen uitvoer (version_1, version_2): de
-# uitvoer van een matrix wordt samengevoegd en een naam die twee keer voorkomt, wordt overschreven (GitHub Docs, jobs.<job_id>.outputs).
+# uitvoer van een matrix wordt samengevoegd en een naam die twee keer voorkomt, wordt overschreven (GitHub Docs, jobs.<job_id>.outputs). Met een vaste bouwgroep staat die bij elke taak.
 function ConvertTo-MaintenanceMatrixJson {
     [CmdletBinding()]
     param([Parameter(Mandatory)] [object] $Plan)
 
-    $include = @(foreach ($item in @($Plan.Items)) { [ordered]@{ config = $item.Path; slot = [int] $item.Slot } })
+    $include = @(foreach ($item in @($Plan.Items)) {
+            $entry = [ordered]@{ config = $item.Path; slot = [int] $item.Slot }
+            if ($Plan.BuildResourceGroup) { $entry.buildResourceGroup = $Plan.BuildResourceGroup }
+            $entry
+        })
     return (ConvertTo-Json -InputObject ([ordered]@{ include = $include }) -Compress -Depth 5)
 }
 
@@ -174,6 +179,7 @@ function Get-MaintenanceSummaryLine {
     $lines.Add("| Bestand | $($Plan.Path) |")
     $lines.Add("| Onderhoud | $(if ($Plan.Enabled) { 'aan' } else { 'UIT (enabled false): er wordt niets gebouwd en er is geen goedkeuring nodig' }) |")
     $lines.Add("| Configuraties | $(@($Plan.Items).Count) |")
+    $lines.Add("| Bouwgroep | $(if ($Plan.BuildResourceGroup) { "$($Plan.BuildResourceGroup) (vast: wordt na de run geleegd, niet verwijderd)" } else { 'een nieuwe resource group per run' }) |")
     foreach ($item in @($Plan.Items)) {
         $lines.Add('')
         $lines.Add("### $($item.Path) (taak $($item.Slot))")

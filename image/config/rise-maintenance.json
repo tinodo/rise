@@ -3,5 +3,6 @@
   "enabled": true,
   "configs": [
     "image/config/rise-exam-reference.json"
-  ]
+  ],
+  "buildResourceGroup": "rg-rise-imagebuild-we"
 }

@@ -285,6 +285,36 @@ Invoke-ImageTest -Name 'Controle: zolang de controle draait, weigert de helper e
     Assert-Equal '' $message 'Reset-AzSafeState zet de beperking uit'
 }
 
+Invoke-ImageTest -Name 'Vaste bouwgroep: van de netwerk- en schijfopdrachten mogen alleen de verwijderingen, en niet tijdens de controle' -Action {
+    Reset-AzSafeState
+    Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @('') }
+    $deletes = @(
+        @('disk', 'delete', '--yes', '--resource-group', 'rg-x', '--name', 'd'),
+        @('network', 'nic', 'delete', '--resource-group', 'rg-x', '--name', 'n'),
+        @('network', 'vnet', 'delete', '--resource-group', 'rg-x', '--name', 'v'),
+        @('network', 'nat', 'gateway', 'delete', '--resource-group', 'rg-x', '--name', 'g'),
+        @('network', 'public-ip', 'delete', '--resource-group', 'rg-x', '--name', 'p'),
+        @('network', 'nsg', 'delete', '--resource-group', 'rg-x', '--name', 's'))
+    foreach ($words in $deletes) {
+        [void] (Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet)
+        Assert-True (-not (Test-AzSafeCommand -Arguments $words -CheckOnly)) "niet tijdens de controle: $($words -join ' ')"
+    }
+    Assert-Equal $deletes.Count $script:Calls.Count 'de verwijderingen gaan door'
+    foreach ($words in @(
+            @('disk', 'create', '--resource-group', 'rg-x'),
+            @('disk', 'update', '--resource-group', 'rg-x'),
+            @('network', 'vnet', 'create', '--resource-group', 'rg-x'),
+            @('network', 'nsg', 'rule', 'create', '--resource-group', 'rg-x'),
+            @('network', 'nat', 'gateway', 'create', '--resource-group', 'rg-x'),
+            @('network', 'nat', 'gateway', 'update', '--resource-group', 'rg-x'),
+            @('network', 'public-ip', 'create', '--resource-group', 'rg-x'),
+            @('network', 'private-endpoint', 'delete', '--resource-group', 'rg-x'),
+            @('resource', 'delete', '--ids', 'x'))) {
+        Assert-Throws { Invoke-AzSafe -Arguments $words -SubscriptionId $subscription -Quiet } 'staat niet op de lijst' "geweigerd: $($words -join ' ')"
+    }
+    Assert-Equal $deletes.Count $script:Calls.Count 'geweigerde opdrachten bereiken az niet'
+}
+
 Invoke-ImageTest -Name 'Uitvoer: bij succes staat de ruwe uitvoer niet in het log en wel in het antwoord' -Action {
     Set-FakeRunner -Handler { param($a) New-FakeAnswer -StdOut @("{""id"": ""/subscriptions/$subscription/x"", ""name"": ""$requestId""}") }
     $captured = Invoke-Captured -Action { Invoke-AzSafe -Arguments @('group', 'show', '--name', 'x') -SubscriptionId $subscription }

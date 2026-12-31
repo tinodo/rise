@@ -33,15 +33,15 @@
 <li>De workflow leest <code>image/config/rise-maintenance.json</code> (een schakelaar en een of twee bouwconfiguraties) en draait voor elke configuratie de bestaande bouw met de tests na de bouw. Een configuratie die niet bij het onderhoud past, laat het plan mislukken voordat er iets in Azure gebeurt.</li>
 <li>Windows en Office komen uit de bouw zelf: de nieuwste Windows-image van de Marketplace plus de updates die op de dag van de bouw beschikbaar zijn, en de actuele build van het Office-kanaal <code>MonthlyEnterprise</code>. Vast ligt de uitgave van Windows (de sku, nu 25H2) en de Office Deployment Tool (<a href="#vast">zie de tabel</a>).</li>
 <li>Slagen de tests, dan krijgt elke versie de tag <code>rise-tests=passed</code>, zodat de RISE-kern de nieuwste geslaagde versie kan kiezen. <code>excludeFromLatest</code> blijft aan en er wordt niets verwijderd.</li>
-<li>Vandaag keurt de eigenaar elke run goed in de environment <code>azure-proof</code>. Een andere environment is mogelijk met de repositoryvariabele <code>RISE_MAINTENANCE_ENVIRONMENT</code>, maar die moet iemand eerst met secrets en een federatieve referentie maken; dat doet deze workflow niet.</li>
+<li>De run draait zonder goedkeuring, ook op het rooster: in de environment <code>azure-maintenance</code> (alleen <code>main</code>), met een eigen identiteit die alleen in een vaste bouwgroep en in de gallery kan schrijven (zie <a href="#onbewaakt">Onbewaakt draaien</a>). De gewone bouw vraagt nog wel goedkeuring.</li>
 <li>GitHub zet een geplande workflow in een openbare repository uit na 60 dagen zonder activiteit in de repository. Dan blijft de maandrun zonder foutmelding weg.<sup class="ref"><a href="#b2">[2]</a></sup></li>
 </ul>
 </div>
 
 <h2 id="werking">Hoe het werkt</h2>
 <ol>
-<li><strong>Plan (zonder Azure).</strong> De taak <em>Plan en controles zonder Azure</em> leest <code>rise-maintenance.json</code> en elke configuratie erin, past de regels van het onderhoud toe en draait per configuratie de controles vooraf (schema, pakketten, manifest en Bicep). Het plan staat in de samenvatting van de run: per configuratie wat vastligt en wat uit de bouw komt. Een fout stopt de run hier, zonder goedkeuring.</li>
-<li><strong>Bouwen en testen (Azure).</strong> Per configuratie een taak <em>Azure</em>, een tegelijk. Dat is dezelfde bouw als <code>image-build.yml</code> (<code>Invoke-ImageBuild.ps1</code>): dezelfde aanmelding met OpenID Connect, dezelfde tijden, dezelfde wachtrij (<code>rise-azure</code>) en dezelfde opruimstap. Een test controleert dat die stappen gelijk blijven. Een mislukte bouw houdt de volgende configuratie niet tegen.</li>
+<li><strong>Plan (zonder Azure).</strong> De taak <em>Plan en controles zonder Azure</em> leest <code>rise-maintenance.json</code> en elke configuratie erin, past de regels van het onderhoud toe en draait per configuratie de controles vooraf (schema, pakketten, manifest en Bicep). Het plan staat in de samenvatting van de run: per configuratie wat vastligt en wat uit de bouw komt. Een fout stopt de run hier, voor er iets in Azure gebeurt.</li>
+<li><strong>Bouwen en testen (Azure).</strong> Per configuratie een taak <em>Azure</em>, een tegelijk. Dat is dezelfde bouw als <code>image-build.yml</code> (<code>Invoke-ImageBuild.ps1</code>): dezelfde aanmelding met OpenID Connect, dezelfde tijden, dezelfde wachtrij (<code>rise-azure</code>) en dezelfde opruimstap. Een test controleert dat die stappen gelijk blijven. Het enige verschil: het onderhoud bouwt in de vaste bouwgroep <code>rg-rise-imagebuild-we</code>. Die wordt voor en na de bouw leeggemaakt en nooit gemaakt of verwijderd; een gewone bouw maakt voor elke run een eigen groep. Een mislukte bouw houdt de volgende configuratie niet tegen.</li>
 <li><strong>Resultaat vastleggen.</strong> Na de tests zet de pipeline op elke versie de tag <code>rise-tests</code> (zie <a href="#resultaat">Het resultaat op de versie</a>).</li>
 <li><strong>Verlopen versies melden.</strong> De samenvatting van de bouw noemt de versies in de galleries die voorbij hun einddatum zijn (zie <a href="#einddatum">Einddatum</a>).</li>
 <li><strong>Egress-manifest.</strong> Een aparte taak zet het egress-manifest van de nieuwe versie op <code>main</code> (zie <a href="#egress">Het egress-manifest</a>).</li>
@@ -67,31 +67,44 @@
   "enabled": true,
   "configs": [
     "image/config/rise-exam-reference.json"
-  ]
+  ],
+  "buildResourceGroup": "rg-rise-imagebuild-we"
 }</code></pre>
 <ul>
-<li><code>enabled</code>: met <code>false</code> doet de maandrun niets en vraagt hij geen goedkeuring. De configuraties worden dan niet eens gelezen, dus een kapotte configuratie staat het uitzetten niet in de weg.</li>
+<li><code>enabled</code>: met <code>false</code> doet de maandrun niets. De configuraties worden dan niet eens gelezen, dus een kapotte configuratie staat het uitzetten niet in de weg.</li>
 <li><code>configs</code>: een of twee bouwconfiguraties in <code>image/config</code>, in de volgorde van bouwen. Meer dan twee kan niet: alle Azure-taken delen één wachtrij waarin hoogstens één taak wacht en een nieuwere de oudere vervangt, en de uitvoer van een matrix wordt samengevoegd waarbij een dubbele naam wordt overschreven.<sup class="ref"><a href="#b3">[3]</a></sup></li>
 <li>Een configuratie in de lijst moet: de bouwmethode <code>vm</code> hebben, <code>windows.version: latest</code>, Windows Update aan, de tests na de build aan, de applicatiecontrole gehandhaafd (geen auditversie) en niet in de diagnosemodus staan. Anders mislukt het plan. Een <code>endOfLifeDays</code> onder 45 is een waarschuwing (zie <a href="#einddatum">Einddatum</a>).</li>
-<li>Een handmatige start met <code>dry_run</code> doet alleen het plan en de controles, zonder Azure en zonder goedkeuring.</li>
+<li><code>buildResourceGroup</code> (niet verplicht): de vaste resource group waarin het onderhoud bouwt, met een naam <code>rg-rise-imagebuild-…</code>. De inrichting van het onbewaakte draaien maakt haar; de identiteit van het onderhoud kan zelf geen groep maken. Zonder dit veld maakt elke run een eigen groep, en dat kan alleen met de identiteit van de gewone bouw.</li>
+<li>Een handmatige start met <code>dry_run</code> doet alleen het plan en de controles, zonder Azure.</li>
 </ul>
 
-<h2 id="eigenaar">Wat de eigenaar vandaag moet doen</h2>
-<ol>
-<li><strong>Niets installeren.</strong> De workflow staat op <code>main</code>, dus de planning is actief. De eerstvolgende 16e om 04:17 UTC (05:17 in de wintertijd, 06:17 in de zomertijd) start de run.</li>
-<li><strong>Het plan proberen (aanbevolen).</strong> Open in GitHub Actions de workflow <em>Image maintenance (maandelijks)</em>, kies <em>Run workflow</em> en vink <code>dry_run</code> aan. Dat kost niets, vraagt geen goedkeuring en toont het plan in de samenvatting.</li>
-<li><strong>Een echte run goedkeuren.</strong> Bij een run zonder <code>dry_run</code> (geplande of met de hand gestarte) blijft de taak <em>Azure</em> op ‘Waiting’ staan. Open de run, kies <em>Review deployments</em>, vink <code>azure-proof</code> aan en kies <em>Approve and deploy</em>. Eén van de beoordelaars van de environment is genoeg. Een run mag hoogstens 30 dagen op goedkeuring wachten en duurt hoogstens 35 dagen, de wachttijd meegeteld. Wat er precies gebeurt na 30 dagen zonder goedkeuring, staat daar niet [ONBEKEND].<sup class="ref"><a href="#b4">[4]</a></sup></li>
-<li><strong>Let op het hulpscript.</strong> <code>approve-run.ps1</code> van de eigenaar zoekt een run met de naam <em>Image build (Azure)</em> en de gebeurtenis <code>workflow_dispatch</code> [AFGELEID uit de tekst waarmee de tests dat vastleggen]. Een onderhoudsrun keurt de eigenaar dus met de hand goed in GitHub, of past het script aan.</li>
-<li><strong>De kosten.</strong> Een run met de referentieconfiguratie duurde 67,4 minuten en kostte naar schatting EUR 0,74 [GEMETEN run 52798503683]. Met twee configuraties is dat tweemaal, na elkaar.</li>
-</ol>
-<p><strong>Later onbewaakt.</strong> De environment van de Azure-taak komt uit de repositoryvariabele <code>RISE_MAINTENANCE_ENVIRONMENT</code> (Settings, Secrets and variables, Actions, Variables), en is <code>azure-proof</code> als die variabele niet bestaat. Een andere environment heeft eigen secrets (<code>AZURE_CLIENT_ID</code>, <code>AZURE_TENANT_ID</code> en <code>AZURE_SUBSCRIPTION_ID</code>) en een eigen federatieve referentie bij de identiteit nodig, omdat de naam van de environment in het token zit dat de aanmelding controleert [AFGELEID uit de documentatie van GitHub; niet gemeten].<sup class="ref"><a href="#b5">[5]</a></sup> Dat is een wijziging van de identiteit. Deze workflow maakt geen environment, geen secrets, geen federatieve referentie en geen rol: dat is een besluit van de eigenaar en de RISE-kern. De gewone bouw (<code>image-build.yml</code>) blijft altijd in <code>azure-proof</code>.</p>
+<h2 id="onbewaakt">Onbewaakt draaien</h2>
+<p>Je hoeft niets te doen: op de 16e draait de run zonder goedkeuring, de eerstvolgende op 16 januari 2027 om 04:17 UTC (05:17 Nederlandse tijd). Een handmatige start: in GitHub Actions de workflow <em>Image maintenance (maandelijks)</em>, <em>Run workflow</em> (met <code>dry_run</code> alleen het plan, zonder Azure en zonder kosten). Een run met de referentieconfiguratie duurde 67,4 minuten en kostte naar schatting EUR 0,74 [GEMETEN run 52798503683]; met twee configuraties is dat tweemaal, na elkaar.</p>
+<p>De inrichting is eenmalig gedaan met <code>image/setup/Install-ImageMaintenance.ps1</code>:</p>
+<ul>
+<li>de resource group <code>rg-rise-imagebuild-we</code> (de vaste bouwgroep, tussen twee runs leeg);</li>
+<li>de identiteit <code>id-rise-image-maint</code> in de resource group <code>rg-rise-maintenance-we</code>, met een federatieve referentie die alleen bij de environment <code>azure-maintenance</code> past;<sup class="ref"><a href="#b5">[5]</a></sup></li>
+<li>drie eigen rollen (zie de tabel);</li>
+<li>de GitHub-environment <code>azure-maintenance</code> (alleen de branch <code>main</code>, geen goedkeuring, eigen secrets) en de repositoryvariabele <code>RISE_MAINTENANCE_ENVIRONMENT</code>.</li>
+</ul>
+<div class="tabel">
+<table>
+<tr><th>Rol</th><th>Waar</th><th>Wat ze mag</th></tr>
+<tr><td><code>RISE Image Maintenance Build</code></td><td>De vaste bouwgroep</td><td>VM's, schijven en netwerken maken en verwijderen, Run Command en uitrollen. De groep zelf niet maken of verwijderen.</td></tr>
+<tr><td><code>RISE Image Maintenance Gallery</code></td><td>De groep van de gallery</td><td>Een nieuwe versie publiceren en taggen. Niets verwijderen en niet delen.</td></tr>
+<tr><td><code>RISE Image Maintenance Read</code></td><td>Het abonnement</td><td>Alleen lezen.</td></tr>
+</table>
+</div>
+<p>De identiteit kan geen rechten geven, geen identiteiten maken, geen resource groups maken of verwijderen en niets uit de gallery verwijderen. Of de rollen elk recht geven dat een run nodig heeft, is nog niet in een run gemeten.</p>
+<p><strong>Wat overblijft als risico.</strong> De identiteit kan een nieuwe versie in de gallery zetten en alles in de vaste bouwgroep beheren. Wie naar <code>main</code> kan schrijven (nu alleen de eigenaar; de branch heeft geen beveiliging), kan haar zonder goedkeuring gebruiken.</p>
+<p><strong>Uitzetten.</strong> <code>"enabled": false</code> in <code>rise-maintenance.json</code>: de maandrun doet niets. Terug naar goedkeuring per run: verwijder de variabele <code>RISE_MAINTENANCE_ENVIRONMENT</code>; dan draait de Azure-taak weer in <code>azure-proof</code> (een run wacht hoogstens 30 dagen op goedkeuring en duurt hoogstens 35 dagen).<sup class="ref"><a href="#b4">[4]</a></sup> De gewone bouw (<code>image-build.yml</code>) blijft altijd in <code>azure-proof</code>.</p>
 
 <h2 id="planning">De planning en de 60 dagen</h2>
 <ul>
 <li>Een geplande workflow draait alleen vanaf de standaardbranch, op de laatste commit, in UTC. GitHub kan een geplande run vertragen of laten vallen, vooral op het begin van het uur; daarom staat hij op 04:17 en niet op 04:00.<sup class="ref"><a href="#b1">[1]</a></sup></li>
 <li>In een openbare repository zet GitHub geplande workflows automatisch uit als er 60 dagen geen activiteit in de repository is geweest. Wat daar precies onder valt, staat niet in de documentatie [ONBEKEND]. Een uitgezette workflow is weer aan te zetten op de pagina van de workflow (<em>Enable workflow</em>) of met <code>gh workflow enable</code>.<sup class="ref"><a href="#b2">[2]</a></sup></li>
 <li>Er is geen controle die meldt dat de planning is uitgezet. Kijk na de 16e of er een run <em>Image maintenance (maandelijks)</em> is; een mislukte geplande run meldt GitHub aan de gebruiker die de cron-regel het laatst wijzigde.<sup class="ref"><a href="#b1">[1]</a></sup></li>
-<li>Een gedeelde wachtrij: de onderhoudsrun en de gewone bouw gebruiken beide de groep <code>rise-azure</code>. Er draait nooit meer dan één Azure-run van het image tegelijk. Hoe de wachtrij zich gedraagt als een taak op goedkeuring wacht terwijl een andere run ook wil, is niet gemeten.</li>
+<li>Een gedeelde wachtrij: de onderhoudsrun en de gewone bouw gebruiken beide de groep <code>rise-azure</code>. Er draait nooit meer dan één Azure-run van het image tegelijk. Hoe de wachtrij zich gedraagt als de gewone bouw op goedkeuring wacht terwijl het onderhoud wil draaien, is niet gemeten.</li>
 </ul>
 
 <h2 id="resultaat">Het resultaat op de versie</h2>
@@ -117,7 +130,7 @@
 <p>De configuratie zet na de bouw een einddatum op elke versie (<code>versioning.endOfLifeDays</code>). De samenvatting van de bouw heeft de sectie <em>Versies in de galleries (levenscyclus, alleen lezen)</em>: per gallery het aantal versies per testresultaat, de nieuwste geslaagde versie en de lijst met versies voorbij hun einddatum. Is de nieuwste geslaagde versie zelf verlopen, dan staat er een waarschuwing.</p>
 <ul>
 <li>Er wordt niets verwijderd: de galleries hebben een slot tegen verwijderen, bewust. Verwijderen blijft een besluit van de eigenaar.</li>
-<li>De configuratie van de referentiebouw heeft <code>endOfLifeDays: 45</code> (tot en met versie 2026.12.17 was dat 30). Bij een bouw per maand is 45 of meer nodig: anders is de vorige versie al verlopen voordat de nieuwe is gebouwd, getest en goedgekeurd. Onder 45 waarschuwt het plan.</li>
+<li>De configuratie van de referentiebouw heeft <code>endOfLifeDays: 45</code> (tot en met versie 2026.12.17 was dat 30). Bij een bouw per maand is 45 of meer nodig: anders is de vorige versie al verlopen voordat de nieuwe is gebouwd en getest. Onder 45 waarschuwt het plan.</li>
 <li>Of Azure een versie na zijn einddatum weigert, is niet gemeten. Learn noemt de eigenschap bruikbaar ‘for decommissioning purposes’ en zegt niets over afdwingen [ONBEKEND].<sup class="ref"><a href="#b6">[6]</a></sup></li>
 </ul>
 
@@ -154,8 +167,8 @@
 
 <h2 id="niet-gemeten">Niet gemeten</h2>
 <ul>
-<li>Een echte geplande run en een met de hand gestarte run van de maandelijkse workflow in GitHub Actions: de workflow staat op <code>main</code> maar is nog niet gedraaid. De goedkeuring in de environment bij zo'n run en de meldingen daarvan zijn niet gezien.</li>
-<li>Hoe de wachtrij <code>rise-azure</code> zich gedraagt als een taak op goedkeuring wacht terwijl een andere workflow ook wil draaien, en een run met twee configuraties.</li>
+<li>Een echte geplande run en een met de hand gestarte run van de maandelijkse workflow in GitHub Actions: de workflow staat op <code>main</code> maar is nog niet gedraaid. Daarmee is ook niet gemeten of de drie rollen van het onbewaakte draaien elk recht geven dat een run nodig heeft.</li>
+<li>Hoe de wachtrij <code>rise-azure</code> zich gedraagt als de gewone bouw op goedkeuring wacht terwijl het onderhoud wil draaien, en een run met twee configuraties.</li>
 <li>De tag <code>rise-tests</code> in een tweede gallery. Op een versie met twee doelregio's is hij wel gemeten: versie 2026.12.17 draagt <code>rise-tests=passed</code> [GEMETEN run 52798503683].</li>
 <li>De taak <em>Egress-manifest</em> vanuit de maandelijkse workflow. Vanuit de gewone bouw werkte de push vanaf de runner [GEMETEN run 52798503683]. <code>main</code> heeft nu geen branchbeveiliging; met beveiliging zou de push mislukken.</li>
 <li>De weg van een cumulatieve update van Windows (met een herstart door Windows zelf): in de gemeten bouwen was er geen.</li>
@@ -191,7 +204,7 @@
 </main>
 
 <footer>
-<p>Laatst bijgewerkt op 30 december 2026.</p>
+<p>Laatst bijgewerkt op 31 december 2026.</p>
 </footer>
 </body>
 </html>

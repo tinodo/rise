@@ -183,7 +183,9 @@ jobs:
         shell: pwsh
         timeout-minutes: 240
         run: |
-          ./image/build/Invoke-ImageCleanup.ps1 -Mode Leftovers -OlderThanHours ([int] $env:INPUT_OLDER_THAN_HOURS)
+          # De vaste bouwgroep van het onderhoud (als rise-maintenance.json er een noemt) wordt ook geleegd.
+          $maintenance = Get-Content -LiteralPath ./image/config/rise-maintenance.json -Raw | ConvertFrom-Json
+          ./image/build/Invoke-ImageCleanup.ps1 -Mode Leftovers -OlderThanHours ([int] $env:INPUT_OLDER_THAN_HOURS) -BuildResourceGroup $maintenance.buildResourceGroup
 
       - name: Test een bestaande versie (geen bouw-VM, geen nieuwe versie)
         if: ${{ inputs.mode == 'test' }}

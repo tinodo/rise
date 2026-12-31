@@ -8,7 +8,7 @@ $buildRoot = Join-Path (Get-ImageRoot) 'build'
 
 $subscription = '00000000-0000-0000-0000-000000000101'
 $sha = ('a' * 40)
-$runGroup = 'rg-riseproof-image-1234567890'
+$script:runGroup = 'rg-riseproof-image-1234567890'
 $windowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $baseTime = [datetime]::Parse('2026-12-22T08:00:00Z', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)
 
@@ -252,10 +252,15 @@ function New-VmFake {
         GroupDeleteStays = $false
         ValidateFails = ''
         RegionExtraPolls = @{}
+        # Resources die al in de vaste bouwgroep staan (@{ type; name }); StuckDeletes: zoveel verwijderingen van een NIC of VNet mislukken eerst.
+        Leftovers = @()
+        StuckDeletes = 0
     }
     foreach ($key in $Options.Keys) { $defaults[$key] = $Options[$key] }
     $script:Vm = [pscustomobject]@{
         Options = $defaults
+        Leftovers = [System.Collections.Generic.List[object]]::new()
+        StuckDeletesLeft = [int] $defaults.StuckDeletes
         Boot = 1
         AgentNotReady = 0
         PowerState = 'PowerState/running'
@@ -277,12 +282,25 @@ function New-VmFake {
         VersionArgs = [System.Collections.Generic.List[object]]::new()
         Passwords = [System.Collections.Generic.List[string]]::new()
         Deployments = [System.Collections.Generic.List[object]]::new()
-        Groups = @{ 'rg-rise-gallery-primary' = $true; 'rg-rise-gallery-standby' = $true; 'rg-rise-aib-we' = $true }
+        Groups = @{ 'rg-rise-gallery-primary' = $true; 'rg-rise-gallery-standby' = $true; 'rg-rise-aib-we' = $true; 'rg-rise-imagebuild-we' = $true }
         Order = [System.Collections.Generic.List[string]]::new()
         ScriptTexts = [System.Collections.Generic.List[string]]::new()
         ExtensionListTimes = [System.Collections.Generic.List[object]]::new()
     }
     foreach ($name in @($defaults.ForeignExtensions)) { $script:Vm.Extensions.Add($name) }
+    foreach ($item in @($defaults.Leftovers)) { $script:Vm.Leftovers.Add($item) }
+}
+
+function Remove-FakeLeftover {
+    param([string] $Type, [string] $Name)
+
+    $vm = $script:Vm
+    if ($Type -in 'Microsoft.Network/networkInterfaces', 'Microsoft.Network/virtualNetworks' -and $vm.StuckDeletesLeft -gt 0) {
+        $vm.StuckDeletesLeft--
+        return New-Answer -ExitCode 1 -Error 'ERROR: (InUseSubnetCannotBeDeleted) nog in gebruik'
+    }
+    foreach ($item in @($vm.Leftovers | Where-Object { $_.type -eq $Type -and $_.name -eq $Name })) { [void] $vm.Leftovers.Remove($item) }
+    return $null
 }
 
 function Set-FakeAz {
@@ -341,7 +359,16 @@ function Invoke-FakeCommand {
         'group list' { return New-Answer -Json '[]' }
         'lock list' { return New-Answer -Json '[{"name":"slot","level":"CanNotDelete"}]' }
         'monitor activity-log' { return New-Answer -Json '[]' }
-        'resource list' { return New-Answer -Json '[]' }
+        'resource list' {
+            if ((Get-OptionValue -Arguments $Arguments -Name '--resource-group') -ne 'rg-rise-imagebuild-we') { return New-Answer -Json '[]' }
+            return New-Answer -Json (ConvertTo-Json -InputObject @($vm.Leftovers) -Depth 3 -Compress)
+        }
+        'disk delete' { return Remove-FakeLeftover -Type 'Microsoft.Compute/disks' -Name (Get-OptionValue -Arguments $Arguments -Name '--name') }
+        'network nic' { return Remove-FakeLeftover -Type 'Microsoft.Network/networkInterfaces' -Name (Get-OptionValue -Arguments $Arguments -Name '--name') }
+        'network vnet' { return Remove-FakeLeftover -Type 'Microsoft.Network/virtualNetworks' -Name (Get-OptionValue -Arguments $Arguments -Name '--name') }
+        'network nat' { return Remove-FakeLeftover -Type 'Microsoft.Network/natGateways' -Name (Get-OptionValue -Arguments $Arguments -Name '--name') }
+        'network public-ip' { return Remove-FakeLeftover -Type 'Microsoft.Network/publicIPAddresses' -Name (Get-OptionValue -Arguments $Arguments -Name '--name') }
+        'network nsg' { return Remove-FakeLeftover -Type 'Microsoft.Network/networkSecurityGroups' -Name (Get-OptionValue -Arguments $Arguments -Name '--name') }
         'image builder list' { return New-Answer -Json '[]' }
         'group exists' {
             $name = Get-OptionValue -Arguments $Arguments -Name '--name'
@@ -356,8 +383,10 @@ function Invoke-FakeCommand {
         'group show' {
             $name = Get-OptionValue -Arguments $Arguments -Name '--name'
             if (-not ($vm.Groups.ContainsKey($name) -and $vm.Groups[$name])) { return New-Answer -ExitCode 3 -Error "ERROR: (ResourceGroupNotFound) Resource group '$name' could not be found." }
-            $tags = if ($name -eq $runGroup) { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-run' = '1234567890'; 'rise-created-utc' = '2026-12-22T08:00:00Z'; 'delete-after' = '2026-12-22T16:00:00Z' } }
+            # Met $script:, want de build heeft zelf ook een $runGroup (in de vaste bouwgroep is dat een andere naam).
+            $tags = if ($name -eq $script:runGroup) { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-run' = '1234567890'; 'rise-created-utc' = '2026-12-22T08:00:00Z'; 'delete-after' = '2026-12-22T16:00:00Z' } }
             elseif ($name -eq 'rg-rise-aib-we') { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise' } }
+            elseif ($name -eq 'rg-rise-imagebuild-we') { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-purpose' = 'image-build' } }
             else { [ordered]@{ 'rise-owner' = 'rise'; workload = 'rise'; 'rise-purpose' = 'gallery' } }
             return New-Answer -Json (([ordered]@{ name = $name; managedBy = $null; tags = $tags }) | ConvertTo-Json -Depth 5 -Compress)
         }
@@ -474,7 +503,7 @@ function Invoke-FakeCommand {
         'vm delete' {
             if ($o.DeleteVmFails) { return New-Answer -ExitCode 1 -Error 'ERROR: (Conflict) de VM is bezig' }
             $vm.Exists = $false
-            return $null
+            return Remove-FakeLeftover -Type 'Microsoft.Compute/virtualMachines' -Name (Get-OptionValue -Arguments $Arguments -Name '--name')
         }
         'vm list' { return New-Answer -Json $(if ($vm.Exists) { '["vm-risebuild"]' } else { '[]' }) }
         'sig image-version list' { return New-Answer -Json (ConvertTo-Json -InputObject @($o.ExistingVersions) -Compress) }
@@ -593,11 +622,11 @@ function Set-FixtureConfig {
 }
 
 function New-VmContext {
-    param([string] $Config = 'image/config/rise-test.json', [string] $Directory)
+    param([string] $Config = 'image/config/rise-test.json', [string] $Directory, [string] $BuildResourceGroup = '')
 
     $script:Now = $baseTime
     return New-ImageBuildContext -Config $Config -Repository 'tinodo/rise' -CommitSha $sha -Ref 'refs/heads/main' -RunId '1234567890' -RunAttempt 1 `
-        -WorkDirectory (Join-Path $work $Directory) -RepositoryRoot $script:Repo `
+        -WorkDirectory (Join-Path $work $Directory) -RepositoryRoot $script:Repo -BuildResourceGroup $BuildResourceGroup `
         -Bicep { param($File, $Out) [IO.File]::WriteAllText($Out, '{}') } -GitHead { param($Root) $sha } -GitClean { param($Root) $true } `
         -Sleep { param($Seconds) $script:Now = $script:Now.AddSeconds($Seconds) } -Clock { $script:Now = $script:Now.AddSeconds(1); $script:Now } `
         -ResolveHost { param($Name) [pscustomobject]@{ Outcome = 'resolved'; Detail = '' } }
@@ -631,14 +660,14 @@ function Assert-Failure {
 
 # Een hele run via Invoke-ImageBuildMain met de nep-az en de VM-simulator. Geeft de samenvatting, het log en de fout.
 function Invoke-VmRun {
-    param([Parameter(Mandatory)] [string] $Name, [hashtable] $Option = @{}, [string] $Config = 'image/config/rise-test.json', [ValidateSet('build', 'check')] [string] $Mode = 'build')
+    param([Parameter(Mandatory)] [string] $Name, [hashtable] $Option = @{}, [string] $Config = 'image/config/rise-test.json', [ValidateSet('build', 'check')] [string] $Mode = 'build', [string] $BuildResourceGroup = '')
 
     $summaryFile = Join-Path $work "summary-$Name.md"
     $env:GITHUB_STEP_SUMMARY = $summaryFile
     Reset-AzSafeState
     New-VmFake -Options $Option
     Set-FakeAz
-    $context = New-VmContext -Config $Config -Directory $Name
+    $context = New-VmContext -Config $Config -Directory $Name -BuildResourceGroup $BuildResourceGroup
     $captured = Invoke-Capture -Action { Invoke-ImageBuildMain -Context $context -Mode $Mode }
     $summary = if (Test-Path -LiteralPath $summaryFile) { Get-Content -LiteralPath $summaryFile -Raw } else { '' }
     return [pscustomobject]@{ Summary = $summary; Output = $captured.Output; Error = $captured.Error; Directory = (Join-Path $work $Name) }
@@ -3414,6 +3443,71 @@ Write-Output (ConvertTo-Json -InputObject $result -Depth 5 -Compress)
         Assert-Equal 0.0 $notStarted.Eur 'geen kosten'
         Assert-Equal 20 (Assert-VmBudget -TestVmCount 19) 'de bouw-VM en 19 test-VM''s zijn precies 20'
         Assert-Throws { Assert-VmBudget -TestVmCount 20 } '21 VM''s' 'meer dan 20 VM''s per run wordt geweigerd'
+    }
+
+    $leftovers = @(
+        @{ type = 'Microsoft.Network/networkSecurityGroups'; name = 'nsg-risebuild' }
+        @{ type = 'Microsoft.Network/publicIPAddresses'; name = 'pip-risebuild' }
+        @{ type = 'Microsoft.Network/natGateways'; name = 'ng-risebuild' }
+        @{ type = 'Microsoft.Network/virtualNetworks'; name = 'vnet-risebuild' }
+        @{ type = 'Microsoft.Network/networkInterfaces'; name = 'vm-risebuild-nic' }
+        @{ type = 'Microsoft.Compute/disks'; name = 'vm-risebuild-osdisk' }
+        @{ type = 'Microsoft.Compute/virtualMachines'; name = 'vm-risebuild' }
+        @{ type = 'Microsoft.Compute/virtualMachines/extensions'; name = 'vm-risebuild/AADLogin' }
+    )
+
+    Invoke-ImageTest -Name 'Vaste bouwgroep (vm): de hele build maakt en verwijdert geen resource group, leegt de groep eerst in de goede volgorde en rolt de bouw-VM daarin uit' -Action {
+        $run = Invoke-VmRun -Name 'fg1' -Option @{ Leftovers = $leftovers; StuckDeletes = 1 } -BuildResourceGroup 'rg-rise-imagebuild-we'
+        Assert-Equal '' $run.Error "de build slaagt (fout: '$($run.Error)')"
+        $calls = @($script:Calls)
+        Assert-Equal 0 @($calls | Where-Object { $_ -in 'group create', 'group delete' }).Count 'geen resource group gemaakt of verwijderd'
+        $groups = @($script:CallArgs | ForEach-Object { Get-OptionValue -Arguments $_ -Name '--resource-group' } | Where-Object { $_ } | Sort-Object -Unique)
+        Assert-Equal 'rg-rise-gallery-primary,rg-rise-gallery-standby,rg-rise-imagebuild-we' ($groups -join ',') 'alleen de vaste bouwgroep en de gallerygroepen'
+        $buildDeployment = @($script:Vm.Deployments | Where-Object { $_.Name -eq 'rise-buildvm-1234567890' })[0]
+        Assert-Equal 'rg-rise-imagebuild-we' $buildDeployment.Group 'de bouw-VM staat in de vaste bouwgroep'
+
+        $deletes = @($calls | Where-Object { $_ -in 'vm delete', 'disk delete', 'network nic', 'network vnet', 'network nat', 'network public-ip', 'network nsg' })
+        Assert-Equal 'vm delete,disk delete,network nic,network vnet,network nat,network public-ip,network nsg,network nic,vm delete' ($deletes -join ',') `
+            'eerst de VM, dan de schijf en de NIC, dan het netwerk; wat vastzit (de NIC) in een tweede ronde; aan het eind de bouw-VM van deze run'
+        $secondNic = [array]::LastIndexOf($calls, 'network nic')
+        Assert-True ([array]::IndexOf($calls, 'deployment group create', $secondNic) -gt $secondNic -and [array]::IndexOf($calls, 'vm run-command create') -gt $secondNic) 'de groep is leeg voor de bouw-VM wordt uitgerold'
+        Assert-Equal 'vm-risebuild/AADLogin' (@($script:Vm.Leftovers | ForEach-Object { $_.name }) -join ',') 'een onderliggende resource verdwijnt met zijn ouder en wordt niet apart verwijderd'
+        Assert-True ($run.Summary -match 'de vaste bouwgroep') 'de samenvatting noemt de vaste bouwgroep'
+        Assert-True (-not (Test-TextContainsGuid -Text ($run.Summary + $run.Output))) 'geen ID''s'
+    }
+
+    Invoke-ImageTest -Name 'Vaste bouwgroep: alleen bij mode build; een groep die niet leeg te maken is, houdt de build tegen' -Action {
+        $check = Invoke-VmRun -Name 'fg2' -Mode check -BuildResourceGroup 'rg-rise-imagebuild-we'
+        Assert-True ($check.Error -match 'hoort alleen bij mode build') 'mode check weigert de vaste bouwgroep'
+        $stuck = Invoke-VmRun -Name 'fg3' -Option @{ Leftovers = @(@{ type = 'Microsoft.Network/virtualNetworks'; name = 'vnet-risebuild' }); StuckDeletes = 99 } -BuildResourceGroup 'rg-rise-imagebuild-we'
+        Assert-True ($stuck.Error -match 'niet leeg te maken') 'een rest die blijft staan, houdt de build tegen'
+        Assert-Equal 0 @($script:Vm.Deployments | Where-Object { $_.Name -eq 'rise-buildvm-1234567890' }).Count 'er wordt geen bouw-VM uitgerold'
+        Assert-Equal 5 @($script:Calls | Where-Object { $_ -eq 'network vnet' }).Count 'vijf rondes, dan stoppen'
+    }
+
+    Invoke-ImageTest -Name 'Legen van de vaste bouwgroep: alleen de groep met de naam en de tags van de inrichting; een onbekend type blijft staan; de groep zelf blijft altijd' -Action {
+        Reset-AzSafeState
+        New-VmFake -Options @{ Leftovers = @(@{ type = 'Microsoft.Storage/storageAccounts'; name = 'stonbekend' }, @{ type = 'Microsoft.Compute/disks'; name = 'vm-risebuild-osdisk' }) }
+        Set-FakeAz
+        $script:Vm.Groups['rg-rise-imagebuild-other'] = $true
+        Assert-Throws { Clear-AzBuildResourceGroup -Name 'rg-rise-gallery-primary' -Sleep { } } 'rg-rise-imagebuild-' 'een andere naam wordt geweigerd'
+        Assert-Throws { Clear-AzBuildResourceGroup -Name 'rg-rise-imagebuild-other' -Sleep { } } 'rise-purpose' 'een groep met een andere bestemming wordt geweigerd'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'resource list', 'disk delete' }).Count 'een geweigerde groep wordt niet gelezen of geleegd'
+        $result = Clear-AzBuildResourceGroup -Name 'rg-rise-imagebuild-we' -Sleep { }
+        Assert-True $result.Cleared 'alles wat de pipeline maakt is weg'
+        Assert-Equal 1 @($result.Deleted).Count 'de schijf'
+        Assert-True (($result.Unknown -join ' ') -match 'stonbekend') 'het onbekende type wordt gemeld'
+        Assert-Equal 'stonbekend' (@($script:Vm.Leftovers | ForEach-Object { $_.name }) -join ',') 'en blijft staan'
+        Assert-Equal 0 @($script:Calls | Where-Object { $_ -in 'group delete', 'group create' }).Count 'de groep zelf blijft'
+    }
+
+    Invoke-ImageTest -Name 'Experimenten op de test-VM in de vaste bouwgroep alleen als de sessie die groep als vaste groep heeft' -Action {
+        $session = [pscustomobject]@{ ResourceGroup = 'rg-rise-imagebuild-we'; VmName = 'vm-risetest-1' }
+        Assert-Throws { Assert-ExperimentTarget -Session $session } 'resource group van de run' 'een sessie zonder vaste groep weigert die groep'
+        $session | Add-Member -NotePropertyName BuildResourceGroup -NotePropertyValue 'rg-rise-imagebuild-we'
+        Assert-ExperimentTarget -Session $session
+        $session.ResourceGroup = 'rg-rise-gallery-primary'
+        Assert-Throws { Assert-ExperimentTarget -Session $session } 'resource group van de run' 'en nooit een andere groep'
     }
 }
 finally {

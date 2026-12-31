@@ -36,7 +36,11 @@ $script:AllowedAzCommands = @(
     '^vm boot-diagnostics (get-boot-log|get-boot-log-uris)$',
     '^vm image show$',
     '^vm run-command (invoke|create|show|delete)$',
-    '^vm extension (list|delete)$'
+    '^vm extension (list|delete)$',
+    # Alleen voor het legen van de vaste bouwgroep (Clear-AzBuildResourceGroup): verwijderen, niets anders.
+    '^disk delete$',
+    '^network (nic|vnet|public-ip|nsg) delete$',
+    '^network nat gateway delete$'
 )
 
 # De controle (mode check) leest en valideert alleen. Zolang Enable-AzSafeCheckOnly aan staat, weigert de helper elke opdracht die niet
@@ -508,12 +512,12 @@ function Test-AzSafeCommand {
             break
         }
         $words.Add($argument)
-        if ($words.Count -ge 3) {
+        if ($words.Count -ge 4) {
             break
         }
     }
     $patterns = if ($CheckOnly) { $script:CheckOnlyAzCommands } else { $script:AllowedAzCommands }
-    foreach ($length in 2, 3) {
+    foreach ($length in 2, 3, 4) {
         if ($words.Count -ge $length) {
             $command = ($words | Select-Object -First $length) -join ' '
             foreach ($pattern in $patterns) {
