@@ -457,7 +457,7 @@ try {
         Assert-Equal 0 @($gallery.actions | Where-Object { $_ -match '/delete$|share' }).Count 'in de gallery niets verwijderen en niets delen'
         . (Join-Path $buildRoot 'ImageBuild.Azure.ps1')
         $build = @($roles | Where-Object { $_.scope -eq 'buildResourceGroup' })[0]
-        foreach ($type in $script:BuildGroupDeleteCommands.Keys) {
+        foreach ($type in $script:BuildGroupDeleteTypes) {
             Assert-True ($build.actions -ccontains "$type/delete") "de bouwrol mag verwijderen wat het legen verwijdert: $type"
         }
     }

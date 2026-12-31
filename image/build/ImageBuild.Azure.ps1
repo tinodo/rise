@@ -892,17 +892,44 @@ function Remove-AzRunResourceGroup {
 # De vaste bouwgroep van het onbewaakte onderhoud (buildResourceGroup in rise-maintenance.json). De identiteit daarvan kan geen resource group maken of verwijderen: de pipeline leegt de groep en
 # verwijdert hem nooit. De volgorde: eerst de VM (met zijn schijf en NIC), dan wat daarvan achterblijft en dan het netwerk, want het netwerk verwijst naar de NAT gateway en de NSG en de NAT gateway
 # naar zijn IP-adres. Een verwijdering die mislukt, probeert de volgende ronde opnieuw: Azure houdt een NIC of netwerk soms nog enkele minuten vast nadat de VM weg is.
-$script:BuildGroupDeleteCommands = [ordered]@{
-    'Microsoft.Compute/virtualMachines'       = @('vm', 'delete', '--yes')
-    'Microsoft.Compute/disks'                 = @('disk', 'delete', '--yes')
-    'Microsoft.Network/networkInterfaces'     = @('network', 'nic', 'delete')
-    'Microsoft.Network/virtualNetworks'       = @('network', 'vnet', 'delete')
-    'Microsoft.Network/natGateways'           = @('network', 'nat', 'gateway', 'delete')
-    'Microsoft.Network/publicIPAddresses'     = @('network', 'public-ip', 'delete')
-    'Microsoft.Network/networkSecurityGroups' = @('network', 'nsg', 'delete')
-}
+$script:BuildGroupDeleteTypes = @(
+    'Microsoft.Compute/virtualMachines'
+    'Microsoft.Compute/disks'
+    'Microsoft.Network/networkInterfaces'
+    'Microsoft.Network/virtualNetworks'
+    'Microsoft.Network/natGateways'
+    'Microsoft.Network/publicIPAddresses'
+    'Microsoft.Network/networkSecurityGroups'
+)
 $script:BuildGroupClearRounds = 5
 $script:BuildGroupClearPauseSeconds = 45
+
+# Elke opdracht staat voluit (geen samengestelde lijst): Test-AzFlags leest de woorden en de vlaggen uit de broncode.
+function Remove-AzBuildGroupResource {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $ResourceGroup,
+
+        [Parameter(Mandatory)]
+        [string] $Type,
+
+        [Parameter(Mandatory)]
+        [string] $Name
+    )
+
+    $text = 'resource uit de vaste bouwgroep verwijderen'
+    switch ($Type) {
+        'Microsoft.Compute/virtualMachines' { return (Invoke-AzSafe -Arguments @('vm', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--yes', '--output', 'none') -AllowFailure -Quiet -Description $text) }
+        'Microsoft.Compute/disks' { return (Invoke-AzSafe -Arguments @('disk', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--yes', '--output', 'none') -AllowFailure -Quiet -Description $text) }
+        'Microsoft.Network/networkInterfaces' { return (Invoke-AzSafe -Arguments @('network', 'nic', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--output', 'none') -AllowFailure -Quiet -Description $text) }
+        'Microsoft.Network/virtualNetworks' { return (Invoke-AzSafe -Arguments @('network', 'vnet', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--output', 'none') -AllowFailure -Quiet -Description $text) }
+        'Microsoft.Network/natGateways' { return (Invoke-AzSafe -Arguments @('network', 'nat', 'gateway', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--output', 'none') -AllowFailure -Quiet -Description $text) }
+        'Microsoft.Network/publicIPAddresses' { return (Invoke-AzSafe -Arguments @('network', 'public-ip', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--output', 'none') -AllowFailure -Quiet -Description $text) }
+        'Microsoft.Network/networkSecurityGroups' { return (Invoke-AzSafe -Arguments @('network', 'nsg', 'delete', '--resource-group', $ResourceGroup, '--name', $Name, '--output', 'none') -AllowFailure -Quiet -Description $text) }
+        default { throw "Voor het type $Type heeft de pipeline geen verwijderopdracht." }
+    }
+}
 
 # Cleared is pas waar als er niets meer in de groep staat dat de pipeline maakt. Een ander type blijft staan en komt in Unknown. Een groep zonder de tags van de inrichting wordt niet aangeraakt.
 function Clear-AzBuildResourceGroup {
@@ -929,13 +956,12 @@ function Clear-AzBuildResourceGroup {
         }
         # Een onderliggende resource (een extensie of een Run Command van een VM) verdwijnt met zijn ouder.
         $items = @($summary.Items | Where-Object { $_.Type -notmatch '^[^/]+/[^/]+/' })
-        $remaining = @($items | Where-Object { $script:BuildGroupDeleteCommands.Contains($_.Type) })
-        $unknown = @($items | Where-Object { -not $script:BuildGroupDeleteCommands.Contains($_.Type) })
+        $remaining = @($items | Where-Object { $script:BuildGroupDeleteTypes -contains $_.Type })
+        $unknown = @($items | Where-Object { $script:BuildGroupDeleteTypes -notcontains $_.Type })
         if ($remaining.Count -eq 0 -or $round -gt $script:BuildGroupClearRounds) { break }
-        foreach ($type in $script:BuildGroupDeleteCommands.Keys) {
+        foreach ($type in $script:BuildGroupDeleteTypes) {
             foreach ($item in @($remaining | Where-Object { $_.Type -ieq $type })) {
-                $arguments = @($script:BuildGroupDeleteCommands[$type]) + @('--resource-group', $Name, '--name', $item.Name, '--output', 'none')
-                $answer = Invoke-AzSafe -Arguments $arguments -AllowFailure -Quiet -Description 'resource uit de vaste bouwgroep verwijderen'
+                $answer = Remove-AzBuildGroupResource -ResourceGroup $Name -Type $type -Name $item.Name
                 if ($answer.Success -or $answer.NotFound) {
                     $label = "$(Get-SafeName -Value $item.Name) ($type)"
                     if (-not $deleted.Contains($label)) { $deleted.Add($label) }
