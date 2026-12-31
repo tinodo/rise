@@ -48,6 +48,13 @@ $script:GitHubBinding = [pscustomobject]@{
     Reason = ''
 }
 $script:Names = Get-RiseManagedObjectNames
+$script:Maintenance = Get-RiseImageMaintenance -SubscriptionId $SubscriptionId
+$script:RoleNames = @(
+    $script:Names.ProofRole
+    $script:Names.ImageBuilderRole
+    $script:Names.ImageBuilderNetworkRole
+    if ($script:Maintenance) { $script:Maintenance.Roles.Name }
+)
 $script:ActiveRunStates = @(
     'queued',
     'in_progress',
@@ -216,6 +223,48 @@ function Gh-Read {
             -Reason 'Het antwoord van GitHub voor dit object is leeg of onleesbaar. Het script kan het object niet controleren.'
     }
     return New-RiseReadState -State Present -Data $result.Data
+}
+
+function Get-GitHubCleanupTargets {
+    <#
+    De GitHub-objecten die -IncludeGitHub opruimt. Trust bevat de identiteit
+    die eerst aantoonbaar weg moet zijn; leeg betekent de proofidentiteit.
+    #>
+    $environmentPath = 'repos/{0}/environments/{1}'
+    [pscustomobject]@{
+        Type = 'GitHubEnvironment'
+        Identifier = $GitHubEnvironment
+        Path = $environmentPath -f
+            $GitHubRepository,
+            [Uri]::EscapeDataString($GitHubEnvironment)
+        Trust = @{}
+    }
+    $maintenance = $script:Maintenance
+    if ($null -eq $maintenance -or
+        $maintenance.Environment -ieq $GitHubEnvironment) {
+        return
+    }
+    $trust = @{
+        ResourceGroup = $maintenance.IdentityResourceGroup
+        IdentityName = $maintenance.IdentityName
+        CredentialName = "fic-rise-$($maintenance.Environment)"
+    }
+    [pscustomobject]@{
+        Type = 'GitHubEnvironment'
+        Identifier = $maintenance.Environment
+        Path = $environmentPath -f
+            $GitHubRepository,
+            [Uri]::EscapeDataString($maintenance.Environment)
+        Trust = $trust
+    }
+    [pscustomobject]@{
+        Type = 'GitHubVariable'
+        Identifier = $maintenance.Variable
+        Path = 'repos/{0}/actions/variables/{1}' -f
+            $GitHubRepository,
+            $maintenance.Variable
+        Trust = $trust
+    }
 }
 
 function Tag-Value {
@@ -1555,8 +1604,13 @@ function Plan-RoleAssignments {
         }
         $expectedName = Get-RiseDeterministicGuid `
             -Value "$scope|$roleName|$principal"
-        $nameOwned = [string] $assignmentName -ieq
+        # De setup van het imageonderhoud benoemt haar toewijzingen met haar eigen regel.
+        $maintenanceName = Get-RiseStableGuid `
+            -Value "rise-maintenance-assignment|$scope|$principal|$roleId"
+        $nameOwned = [string] $assignmentName -in @(
             [string] $expectedName
+            [string] $maintenanceName
+        )
         $idOwned = [string] $id -ilike "$script:Scope/*"
         $owned =
             $markerOwned -and
@@ -2310,11 +2364,7 @@ function Build-Plan {
             '--output', 'json'
         ) -List
         if ($roleState.State -ne 'Present') {
-            foreach ($roleName in @(
-                $script:Names.ProofRole,
-                $script:Names.ImageBuilderRole,
-                $script:Names.ImageBuilderNetworkRole
-            )) {
+            foreach ($roleName in $script:RoleNames) {
                 Add-Item `
                     -Items $items `
                     -Type 'RoleDefinition' `
@@ -2325,11 +2375,7 @@ function Build-Plan {
             }
         }
         else {
-            foreach ($roleName in @(
-                $script:Names.ProofRole,
-                $script:Names.ImageBuilderRole,
-                $script:Names.ImageBuilderNetworkRole
-            )) {
+            foreach ($roleName in $script:RoleNames) {
                 $before = $items.Count
                 Plan-ExactObject `
                     -Items $items `
@@ -2547,52 +2593,59 @@ function Build-Plan {
     }
 
     if ($IncludeGitHub) {
-        $path = 'repos/{0}/environments/{1}' -f @(
-            $GitHubRepository,
-            [Uri]::EscapeDataString($GitHubEnvironment)
-        )
-        $environment = if ($script:GitHubBinding.Success) {
-            Gh-Read -Arguments @('api', $path)
-        }
-        else {
-            New-RiseReadState `
-                -State Unknown `
-                -Reason $script:GitHubBinding.Reason
-        }
-        if ($environment.State -eq 'Present') {
-            Add-Item `
-                -Items $items `
-                -Type 'GitHubEnvironment' `
-                -Identifier $GitHubEnvironment `
-                -Action $(if ($script:GitHubBinding.Success) {
-                    'delete'
-                }
-                else {
-                    'block'
-                }) `
-                -Reason 'alleen verwijderen nadat identiteit én credential aantoonbaar afwezig zijn' `
-                -Payload @{ Path = $path } `
-                -Fingerprint (Get-RiseObjectFingerprint `
-                    -Value $environment.Data) `
-                -Permissions $permissions
-        }
-        elseif ($environment.State -eq 'Absent') {
-            Add-Item `
-                -Items $items `
-                -Type 'GitHubEnvironment' `
-                -Identifier $GitHubEnvironment `
-                -Action 'show' `
-                -Reason 'environment bestaat aantoonbaar niet' `
-                -Permissions $permissions
-        }
-        else {
-            Add-Item `
-                -Items $items `
-                -Type 'GitHubEnvironment' `
-                -Identifier $GitHubEnvironment `
-                -Action 'block' `
-                -Reason 'niet te controleren: het antwoord over de GitHub-environment is onvolledig. Het script verwijdert de environment niet.' `
-                -Permissions $permissions
+        foreach ($cleanup in @(Get-GitHubCleanupTargets)) {
+            $kind = if ($cleanup.Type -eq 'GitHubVariable') {
+                'repositoryvariabele'
+            }
+            else {
+                'environment'
+            }
+            $state = if ($script:GitHubBinding.Success) {
+                Gh-Read -Arguments @('api', $cleanup.Path)
+            }
+            else {
+                New-RiseReadState `
+                    -State Unknown `
+                    -Reason $script:GitHubBinding.Reason
+            }
+            if ($state.State -eq 'Present') {
+                Add-Item `
+                    -Items $items `
+                    -Type $cleanup.Type `
+                    -Identifier $cleanup.Identifier `
+                    -Action $(if ($script:GitHubBinding.Success) {
+                        'delete'
+                    }
+                    else {
+                        'block'
+                    }) `
+                    -Reason 'alleen verwijderen nadat identiteit én credential aantoonbaar afwezig zijn' `
+                    -Payload @{
+                        Path = $cleanup.Path
+                        Trust = $cleanup.Trust
+                    } `
+                    -Fingerprint (Get-RiseObjectFingerprint `
+                        -Value $state.Data) `
+                    -Permissions $permissions
+            }
+            elseif ($state.State -eq 'Absent') {
+                Add-Item `
+                    -Items $items `
+                    -Type $cleanup.Type `
+                    -Identifier $cleanup.Identifier `
+                    -Action 'show' `
+                    -Reason "$kind bestaat aantoonbaar niet" `
+                    -Permissions $permissions
+            }
+            else {
+                Add-Item `
+                    -Items $items `
+                    -Type $cleanup.Type `
+                    -Identifier $cleanup.Identifier `
+                    -Action 'block' `
+                    -Reason "niet te controleren: het antwoord over de GitHub-$kind is onvolledig. Het script verwijdert de $kind niet." `
+                    -Permissions $permissions
+            }
         }
     }
 
@@ -3289,19 +3342,25 @@ function RoleAssignments-For {
 function Identity-TrustState {
     param(
         [AllowNull()]
-        [object] $Plan = $null
+        [object] $Plan = $null,
+
+        [string] $ResourceGroup = 'rg-rise-identity-we',
+
+        [string] $IdentityName = 'id-rise-proof',
+
+        [string] $CredentialName = 'fic-rise-azure-proof'
     )
 
     $identity = Az-Read -Arguments @(
         'identity', 'show',
-        '--resource-group', 'rg-rise-identity-we',
-        '--name', 'id-rise-proof',
+        '--resource-group', $ResourceGroup,
+        '--name', $IdentityName,
         '--output', 'json'
     )
     if ($identity.State -eq 'Present' -and $null -ne $Plan) {
         $expected = @(
             $Plan.Identities | Where-Object {
-                $_.Name -eq 'id-rise-proof'
+                $_.Name -eq $IdentityName
             }
         ) | Select-Object -First 1
         if ($null -ne $expected -and
@@ -3315,9 +3374,9 @@ function Identity-TrustState {
     }
     $credential = Az-Read -Arguments @(
         'identity', 'federated-credential', 'show',
-        '--identity-name', 'id-rise-proof',
-        '--resource-group', 'rg-rise-identity-we',
-        '--name', 'fic-rise-azure-proof',
+        '--identity-name', $IdentityName,
+        '--resource-group', $ResourceGroup,
+        '--name', $CredentialName,
         '--output', 'json'
     )
     return [pscustomobject]@{
@@ -3341,7 +3400,7 @@ function Test-AzureDeletesVerified {
     foreach ($item in @(
         $Plan.Items | Where-Object {
             $_.Action -eq 'delete' -and
-            $_.Type -notin @('EntraDevice', 'GitHubEnvironment')
+            $_.Type -notin @('EntraDevice', 'GitHubEnvironment', 'GitHubVariable')
         }
     )) {
         $target = "$($item.Type) $($item.Identifier)"
@@ -3941,13 +4000,13 @@ function Invoke-Plan {
         -Plan $Plan `
         -Outcomes $outcomes
 
-    $environmentItem = @(
+    $gitHubItems = @(
         $Plan.Items | Where-Object {
-            $_.Type -eq 'GitHubEnvironment' -and
+            $_.Type -in @('GitHubEnvironment', 'GitHubVariable') -and
             $_.Action -eq 'delete'
         }
-    ) | Select-Object -First 1
-    if ($null -ne $environmentItem) {
+    )
+    if ($gitHubItems.Count -gt 0) {
         $runState = Active-Runs
         $environmentAzureTypes = @(
             'ResourceGroup',
@@ -3970,25 +4029,34 @@ function Invoke-Plan {
             $environmentAzureTypes -contains $outcomeType -and
                 $_.State -in @('Skipped', 'Blocked', 'NotControlled')
         }).Count -gt 0
-        $trust = Identity-TrustState -Plan $Plan
-        $environment = Gh-Read -Arguments @(
+    }
+    foreach ($gitHubItem in $gitHubItems) {
+        $kind = if ($gitHubItem.Type -eq 'GitHubVariable') {
+            'repositoryvariabele'
+        }
+        else {
+            'environment'
+        }
+        $trustArguments = $gitHubItem.Payload.Trust
+        $trust = Identity-TrustState -Plan $Plan @trustArguments
+        $current = Gh-Read -Arguments @(
             'api',
-            $environmentItem.Payload.Path
+            $gitHubItem.Payload.Path
         )
-        $target = "GitHubEnvironment $GitHubEnvironment"
+        $target = "$($gitHubItem.Type) $($gitHubItem.Identifier)"
         if (-not $runState.Complete -or $runState.Active) {
             Set-Outcome `
                 -Outcomes $outcomes `
                 -State Blocked `
                 -Target $target `
-                -Reason "environment blijft staan: $($runState.Reason)"
+                -Reason "$kind blijft staan: $($runState.Reason)"
         }
         elseif ($azureIncomplete) {
             Set-Outcome `
                 -Outcomes $outcomes `
                 -State Blocked `
                 -Target $target `
-                -Reason 'environment blijft staan: Azure-reset is geblokkeerd of onvolledig'
+                -Reason "$kind blijft staan: Azure-reset is geblokkeerd of onvolledig"
         }
         elseif (-not $trust.FullyAbsent) {
             Set-Outcome `
@@ -4003,32 +4071,32 @@ function Invoke-Plan {
                     'Blocked'
                 }) `
                 -Target $target `
-                -Reason 'environment blijft staan: identiteit of federated credential is aanwezig of onbekend'
+                -Reason "$kind blijft staan: identiteit of federated credential is aanwezig of onbekend"
         }
-        elseif ($environment.State -ne 'Present' -or
+        elseif ($current.State -ne 'Present' -or
             -not (
                 Get-RiseObjectFingerprint `
-                    -Value $environment.Data
+                    -Value $current.Data
             ).Equals(
-                [string] $environmentItem.Fingerprint,
+                [string] $gitHubItem.Fingerprint,
                 [StringComparison]::OrdinalIgnoreCase)) {
             Set-Outcome `
                 -Outcomes $outcomes `
-                -State $(if ($environment.State -eq 'Unknown') {
+                -State $(if ($current.State -eq 'Unknown') {
                     'NotControlled'
                 }
                 else {
                     'Blocked'
                 }) `
                 -Target $target `
-                -Reason 'De environment ontbreekt onverwacht of de hash komt niet overeen. Het script verwijdert de environment niet.'
+                -Reason "De $kind ontbreekt onverwacht of de hash komt niet overeen. Het script verwijdert de $kind niet."
         }
         else {
             $delete = Invoke-RiseGh `
                 -Arguments @(
                     'api',
                     '-X', 'DELETE',
-                    $environmentItem.Payload.Path
+                    $gitHubItem.Payload.Path
                 ) `
                 -AllowFailure
             if (-not $delete.Success) {
@@ -4036,12 +4104,12 @@ function Invoke-Plan {
                     -Outcomes $outcomes `
                     -State Blocked `
                     -Target $target `
-                    -Reason 'De aanroep om de GitHub-environment te verwijderen is niet geslaagd. Het script kan de environment niet als verwijderd bevestigen.'
+                    -Reason "De aanroep om de GitHub-$kind te verwijderen is niet geslaagd. Het script kan de $kind niet als verwijderd bevestigen."
             }
             else {
                 $after = Gh-Read -Arguments @(
                     'api',
-                    $environmentItem.Payload.Path
+                    $gitHubItem.Payload.Path
                 )
                 if ($after.State -eq 'Absent') {
                     Set-Outcome `
@@ -4055,14 +4123,14 @@ function Invoke-Plan {
                         -Outcomes $outcomes `
                         -State Blocked `
                         -Target $target `
-                        -Reason 'De GitHub-environment is na de verwijderaanvraag nog aanwezig. Het opruimen is niet afgerond.'
+                        -Reason "De GitHub-$kind is na de verwijderaanvraag nog aanwezig. Het opruimen is niet afgerond."
                 }
                 else {
                     Set-Outcome `
                         -Outcomes $outcomes `
                         -State NotControlled `
                         -Target $target `
-                        -Reason 'De aanvraag om de GitHub-environment te verwijderen is uitgevoerd. Het script kan niet bevestigen dat de environment weg is. De GitHub-controle is onvolledig.'
+                        -Reason "De aanvraag om de GitHub-$kind te verwijderen is uitgevoerd. Het script kan niet bevestigen dat de $kind weg is. De GitHub-controle is onvolledig."
                 }
             }
         }
@@ -4084,7 +4152,7 @@ function Verify-PlannedDeletes {
     foreach ($item in @(
         $Plan.Items | Where-Object { $_.Action -eq 'delete' }
     )) {
-        if ($item.Type -in @('EntraDevice', 'GitHubEnvironment')) {
+        if ($item.Type -in @('EntraDevice', 'GitHubEnvironment', 'GitHubVariable')) {
             continue
         }
         $target = "$($item.Type) $($item.Identifier)"

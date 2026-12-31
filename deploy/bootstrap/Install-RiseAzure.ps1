@@ -964,6 +964,41 @@ function Get-RiseIdentityExceptions {
         return @($set | Sort-Object)
 }
 
+# De identiteit van het imageonderhoud is bekend als elke roltoewijzing van haar
+# een van de RISE-onderhoudsrollen is, op de scope die de setup gebruikt, zonder
+# voorwaarde. Minder mag, iets anders niet.
+function Test-RiseMaintenanceIdentity {
+    param(
+        [AllowNull()]
+        [object] $Maintenance,
+
+        [Parameter(Mandatory)]
+        [string] $IdentityScope,
+
+        [AllowEmptyCollection()]
+        [object[]] $Assignments = @()
+    )
+
+    if ($null -eq $Maintenance -or $IdentityScope -ne $Maintenance.IdentityId) {
+        return $false
+    }
+    foreach ($assignment in $Assignments) {
+        $definition = ([string] (Get-RiseObjectValue `
+            -InputObject $assignment -Name 'roleDefinitionId' -Default '')).Split('/')[-1]
+        $scope = [string] (Get-RiseObjectValue `
+            -InputObject $assignment -Name 'scope' -Default '')
+        $condition = [string] (Get-RiseObjectValue `
+            -InputObject $assignment -Name 'condition' -Default '')
+        $role = @($Maintenance.Roles | Where-Object {
+            $_.Definition -eq $definition -and $scope -in $_.Scopes
+        })
+        if ($role.Count -ne 1 -or $condition) {
+            return $false
+        }
+    }
+    return $true
+}
+
 function Get-RiseBootstrapMissingPermission {
     param(
         [Parameter(Mandatory)]
@@ -3032,6 +3067,7 @@ function Get-RiseBootstrapPlan {
     foreach ($exception in @(Get-RiseIdentityExceptions)) {
         [void] $accepted.Add([string] $exception)
     }
+    $maintenance = Get-RiseImageMaintenance -SubscriptionId $SubscriptionId
     foreach ($entry in $observedIdentities.GetEnumerator() |
         Sort-Object Key) {
         $displayName = [string] $entry.Value.Name
@@ -3117,6 +3153,15 @@ function Get-RiseBootstrapPlan {
         $isAccepted = $accepted.Contains(
             "$identityScope|$assignmentHash")
         if (-not $knownRise -and
+            -not (Test-RiseMaintenanceIdentity `
+                -Maintenance $maintenance `
+                -IdentityScope $identityScope `
+                -Assignments @($assignments | Where-Object {
+                    [string] (Get-RiseObjectValue `
+                        -InputObject $_ `
+                        -Name 'principalId' `
+                        -Default '') -eq $principalId
+                })) -and
             -not $isAccepted -and
             $unexpected.Count -gt 0) {
             Add-RiseBootstrapItem `
