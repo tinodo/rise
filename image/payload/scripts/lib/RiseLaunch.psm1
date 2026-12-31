@@ -880,7 +880,8 @@ function Read-LaunchHelperStatus {
     $text = $null
     if (-not [string]::IsNullOrEmpty($Directory)) {
         $path = Join-Path $Directory 'status.txt'
-        try { if (Test-Path -LiteralPath $path -PathType Leaf) { $text = Get-Content -LiteralPath $path -Raw -ErrorAction Stop } } catch { $text = $null }
+        # Windows PowerShell 5.1 geeft -Raw soms in twee stukken terug als de exe tijdens het lezen iets toevoegt.
+        try { if (Test-Path -LiteralPath $path -PathType Leaf) { $text = -join @(Get-Content -LiteralPath $path -Raw -ErrorAction Stop) } } catch { $text = $null }
     }
     return (ConvertFrom-RiseLaunchHelperStatus -Text $text)
 }
