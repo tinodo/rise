@@ -142,6 +142,21 @@ Invoke-ImageTest -Name 'hulp-exe: het request en de status zijn kleine tekstform
     Assert-Equal 'x' (ConvertFrom-RiseLaunchHelperStatus -Text "notes=a`nnotes=x`n").Notes 'per sleutel telt de laatste'
 }
 
+Invoke-ImageTest -Name 'hulp-exe: een status die in twee stukken wordt gelezen (een bestand dat tijdens het lezen groeit) is een status' -Action {
+    $root = New-RuntimeWorkspace
+    $module = Get-Module -Name RiseLaunch
+    try {
+        [IO.File]::WriteAllText((Join-Path $root 'status.txt'), "started=1`nphase=started`n")
+        & $module { function script:Get-Content { "started=1`nphase=sta"; "rted`n" } }
+        $status = & $module { param($Directory) Read-LaunchHelperStatus -Directory $Directory } $root
+        Assert-True ($status.Started -and $status.Phase -eq 'started') 'de stukken sluiten zonder scheidingsteken op elkaar aan'
+    }
+    finally {
+        & $module { Remove-Item -LiteralPath 'Function:\Get-Content' -ErrorAction SilentlyContinue }
+        Remove-RuntimeWorkspace -Path $root
+    }
+}
+
 Invoke-ImageTest -Name 'hulp-exe: Test-RiseLauncherAvailable kiest Add-Type en anders de exe; de exe moet bestaan en zijn zelftest moet slagen; Mode dwingt een route af' -Action {
     $root = New-HelperRoot
     try {
