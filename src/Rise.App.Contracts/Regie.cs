@@ -308,7 +308,18 @@ public sealed record RegieMuurDto(
 
 public sealed record MapGroepDto(string Groep, string Netwerk, int Plekken, TimeOnly Einde);
 
-public sealed record MapExamenDto(string Id, string Naam, TimeOnly Start, TimeOnly Einde, int Reserve, IReadOnlyList<MapGroepDto> Groepen);
+/// <param name="VersieT60">Vanaf dit moment is de laatste versie er; tot de bevestiging geldt de versie van T-1.</param>
+public sealed record MapExamenDto(
+    string Id,
+    string Naam,
+    TimeOnly Start,
+    TimeOnly Einde,
+    int Reserve,
+    IReadOnlyList<MapGroepDto> Groepen,
+    DateTimeOffset VersieT60,
+    bool KanBevestigen = false,
+    DateTimeOffset? BevestigdOm = null,
+    string? BevestigdDoor = null);
 
 /// <summary>De examenmap van een dag: zonder studentgegevens, bruikbaar als RISE niet werkt.</summary>
 public sealed record RegieExamenmapDto(DateOnly Dag, IReadOnlyList<MapExamenDto> Examens, IReadOnlyList<VoorbeeldMomentDto> Voorbeeldmomenten);
@@ -323,6 +334,8 @@ public sealed record VoorstelToekennenDto(string Id);
 public sealed record HulpOpdrachtDto(string ExamenId, string Groep, string? Plek);
 
 public sealed record GezienOpdrachtDto(string Id);
+
+public sealed record MapBevestigenDto(string ExamenId);
 
 public sealed record BesluitKeuzeDto(string Id, BesluitOptie Optie);
 

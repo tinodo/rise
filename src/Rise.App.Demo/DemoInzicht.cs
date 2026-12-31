@@ -624,6 +624,15 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
             yield return new(bericht.Tijdstip, BerichtDto.Van(BerichtSoort.AuditZaalbericht, bericht.BesluitId));
         }
 
+        foreach (var bevestiging in regie.Mapbevestigingen)
+        {
+            yield return new(
+                bevestiging.Tijdstip,
+                BerichtDto.Van(BerichtSoort.AuditExamenmapBevestigd),
+                bevestiging.Door,
+                ExamenId: bevestiging.ExamenId);
+        }
+
         foreach (var zoek in regie.Zoeklog.Where(z => z.Handeling is ZoekHandeling.Gezocht or ZoekHandeling.IdentiteitGetoond))
         {
             var soort = zoek.Handeling == ZoekHandeling.Gezocht ? BerichtSoort.AuditGezocht : BerichtSoort.AuditIdentiteit;

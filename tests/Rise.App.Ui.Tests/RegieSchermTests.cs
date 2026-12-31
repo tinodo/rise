@@ -152,6 +152,32 @@ public sealed class RegieSchermTests : UiTestBasis
         Assert.IsTrue(cut.FindAll("fluent-button").All(b => b.Closest(".rise-momenten") is not null));
     }
 
+    [TestMethod]
+    public void De_examenmap_van_T60_wordt_per_examen_bevestigd()
+    {
+        Als(Incidentmoment, Rollen.Examenregisseur);
+        var cut = Toon<Examenmap>();
+        var open = AantalKnoppen();
+        Assert.IsTrue(open > 1);
+
+        Knop(cut, Teksten["Knop_ExamenmapBevestigen"]).Click();
+
+        cut.WaitForState(() => AantalKnoppen() == open - 1);
+        Assert.AreEqual(open - 1, cut.FindAll("p").Count(p => p.TextContent.Trim() == Teksten["Map_NietBevestigd"]));
+
+        int AantalKnoppen() => Knoppen(cut).Count(t => t == Teksten["Knop_ExamenmapBevestigen"]);
+    }
+
+    [TestMethod]
+    public void Voor_T60_staat_er_wanneer_de_examenmap_komt_en_valt_er_niets_te_bevestigen()
+    {
+        Als(Incidentmoment.AddHours(-2), Rollen.Examenregisseur);
+        var cut = Toon<Examenmap>();
+
+        CollectionAssert.DoesNotContain(Knoppen(cut), Teksten["Knop_ExamenmapBevestigen"]);
+        StringAssert.Contains(cut.Markup, Teksten["Map_VersieKomt", "08:00"]);
+    }
+
     private static void AssertGemarkeerdNaKlik<TPagina>(IRenderedComponent<TPagina> cut)
         where TPagina : IComponent
     {

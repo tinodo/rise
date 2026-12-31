@@ -170,6 +170,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
             .Select(e =>
             {
                 var plekken = Draaiboek.Plekken(stand.Beeld, e, stand.Nu);
+                var bevestiging = Bevestiging(stand, e.Id);
                 return new MapExamenDto(e.Id, e.Naam, e.Start, e.Einde, e.Reserve,
                 [
                     .. Draaiboek.Groepen(e).Select(g => new MapGroepDto(
@@ -177,10 +178,51 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
                         stand.Netwerk(g.NetwerkId).Naam,
                         g.Plekken,
                         Klok(plekken.Where(p => p.Stoel.Groep == g.Naam).Max(p => p.Einde)))),
-                ]);
+                ],
+                VersieT60(e),
+                bevestiging is null && stand.Nu >= VersieT60(e) && stand.Nu < e.Eind,
+                bevestiging?.Tijdstip,
+                bevestiging?.Door);
             });
         return ValueTask.FromResult(new RegieExamenmapDto(dag, [.. examens], Voorbeeldmomenten()));
     }
+
+    public ValueTask<OpdrachtResultaat> BevestigExamenmapAsync(MapBevestigenDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken)
+    {
+        var stand = Stand(nu);
+        if (stand.Gepubliceerd.FirstOrDefault(e => e.Id == opdracht.ExamenId) is not { } examen)
+        {
+            return ValueTask.FromResult(OpdrachtResultaat.NietGevonden);
+        }
+
+        if (stand.Nu < VersieT60(examen))
+        {
+            return Weiger(BerichtSoort.RegelExamenmapTeVroeg, null, Klok(VersieT60(examen)));
+        }
+
+        if (stand.Nu >= examen.Eind)
+        {
+            return Weiger(BerichtSoort.RegelExamenmapVoorbij, null, Klok(examen.Eind));
+        }
+
+        var nieuw = wereld.Wijzig(staat =>
+        {
+            if (staat.Regie.Mapbevestigingen.Any(b => b.ExamenId == examen.Id && b.Tijdstip <= stand.Nu))
+            {
+                return false;
+            }
+
+            staat.Regie.Mapbevestigingen.Add(new(examen.Id, door.Code, stand.Nu));
+            return true;
+        });
+        return nieuw ? Klaar(examen.Id, BerichtSoort.GedaanExamenmap) : Weiger(BerichtSoort.RegelAlGedaan, null);
+    }
+
+    private static DateTimeOffset VersieT60(Examen examen) => examen.Begin.AddMinutes(-60);
+
+    private static Mapbevestiging? Bevestiging(Examenstand stand, string examenId) => stand.Beeld.Regie.Mapbevestigingen
+        .Where(b => b.ExamenId == examenId && b.Tijdstip <= stand.Nu)
+        .MinBy(b => b.Tijdstip);
 
     public ValueTask<OpdrachtResultaat> VervangAsync(VervangOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken)
     {

@@ -910,6 +910,14 @@
   <data name="Map_Servicedesk" xml:space="preserve"><value>Servicedesk</value></data>
   <data name="Map_Netwerkteam" xml:space="preserve"><value>Netwerkteam</value></data>
   <data name="Map_Telefoon" xml:space="preserve"><value>Telefoon: ________</value></data>
+  <data name="Map_VersieKomt" xml:space="preserve"><value>De versie van T-60 komt om {0}. Tot dan geldt de versie van T-1.</value></data>
+  <data name="Map_NietBevestigd" xml:space="preserve"><value>De versie van T-60 is niet bevestigd: de versie van T-1 geldt en wijzigingen gaan telefonisch.</value></data>
+  <data name="Map_Bevestigd" xml:space="preserve"><value>Versie van T-60 bevestigd om {0} door {1}.</value></data>
+  <data name="Knop_ExamenmapBevestigen" xml:space="preserve"><value>Versie van T-60 bevestigen</value></data>
+  <data name="BerichtSoort_GedaanExamenmap" xml:space="preserve"><value>De versie van T-60 is bevestigd.</value></data>
+  <data name="BerichtSoort_RegelExamenmapTeVroeg" xml:space="preserve"><value>De versie van T-60 komt pas om {0}.</value></data>
+  <data name="BerichtSoort_RegelExamenmapVoorbij" xml:space="preserve"><value>Het examen is om {0} afgelopen; er is niets meer te bevestigen.</value></data>
+  <data name="BerichtSoort_AuditExamenmapBevestigd" xml:space="preserve"><value>Versie van T-60 van de examenmap bevestigd</value></data>
   <data name="Map_Afdruk" xml:space="preserve"><value>Afgedrukt op {0} om {1}</value></data>
 
   <!-- Regiekamer: woorden van de opsommingen -->

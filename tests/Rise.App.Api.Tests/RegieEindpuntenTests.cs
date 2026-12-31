@@ -1,3 +1,4 @@
+using System.Globalization;
 using Rise.App.Api;
 using Rise.App.Contracts;
 using Rise.App.Demo;
@@ -268,6 +269,34 @@ public sealed class RegieEindpuntenTests
         Assert.AreEqual(new DateOnly(2027, 1, 14), map.Dag);
         Assert.AreEqual(nu.Examens.Sum(e => e.Telling.Probleem), muur.Probleem);
         Assert.AreEqual(nu.Uitzonderingen[0].Plek, muur.Eerste!.Plek);
+    }
+
+    [TestMethod]
+    public async Task De_examenregisseur_bevestigt_de_examenmap_vanaf_T60_tot_het_einde_van_het_examen()
+    {
+        var api = Maak();
+        const string Bevestig = "/api/regie/examenmap/bevestigen";
+        const string Voor = "2027-01-14T07:59:00+01:00", Vanaf = "2027-01-14T08:00:00+01:00";
+        var opdracht = new MapBevestigenDto(WiskundeB);
+
+        Geweigerd(await Doe(api, Bevestig, opdracht, Voor), BerichtSoort.RegelExamenmapTeVroeg);
+        Geweigerd(await Doe(api, Bevestig, opdracht, "2027-01-14T12:00:00+01:00"), BerichtSoort.RegelExamenmapVoorbij);
+        Assert.AreEqual(403, (await Doe(api, Bevestig, opdracht, Vanaf, Rollen.Examenleider)).Status);
+        Assert.AreEqual(404, (await Doe(api, Bevestig, new MapBevestigenDto("e-onbekend"), Vanaf)).Status);
+        Assert.IsFalse((await Kaart(Voor)).KanBevestigen);
+        Assert.IsTrue((await Kaart(Vanaf)).KanBevestigen);
+
+        await Gedaan(api, Bevestig, opdracht, Vanaf);
+
+        var bevestigd = await Kaart(Incidentmoment);
+        Assert.AreEqual(DateTimeOffset.Parse(Vanaf, CultureInfo.InvariantCulture), bevestigd.BevestigdOm);
+        Assert.IsNotNull(bevestigd.BevestigdDoor);
+        Assert.IsFalse(bevestigd.KanBevestigen);
+        Assert.IsNull((await Kaart(Voor)).BevestigdOm);
+        Geweigerd(await Doe(api, Bevestig, opdracht, Incidentmoment), BerichtSoort.RegelAlGedaan);
+
+        async Task<MapExamenDto> Kaart(string moment) =>
+            (await Haal<RegieExamenmapDto>(api, "/api/regie/examenmap", moment)).Examens.Single(e => e.Id == WiskundeB);
     }
 
     [TestMethod]

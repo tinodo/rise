@@ -910,6 +910,14 @@
   <data name="Map_Servicedesk" xml:space="preserve"><value>Service desk</value></data>
   <data name="Map_Netwerkteam" xml:space="preserve"><value>Network team</value></data>
   <data name="Map_Telefoon" xml:space="preserve"><value>Phone: ________</value></data>
+  <data name="Map_VersieKomt" xml:space="preserve"><value>The T-60 version arrives at {0}. Until then the T-1 version applies.</value></data>
+  <data name="Map_NietBevestigd" xml:space="preserve"><value>The T-60 version has not been confirmed: the T-1 version applies and changes go by phone.</value></data>
+  <data name="Map_Bevestigd" xml:space="preserve"><value>T-60 version confirmed at {0} by {1}.</value></data>
+  <data name="Knop_ExamenmapBevestigen" xml:space="preserve"><value>Confirm the T-60 version</value></data>
+  <data name="BerichtSoort_GedaanExamenmap" xml:space="preserve"><value>The T-60 version has been confirmed.</value></data>
+  <data name="BerichtSoort_RegelExamenmapTeVroeg" xml:space="preserve"><value>The T-60 version only arrives at {0}.</value></data>
+  <data name="BerichtSoort_RegelExamenmapVoorbij" xml:space="preserve"><value>The exam ended at {0}; there is nothing left to confirm.</value></data>
+  <data name="BerichtSoort_AuditExamenmapBevestigd" xml:space="preserve"><value>T-60 version of the exam folder confirmed</value></data>
   <data name="Map_Afdruk" xml:space="preserve"><value>Printed on {0} at {1}</value></data>
 
   <!-- Control room: words for the enumerations -->

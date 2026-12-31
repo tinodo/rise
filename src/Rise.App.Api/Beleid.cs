@@ -40,6 +40,8 @@ public sealed record Beleid(string Naam, IReadOnlySet<string> ToegestaneRollen, 
 
     public static readonly Beleid PlekVervangen = Schrijven("regie.vervangen", RolToegang.PlekVervangen);
 
+    public static readonly Beleid ExamenmapBevestigen = Schrijven("regie.examenmap", RolToegang.ExamenmapBevestigen);
+
     public static readonly Beleid Verlengen = Schrijven("regie.verlengen", RolToegang.Verlengen);
 
     public static readonly Beleid VerlengingVoorstellen = Schrijven("regie.verlengvoorstel", RolToegang.VerlengingVoorstellen);

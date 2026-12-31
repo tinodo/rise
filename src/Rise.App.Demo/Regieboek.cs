@@ -28,6 +28,8 @@ internal sealed record Incidentkeuze(string Id, IncidentOptie Optie, string Door
 
 internal sealed record Zaalbericht(string BesluitId, DateTimeOffset Tijdstip);
 
+internal sealed record Mapbevestiging(string ExamenId, string Door, DateTimeOffset Tijdstip);
+
 internal sealed record Zoekregel(
     DateTimeOffset Tijdstip,
     string Door,
@@ -46,7 +48,8 @@ internal sealed record RegieStaat(
     IReadOnlyList<Besluitkeuze> Keuzes,
     IReadOnlyList<Incidentkeuze> Incidentkeuzes,
     IReadOnlyList<Zaalbericht> Zaalberichten,
-    IReadOnlyList<Zoekregel> Zoeklog);
+    IReadOnlyList<Zoekregel> Zoeklog,
+    IReadOnlyList<Mapbevestiging> Mapbevestigingen);
 
 internal sealed class Regieboek
 {
@@ -68,6 +71,8 @@ internal sealed class Regieboek
 
     public List<Zoekregel> Zoeklog { get; } = [];
 
+    public List<Mapbevestiging> Mapbevestigingen { get; } = [];
+
     public RegieStaat Kopie() => new(
         [.. Vervangingen],
         [.. Verlengingen],
@@ -77,5 +82,6 @@ internal sealed class Regieboek
         [.. Keuzes],
         [.. Incidentkeuzes],
         [.. Zaalberichten],
-        [.. Zoeklog]);
+        [.. Zoeklog],
+        [.. Mapbevestigingen]);
 }

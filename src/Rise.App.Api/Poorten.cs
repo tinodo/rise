@@ -191,6 +191,8 @@ public interface IRegieBron
 
     ValueTask<RegieExamenmapDto> ExamenmapAsync(DateTimeOffset nu, CancellationToken cancellationToken);
 
+    ValueTask<OpdrachtResultaat> BevestigExamenmapAsync(MapBevestigenDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
     ValueTask<OpdrachtResultaat> VervangAsync(VervangOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
 
     ValueTask<OpdrachtResultaat> VerlengAsync(VerlengOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
