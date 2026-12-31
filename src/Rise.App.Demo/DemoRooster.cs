@@ -720,6 +720,40 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
         return OpdrachtResultaat.Klaar(BerichtDto.Van(BerichtSoort.GedaanVoorziening, EindeMet(examen, v.Soort, procent)), id);
     }
 
+    /// <summary>Van concept naar gepland. Capaciteit en netwerken kunnen sinds het opslaan veranderd zijn.</summary>
+    private static OpdrachtResultaat Publiceer(Wereldstaat staat, int index, Gebruiker door, DateTimeOffset nu)
+    {
+        var examen = staat.Examens[index];
+        if (!examen.Concept || examen.Geannuleerd)
+        {
+            return Weiger(BerichtSoort.RegelGeenConcept);
+        }
+
+        var stand = new Examenstand(staat.Kopie(), nu);
+        var aanvraag = new NieuwExamenDto(
+            examen.Naam,
+            examen.Dag,
+            examen.Start,
+            examen.DuurMinuten,
+            examen.ProfielId,
+            examen.Studenten,
+            [.. examen.Netwerken.Select(id => stand.Netwerk(id).Naam)],
+            examen.Doel);
+        if (Controleer(stand, aanvraag) is { } fout)
+        {
+            return OpdrachtResultaat.Weiger(fout.Regel);
+        }
+
+        if (!DoelPrijs(stand, aanvraag, examen.Netwerken, examen.Doel).TeKoop)
+        {
+            return Weiger(BerichtSoort.RegelNietTeKoop);
+        }
+
+        staat.Examens[index] = examen with { Concept = false };
+        staat.Logboek.Add(new(examen.Id, nu, door.Code, BerichtDto.Van(BerichtSoort.LogGepubliceerd)));
+        return OpdrachtResultaat.Klaar(BerichtDto.Van(BerichtSoort.GedaanGepubliceerd), examen.Id);
+    }
+
     private static OpdrachtResultaat Voer(Wereldstaat staat, RoosterActieDto actie, Gebruiker door, DateTimeOffset nu)
     {
         var index = staat.Examens.FindIndex(e => e.Id == actie.ExamenId);
@@ -729,6 +763,11 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
         }
 
         var examen = staat.Examens[index];
+        if (actie.Actie == ActieSoort.Publiceren)
+        {
+            return Publiceer(staat, index, door, nu);
+        }
+
         if (actie.Actie == ActieSoort.Annuleren)
         {
             if (examen.Geannuleerd)

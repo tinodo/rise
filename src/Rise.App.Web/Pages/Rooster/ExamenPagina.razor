@@ -29,7 +29,7 @@ else
             <StatusLabel Status="kop.Kaart.Verwachting.Status" />
             <span class="rise-badge">@BewijsBadge(kop.Kaart.Bewijs)</span>
         }
-        @if (MagAnnuleren(kop.Kaart))
+        @if (MagAnnuleren(kop.Kaart) || MagPubliceren(kop.Kaart))
         {
             <span class="rise-paginakop__acties">
                 @if (_bevestig)
@@ -40,7 +40,15 @@ else
                 }
                 else
                 {
-                    <FluentButton Disabled="Opdracht" OnClick="@(() => _bevestig = true)">@T.Woord(ActieSoort.Annuleren)</FluentButton>
+                    @if (MagPubliceren(kop.Kaart))
+                    {
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="Opdracht" OnClick="PubliceerAsync">@T.Woord(ActieSoort.Publiceren)</FluentButton>
+                    }
+
+                    @if (MagAnnuleren(kop.Kaart))
+                    {
+                        <FluentButton Disabled="Opdracht" OnClick="@(() => _bevestig = true)">@T.Woord(ActieSoort.Annuleren)</FluentButton>
+                    }
                 }
             </span>
         }
@@ -193,6 +201,12 @@ else
         BewijsStand.Mislukt => T["Examen_Badge_Mislukt"],
         _ => T["Examen_Badge_NogNiet"],
     };
+
+    private bool MagPubliceren(ExamenKaartDto kaart) =>
+        Gebruiker.Mag(RolToegang.Plannen) && kaart.Fase is ExamenFase.Concept;
+
+    private Task PubliceerAsync() =>
+        Waarde is { } examen ? ActieAsync(new(ActieSoort.Publiceren, examen.Kaart.Id, null)) : Task.CompletedTask;
 
     private bool MagAnnuleren(ExamenKaartDto kaart) =>
         Gebruiker.Mag(RolToegang.Annuleren)

@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RISE – handleiding: capaciteit en profielen</title>
+<link rel="stylesheet" href="../stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="../index.html">Start</a>
+<a href="index.html" aria-current="page">Handleiding</a>
+<a href="../probleem.html">Probleem en doel</a>
+<a href="../werking.html">Hoe het werkt</a>
+<a href="../keuzes.html">Keuzes</a>
+<a href="../kosten.html">Kosten</a>
+<a href="../metingen.html">Metingen</a>
+<a href="../installeren.html">Installeren</a>
+<a href="../image/index.html">Examenimage</a>
+<a href="../begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<ul class="hoofdstukken">
+<li><a href="index.html">Overzicht</a></li>
+<li><a href="examen-plannen.html">Een examen plannen</a></li>
+<li><a href="capaciteit-en-profielen.html" aria-current="page">Capaciteit en profielen</a></li>
+<li><a href="examendag.html">Examendag</a></li>
+<li><a href="rapportage-en-beheer.html">Rapportage en beheer</a></li>
+</ul>
+
+<h1>Capaciteit en profielen</h1>
+<p class="lead">Bij <strong>Capaciteit</strong> zie je hoeveel pc's er kunnen komen en wat dat aantal beperkt. Bij <strong>Profielen</strong> leg je vast wat er op de examen-pc staat.</p>
+
+<h2 id="capaciteit">Capaciteit</h2>
+<p>Voor de platformbeheerder, toetscoördinator en het netwerkteam.</p>
+
+<h3 id="agenda">Agenda</h3>
+<p>De agenda toont per dag en per uur hoeveel pc's nodig zijn en hoeveel er op tijd opgebouwd kunnen worden. Je ziet vier cijfers: <strong>Nodig</strong>, <strong>Capaciteit</strong>, <strong>Nog vrij</strong> en <strong>Mogelijk extra</strong>. Met <strong>Zonder GPU</strong>, <strong>Met GPU</strong> en <strong>Alles</strong> filter je op soort pc. Bij <strong>Wat beperkt het aantal?</strong> ga je direct naar de netwerken of de limieten.</p>
+<figure>
+<a href="img/capaciteit.jpg"><img src="img/capaciteit.jpg" width="1280" height="860" loading="lazy" alt="Agenda van donderdag 14 januari met nodig, capaciteit, nog vrij en een grafiek per uur"></a>
+<figcaption>Agenda, donderdag 14 januari.</figcaption>
+</figure>
+
+<h3 id="netwerken">Netwerken</h3>
+<p>Pc's komen alleen in netwerken die de instelling heeft vrijgegeven. Per netwerk zie je de regio, het subnet, het aantal vrije adressen, de laatste netwerktest en hoeveel pc's RISE er kan gebruiken.</p>
+<ul>
+<li>Een netwerktest is 7 dagen geldig. Voor een examen mag hij hooguit 24 uur oud zijn.</li>
+<li>Een netwerk dat <strong>nog niet vrijgegeven</strong> is, telt pas mee na vrijgave, een geslaagde test en een Azure-limiet die groot genoeg is.</li>
+<li>Staat er <strong>Te klein</strong>, dan legt <strong>Waarom?</strong> uit waarom het subnet niet bruikbaar is.</li>
+<li>De platformbeheerder kiest <strong>Netwerk vrijgeven</strong>. Met <strong>Netwerkverzoek maken</strong> maak je een tekst voor de netwerkbeheerder, die je kopieert met <strong>Als tekst kopiëren</strong>.</li>
+</ul>
+<figure>
+<a href="img/netwerken.jpg"><img src="img/netwerken.jpg" width="1280" height="860" loading="lazy" alt="Lijst met netwerken, hun regio, subnet, controle en status"></a>
+<figcaption>Netwerken.</figcaption>
+</figure>
+
+<h3 id="limieten">Limieten</h3>
+<p>Azure beperkt hoeveel vCPU's je per regio en per VM-familie mag gebruiken. Bij <strong>Limieten</strong> zie je per regio en familie de limiet, wat gepland is en wat vrij is. Met <strong>Tabel kopiëren</strong> neem je de tabel over.</p>
+<p>Is een verhoging nodig, dan kies je <strong>Tekst voorbereiden</strong>. De aanvraag dien je zelf in bij Azure.</p>
+<figure>
+<a href="img/azure-limieten.jpg"><img src="img/azure-limieten.jpg" width="1280" height="860" loading="lazy" alt="Azure-limieten per regio en VM-familie, met een voorstel voor verhoging"></a>
+<figcaption>Azure-limieten.</figcaption>
+</figure>
+
+<h2 id="profielen">Profielen</h2>
+<p>Voor de applicatiebeheerder, examinator, security en privacy en platformbeheerder.</p>
+
+<h3 id="examenprofielen">Examenprofielen</h3>
+<p>Een examenprofiel legt vast welke versie van de Windows 11-examenbasis en welke apps op de pc staan, welke beperkingen gelden (bijvoorbeeld geen internet en geen downloads) en welke hardware de pc heeft. Onder <strong>Wat kan een student doen?</strong> zie je dat in gewone taal.</p>
+<ul>
+<li>Heeft een app een licentie, dan geef je het aantal licenties op met <strong>Aantal opslaan</strong>, of vraag je het op bij de eigenaar. Zonder aantal kan RISE de kans niet berekenen.</li>
+<li>De applicatiebeheerder en security en privacy keuren een imageversie goed, de examinator en security en privacy een examenprofiel. De examinator keurt de testsessie goed.</li>
+</ul>
+<figure>
+<a href="img/examenprofielen.jpg"><img src="img/examenprofielen.jpg" width="1280" height="860" loading="lazy" alt="Examenprofielen met apps, beperkingen, hardware en goedkeuringen"></a>
+<figcaption>Examenprofielen.</figcaption>
+</figure>
+
+<h3 id="apps">Apps en aanvragen</h3>
+<p>Met <strong>App toevoegen</strong> vraag je een app aan: naam, versie, installatie (Winget, MSI, MSIX of een eigen script) en licentie. Vink ook aan of de app een licentieserver nodig heeft en of hij code uitvoert. Daarna kies je <strong>Aanvragen om te testen</strong>. De app komt in een nieuwe imageversie. Examens met een vastgelegde versie houden hun eigen versie.</p>
+<p>Bij <strong>Aanvragen</strong> zie je wat er nog ontbreekt, wat op jouw akkoord wacht en vóór welke datum.</p>
+
+<h3 id="imageversies">Imageversies</h3>
+<p>Een imageversie doorloopt deze stappen: <strong>Aangevraagd</strong>, <strong>Gebouwd</strong>, <strong>Getest</strong>, <strong>Goedgekeurd</strong>, <strong>Gerepliceerd</strong> en <strong>Vastgelegd</strong> (7 dagen voor het examen).</p>
+<ul>
+<li>Met <strong>Nieuwe versie aanvragen</strong> vraag je een versie aan. In de demo start dat geen build. Hoe het image wordt gebouwd en getest, staat bij <a href="../image/index.html">Examenimage</a>.</li>
+<li><strong>Intrekken</strong> haalt een versie uit alle regio's. Lopende sessies gaan door.</li>
+<li><strong>Terugzetten</strong> kiest voor één profiel de vorige goedgekeurde versie.</li>
+</ul>
+<figure>
+<a href="img/imageversies.jpg"><img src="img/imageversies.jpg" width="1280" height="860" loading="lazy" alt="Lijst met imageversies en hun stappen"></a>
+<figcaption>Imageversies.</figcaption>
+</figure>
+
+<h3 id="testsessie">Testsessie</h3>
+<p>Voor elk examen test de examinator het profiel als student.</p>
+<ol>
+<li>Kies <strong>Start één pc als student</strong>. De pc verdwijnt na 60 minuten en kost ongeveer € 0,30.</li>
+<li>Loop de checklist af: aanmelden met een testaccount, de app start, een voorbeeldopgave lukt, geen internet of e-mail, opslaan in het toetssysteem.</li>
+<li>Kies <strong>Goedkeuren</strong> of <strong>Afwijzen</strong>. Dat kan pas als alles is aangevinkt.</li>
+</ol>
+<figure>
+<a href="img/testsessie.jpg"><img src="img/testsessie.jpg" width="1280" height="860" loading="lazy" alt="Testsessie met de knop om een pc te starten en de checklist"></a>
+<figcaption>Testsessie.</figcaption>
+</figure>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 31 december 2026.</p>
+</footer>
+</body>
+</html>

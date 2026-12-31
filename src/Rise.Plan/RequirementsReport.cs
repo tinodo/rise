@@ -60,7 +60,7 @@ public static class RequirementsReportFormatter
         {
             writer.WriteLine(
                 "Het plan start pas na een besluit van een mens, met een kleine eerste tranche, "
-                + "omdat dit aantal VM's nog niet is bewezen.");
+                + "omdat een plan van deze grootte nog niet op schaal is getest.");
         }
 
         foreach (var hint in MissingDataHints(report))
@@ -690,9 +690,9 @@ public static class RequirementsReportFormatter
             PlanFindingKind.PackingOrderFallback =>
                 "De goedkoopste volgorde paste niet; het plan gebruikt de volgorde die de meeste VM's kwijt kan.",
             PlanFindingKind.NotProvenAtScale when finding.OtherValue == 0 =>
-                $"Er is nog geen proef op schaal gedaan. Een plan van {Integer(finding.Value)} VM's is daarom niet bewezen.",
+                $"Er is nog geen proef op schaal gedaan. Een plan van {Integer(finding.Value)} VM's is daarom niet getest.",
             PlanFindingKind.NotProvenAtScale =>
-                $"Het plan telt {Integer(finding.Value)} VM's en is bewezen tot {Integer(finding.OtherValue)} VM's.",
+                $"Het plan telt {Integer(finding.Value)} VM's; op schaal getest zijn er {Integer(finding.OtherValue)}.",
             PlanFindingKind.BelowTargetByCapacity =>
                 "De doelkans is niet gehaald, omdat er niet meer VM's binnen de grenzen passen.",
             PlanFindingKind.BelowTargetByCost =>

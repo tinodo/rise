@@ -55,6 +55,7 @@ public enum ActieSoort
     Annuleren = 8,
     WatKanIk = 9,
     StelStartVoor = 10,
+    Publiceren = 11,
 }
 
 public sealed record ActieDto(ActieSoort Soort, string? Doel = null);

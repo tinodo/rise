@@ -247,7 +247,7 @@ public static partial class TextPlanFormatter
     {
         if (plan.Parameters.PlanningTimeUtc is null)
         {
-            return "geldigheid K1 niet bewezen; planningTimeUtc ontbreekt";
+            return "planningTimeUtc ontbreekt; de geldigheid van K1 is niet te controleren";
         }
 
         if (!plan.Start.IsDetermined)
@@ -399,7 +399,7 @@ public static partial class TextPlanFormatter
                 + "geldt; PI-51 zorgt daarnaast niet voor vrijgave onder de doelkans.",
             "K1FreshnessTimeMissing" =>
                 "planningTimeUtc ontbreekt; de geldigheid van het K1-antwoord "
-                + "is daarom niet bewezen en het plan wordt niet vrijgegeven.",
+                + "is daarom niet te controleren en het plan wordt niet vrijgegeven.",
             "UnmatchedCohortStatistics" =>
                 risk.Explanation,
             _ when risk.Code.StartsWith(
@@ -551,7 +551,7 @@ public static partial class TextPlanFormatter
             "VmClassNotEquivalent" => "VM-klasse niet gelijkwaardig",
             "ResidencyMismatch" => "residency niet in orde",
             "ImageReplicaNotReady" => "image-replica niet gereed",
-            "SubnetNotProven" => "subnet niet bewezen",
+            "SubnetNotProven" => "geen geslaagde proefstart in het subnet",
             "NoQuotaCapacity" => "geen quota",
             "K1AnswerExpired" => "K1-antwoord niet meer geldig",
             _ => reason,

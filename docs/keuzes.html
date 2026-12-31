@@ -11,6 +11,7 @@
 <a class="brand" href="index.html">RISE</a>
 <nav aria-label="Hoofdmenu">
 <a href="index.html">Start</a>
+<a href="handleiding/index.html">Handleiding</a>
 <a href="probleem.html">Probleem en doel</a>
 <a href="werking.html">Hoe het werkt</a>
 <a href="keuzes.html" aria-current="page">Keuzes</a>
@@ -76,7 +77,7 @@
 <td>Directe toewijzing per student, een pooled host pool met een sessielimiet van één, Windows 365 en een pooled multi-session host pool.</td>
 <td>
 <ul>
-<li>Bij automatische toewijzing heeft de engine geen gebruikers-ID's van studenten nodig.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Bij automatische toewijzing krijgt een gebruiker bij de eerste verbinding een persoonlijk bureaublad.<sup class="ref"><a href="#b2">[2]</a></sup></li>
+<li>Bij automatische toewijzing heeft de engine geen gebruikers-ID's van studenten nodig.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup> Bij automatische toewijzing krijgt een gebruiker bij de eerste verbinding een eigen desktop.<sup class="ref"><a href="#b2">[2]</a></sup></li>
 <li>Bij directe toewijzing moet een gebruiker vóór de eerste verbinding aan een specifieke VM zijn toegewezen.<sup class="ref"><a href="#b2">[2]</a></sup> Het ontwerp wil geen gebruikers-ID's in de engine. Directe toewijzing blijft de terugvaloptie. Of AVD daarvoor een object-ID zonder UPN accepteert, is niet vastgesteld.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
 <li>Bij een pooled host pool met een sessielimiet van één kan een volgende aanmelding op een andere host uitkomen.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
 <li>Voor Windows 365 Enterprise moet elke gebruiker licenties hebben voor Windows E3, Intune, Microsoft Entra ID P1 en Windows 365.<sup class="ref"><a href="#b8">[8]</a></sup> Windows 365 Flex heeft andere licentievormen, zoals een gedeelde Cloud PC met één licentie.<sup class="ref"><a href="#b9">[9]</a></sup> Het uitgangspunt van het project is AVD.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
@@ -124,7 +125,7 @@
 </div>
 
 <h2 id="nog">Wat nog niet in detail is beschreven</h2>
-<p>Deze onderwerpen staan in het ontwerp. Op deze site zijn ze nog niet of maar kort beschreven. Het gaat om identiteiten en rechten, netwerk en gegevenstoegang, bewaking en alarmen, telemetrie en audit, en kostenbeheersing. De koppeling met de applicatie staat kort op <a href="werking.html">Hoe het werkt</a> en de belangrijkste kostenposten staan op <a href="kosten.html">Kosten</a>. Ook de repository, de pijplijn, governance en testen zonder Azure zijn nog niet in detail beschreven. De pijplijn staat kort op <a href="installeren.html">Installeren</a> en de simulator kort op <a href="durable.html">Waarom een timer en geen Durable Functions</a>.</p>
+<p>Deze onderwerpen staan in het ontwerp. Op deze site zijn ze nog niet of maar kort beschreven. Het gaat om identiteiten en rechten, netwerk en gegevenstoegang, bewaking en alarmen, telemetrie en audit, en kostenbeheersing. De koppeling met de applicatie staat kort op <a href="werking.html">Hoe het werkt</a> en de belangrijkste kostenposten staan op <a href="kosten.html">Kosten</a>. Ook de repository, de pipeline, governance en testen zonder Azure zijn nog niet in detail beschreven. De pipeline staat kort op <a href="installeren.html">Installeren</a> en de simulator kort op <a href="durable.html">Waarom een timer en geen Durable Functions</a>.</p>
 
 <h2 id="bronnen">Bronnen</h2>
 <p class="klein">Alle bronnen zijn bekeken op 19 december 2026. Wat niet uit een bron komt, hoort bij het ontwerp van RISE.</p>
@@ -145,7 +146,7 @@
 <h3 id="projectbronnen">Ontwerp van RISE</h3>
 <p class="klein">Dit document is nog niet gepubliceerd.</p>
 <ul class="bronnen">
-<li id="b-ontwerp">Ontwerp van RISE (projectdocument). Wie en waar: <span>het exemplaar per instelling</span>, <span>de keuze voor Flex Consumption</span> en <span>de herstart na een crash</span>. Gegevens: <span>de keuze voor de opslag</span>. VM's: <span>het maken van VM's</span> en <span>de host pool</span>. Opruimen en controle: <span>het opruimen</span>, <span>het bewijs van gereedheid</span>. Image en capaciteit: <span>het image</span>, <span>de capaciteit</span> en <span>het aantal extra VM's</span>. Uitval: <span>de standby</span> en <span>de eis aan een gemiste start</span>.</li>
+<li id="b-ontwerp">Ontwerp van RISE (projectdocument). Wie en waar: <span>het exemplaar per instelling</span>, <span>de keuze voor Flex Consumption</span> en <span>de herstart na een crash</span>. Gegevens: <span>de keuze voor de opslag</span>. VM's: <span>het maken van VM's</span> en <span>de host pool</span>. Opruimen en controle: <span>het opruimen</span>, <span>de controle op gereedheid</span>. Image en capaciteit: <span>het image</span>, <span>de capaciteit</span> en <span>het aantal extra VM's</span>. Uitval: <span>de standby</span> en <span>de eis aan een gemiste start</span>.</li>
 </ul>
 </main>
 

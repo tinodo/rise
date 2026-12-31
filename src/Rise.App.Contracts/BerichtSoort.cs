@@ -49,6 +49,7 @@ public enum BerichtSoort
     LogGeannuleerd,
     LogConcept,
     LogVoorziening,
+    LogGepubliceerd,
 
     // Uitkomst van een opdracht.
     GedaanNetwerkAangevraagd,
@@ -60,6 +61,7 @@ public enum BerichtSoort
     GedaanConcept,
     GedaanGeimporteerd,
     GedaanVoorziening,
+    GedaanGepubliceerd,
 
     // Regels die een opdracht tegenhouden.
     RegelNaam,
@@ -77,6 +79,7 @@ public enum BerichtSoort
     RegelVoorzieningExtra,
     RegelImportFouten,
     RegelImportLeeg,
+    RegelGeenConcept,
 
     // Importeren.
     ImportOk,
