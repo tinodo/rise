@@ -49,7 +49,7 @@ else
     @if (_goed?.Antwoord is { Bekend: false } onbekend)
     {
         <FluentMessageBar Intent="MessageBarIntent.Info" Title="@T.Woord(StatusTaal.Onbekend)" Layout="MessageBarLayout.MultiLine">
-            @OnbekendTekst(onbekend) @T["Agenda_Onbekend_GeenGetal"]
+            @OnbekendTekst(onbekend)
         </FluentMessageBar>
     }
     else if (Gegevens is { } agenda)
@@ -70,7 +70,7 @@ else
                 <div class="rise-kpi__toelichting">@(Verouderd ? OnbekendToelichting : VraagToelichting(agenda))</div>
             </FluentCard>
             <FluentCard Class="rise-kpi">
-                <div class="rise-kpi__label">@T.Kop(agenda.Filter) <sup>1</sup></div>
+                <div class="rise-kpi__label">@T.Kop(agenda.Filter)</div>
                 <div class="rise-kpi__waarde" data-kpi="aanbod">@Getal(agenda.AanbodBewezen)</div>
                 <div class="rise-kpi__toelichting">@(Verouderd ? OnbekendToelichting : AanbodToelichting(agenda))</div>
             </FluentCard>
@@ -80,7 +80,7 @@ else
                 <div class="rise-kpi__toelichting">@(Verouderd ? OnbekendToelichting : BeschikbaarToelichting(agenda))</div>
             </FluentCard>
             <FluentCard Class="rise-kpi rise-kpi--voorwaardelijk">
-                <div class="rise-kpi__label">@T["Kpi_Voorwaardelijk_Label"] <sup>2</sup></div>
+                <div class="rise-kpi__label">@T["Kpi_Voorwaardelijk_Label"]</div>
                 <div class="rise-kpi__waarde" data-kpi="voorwaardelijk">@(Verouderd ? "?" : "+" + O.Aantal(agenda.Voorwaardelijk.Totaal))</div>
                 <div class="rise-kpi__toelichting">@(Verouderd ? OnbekendToelichting : VoorwaardelijkToelichting(agenda.Voorwaardelijk))</div>
             </FluentCard>
@@ -90,13 +90,13 @@ else
         {
         <div class="rise-kolommen">
             <FluentCard Class="rise-paneel">
-                <h2 class="rise-paneel__kop">@T["Paneel_Weer_Kop", ProfielNaam(agenda.Filter)] <sup>3</sup></h2>
+                <h2 class="rise-paneel__kop">@T["Paneel_Weer_Kop", ProfielNaam(agenda.Filter)]</h2>
                 <Capaciteitsweer Uren="agenda.PerUur" Venster="agenda.VensterUren" Soort="agenda.Filter" />
                 <p class="rise-toelichting">@T["Paneel_Weer_Toelichting"]</p>
             </FluentCard>
             <div class="rise-kolom">
                 <FluentCard Class="rise-paneel">
-                    <h2 class="rise-paneel__kop">@T["Paneel_Beperking_Kop"] <sup>4</sup></h2>
+                    <h2 class="rise-paneel__kop">@T["Paneel_Beperking_Kop"]</h2>
                     <p>@BeperkingZin(agenda.Beperking, agenda.Filter)</p>
                     <div class="rise-stapknoppen">
                         <a href="@Paden.Netwerken">@T["Agenda_NaarNetwerken"]</a>
@@ -126,18 +126,13 @@ else
                             }
                         </tbody>
                     </table>
-                    <p class="rise-toelichting">@ProfielToelichting(agenda) <sup>5</sup></p>
+                    @if (agenda.Filter != ProfielFilter.ZonderGpu && agenda.Gpu.Buffer > 0)
+                    {
+                        <p class="rise-toelichting">@T["Profiel_Buffer", O.Aantal(agenda.Gpu.Buffer)]</p>
+                    }
                 </FluentCard>
             </div>
         </div>
-
-        <ol class="rise-voetnoten" aria-label="@T["Voetnoten_Label"]">
-            <li><sup>1</sup> @Voetnoot1(agenda.Filter)</li>
-            <li><sup>2</sup> @T["Voetnoot_2"]</li>
-            <li><sup>3</sup> @T["Voetnoot_3"]</li>
-            <li><sup>4</sup> @T["Voetnoot_4"]</li>
-            <li><sup>5</sup> @T["Voetnoot_5"]</li>
-        </ol>
         }
     }
     else
@@ -315,19 +310,6 @@ else
         antwoord.Reden is { } reden
             ? T.Woord(reden, antwoord.SchemaVersie?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "?")
             : string.Empty;
-
-    private string ProfielToelichting(AgendaDto agenda) =>
-        agenda.Filter != ProfielFilter.ZonderGpu && agenda.Gpu.Buffer > 0
-            ? $"{T["Profiel_Toelichting"]} {T["Profiel_Buffer", O.Aantal(agenda.Gpu.Buffer)]}"
-            : T["Profiel_Toelichting"];
-
-    // Gewone plekken komen van bewezen netwerken, GPU-plekken uit de pool: de voetnoot noemt wat bij de keuze hoort.
-    private string Voetnoot1(ProfielFilter filter) => filter switch
-    {
-        ProfielFilter.MetGpu => T["Voetnoot_1_Gpu"],
-        ProfielFilter.Alles => $"{T["Voetnoot_1"]} {T["Voetnoot_1_Gpu"]}",
-        _ => T["Voetnoot_1"],
-    };
 
     private string VraagToelichting(AgendaDto agenda) =>
         agenda.Examens.Count == 0

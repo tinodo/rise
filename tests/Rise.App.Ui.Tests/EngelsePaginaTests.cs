@@ -38,18 +38,17 @@ public sealed class EngelsePaginaTests : UiTestBasis
         foreach (var verwacht in new[]
         {
             "Demand, 09:00 to 12:00",
-            "Supply on proven networks",
+            "Capacity",
             "Available now",
             "Conditional",
             "demand is greater than supply",
             "Statistiek 1 630, Wiskunde B 252",
             "West 380 + Noord 340",
-            "Estimated 98 available if Zweden is designated and proven and the quota is raised by at least 120 vCPU",
+            "About 98 more if Zweden is designated and tested and the quota is raised by at least 120 vCPU",
             "Addresses and quota in Network West. West supplies 380 of the 720; Noord 340.",
             "Per exam profile, Thu 14 Jan 09:00 to 12:00",
             "Without GPU combined 882",
             "updated 11:02:20 (± 1 min old)",
-            "Conditional supply never counts towards \"available now\"",
         })
         {
             StringAssert.Contains(tekst, verwacht);
@@ -106,7 +105,7 @@ public sealed class EngelsePaginaTests : UiTestBasis
         var tekst = Tekst(Render<Agenda>());
 
         StringAssert.Contains(tekst, "Unknown");
-        StringAssert.Contains(tekst, "The schema version of the engine (2) is not known. There is no number: better nothing than a wrong number.");
+        StringAssert.Contains(tekst, "The schema version of the engine (2) is not known.");
     }
 
     [TestMethod]
@@ -122,7 +121,7 @@ public sealed class EngelsePaginaTests : UiTestBasis
         cut.WaitForAssertion(() => Assert.AreEqual("?", cut.Find("[data-kpi=vraag]").TextContent.Trim()));
         var tekst = Tekst(cut);
         StringAssert.Contains(tekst, "Unknown: no fresh data. Last value from 11:02:20.");
-        StringAssert.Contains(tekst, "No fresh data from the engine. The numbers have been removed; the last value is from 11:02:20.");
+        StringAssert.Contains(tekst, "No recent data; these are old values from 11:02:20. The numbers are therefore hidden.");
         StringAssert.Contains(tekst, "no fresh data");
     }
 
@@ -147,7 +146,7 @@ public sealed class EngelsePaginaTests : UiTestBasis
         Assert.AreEqual("91.4", live.QuerySelector(".rise-ring__getal")!.TextContent);
         Assert.AreEqual("% (estimate)", live.QuerySelector(".rise-ring__raming")!.TextContent);
         var markup = System.Net.WebUtility.HtmlDecode(Regex.Replace(cut.Markup, "<[^>]+>", " "));
-        foreach (var verwacht in new[] { "Proven ready 08:58", "Test per network", "Desktops ready", "Ready for access", "Valid", "Proof out of date", "Missing", "Not yet proven ready" })
+        foreach (var verwacht in new[] { "Ready (checked at 08:58)", "Test per network", "Desktops ready", "Ready for access", "Valid", "Too old", "Missing", "Not ready yet" })
         {
             StringAssert.Contains(markup, verwacht);
         }

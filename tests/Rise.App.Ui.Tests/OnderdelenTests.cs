@@ -18,7 +18,7 @@ public sealed class StatusLabelTests : UiTestBasis
         Assert.AreEqual(5, uitkomsten.Select(u => u.Woord).Distinct().Count());
         Assert.AreEqual(5, uitkomsten.Select(u => u.Vorm).Distinct().Count());
         CollectionAssert.AreEquivalent(
-            new[] { "Op doel", "Onder doel", "Voorwaarde ontbreekt", "Onhaalbaar", "Onbekend" },
+            new[] { "In orde", "Risico", "Nog niet compleet", "Niet haalbaar", "Onbekend" },
             uitkomsten.Select(u => u.Woord).ToArray());
     }
 
@@ -58,9 +58,9 @@ public sealed class VerwachtingsRingTests : UiTestBasis
             .Add(x => x.DoelVulling, 0.434));
 
         Assert.AreEqual("img", cut.Find(".rise-ring").GetAttribute("role"));
-        Assert.AreEqual("Verwachting 99,6 procent, doel 99,5 procent, op doel, raming", cut.Find(".rise-ring").GetAttribute("aria-label"));
+        Assert.AreEqual("Kans 99,6%, gewenst 99,5%, in orde (schatting)", cut.Find(".rise-ring").GetAttribute("aria-label"));
         Assert.AreEqual("99,6", cut.Find(".rise-ring__getal").TextContent);
-        Assert.AreEqual("% (raming)", cut.Find(".rise-ring__raming").TextContent);
+        Assert.AreEqual("% (schatting)", cut.Find(".rise-ring__raming").TextContent);
     }
 
     [TestMethod]
@@ -73,8 +73,8 @@ public sealed class VerwachtingsRingTests : UiTestBasis
             .Add(x => x.Vulling, 0.022)
             .Add(x => x.DoelVulling, 0.434));
 
-        StringAssert.Contains(cut.Find(".rise-ring").GetAttribute("aria-label")!, "91,4 procent");
-        StringAssert.Contains(cut.Find(".rise-ring").GetAttribute("aria-label")!, "onder doel");
+        StringAssert.Contains(cut.Find(".rise-ring").GetAttribute("aria-label")!, "91,4%");
+        StringAssert.Contains(cut.Find(".rise-ring").GetAttribute("aria-label")!, "risico");
         Assert.AreEqual(1, cut.FindAll(".rise-ring__doel").Count);
         Assert.AreEqual(1, cut.FindAll(".rise-ring__vulling").Count);
     }
@@ -122,7 +122,7 @@ public sealed class VerwachtingsRingTests : UiTestBasis
             .Add(x => x.DoelVulling, 0.434));
 
         Assert.AreEqual("?", cut.Find(".rise-ring__getal").TextContent);
-        Assert.AreEqual("Geen verwachting: onbekend", cut.Find(".rise-ring").GetAttribute("aria-label"));
+        Assert.AreEqual("Kans niet bekend: onbekend", cut.Find(".rise-ring").GetAttribute("aria-label"));
         Assert.AreEqual(0, cut.FindAll(".rise-ring__vulling").Count);
         Assert.AreEqual(0, cut.FindAll(".rise-ring__raming").Count);
     }
@@ -138,7 +138,7 @@ public sealed class VerwachtingsRingTests : UiTestBasis
     }
 
     [TestMethod]
-    public void Zonder_raming_staat_het_woord_raming_er_niet()
+    public void Zonder_raming_staat_het_woord_schatting_er_niet()
     {
         var cut = Render<VerwachtingsRing>(p => p
             .Add(x => x.Status, StatusTaal.OpDoel)
@@ -147,7 +147,7 @@ public sealed class VerwachtingsRingTests : UiTestBasis
             .Add(x => x.Raming, false));
 
         Assert.AreEqual(0, cut.FindAll(".rise-ring__raming").Count);
-        Assert.IsFalse(cut.Find(".rise-ring").GetAttribute("aria-label")!.Contains("raming", StringComparison.Ordinal));
+        Assert.IsFalse(cut.Find(".rise-ring").GetAttribute("aria-label")!.Contains("schatting", StringComparison.Ordinal));
     }
 }
 
@@ -171,7 +171,7 @@ public sealed class BewijsPoortTests : UiTestBasis
         var cut = Render<BewijsPoort>(p => p.Add(x => x.Bewijs, bewijs));
 
         Assert.AreEqual(1, cut.FindAll(".rise-groen").Count);
-        StringAssert.Contains(cut.Find(".rise-bewijs__uitkomst").TextContent, "Bewezen gereed 08:46");
+        StringAssert.Contains(cut.Find(".rise-bewijs__uitkomst").TextContent, "Klaar (gecontroleerd om 08:46)");
         Assert.AreEqual(3, cut.FindAll(".rise-bewijs__laag--geldig").Count);
     }
 
@@ -190,11 +190,11 @@ public sealed class BewijsPoortTests : UiTestBasis
         var cut = Render<BewijsPoort>(p => p.Add(x => x.Bewijs, bewijs));
 
         Assert.AreEqual(0, cut.FindAll(".rise-groen").Count);
-        Assert.AreEqual("Nog niet bewezen gereed", cut.Find(".rise-bewijs__uitkomst").TextContent.Trim());
+        Assert.AreEqual("Nog niet klaar", cut.Find(".rise-bewijs__uitkomst").TextContent.Trim());
         var toestanden = cut.FindAll(".rise-bewijs__toestand").Select(e => e.TextContent).ToArray();
-        StringAssert.StartsWith(toestanden[0], "Geldig");
-        StringAssert.StartsWith(toestanden[1], "Bewijs verouderd");
-        Assert.AreEqual("Ontbreekt", toestanden[2]);
+        StringAssert.StartsWith(toestanden[0], "In orde");
+        StringAssert.StartsWith(toestanden[1], "Te oud");
+        Assert.AreEqual("Nog niet gedaan", toestanden[2]);
     }
 
     [TestMethod]
@@ -231,14 +231,14 @@ public sealed class LeeftijdBadgeTests : UiTestBasis
     [TestMethod]
     public void Een_verse_waarde_noemt_het_bronmoment_en_de_leeftijd_in_minuten()
     {
-        Assert.AreEqual("bijgewerkt 08:52:10 (± 1 min oud)", Toon(20).Find(".rise-leeftijd").TextContent.Trim());
-        Assert.AreEqual("bijgewerkt 08:52:10 (± 2 min oud)", Toon(100).Find(".rise-leeftijd").TextContent.Trim());
+        Assert.AreEqual("bijgewerkt 08:52:10 (ongeveer 1 min geleden)", Toon(20).Find(".rise-leeftijd").TextContent.Trim());
+        Assert.AreEqual("bijgewerkt 08:52:10 (ongeveer 2 min geleden)", Toon(100).Find(".rise-leeftijd").TextContent.Trim());
     }
 
     [TestMethod]
     public void Een_verouderde_waarde_zegt_onbekend_en_noemt_de_laatste_waarde()
     {
-        Assert.AreEqual("Onbekend: geen verse gegevens. Laatste waarde van 08:52:10.", Toon(130).Find(".rise-leeftijd").TextContent.Trim());
+        Assert.AreEqual("Onbekend: geen recente gegevens. Laatste waarde van 08:52:10.", Toon(130).Find(".rise-leeftijd").TextContent.Trim());
     }
 
     [TestMethod]
@@ -269,10 +269,10 @@ public sealed class CapaciteitsweerTests : UiTestBasis
         var cut = Render<Capaciteitsweer>(p => p.Add(x => x.Uren, Uren).Add(x => x.Venster, new[] { 9, 10 }));
 
         Assert.AreEqual("true", cut.Find(".rise-weer__kolommen").GetAttribute("aria-hidden"));
-        Assert.AreEqual("Toon als tabel", cut.Find("details.rise-weer__tabel summary").TextContent.Trim());
+        Assert.AreEqual("Als tabel tonen", cut.Find("details.rise-weer__tabel summary").TextContent.Trim());
         Assert.AreEqual(0, cut.FindAll(".rise-visueel-verborgen:not(caption)").Count, "De tabel is zichtbaar voor wie de balken niet goed ziet.");
         var koppen = cut.FindAll("table thead th").Select(k => k.TextContent).ToArray();
-        CollectionAssert.AreEqual(new[] { "Uur", "Vraag", "Aanbod op bewezen netwerken", "Voorwaardelijk aanbod", "Tekort" }, koppen);
+        CollectionAssert.AreEqual(new[] { "Uur", "Nodig", "Capaciteit", "Mogelijk extra", "Tekort" }, koppen);
         var rijen = cut.FindAll("table tbody tr").Select(r => r.TextContent).ToArray();
         Assert.AreEqual(4, rijen.Length);
         StringAssert.Contains(rijen[1], "09:00");
@@ -327,10 +327,10 @@ public sealed class CapaciteitsweerTests : UiTestBasis
         var cut = Render<Capaciteitsweer>(p => p.Add(x => x.Uren, Uren));
 
         var legenda = cut.Find(".rise-weer__legenda").TextContent;
-        StringAssert.Contains(legenda, "vraag");
-        StringAssert.Contains(legenda, "aanbod op bewezen netwerken");
-        StringAssert.Contains(legenda, "voorwaardelijk aanbod");
-        StringAssert.Contains(legenda, "vraag boven aanbod");
+        StringAssert.Contains(legenda, "nodig");
+        StringAssert.Contains(legenda, "capaciteit");
+        StringAssert.Contains(legenda, "mogelijk extra");
+        StringAssert.Contains(legenda, "meer nodig dan beschikbaar");
     }
 
     [TestMethod]

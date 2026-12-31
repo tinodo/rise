@@ -224,7 +224,7 @@ public sealed partial class TekstenTests
         var keuze = new TaalKeuze();
         var teksten = new Teksten(keuze);
 
-        Assert.AreEqual("Op doel", teksten.Woord(StatusTaal.OpDoel));
+        Assert.AreEqual("In orde", teksten.Woord(StatusTaal.OpDoel));
         keuze.Huidig = Taal.En;
         Assert.AreEqual("On target", teksten.Woord(StatusTaal.OpDoel));
         Assert.AreEqual(Taal.En, teksten.Opmaak.Taal);
@@ -236,7 +236,7 @@ public sealed partial class TekstenTests
         var nl = new Teksten(new TaalKeuze { Huidig = Taal.Nl });
         var en = new Teksten(new TaalKeuze { Huidig = Taal.En });
 
-        Assert.AreEqual("Vraag, 09:00 tot 12:00", nl["Kpi_Vraag_Label", "09:00", "12:00"]);
+        Assert.AreEqual("Nodig van 09:00 tot 12:00", nl["Kpi_Vraag_Label", "09:00", "12:00"]);
         Assert.AreEqual("Demand, 09:00 to 12:00", en["Kpi_Vraag_Label", "09:00", "12:00"]);
         Assert.AreEqual(string.Empty, nl.Lijst([]));
         Assert.AreEqual("a", nl.Lijst(["a"]));

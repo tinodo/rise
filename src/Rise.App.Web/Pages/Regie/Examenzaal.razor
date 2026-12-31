@@ -69,7 +69,6 @@
                             <h2>@Groepsnaam(groep.Naam, gegevens.Groepen.Any(g => g.Naam == groep.Naam && g.Reserve))</h2>
                             <p>@Groepsregel(groep)</p>
                             <Stoelenplan Plekken="Stoelen(groep)" Gekozen="@_plek" OnKies="Kies" />
-                            <p class="rise-zacht">@T["Zaal_CodeGeenNaam"]</p>
                         </FluentCard>
                     }
                     else if (_weergave == Weergave.Netwerken)

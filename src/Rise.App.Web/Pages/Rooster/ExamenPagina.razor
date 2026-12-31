@@ -78,7 +78,6 @@ else
                         <FluentCard Class="rise-paneel">
                             <h2>@T["Examen_Bewijs_Kop"]</h2>
                             <BewijsPoort Bewijs="examen.Bewijs" />
-                            <p class="rise-toelichting">@T["Examen_Bewijs_Uitleg"]</p>
                         </FluentCard>
                         @if (examen.Profiel is { } profiel)
                         {
@@ -238,13 +237,6 @@ else
         if (d.Berekening is { } meta)
         {
             delen.Add(T["Examen_Berekend", O.TijdKort(meta.Berekend)]);
-            delen.Add(T["Examen_Pogingen", O.Aantal(meta.Pogingen)]);
-            if (meta.AlleenAllocatie)
-            {
-                delen.Add(T["Examen_AlleenAllocatie"]);
-            }
-
-            delen.Add(T["Examen_Onafhankelijk"]);
         }
 
         return string.Join(" · ", delen);
@@ -384,7 +376,6 @@ else
                 </tbody>
             </table>
         }
-        <p class="rise-toelichting">@T["Examen_Claims_Uitleg"]</p>
     </FluentCard>;
 
     private RenderFragment Voorzieningen(ExamenDetailDto d) => @<FluentCard Class="rise-paneel">

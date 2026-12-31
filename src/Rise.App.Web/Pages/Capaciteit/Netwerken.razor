@@ -5,7 +5,6 @@
 
 <div class="rise-paginakop">
     <h1>@T["Netwerken_Titel"]</h1>
-    <span class="rise-badge">@T["Netwerken_MaaktGeen"]</span>
     @if (MagSchrijven && Waarde is { } kop && Aanwijsbaar(kop).Any())
     {
         <span class="rise-paginakop__acties">
@@ -113,7 +112,6 @@
                                     <dd>@T["Netwerken_Vcpu", O.Aantal(netwerk.QuotumTekortVcpu)]</dd>
                                 }
                             </dl>
-                            <p class="rise-zacht">@T["Netwerken_ProefZegt"]</p>
                         }
                         else if (netwerk is not null)
                         {
@@ -123,23 +121,17 @@
                 }
             </div>
 
-            <div class="rise-kolommen rise-kolommen--gelijk">
-                <FluentCard Class="rise-paneel">
-                    <h2>@T["Netwerken_Betekenis_Kop"]</h2>
-                    <dl class="rise-feiten">
-                        <dt>@T.Woord(NetwerkStatus.Aangewezen)</dt>
-                        <dd>@T["Netwerken_Betekenis_Aangewezen"]</dd>
-                        <dt>@T["Netwerken_Proef_Woord"]</dt>
-                        <dd>@T["Netwerken_Betekenis_Proef", gegevens.ProefGeldigDagen, gegevens.ToelatingProefUren]</dd>
-                        <dt>@T.Woord(NetwerkStatus.NogNietAangewezen)</dt>
-                        <dd>@T["Netwerken_Betekenis_NogNiet"]</dd>
-                    </dl>
-                </FluentCard>
-                <FluentCard Class="rise-paneel">
-                    <h2>@T["Netwerken_Werking_Kop"]</h2>
-                    <p>@T["Netwerken_Werking"]</p>
-                </FluentCard>
-            </div>
+            <FluentCard Class="rise-paneel">
+                <h2>@T["Netwerken_Betekenis_Kop"]</h2>
+                <dl class="rise-feiten">
+                    <dt>@T.Woord(NetwerkStatus.Aangewezen)</dt>
+                    <dd>@T["Netwerken_Betekenis_Aangewezen"]</dd>
+                    <dt>@T["Netwerken_Proef_Woord"]</dt>
+                    <dd>@T["Netwerken_Betekenis_Proef", gegevens.ProefGeldigDagen, gegevens.ToelatingProefUren]</dd>
+                    <dt>@T.Woord(NetwerkStatus.NogNietAangewezen)</dt>
+                    <dd>@T["Netwerken_Betekenis_NogNiet"]</dd>
+                </dl>
+            </FluentCard>
         </div>
     }
 </Paginakader>

@@ -74,13 +74,11 @@
                         </table>
                     </Schuifvlak>
                     <p class="rise-toelichting">
-                        @T["WatAls_Ramingen"]
                         @if (BlijftOnder(watals) is { } onder)
                         {
-                            @(" ")
                             @T["WatAls_BlijftOnder", Minuten(watals.Minuten), onder.Naam, O.Procent(onder.Straks.Doel)]
+                            @(" ")
                         }
-                        @(" ")
                         <a href="@Paden.Capaciteit">@T["Rooster_Weer_Agenda"]</a>
                     </p>
                 </FluentCard>
