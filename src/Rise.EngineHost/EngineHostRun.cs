@@ -17,7 +17,8 @@ public sealed record EnginePorts(
     IIdentityGateway Identity,
     IEventSink Events,
     HostStepPorts HostSteps,
-    Action<PoolKey, string?, string?>? OnVmFailure = null);
+    Action<PoolKey, string?, string?>? OnVmFailure = null,
+    IExamEgressGateway? Egress = null);
 
 /// <summary>What one run reached. Holds no Azure IDs.</summary>
 public sealed record EngineHostReport(
@@ -128,6 +129,11 @@ public static partial class EngineHostRun
                 return Report("NotFeasible", NotReady);
             }
 
+            if (await CheckNetworkAsync(cancellationToken).ConfigureAwait(false) is { } stopped)
+            {
+                return stopped;
+            }
+
             var answers = await CapacityAsync(cancellationToken).ConfigureAwait(false);
             if (answers is null)
             {
@@ -147,6 +153,17 @@ public static partial class EngineHostRun
             if (!Released(plan))
             {
                 return Report("NotFeasible", NotReady);
+            }
+
+            if (setup.CheckOnly)
+            {
+                log("Check: nothing was created or changed.");
+                return Report("Checked", Ready);
+            }
+
+            if (await CloseNetworkAsync(cancellationToken).ConfigureAwait(false) is { } open)
+            {
+                return open;
             }
 
             if (plan.Batches.Min(batch => batch.ReleaseAtUtc) is { } release && release > planningTime)
@@ -297,6 +314,159 @@ public static partial class EngineHostRun
                 || state.Seats.All(seat => seat.State is SeatState.Ready
                     or SeatState.Released
                     or SeatState.Cancelled));
+
+        // Before planning, so a region with an open network gets no VMs. Nothing is written here.
+        private async Task<EngineHostReport?> CheckNetworkAsync(CancellationToken cancellationToken)
+        {
+            if (setup.Egress is null)
+            {
+                log("Network: no central firewall is configured; RISE does not limit the internet of the exam VMs.");
+                return null;
+            }
+
+            while (true)
+            {
+                var findings = await EgressAsync(write: false, cancellationToken).ConfigureAwait(false);
+                if (findings is null)
+                {
+                    return NetworkUnknown();
+                }
+
+                var blocked = Note(findings);
+                if (blocked.Count == 0)
+                {
+                    return null;
+                }
+
+                if (!ExcludeRegions(blocked))
+                {
+                    return NetworkOpen();
+                }
+            }
+        }
+
+        // The rules of the exam exist before its first VM does.
+        private async Task<EngineHostReport?> CloseNetworkAsync(CancellationToken cancellationToken)
+        {
+            if (setup.Egress is null)
+            {
+                return null;
+            }
+
+            var findings = await EgressAsync(write: true, cancellationToken).ConfigureAwait(false);
+            if (findings is null)
+            {
+                return NetworkUnknown();
+            }
+
+            if (Note(findings).Count > 0)
+            {
+                return NetworkOpen();
+            }
+
+            log("Network: the firewall rules of the exam are in place.");
+            return null;
+        }
+
+        private async Task<IReadOnlyList<ExamEgressFinding>?> EgressAsync(
+            bool write,
+            CancellationToken cancellationToken)
+        {
+            if (ports.Egress is not { } gateway)
+            {
+                Problem("Network: this run has no firewall adapter.");
+                return null;
+            }
+
+            for (var attempt = 1; attempt <= Config.Loop.MaxConsecutiveTickErrors; attempt++)
+            {
+                var wait = Interval;
+                try
+                {
+                    var answer = write
+                        ? await gateway.EnsureAsync(setup.Egress!, cancellationToken).ConfigureAwait(false)
+                        : await gateway.CheckAsync(setup.Egress!, cancellationToken).ConfigureAwait(false);
+                    if (answer is { Succeeded: true, Value: not null })
+                    {
+                        return answer.Value;
+                    }
+
+                    Problem($"Network: {answer.AzureErrorCode}: {answer.AzureErrorMessage}");
+                    wait = answer.RetryAfter ?? wait;
+                }
+                catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+                {
+                    // The text of an unexpected error can name resources of the hub.
+                    Problem($"Network: {exception.GetType().Name}");
+                }
+
+                log($"The network could not be {(write ? "closed" : "checked")} (attempt {attempt}).");
+                await delay(wait, cancellationToken).ConfigureAwait(false);
+            }
+
+            return null;
+        }
+
+        // Every finding goes in the log and the report once; the blocking ones are returned.
+        private List<ExamEgressFinding> Note(IReadOnlyList<ExamEgressFinding> findings)
+        {
+            foreach (var finding in findings)
+            {
+                var where = finding.Region is null ? string.Empty : $" {finding.Region}";
+                var kind = finding.Blocking ? "blocking" : "warning";
+                var text = Redact($"Network{where}: {finding.Code} ({kind}): {finding.Message}");
+                if (!planRisks.Contains(text))
+                {
+                    planRisks.Add(text);
+                    log(text);
+                }
+            }
+
+            return [.. findings.Where(finding => finding.Blocking)];
+        }
+
+        private bool ExcludeRegions(IReadOnlyList<ExamEgressFinding> blocked)
+        {
+            if (blocked.Any(finding => finding.Region is null)
+                || "refuse".Equals(Config.Firewall?.OnOpenSubnet, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var excluded = blocked.Select(finding => finding.Region!).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var egress = setup.Egress!;
+            var subnets = egress.Subnets.Where(subnet => !excluded.Contains(subnet.Region)).ToArray();
+            var pools = setup.Pools.Where(pool => !excluded.Contains(pool.Region)).ToArray();
+            if (subnets.Length == 0 || subnets.Length == egress.Subnets.Count || pools.Length == 0)
+            {
+                return false;
+            }
+
+            var text = $"No VMs in {string.Join(", ", excluded.Order(StringComparer.Ordinal))}: "
+                + "the network there is not closed.";
+            planRisks.Add(text);
+            log(text);
+            setup = setup with
+            {
+                Egress = egress with { Subnets = subnets },
+                Scopes = [.. setup.Scopes.Where(scope => !excluded.Contains(scope.Region))],
+                Pools = pools,
+            };
+            return true;
+        }
+
+        private EngineHostReport NetworkOpen()
+        {
+            planRisks.Add("NotStarted: the network of the exam VMs is not closed.");
+            log("Network: not closed; no VM is made.");
+            return Report("NotFeasible", NotReady);
+        }
+
+        private EngineHostReport NetworkUnknown()
+        {
+            planRisks.Add("NotStarted: the network of the exam VMs could not be checked or closed.");
+            return Report("Aborted", Unexpected);
+        }
 
         private async Task<IReadOnlyList<PoolCapacityAnswer>?> CapacityAsync(CancellationToken cancellationToken)
         {
