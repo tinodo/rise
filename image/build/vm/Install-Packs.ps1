@@ -9,7 +9,10 @@ param(
     [hashtable] $Provider,
     [scriptblock] $PackRunner,
     [scriptblock] $Downloader,
-    [scriptblock] $SfcRunner
+    [scriptblock] $SfcRunner,
+    [scriptblock] $SfcEvidence,
+    [int] $SfcAttempts = 3,
+    [int] $SfcRetrySeconds = 300
 )
 
 Set-StrictMode -Version Latest
@@ -108,15 +111,99 @@ function Invoke-RisePackInstall {
     }
 }
 
-function Invoke-RiseSfcVerify {
-    # Net als Invoke-RisePackInstall: alleen de afsluitcode, een getal, en niets naar de uitvoer.
-    $sfc = Join-Path $env:WINDIR 'System32\sfc.exe'
-    $process = Start-Process -FilePath $sfc -ArgumentList '/verifyonly' -Wait -PassThru -WindowStyle Hidden
-    $code = $process.ExitCode
-    if ($null -eq $code) {
-        throw 'sfc.exe is klaar, maar het proces gaf geen afsluitcode.'
+function ConvertFrom-RiseSfcOutput {
+    # sfc schrijft bij omleiding naar een bestand UTF-16LE.
+    param([byte[]] $Bytes)
+    if ($null -eq $Bytes -or $Bytes.Length -eq 0) {
+        return
     }
-    return [int] $code
+    $encoding = [System.Text.Encoding]::Default
+    if ($Bytes.Length -ge 2 -and ($Bytes[1] -eq 0 -or ($Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE))) {
+        $encoding = [System.Text.Encoding]::Unicode
+    }
+    foreach ($line in ($encoding.GetString($Bytes) -split "\r\n|\r|\n")) {
+        $text = $line.Trim([char[]] @([char] 0xFEFF, [char] 0, ' ', "`t"))
+        if ($text) { $text }
+    }
+}
+
+function Invoke-RiseSfcVerify {
+    # Net als Invoke-RisePackInstall: alleen de afsluitcode, een getal, en niets naar de uitvoer. De regels van sfc komen in $Lines.
+    param([System.Collections.Generic.List[string]] $Lines)
+    $sfc = Join-Path $env:WINDIR 'System32\sfc.exe'
+    $stdout = Join-Path ([System.IO.Path]::GetTempPath()) ('rise-sfc-' + [guid]::NewGuid().ToString('N') + '.out')
+    try {
+        $process = Start-Process -FilePath $sfc -ArgumentList '/verifyonly' -RedirectStandardOutput $stdout -PassThru -WindowStyle Hidden
+        $null = $process.Handle
+        $process.WaitForExit()
+        if ($null -ne $Lines -and (Test-Path -LiteralPath $stdout)) {
+            foreach ($line in @(ConvertFrom-RiseSfcOutput -Bytes ([System.IO.File]::ReadAllBytes($stdout)))) { $Lines.Add($line) }
+        }
+        $code = $process.ExitCode
+        if ($null -eq $code) {
+            throw 'sfc.exe is klaar, maar het proces gaf geen afsluitcode.'
+        }
+        return [int] $code
+    }
+    finally {
+        if (Test-Path -LiteralPath $stdout) {
+            Remove-Item -LiteralPath $stdout -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# Zo noemt CBS.log een bestand dat niet klopt (Microsoft Learn, KB928228). Bij /verifyonly staat er ook "Repairing", zonder dat er iets wordt hersteld.
+$script:RiseSfcViolation = '\[SR\] (Cannot repair member file|Repairing corrupted file|Repaired file|Could not reproject)|Hashes for file member .* do not match'
+
+function Get-RiseSfcEvidence {
+    # Wat CBS.log sinds $Since over sfc zegt, en of Windows op een herstart wacht of met onderhoud bezig is. TrustedInstaller houdt het logboek open.
+    param([datetime] $Since, [string] $Windows = $env:WINDIR)
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    try {
+        $stream = [System.IO.File]::Open((Join-Path $Windows 'Logs\CBS\CBS.log'), [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read, [System.IO.FileShare] 'ReadWrite, Delete')
+        $reader = New-Object System.IO.StreamReader($stream)
+        try {
+            $from = $Since.ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+            while ($null -ne ($line = $reader.ReadLine())) {
+                if (($line.IndexOf('[SR]') -ge 0 -or $line.IndexOf('Hashes for file member') -ge 0) -and
+                    $line.Length -ge 19 -and [string]::CompareOrdinal($line.Substring(0, 19), $from) -ge 0) {
+                    $lines.Add($line)
+                }
+            }
+        }
+        finally {
+            $reader.Dispose()
+        }
+    }
+    catch {
+        $lines.Add("CBS.log niet gelezen: $($_.Exception.Message)")
+    }
+    $servicing = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
+    $checks = [ordered]@{}
+    foreach ($name in 'RebootPending', 'RebootInProgress', 'PackagesPending') {
+        $checks[$name] = Test-Path -LiteralPath (Join-Path $servicing $name)
+    }
+    $checks['pending.xml'] = Test-Path -LiteralPath (Join-Path $Windows 'WinSxS\pending.xml')
+    $checks['TiWorker'] = $null -ne (Get-Process -Name 'TiWorker' -ErrorAction SilentlyContinue)
+    $state = (@($checks.Keys) | ForEach-Object { "$_ $(if ($checks[$_]) { 'ja' } else { 'nee' })" }) -join ', '
+    return [pscustomobject]@{ Log = $lines.ToArray(); State = $state }
+}
+
+function Get-RiseSfcReport {
+    # Hoogstens zes regels: van een mislukte stap toont de pijplijn de laatste 12, waarvan zes van het omhulsel. De samenvatting staat onderaan.
+    param([string[]] $Output, [object] $Evidence, [string[]] $Violations)
+
+    foreach ($line in @($Output | Where-Object { $_ -and $_ -notmatch '^Verification \d+% complete' } | Select-Object -Last 2)) {
+        "SFC: sfc zei: $($line.Substring(0, [Math]::Min(200, $line.Length)))"
+    }
+    foreach ($line in @($Violations | Select-Object -First 3)) {
+        $short = $line -replace '^.*?(\[SR\]|Hashes for file member)', '$1' -replace '\[(ml|l):[^\]]*\]', ''
+        "SFC: $($short.Substring(0, [Math]::Min(200, $short.Length)))"
+    }
+    $complete = @($Evidence.Log | Where-Object { $_ -match '\[SR\] Verify complete' }).Count
+    "SFC: CBS.log: $complete keer [SR] Verify complete, $(@($Violations).Count) regel(s) over een bestand; onderhoud: $($Evidence.State)"
 }
 
 # Het contract van een uitvoerder (de haken PackRunner en SfcRunner en hun standaardwaarden): ze geven precies een afsluitcode terug,
@@ -219,7 +306,10 @@ if ($null -eq $runner) {
 }
 $sfcRunner = $SfcRunner
 if ($null -eq $sfcRunner) {
-    $sfcRunner = { Invoke-RiseSfcVerify }
+    $sfcRunner = { Invoke-RiseSfcVerify -Lines $script:SfcLines }
+}
+if ($null -eq $SfcEvidence) {
+    $SfcEvidence = { param($Since) Get-RiseSfcEvidence -Since $Since }
 }
 # De haak voor de rechten van bestanden in de Package Cache (declares.packageCache) zit in -Provider onder PackageCacheAcl; zonder haak leest Inventory.ps1 de echte rechten.
 $packageCacheAcl = $null
@@ -311,9 +401,39 @@ if (-not $Apply) {
     return
 }
 
-$sfcExit = Get-RiseExitCode -Result @(& $sfcRunner) -What 'De uitvoerder van sfc /verifyonly'
+# sfc kan ook eindigen zonder te controleren (ander onderhoud bezig). Noemt Windows een bestand, dan stopt de build meteen; anders opnieuw.
+$sfcAttempt = 0
+$sfcExit = 0
+do {
+    if ($sfcAttempt -gt 0) {
+        Write-RiseLine "sfc /verifyonly eindigde met $sfcExit zonder een bestand te noemen (poging $sfcAttempt van $SfcAttempts); over $SfcRetrySeconds seconden opnieuw."
+        Start-Sleep -Seconds $SfcRetrySeconds
+    }
+    $sfcAttempt++
+    $script:SfcLines = New-Object System.Collections.Generic.List[string]
+    $since = Get-Date
+    $sfcExit = Get-RiseExitCode -Result @(& $sfcRunner) -What 'De uitvoerder van sfc /verifyonly'
+    if ($sfcExit -eq 0) {
+        break
+    }
+    $evidence = & $SfcEvidence $since
+    $violations = @($evidence.Log | Where-Object { $_ -match $script:RiseSfcViolation })
+    $found = $violations.Count -gt 0 -or @($script:SfcLines | Where-Object { $_ -match 'found integrity violations' }).Count -gt 0
+} while (-not $found -and $sfcAttempt -lt $SfcAttempts)
+
 if ($sfcExit -ne 0) {
-    throw "sfc /verifyonly meldt schendingen (exitcode $sfcExit). Dat kan door een pakket komen of door de basisimage zelf. Zie CBS.log in Windows\Logs\CBS."
+    foreach ($line in @(Get-RiseSfcReport -Output $script:SfcLines -Evidence $evidence -Violations $violations)) {
+        Write-RiseLine $line
+    }
+    if ($found -or @($evidence.Log | Where-Object { $_ -match '\[SR\] Verify complete' }).Count -gt 0) {
+        throw "sfc /verifyonly meldt schendingen (exitcode $sfcExit). Dat kan door een pakket komen of door de basisimage zelf. Zie CBS.log in Windows\Logs\CBS."
+    }
+    throw "sfc /verifyonly kon de systeembestanden niet controleren (exitcode $sfcExit, $sfcAttempt keer geprobeerd). Zie de regels SFC hierboven."
+}
+if ($sfcAttempt -gt 1) {
+    $sfcWarning = "WAARSCHUWING: sfc /verifyonly slaagde pas bij poging $sfcAttempt; de poging(en) daarvoor eindigden zonder een bestand te noemen"
+    $osDriftWarnings.Add($sfcWarning)
+    Write-RiseLine $sfcWarning
 }
 Write-RiseLine 'OK: sfc /verifyonly vond geen schendingen.'
 

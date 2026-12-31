@@ -32,7 +32,7 @@ Invoke-ImageTest -Name 'Live: Install-Packs.ps1 -Apply installeert rise-testapp 
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
         try {
             # De uitvoer wordt tijdens het draaien verzameld, zodat de regels van voor een fout niet verloren gaan.
-            & $packsScript -Apply -Packs @('rise-testapp') -Root $root -StagingRoot $staging -PackTimeoutMinutes 15 *>&1 |
+            & $packsScript -Apply -Packs @('rise-testapp') -Root $root -StagingRoot $staging -PackTimeoutMinutes 15 -SfcRetrySeconds 30 *>&1 |
                 ForEach-Object { [void] $collected.Add([string] $_) }
         }
         catch {
@@ -57,8 +57,8 @@ Invoke-ImageTest -Name 'Live: Install-Packs.ps1 -Apply installeert rise-testapp 
             Assert-True ($text -match 'RISE pakketten klaar\.') 'het script is klaar'
             Assert-True (-not (Test-Path -LiteralPath (Join-Path $staging 'packs'))) 'de pakketbestanden onder de bouwmap zijn verwijderd'
         }
-        elseif ($errorText -match '^sfc /verifyonly meldt schendingen \(exitcode \d+\)') {
-            'METING: sfc gaf een afsluitcode en meldde schendingen; dat zegt iets over de systeembestanden van de runner, niet over de uitvoerder.' | Out-Host
+        elseif ($errorText -match '^sfc /verifyonly (meldt schendingen|kon de systeembestanden niet controleren) \(exitcode \d+') {
+            'METING: sfc gaf een afsluitcode anders dan 0; dat zegt iets over de systeembestanden van de runner, niet over de uitvoerder.' | Out-Host
             Assert-True ($text -match 'OK: pakket rise-testapp heeft alleen genoemde wijzigingen gedaan') 'de inventaris achteraf is wel vergeleken'
         }
         elseif ($errorText -match '^Pakket rise-testapp heeft wijzigingen gedaan die het niet noemt') {
