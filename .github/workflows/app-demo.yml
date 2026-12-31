@@ -1,0 +1,199 @@
+# De demo van de app, op voorbeeldgegevens: een gratis Azure Static Web App met de meegeleverde functions, zonder vaste
+# kosten. Hij draait alleen na een handmatige start op main. De job "check" bouwt en test de app en zet de bestanden klaar
+# zonder Azure; pas daarna wacht de Azure-job op de goedkeuring van de eigenaar in de environment azure-proof. Het openbare
+# log noemt geen adres en geen sleutel: het adres staat in de portal bij de statische web-app.
+name: App demo
+
+on:
+  workflow_dispatch:
+    inputs:
+      actie:
+        description: Uitrollen of de demo weer verwijderen.
+        required: true
+        default: uitrollen
+        type: choice
+        options:
+          - uitrollen
+          - opruimen
+      toegang:
+        description: 'Wie de demo mag openen. alleen-genodigden: wie in de portal is uitgenodigd met de rol rise_demo (GitHub).'
+        required: true
+        default: alleen-genodigden
+        type: choice
+        options:
+          - alleen-genodigden
+          - openbaar
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rise-app-demo
+  cancel-in-progress: false
+
+env:
+  RISE_APP_GROEP: rg-rise-app-demo-we
+  RISE_APP_NAAM: swa-rise-app-demo
+
+jobs:
+  check:
+    name: Bouwen en testen zonder Azure
+    if: github.ref == 'refs/heads/main' && inputs.actie == 'uitrollen'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Test de app
+        run: dotnet test Rise.App.sln -c Release
+
+      - name: Zet de bestanden klaar
+        shell: pwsh
+        env:
+          RISE_APP_TOEGANG: ${{ inputs.toegang }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet publish src/Rise.App.Web/Rise.App.Web.csproj -c Release -o "$env:RUNNER_TEMP/webapp"
+          dotnet publish src/Rise.App.Host.Swa/Rise.App.Host.Swa.csproj -c Release -o "$env:RUNNER_TEMP/uit/api"
+          Copy-Item -Path "$env:RUNNER_TEMP/webapp/wwwroot" -Destination "$env:RUNNER_TEMP/uit/web" -Recurse
+          Copy-Item -Path "deploy/app/staticwebapp.$env:RISE_APP_TOEGANG.json" -Destination "$env:RUNNER_TEMP/uit/web/staticwebapp.config.json"
+
+      - name: Bewaar de bestanden voor de Azure-job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rise-app-demo
+          path: ${{ runner.temp }}/uit
+          # De functions-worker zet zijn uitbreidingen in de verborgen map .azurefunctions.
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  uitrollen:
+    name: Uitrollen
+    needs: check
+    if: github.ref == 'refs/heads/main' && inputs.actie == 'uitrollen'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: azure-proof
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Haal de bestanden op
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rise-app-demo
+          path: uit
+
+      - name: Sign in to Azure
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Maak de statische web-app
+        id: azure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((az provider show --namespace Microsoft.Web --query registrationState --output tsv) -ne 'Registered') {
+            az provider register --namespace Microsoft.Web --wait
+          }
+          if ((az group exists --name $env:RISE_APP_GROEP) -eq 'true') {
+            $eigenaar = az group show --name $env:RISE_APP_GROEP --query 'tags."rise-owner"' --output tsv
+            if ($eigenaar -ne 'rise') { throw "De resourcegroep $env:RISE_APP_GROEP bestaat en is niet van RISE (tag rise-owner)." }
+          }
+          else {
+            az group create --name $env:RISE_APP_GROEP --location westeurope --tags rise-owner=rise workload=rise --output none
+          }
+          az deployment group create --resource-group $env:RISE_APP_GROEP --template-file deploy/app/static-web-app.bicep --parameters naam=$env:RISE_APP_NAAM --output none
+          $adres = az staticwebapp show --name $env:RISE_APP_NAAM --resource-group $env:RISE_APP_GROEP --query defaultHostname --output tsv
+          Write-Output "::add-mask::$adres"
+          $sleutel = az staticwebapp secrets list --name $env:RISE_APP_NAAM --resource-group $env:RISE_APP_GROEP --query properties.apiKey --output tsv
+          Write-Output "::add-mask::$sleutel"
+          "adres=$adres" >> $env:GITHUB_OUTPUT
+          "sleutel=$sleutel" >> $env:GITHUB_OUTPUT
+
+      - name: Publiceer de app
+        uses: Azure/static-web-apps-deploy@1a947af9992250f3bc2e68ad0754c0b0c11566c9 # v1
+        with:
+          azure_static_web_apps_api_token: ${{ steps.azure.outputs.sleutel }}
+          action: upload
+          app_location: uit/web
+          api_location: uit/api
+          output_location: ''
+          skip_app_build: true
+          skip_api_build: true
+
+      - name: Controleer dat de demo antwoordt
+        shell: bash
+        env:
+          RISE_APP_ADRES: ${{ steps.azure.outputs.adres }}
+          RISE_APP_TOEGANG: ${{ inputs.toegang }}
+        run: |
+          set -u
+          for poging in $(seq 1 20); do
+            code=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 30 "https://${RISE_APP_ADRES}/api/health" || true)
+            echo "poging ${poging}: ${code}"
+            case "${RISE_APP_TOEGANG}:${code}" in
+              openbaar:200 | alleen-genodigden:302 | alleen-genodigden:401)
+                echo 'De demo antwoordt zoals verwacht. Het adres staat in de portal.' >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+                ;;
+            esac
+            sleep 15
+          done
+          echo '::error::De demo antwoordt niet zoals verwacht.'
+          exit 1
+
+  opruimen:
+    name: Opruimen
+    if: github.ref == 'refs/heads/main' && inputs.actie == 'opruimen'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: azure-proof
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Sign in to Azure
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Verwijder de resourcegroep van de demo
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((az group exists --name $env:RISE_APP_GROEP) -ne 'true') {
+            Write-Output "De resourcegroep $env:RISE_APP_GROEP bestaat niet; er is niets te doen."
+            return
+          }
+          $eigenaar = az group show --name $env:RISE_APP_GROEP --query 'tags."rise-owner"' --output tsv
+          if ($eigenaar -ne 'rise') { throw "De resourcegroep $env:RISE_APP_GROEP is niet van RISE (tag rise-owner); hij blijft staan." }
+          az group delete --name $env:RISE_APP_GROEP --yes --output none
+          Write-Output "De resourcegroep $env:RISE_APP_GROEP is verwijderd."

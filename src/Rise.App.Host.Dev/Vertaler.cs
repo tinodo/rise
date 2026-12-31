@@ -1,7 +1,6 @@
-using System.Security.Cryptography;
-using System.Text;
 using Rise.App.Api;
 using Rise.App.Contracts;
+using Rise.App.Demo;
 
 namespace Rise.App.Host.Dev;
 
@@ -39,34 +38,15 @@ public static class Vertaler
             query,
             context.Request.Headers.IfNoneMatch.ToString() is { Length: > 0 } etag ? etag : null,
             Gebruiker(context, dev),
-            ClientSleutel(context))
+            HttpVertaling.ClientSleutel(context.Connection.RemoteIpAddress?.ToString()))
         {
             Methode = context.Request.Method,
-            Inhoud = await InhoudAsync(context),
+            Inhoud = HttpMethods.IsPost(context.Request.Method)
+                ? await HttpVertaling.InhoudAsync(context.Request.Body, context.RequestAborted)
+                : null,
             InhoudType = context.Request.ContentType,
             RiseKop = context.Request.Headers["X-Rise"].ToString() is { Length: > 0 } kop ? kop : null,
         };
-    }
-
-    /// <summary>De inhoud van een POST, nooit meer dan een teken boven het maximum: te lang wordt door de API geweigerd.</summary>
-    private static async ValueTask<string?> InhoudAsync(HttpContext context)
-    {
-        if (!HttpMethods.IsPost(context.Request.Method))
-        {
-            return null;
-        }
-
-        using var lezer = new StreamReader(context.Request.Body, Encoding.UTF8);
-        var buffer = new char[RiseApi.MaxInhoud + 1];
-        var lengte = 0;
-        int gelezen;
-        while (lengte < buffer.Length
-            && (gelezen = await lezer.ReadAsync(buffer.AsMemory(lengte), context.RequestAborted)) > 0)
-        {
-            lengte += gelezen;
-        }
-
-        return new string(buffer, 0, lengte);
     }
 
     private static Gebruiker? Gebruiker(HttpContext context, DevOpties dev)
@@ -83,13 +63,7 @@ public static class Vertaler
             rollen = tekst == "-" ? [] : tekst.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         }
 
-        return new Gebruiker("M-DEV00000", new HashSet<string>(rollen, StringComparer.Ordinal));
-    }
-
-    private static string ClientSleutel(HttpContext context)
-    {
-        var adres = context.Connection.RemoteIpAddress?.ToString() ?? "onbekend";
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(adres)))[..16];
+        return Voorbeeldomgeving.Gebruiker(rollen.AsEnumerable());
     }
 
     public static IResult Schrijf(HttpContext context, ApiAntwoord antwoord)

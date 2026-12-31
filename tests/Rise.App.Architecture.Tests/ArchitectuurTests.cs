@@ -11,6 +11,11 @@ public sealed class ArchitectuurTests
 {
     private static readonly string Wortel = ZoekWortel();
 
+    /// <summary>De enige host die in Azure draait; alleen die mag de Functions-worker gebruiken.</summary>
+    private const string Hosting = "Rise.App.Host.Swa";
+
+    private const string Functions = "Microsoft.Azure.Functions.";
+
     private static string ZoekWortel()
     {
         var map = new DirectoryInfo(AppContext.BaseDirectory);
@@ -44,7 +49,7 @@ public sealed class ArchitectuurTests
     public void De_app_heeft_de_verwachte_projecten()
     {
         CollectionAssert.AreEquivalent(
-            new[] { "Rise.App.Api", "Rise.App.Contracts", "Rise.App.Demo", "Rise.App.Design", "Rise.App.Domain", "Rise.App.Host.Dev", "Rise.App.Web" },
+            new[] { "Rise.App.Api", "Rise.App.Contracts", "Rise.App.Demo", "Rise.App.Design", "Rise.App.Domain", "Rise.App.Host.Dev", "Rise.App.Host.Swa", "Rise.App.Web" },
             Projecten().ToArray());
     }
 
@@ -117,13 +122,33 @@ public sealed class ArchitectuurTests
     }
 
     [TestMethod]
+    public void De_hosting_kent_alleen_de_api_de_voorbeeldwereld_en_de_functions_worker()
+    {
+        var (projecten, pakketten) = Verwijzingen(Hosting);
+
+        CollectionAssert.AreEqual(new[] { "Rise.App.Api", "Rise.App.Demo" }, projecten);
+        CollectionAssert.AreEqual(
+            new[] { "Microsoft.Azure.Functions.Worker", "Microsoft.Azure.Functions.Worker.Extensions.Http", "Microsoft.Azure.Functions.Worker.Sdk" },
+            pakketten);
+        foreach (var project in Projecten())
+        {
+            Assert.IsFalse(Verwijzingen(project).Projecten.Contains(Hosting), $"{project} verwijst naar de hosting.");
+        }
+    }
+
+    [TestMethod]
     public void Geen_enkel_project_van_de_app_gebruikt_de_azure_sdk_of_code_van_de_engine()
     {
         foreach (var project in Projecten())
         {
             var (projecten, pakketten) = Verwijzingen(project);
+            var azure = pakketten.Where(p => p.StartsWith("Azure.", StringComparison.OrdinalIgnoreCase) || p.StartsWith("Microsoft.Azure.", StringComparison.OrdinalIgnoreCase));
+            if (project == Hosting)
+            {
+                azure = azure.Where(p => !p.StartsWith(Functions, StringComparison.Ordinal));
+            }
 
-            Assert.IsFalse(pakketten.Any(p => p.StartsWith("Azure.", StringComparison.OrdinalIgnoreCase) || p.StartsWith("Microsoft.Azure.", StringComparison.OrdinalIgnoreCase)), $"{project} gebruikt de Azure SDK.");
+            Assert.IsFalse(azure.Any(), $"{project} gebruikt de Azure SDK.");
             Assert.IsTrue(projecten.All(p => p.StartsWith("Rise.App.", StringComparison.Ordinal)), $"{project} verwijst naar code van de engine.");
         }
     }
@@ -175,6 +200,11 @@ public sealed class ArchitectuurTests
             foreach (var bestand in bestanden)
             {
                 var tekst = File.ReadAllText(bestand);
+                if (project == Hosting)
+                {
+                    tekst = tekst.Replace(Functions, string.Empty, StringComparison.Ordinal);
+                }
+
                 overtredingen.AddRange(verboden
                     .Where(patroon => System.Text.RegularExpressions.Regex.IsMatch(tekst, patroon))
                     .Select(patroon => $"{Path.GetRelativePath(Wortel, bestand)}: {patroon}"));
