@@ -132,6 +132,7 @@ public sealed record CertificaatDto(
     int EntraGebleven,
     string ProfielNaam,
     string Imageversie,
+    IReadOnlyList<AkkoordDto> Akkoorden,
     IReadOnlyList<VoorbeeldMomentDto> Voorbeeldmomenten);
 
 public sealed record LeerExamenDto(

@@ -80,9 +80,9 @@ internal sealed class Atelierstand(AtelierStaat staat, IReadOnlyList<Examen> gep
                 && a.Tijdstip <= (moment ?? nu) && a.Tijdstip >= (vanaf ?? DateTimeOffset.MinValue)),
             a => a.Tijdstip);
 
-    public AkkoordDto Akkoordstand(GoedkeurDoel doel, string onderwerp, GoedkeurRol rol, DateTimeOffset? vanaf = null)
+    public AkkoordDto Akkoordstand(GoedkeurDoel doel, string onderwerp, GoedkeurRol rol, DateTimeOffset? vanaf = null, DateTimeOffset? moment = null)
     {
-        var regel = Akkoord(doel, onderwerp, rol, vanaf: vanaf);
+        var regel = Akkoord(doel, onderwerp, rol, moment, vanaf);
         var stand = regel is null ? AkkoordStand.Open : regel.Gegeven ? AkkoordStand.Akkoord : AkkoordStand.Afgewezen;
         return new(doel, rol, regel?.Persoon, regel?.Tijdstip, stand, regel?.Opmerking);
     }
@@ -115,21 +115,22 @@ internal sealed class Atelierstand(AtelierStaat staat, IReadOnlyList<Examen> gep
     }
 
     /// <summary>Goedkeuringen van een profiel en proefzitting gelden vanaf de laatste versiewissel.</summary>
-    public DateTimeOffset Gewisseld(string profielId) =>
-        staat.Keuzes.Where(k => k.ProfielId == profielId && k.Tijdstip <= nu).Select(k => k.Tijdstip).DefaultIfEmpty(DateTimeOffset.MinValue).Max();
+    public DateTimeOffset Gewisseld(string profielId, DateTimeOffset? moment = null) =>
+        staat.Keuzes.Where(k => k.ProfielId == profielId && k.Tijdstip <= (moment ?? nu)).Select(k => k.Tijdstip).DefaultIfEmpty(DateTimeOffset.MinValue).Max();
 
-    public IReadOnlyList<AkkoordDto> Versieakkoorden(string versie) =>
-        [.. Versierollen.Select(rol => Akkoordstand(GoedkeurDoel.Imageversie, versie, rol))];
+    public IReadOnlyList<AkkoordDto> Versieakkoorden(string versie, DateTimeOffset? moment = null) =>
+        [.. Versierollen.Select(rol => Akkoordstand(GoedkeurDoel.Imageversie, versie, rol, moment: moment))];
 
-    public IReadOnlyList<AkkoordDto> Profielakkoorden(Profiel profiel)
+    /// <summary>De goedkeuringen van het image en het profiel zoals ze op dat moment golden; zonder moment nu.</summary>
+    public IReadOnlyList<AkkoordDto> Profielakkoorden(Profiel profiel, DateTimeOffset? moment = null)
     {
-        var vanaf = Gewisseld(profiel.Id);
+        var vanaf = Gewisseld(profiel.Id, moment);
         return
         [
-            .. Versieakkoorden(VersieVan(profiel)),
-            Akkoordstand(GoedkeurDoel.Profiel, profiel.Id, GoedkeurRol.Examinator, vanaf),
-            Akkoordstand(GoedkeurDoel.Profiel, profiel.Id, GoedkeurRol.Security, vanaf),
-            Akkoordstand(GoedkeurDoel.Proefzitting, profiel.Id, GoedkeurRol.Examinator, vanaf),
+            .. Versieakkoorden(VersieVan(profiel, moment), moment),
+            Akkoordstand(GoedkeurDoel.Profiel, profiel.Id, GoedkeurRol.Examinator, vanaf, moment),
+            Akkoordstand(GoedkeurDoel.Profiel, profiel.Id, GoedkeurRol.Security, vanaf, moment),
+            Akkoordstand(GoedkeurDoel.Proefzitting, profiel.Id, GoedkeurRol.Examinator, vanaf, moment),
         ];
     }
 

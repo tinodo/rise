@@ -10,9 +10,10 @@
             <div class="rise-akkoord">
                 <span class="rise-akkoord__naam">@naam</span>
                 <span class="@(akkoord.Stand == AkkoordStand.Afgewezen ? "rise-badge rise-badge--aandacht rise-stand" : "rise-badge rise-stand")" data-stand="@akkoord.Stand">@T.Woord(akkoord.Stand)</span>
-                @if (akkoord.Persoon is { } persoon && akkoord.Moment is { } moment)
+                @if (akkoord.Moment is { } moment)
                 {
-                    <span class="rise-zacht">@T["Akkoord_Door", persoon, T.Opmaak.DatumKort(DateOnly.FromDateTime(moment.DateTime)), T.Opmaak.TijdKort(moment)]</span>
+                    var datum = T.Opmaak.DatumKort(DateOnly.FromDateTime(moment.DateTime));
+                    <span class="rise-zacht">@(akkoord.Persoon is { } persoon ? T["Akkoord_Door", persoon, datum, T.Opmaak.TijdKort(moment)] : $"{datum} {T.Opmaak.TijdKort(moment)}")</span>
                 }
             </div>
             @if (akkoord.Opmerking is { Length: > 0 } opmerking)

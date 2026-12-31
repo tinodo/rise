@@ -1408,6 +1408,7 @@
   <data name="Certificaat_Gekoppeld" xml:space="preserve"><value>Profile {0}, image version {1}.</value></data>
   <data name="Certificaat_Gemeten" xml:space="preserve"><value>measured {0}</value></data>
   <data name="Certificaat_Ingetrokken" xml:space="preserve"><value>Access withdrawn</value></data>
+  <data name="Certificaat_Keten" xml:space="preserve"><value>Profile, image and approvals</value></data>
   <data name="Certificaat_Leerpunt" xml:space="preserve"><value>Lesson learned</value></data>
   <data name="Certificaat_NaarRapport" xml:space="preserve"><value>To the report</value></data>
   <data name="Certificaat_NietAlles" xml:space="preserve"><value>Not everything is cleaned up yet</value></data>

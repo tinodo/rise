@@ -482,7 +482,15 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
             entra,
             profiel.Naam,
             stand.Atelier.VersieVan(profiel, examen.Begin),
+            Keten(stand, profiel, examen, zonderPersonen),
             Certificaatmomenten);
+    }
+
+    /// <summary>Wie het image en het profiel van dit examen goedkeurde; de commissie ziet rol en tijd, geen namen.</summary>
+    private static IReadOnlyList<AkkoordDto> Keten(Examenstand stand, Profiel profiel, Examen examen, bool zonderPersonen)
+    {
+        var akkoorden = stand.Atelier.Profielakkoorden(profiel, examen.Begin < stand.Nu ? examen.Begin : stand.Nu);
+        return zonderPersonen ? [.. akkoorden.Select(a => a with { Persoon = null, Opmerking = null })] : akkoorden;
     }
 
     private static BerichtDto? Leerpunt(Examenstand stand, Examen examen)

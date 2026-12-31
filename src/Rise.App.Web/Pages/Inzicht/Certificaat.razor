@@ -116,6 +116,12 @@
             </FluentCard>
 
             <FluentCard Class="rise-paneel">
+                <h2>@T["Certificaat_Keten"]</h2>
+                <p>@T["Certificaat_Gekoppeld", gegevens.ProfielNaam, gegevens.Imageversie]</p>
+                <Akkoorden Lijst="gegevens.Akkoorden" />
+            </FluentCard>
+
+            <FluentCard Class="rise-paneel">
                 <h2>@T["Certificaat_Tijdens"]</h2>
                 @if (gegevens.TijdensExamen.Count == 0)
                 {
@@ -166,7 +172,7 @@
                 </FluentCard>
             }
 
-            <p class="rise-toelichting">@T["Certificaat_Gekoppeld", gegevens.ProfielNaam, gegevens.Imageversie] <a href="@Paden.Inzicht">@T["Certificaat_NaarRapport"]</a></p>
+            <p class="rise-toelichting"><a href="@Paden.Inzicht">@T["Certificaat_NaarRapport"]</a></p>
         </div>
         <Voorbeeldmomenten Momenten="gegevens.Voorbeeldmomenten" />
     }
