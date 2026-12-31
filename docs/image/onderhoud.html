@@ -24,7 +24,7 @@
 
 <main class="wrap">
 <h1>Onderhoud: het examenimage elke maand opnieuw bouwen</h1>
-<p class="lead">Een examen-VM werkt nooit zelf bij. De updates van Windows en van de applicaties zitten in het image, en het image wordt elke maand opnieuw gebouwd en getest (besluit 14 van het ontwerp). Dat is een proces met een eigen workflow in de repository, <code>image-maintenance.yml</code>, die dezelfde bouw en dezelfde tests draait als de gewone bouw. Het proces is gebouwd en zonder Azure getest. Het is nog niet gedraaid: niet op het schema en niet met een echte run in GitHub Actions. Wat daarbij niet is gemeten, staat onder <a href="#niet-gemeten">Niet gemeten</a>.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></p>
+<p class="lead">Een examen-VM werkt nooit zelf bij. De updates van Windows en van de applicaties zitten in het image, en het image wordt elke maand opnieuw gebouwd en getest (besluit 14 van het ontwerp). Dat is een proces met een eigen workflow in de repository, <code>image-maintenance.yml</code>, die dezelfde bouw en dezelfde tests draait als de gewone bouw. Op 31 december 2026 is het voor het eerst in zijn geheel gelukt, met de hand gestart en zonder goedkeuring: versie 2026.12.18 is gebouwd, alle tests slaagden en het egress-manifest staat op <code>main</code> [GEMETEN run 52903238650]. De geplande start op de 16e is nog niet gedraaid. Wat verder niet is gemeten, staat onder <a href="#niet-gemeten">Niet gemeten</a>.<sup class="ref"><a href="#b-code-image">[code-image]</a></sup></p>
 
 <div class="kort">
 <h2>Kort antwoord</h2>
@@ -53,7 +53,7 @@
 <table>
 <tr><th>Onderdeel</th><th>Hoe het in de bouw komt</th></tr>
 <tr><td>Windows</td><td>De nieuwste image van de Marketplace (<code>windows.version: latest</code>). De bouw leest de exacte versie en legt hem vast in de samenvatting en in de tag <code>rise-source-version</code>. De uitgave ligt vast door de sku (<code>win11-25h2-ent</code>): een nieuwe uitgave van Windows vraagt een wijziging van de configuratie.</td></tr>
-<tr><td>Updates van Windows</td><td>De lus van Windows Update in de bouw zoekt, downloadt en installeert wat op de dag van de bouw beschikbaar is, in passes en met herstarten. Titels met ‘Preview’ en ‘Feature update’ blijven buiten de lus. Een bouw met Windows Update is gemeten (versies 2026.12.14, 2026.12.16 en 2026.12.17: drie passes, 0 mislukt) [GEMETEN run 52503587792, 52612572441 en 52798503683]. De lijst met titels van de geïnstalleerde updates staat in de samenvatting van de bouw.</td></tr>
+<tr><td>Updates van Windows</td><td>De lus van Windows Update in de bouw zoekt, downloadt en installeert wat op de dag van de bouw beschikbaar is, in passes en met herstarten. Titels met ‘Preview’ en ‘Feature update’ blijven buiten de lus. Een bouw met Windows Update is gemeten (versies 2026.12.14, 2026.12.16 en 2026.12.17: drie passes; versie 2026.12.18: vier passes; steeds 0 mislukt) [GEMETEN run 52503587792, 52612572441, 52798503683 en 52903238650]. De lijst met titels van de geïnstalleerde updates staat in de samenvatting van de bouw.</td></tr>
 <tr><td>Office</td><td>Het pakket <code>rise-office</code> kiest in <code>configuration.xml</code> het kanaal <code>MonthlyEnterprise</code> zonder <code>Version</code>. De Office Deployment Tool haalt dan bij de bouw de actuele build van dat kanaal van de Office-CDN [AFGELEID uit <code>configuration.xml</code>; de gekozen build staat in het log van de bouw].</td></tr>
 <tr><td>Office Deployment Tool</td><td><strong>Vastgezet</strong>: <code>officedeploymenttool_20527-20150.exe</code> met zijn SHA-256 in <code>pack.json</code>. Een nieuwere versie van de tool is een wijziging van het pakket, dus een pull request. Of een oude versie van de tool ooit een nieuwere Office-build niet meer kan installeren, is niet gemeten.</td></tr>
 <tr><td>Microsoft Edge</td><td>Niet vastgezet en met geen eigen stap bijgewerkt: Edge zit in het Windows-image. Of de lus van Windows Update Edge ooit bijwerkt, is niet gemeten.</td></tr>
@@ -79,7 +79,8 @@
 </ul>
 
 <h2 id="onbewaakt">Onbewaakt draaien</h2>
-<p>Je hoeft niets te doen: op de 16e draait de run zonder goedkeuring, de eerstvolgende op 16 januari 2027 om 04:17 UTC (05:17 Nederlandse tijd). Een handmatige start: in GitHub Actions de workflow <em>Image maintenance (maandelijks)</em>, <em>Run workflow</em> (met <code>dry_run</code> alleen het plan, zonder Azure en zonder kosten). Een run met de referentieconfiguratie duurde 67,4 minuten en kostte naar schatting EUR 0,74 [GEMETEN run 52798503683]; met twee configuraties is dat tweemaal, na elkaar.</p>
+<p>Je hoeft niets te doen: op de 16e draait de run zonder goedkeuring, de eerstvolgende op 16 januari 2027 om 04:17 UTC (05:17 Nederlandse tijd). Een handmatige start: in GitHub Actions de workflow <em>Image maintenance (maandelijks)</em>, <em>Run workflow</em> (met <code>dry_run</code> alleen het plan, zonder Azure en zonder kosten). Een run met de referentieconfiguratie duurde van start tot eind ongeveer 110 minuten, waarvan 68,2 minuten voor de bouw (met de replicatie) en de rest vooral voor de test, en kostte naar schatting EUR 0,74 [GEMETEN run 52903238650]; met twee configuraties is dat tweemaal, na elkaar.</p>
+<p>Mislukt een maandrun, dan blijft de vorige geslaagde versie de versie die de RISE-kern kiest: een mislukte bouw maakt geen versie, en een versie waarvan de tests mislukken krijgt <code>rise-tests=failed</code>. De vorige versie verloopt 45 dagen na haar bouw, dus er is ongeveer twee weken om de oorzaak te herstellen en de run met de hand te starten. De eerste poging (run 52892063509, 31 december 2026) mislukte zo: <code>sfc /verifyonly</code> eindigde na de installatie van de pakketten met een fout. Sindsdien herhaalt de bouw die controle na vijf minuten, hoogstens drie keer, zolang Windows geen bestand noemt; noemt Windows een bestand, dan stopt de bouw meteen. De oorzaak van die eerste fout is niet vastgesteld.</p>
 <p>De inrichting is eenmalig gedaan met <code>image/setup/Install-ImageMaintenance.ps1</code>:</p>
 <ul>
 <li>de resource group <code>rg-rise-imagebuild-we</code> (de vaste bouwgroep, tussen twee runs leeg);</li>
@@ -95,7 +96,7 @@
 <tr><td><code>RISE Image Maintenance Read</code></td><td>Het abonnement</td><td>Alleen lezen.</td></tr>
 </table>
 </div>
-<p>De identiteit kan geen rechten geven, geen identiteiten maken, geen resource groups maken of verwijderen en niets uit de gallery verwijderen. Of de rollen elk recht geven dat een run nodig heeft, is nog niet in een run gemeten.</p>
+<p>De identiteit kan geen rechten geven, geen identiteiten maken, geen resource groups maken of verwijderen en niets uit de gallery verwijderen. Voor de bouw, de test en het publiceren in twee regio’s waren die rechten genoeg [GEMETEN run 52903238650].</p>
 <p><strong>Wat overblijft als risico.</strong> De identiteit kan een nieuwe versie in de gallery zetten en alles in de vaste bouwgroep beheren. Wie naar <code>main</code> kan schrijven (nu alleen de eigenaar; de branch heeft geen beveiliging), kan haar zonder goedkeuring gebruiken.</p>
 <p><strong>Uitzetten.</strong> <code>"enabled": false</code> in <code>rise-maintenance.json</code>: de maandrun doet niets. Terug naar goedkeuring per run: verwijder de variabele <code>RISE_MAINTENANCE_ENVIRONMENT</code>; dan draait de Azure-taak weer in <code>azure-proof</code> (een run wacht hoogstens 30 dagen op goedkeuring en duurt hoogstens 35 dagen).<sup class="ref"><a href="#b4">[4]</a></sup> De gewone bouw (<code>image-build.yml</code>) blijft altijd in <code>azure-proof</code>.</p>
 
@@ -155,22 +156,23 @@
 <li>Het platform staat op één plek in de code: KMS-activering (<code>tcp</code> 1688 naar 20.118.99.224 en 40.83.235.53, de twee adressen van <code>azkms.core.windows.net</code>) en de lijst met basiscertificaten (<code>ctldl.windowsupdate.com</code>, <code>http</code> 80).<sup class="ref"><a href="#b7">[7]</a></sup> Een test eist dat elke regel met hosts in het basisbeleid van de firewall gedekt is. Niet opgenomen: AVD, de Entra-join, TURN, de metadata-service en WireServer, en wat een profiel zelf noemt.</li>
 <li>De taak heet <em>Egress-manifest</em> (taak <code>egress</code>), in <code>image-build.yml</code> en in <code>image-maintenance.yml</code>. Het is een aparte taak na de Azure-taak, met alleen het recht om in de repository te schrijven (<code>contents: write</code>), zonder aanmelding bij Azure, zonder secrets en zonder environment. Ze draait alleen vanaf <code>main</code> en alleen als de bouw een versie met geslaagde tests meldde. Het script zet het bestand bovenop de nieuwste <code>main</code>, nooit met force, doet niets als precies dit bestand er al staat en mislukt als er een ander bestand voor die versie staat.</li>
 <li><code>image/egress/2026.12.16.json</code> is eenmalig gemaakt uit de bron van die bouw. De eindpunten van <code>rise-office</code> hadden toen nog geen <code>protocol</code> en <code>category</code>; die zijn met de hand toegevoegd: poort 443 is <code>https</code>, poort 80 is <code>http</code>, de activering en aanmelding zijn <code>license</code> en de certificaatintrekking is <code>service</code>.</li>
-<li><code>image/egress/2026.12.17.json</code> (15 eindpunten) is door de taak <em>Egress-manifest</em> van de bouwrun zelf op <code>main</code> gezet [GEMETEN run 52798503683].</li>
+<li><code>image/egress/2026.12.17.json</code> (15 eindpunten) is door de taak <em>Egress-manifest</em> van de bouwrun zelf op <code>main</code> gezet [GEMETEN run 52798503683]; <code>2026.12.18.json</code> (dezelfde 15 eindpunten) door die van de maandelijkse workflow [GEMETEN run 52903238650].</li>
 </ul>
 
 <h2 id="waarom">Waarom niet Azure Image Builder of Packer</h2>
 <ul>
 <li><strong>Azure Image Builder.</strong> Image Builder maakt voor zijn werk een opslagaccount zonder firewall in de staging-groep (Azure Files). Een omgeving waarvan het beleid opslagaccounts dichtzet, past daar niet bij. Dat is gelezen in Learn en in het beleid, niet gemeten.<sup class="ref"><a href="#b8">[8]</a></sup> De eigen bouwmethode <code>vm</code> gebruikt geen opslagonderdeel van ons.</li>
 <li><strong>Packer.</strong> De <code>azure-arm</code>-bouwer praat met een Windows-VM via WinRM en gebruikt voor het certificaat een Key Vault als tussenpersoon.<sup class="ref"><a href="#b9">[9]</a></sup> Dat vraagt een WinRM-poort (5985 of 5986) die de runner kan bereiken. Een door GitHub gehoste runner zit niet in ons netwerk: dan staat die poort open voor het internet, of er komt een eigen runner in Azure [AFGELEID uit de documentatie; niet gemeten in deze omgeving].<sup class="ref"><a href="#b10">[10]</a></sup></li>
-<li><strong>De eigen bouw-VM met Run Command.</strong> De pipeline maakt een VM zonder inkomende poort en stuurt hem aan met Run Command via het beheervlak van Azure. Dat doet hetzelfde werk (scripts op de VM, sysprep, een versie in de gallery) zonder inkomende poort, zonder runner in Azure en zonder opslagaccount van ons. De bouwmethode is in meerdere bouwen in Azure gemeten, de laatste (versie 2026.12.17) met Windows Update, Office, NVMe, twee regio's en firewallregels op naam [GEMETEN run 52798503683].</li>
+<li><strong>De eigen bouw-VM met Run Command.</strong> De pipeline maakt een VM zonder inkomende poort en stuurt hem aan met Run Command via het beheervlak van Azure. Dat doet hetzelfde werk (scripts op de VM, sysprep, een versie in de gallery) zonder inkomende poort, zonder runner in Azure en zonder opslagaccount van ons. De bouwmethode is in meerdere bouwen in Azure gemeten, de laatste (versie 2026.12.18) met Windows Update, Office, NVMe, twee regio's en firewallregels op naam [GEMETEN run 52903238650].</li>
 </ul>
 
 <h2 id="niet-gemeten">Niet gemeten</h2>
 <ul>
-<li>Een echte geplande run en een met de hand gestarte run van de maandelijkse workflow in GitHub Actions: de workflow staat op <code>main</code> maar is nog niet gedraaid. Daarmee is ook niet gemeten of de drie rollen van het onbewaakte draaien elk recht geven dat een run nodig heeft.</li>
+<li>Een geplande start: de eerste is op 16 januari 2027. De handmatige run 52903238650 gebruikte dezelfde workflow, environment en identiteit.</li>
 <li>Hoe de wachtrij <code>rise-azure</code> zich gedraagt als de gewone bouw op goedkeuring wacht terwijl het onderhoud wil draaien, en een run met twee configuraties.</li>
-<li>De tag <code>rise-tests</code> in een tweede gallery. Op een versie met twee doelregio's is hij wel gemeten: versie 2026.12.17 draagt <code>rise-tests=passed</code> [GEMETEN run 52798503683].</li>
-<li>De taak <em>Egress-manifest</em> vanuit de maandelijkse workflow. Vanuit de gewone bouw werkte de push vanaf de runner [GEMETEN run 52798503683]. <code>main</code> heeft nu geen branchbeveiliging; met beveiliging zou de push mislukken.</li>
+<li>De tag <code>rise-tests</code> in een tweede gallery. Op een versie met twee doelregio's is hij wel gemeten: de versies 2026.12.17 en 2026.12.18 dragen <code>rise-tests=passed</code> [GEMETEN run 52798503683 en 52903238650].</li>
+<li>De herkansing van <code>sfc /verifyonly</code> op een bouw-VM: in run 52903238650 slaagde de controle de eerste keer.</li>
+<li>De push van het egress-manifest met branchbeveiliging op <code>main</code>: die is er nu niet, en met beveiliging zou de push mislukken.</li>
 <li>De weg van een cumulatieve update van Windows (met een herstart door Windows zelf): in de gemeten bouwen was er geen.</li>
 <li>Of Edge bij de bouw wordt bijgewerkt, en of een oude versie van de Office Deployment Tool een veel nieuwere Office-build blijft installeren.</li>
 <li>Of Azure een versie na de einddatum weigert.</li>
@@ -199,7 +201,7 @@
 
 <h3 id="projectbronnen">Ontwerp, code en metingen van het examenimage</h3>
 <ul class="bronnen">
-<li id="b-code-image">Code en tests van het onderhoud: de map <code>image</code> in de repository van RISE, de workflow <code>.github/workflows/image-maintenance.yml</code> en de beschrijving in <code>image/build/README.md</code>, sectie ‘Onderhoud: elke maand opnieuw bouwen’. De metingen die hier worden genoemd zijn bouwruns van <code>image-build.yml</code> (de nummers staan bij de metingen).</li>
+<li id="b-code-image">Code en tests van het onderhoud: de map <code>image</code> in de repository van RISE, de workflow <code>.github/workflows/image-maintenance.yml</code> en de beschrijving in <code>image/build/README.md</code>, sectie ‘Onderhoud: elke maand opnieuw bouwen’. De metingen die hier worden genoemd zijn bouwruns van <code>image-build.yml</code>, en runs 52892063509 en 52903238650 van <code>image-maintenance.yml</code> (de nummers staan bij de metingen).</li>
 </ul>
 </main>
 
