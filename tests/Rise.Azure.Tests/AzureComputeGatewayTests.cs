@@ -373,6 +373,56 @@ public sealed class AzureComputeGatewayTests
     }
 
     [TestMethod]
+    public async Task DeleteSeatAsync_DeletesVmNicAndDiskWithTheDiskApiVersion()
+    {
+        var handler = new QueueHandler(
+            _ => QueueHandler.Json(HttpStatusCode.NoContent, string.Empty),
+            _ => QueueHandler.Json(HttpStatusCode.NoContent, string.Empty),
+            _ => QueueHandler.Json(HttpStatusCode.NoContent, string.Empty));
+        var gateway = CreateGateway(handler);
+        var seat = Seat.Planned("exam-one", 7, SeatRole.Exam, Pool());
+
+        var result = await gateway.DeleteSeatAsync(
+            new DeleteSeatRequest("exam-one", seat, seat.Resources),
+            CancellationToken.None);
+
+        Assert.IsTrue(result.Succeeded);
+        Assert.AreEqual(3, handler.Requests.Count);
+        Assert.IsTrue(handler.Requests.All(request => request.Method == HttpMethod.Delete));
+        StringAssert.EndsWith(
+            handler.Requests[0].Uri.AbsoluteUri,
+            $"/virtualMachines/{seat.Resources.VmName}?api-version={ArmApiVersions.Compute}");
+        StringAssert.EndsWith(
+            handler.Requests[1].Uri.AbsoluteUri,
+            $"/networkInterfaces/{seat.Resources.NicName}?api-version={ArmApiVersions.Network}");
+        StringAssert.EndsWith(
+            handler.Requests[2].Uri.AbsoluteUri,
+            $"/disks/{seat.Resources.OsDiskName}?api-version={ArmApiVersions.Disks}");
+    }
+
+    [TestMethod]
+    public async Task DeleteSeatAsync_ReportsADeleteOperationThatEndsFailed()
+    {
+        var handler = new QueueHandler(
+            _ => QueueHandler.Json(
+                HttpStatusCode.Accepted,
+                string.Empty,
+                ("Azure-AsyncOperation", "https://management.azure.com/delete-operation")),
+            _ => QueueHandler.Json(
+                HttpStatusCode.OK,
+                """{"status":"Failed","error":{"code":"ConflictingUserInput","message":"no"}}"""));
+        var gateway = CreateGateway(handler);
+        var seat = Seat.Planned("exam-one", 7, SeatRole.Exam, Pool());
+
+        var result = await gateway.DeleteSeatAsync(
+            new DeleteSeatRequest("exam-one", seat, seat.Resources),
+            CancellationToken.None);
+
+        Assert.IsFalse(result.Succeeded);
+        Assert.AreEqual("ConflictingUserInput", result.AzureErrorCode);
+    }
+
+    [TestMethod]
     public async Task DeleteResourceGroupAsync_WaitsAndConfirmsMissing()
     {
         var handler = new QueueHandler(

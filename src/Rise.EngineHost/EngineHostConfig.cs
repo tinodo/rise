@@ -115,6 +115,9 @@ public sealed record EngineHostConfig
 
     public EngineHostLoopConfig Loop { get; init; } = new();
 
+    /// <summary>What --action cleanup removes.</summary>
+    public EngineHostCleanupConfig Cleanup { get; init; } = new();
+
     /// <summary>Most attempts per place over the whole rollout.</summary>
     public decimal RolloutAttemptFactor { get; init; } = 1.25m;
 
@@ -252,6 +255,30 @@ public sealed record EngineHostLoopConfig
     public int MaxConsecutiveTickErrors { get; init; } = 10;
 }
 
+/// <summary>How the cleanup of an exam behaves.</summary>
+public sealed record EngineHostCleanupConfig
+{
+    /// <summary>
+    /// Also remove session hosts with user sessions, and VMs whose sessions cannot be seen.
+    /// Off: they stay and are reported. --force turns it on for one run.
+    /// </summary>
+    public bool RemoveHostsWithSessions { get; init; }
+
+    public int Parallelism { get; init; } = 10;
+
+    /// <summary>Most delete passes before the cleanup reports what is left.</summary>
+    public int Attempts { get; init; } = 4;
+
+    /// <summary>Wait between two passes, longer when Azure asks.</summary>
+    public double RetryDelaySeconds { get; init; } = 60;
+
+    /// <summary>Remove the workspace, application group and host pool once no host or VM is left.</summary>
+    public bool RemoveAvdObjects { get; init; } = true;
+
+    /// <summary>Remove the firewall rules of the exam once no VM of it is left.</summary>
+    public bool RemoveFirewallRules { get; init; } = true;
+}
+
 public static partial class EngineHostConfigReader
 {
     public static EngineHostConfig Read(string path)
@@ -322,6 +349,9 @@ public static partial class EngineHostConfigReader
         Require(config.Loop.MaxActionsPerTick > 0, "loop.maxActionsPerTick is at least 1.");
         Require(config.Loop.MaxConcurrentCalls > 0, "loop.maxConcurrentCalls is at least 1.");
         Require(config.Loop.MaxConsecutiveTickErrors > 0, "loop.maxConsecutiveTickErrors is at least 1.");
+        Require(config.Cleanup.Parallelism > 0, "cleanup.parallelism is at least 1.");
+        Require(config.Cleanup.Attempts is >= 1 and <= 20, "cleanup.attempts is 1 to 20.");
+        Require(config.Cleanup.RetryDelaySeconds is >= 0 and <= 3_600, "cleanup.retryDelaySeconds is 0 to 3600.");
         if (config.Firewall is { } firewall)
         {
             Require(

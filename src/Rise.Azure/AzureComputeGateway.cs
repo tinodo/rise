@@ -346,7 +346,7 @@ public sealed class AzureComputeGateway :
                     "Microsoft.Compute",
                     "disks",
                     request.Resources.OsDiskName,
-                    ArmApiVersions.Compute),
+                    ArmApiVersions.Disks),
                 Cost: GovernorCallKind.ComputeDeleteVm),
         };
         ArmHttpResponse? last = null;
@@ -378,8 +378,11 @@ public sealed class AzureComputeGateway :
                 cancellationToken,
                 resource.Uri,
                 DeleteOperationTimeout).ConfigureAwait(false);
-            if (!last.Succeeded
-                && last.StatusCode != HttpStatusCode.NotFound)
+            var status = last.ReadOperationStatus();
+            if (last.StatusCode != HttpStatusCode.NotFound
+                && (!last.Succeeded
+                    || string.Equals(status, "Failed", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(status, "Canceled", StringComparison.OrdinalIgnoreCase)))
             {
                 return Failure<bool>(last, costs);
             }

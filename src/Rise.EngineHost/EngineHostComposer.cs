@@ -30,6 +30,17 @@ public sealed record EngineHostSetup(
 /// <summary>What the central firewall rules of an exam follow from.</summary>
 public sealed record EngineHostEgressFiles(EgressManifest Manifest, EgressProfile Profile);
 
+/// <summary>What follows from the configuration for a cleanup.</summary>
+public sealed record EngineHostCleanupSetup(
+    EngineHostConfig Config,
+    IReadOnlyList<ExamCleanupScope> Scopes,
+    string HostPoolResourceId,
+    AzureAvdExamObjects ExamObjects)
+{
+    /// <summary>Only list what is left; change nothing.</summary>
+    public bool CheckOnly { get; init; }
+}
+
 /// <summary>Builds the engine input of one run. Reads and changes nothing in Azure.</summary>
 public static partial class EngineHostComposer
 {
@@ -56,14 +67,7 @@ public static partial class EngineHostComposer
             subnetReserveMinimumIps: input.BudgetSettings.SubnetReserveMinimumIps,
             subnetReservePercent: input.BudgetSettings.SubnetReservePercent,
             images: input.Images);
-        foreach (var region in config.VmResourceGroups?.Keys ?? [])
-        {
-            if (!input.Subnets.Any(subnet => subnet.Region.Equals(region, StringComparison.OrdinalIgnoreCase)))
-            {
-                throw Invalid($"vmResourceGroups names '{region}', which has no designated subnet.");
-            }
-        }
-
+        CheckVmResourceGroups(config, input.Subnets);
         var profile = new AzureExamVmProfile(
             AzureVmImageReference.Gallery(image.Reference),
             image.SupportsScsi,
@@ -120,6 +124,28 @@ public static partial class EngineHostComposer
             : new(
                 ReadJson(firewall.EgressManifest, EgressCompiler.ParseManifest),
                 ReadJson(config.ProfileFile, EgressCompiler.ParseProfile));
+    }
+
+    /// <summary>
+    /// Where the resources of an exam can be. Needs no image, profile or capacity, so a cleanup
+    /// still works when those changed since the rollout.
+    /// </summary>
+    public static EngineHostCleanupSetup ComposeCleanup(EngineHostConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var subnets = RequirementsInputReader.ReadSubnets(config.Subnets, config.Catalog);
+        if (subnets.Count == 0)
+        {
+            throw Invalid("subnets.json has no designated subnet, so the cleanup cannot know where to look.");
+        }
+
+        CheckVmResourceGroups(config, subnets);
+        var scopes = subnets
+            .Select(subnet => new ExamCleanupScope(subnet.SubscriptionId, VmResourceGroup(config, subnet)))
+            .DistinctBy(scope => $"{scope.SubscriptionId}/{scope.ResourceGroup}".ToUpperInvariant())
+            .ToArray();
+        var objects = ExamObjects(config, subnets);
+        return new EngineHostCleanupSetup(config, scopes, objects.HostPoolResourceId, objects);
     }
 
     /// <summary>The plan for the capacity answers of this moment; the deadline counts from here.</summary>
@@ -274,6 +300,22 @@ public static partial class EngineHostComposer
             [.. scopes.Select(scope => new ExamEgressSubnet(scope.Region, scope.SubnetResourceId))]);
     }
 
+    private static void CheckVmResourceGroups(EngineHostConfig config, IReadOnlyList<DesignatedSubnet> subnets)
+    {
+        foreach (var region in config.VmResourceGroups?.Keys ?? [])
+        {
+            if (!subnets.Any(subnet => subnet.Region.Equals(region, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw Invalid($"vmResourceGroups names '{region}', which has no designated subnet.");
+            }
+        }
+    }
+
+    private static string VmResourceGroup(EngineHostConfig config, DesignatedSubnet subnet) =>
+        config.VmResourceGroups?
+            .FirstOrDefault(pair => pair.Key.Equals(subnet.Region, StringComparison.OrdinalIgnoreCase))
+            .Value ?? subnet.ResourceGroup;
+
     private static AzureDeploymentScope Scope(
         EngineHostConfig config,
         DesignatedSubnet subnet,
@@ -281,9 +323,7 @@ public static partial class EngineHostComposer
         new(
             subnet.SubscriptionId,
             subnet.Region,
-            config.VmResourceGroups?
-                .FirstOrDefault(pair => pair.Key.Equals(subnet.Region, StringComparison.OrdinalIgnoreCase))
-                .Value ?? subnet.ResourceGroup,
+            VmResourceGroup(config, subnet),
             $"/subscriptions/{subnet.SubscriptionId}/resourceGroups/{subnet.ResourceGroup}"
                 + $"/providers/Microsoft.Network/virtualNetworks/{subnet.VirtualNetwork}/subnets/{subnet.Subnet}",
             config.ExamId,
