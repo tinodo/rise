@@ -125,10 +125,10 @@ dotnet run --project src\Rise.Sim\Rise.Sim.csproj -c Release -- --fuzz --seeds 2
 `rise-engine` (`src\Rise.EngineHost`) draait de engine voor één examen. Hij leest dezelfde invoer als `rise-plan --requirements` (eisen, aangewezen subnetten en catalogus) en een configuratiebestand. Hij vraagt de capaciteit op, maakt het plan, sluit het netwerk (als er een centrale firewall in de configuratie staat, zie hieronder), zet de AVD-objecten klaar, maakt de VM's met extra VM's en voert in elke VM de stappen uit (Entra-join, eerste start, herstart, afdwingen en registreren). Is het plan niet uitvoerbaar of niet vrijgegeven, dan maakt hij niets. Hij stopt als er genoeg sessiehosts klaar zijn en geen plek meer in herstel is, of op de deadline, en schrijft een rapport.
 
 ```text
-dotnet run --project src\Rise.EngineHost\Rise.EngineHost.csproj -c Release -- --config <bestand> [--action rollout|check] [--events <bestand>] [--report <bestand>]
+dotnet run --project src\Rise.EngineHost\Rise.EngineHost.csproj -c Release -- --config <bestand> [--action rollout|check|cleanup|cleanup-check] [--events <bestand>] [--report <bestand>] [--force]
 ```
 
-Met `--action check` controleert hij het netwerk, vraagt hij de capaciteit op en maakt hij het plan, en verandert hij niets. De uitkomst is dan `Checked`.
+Met `--action check` controleert hij het netwerk, vraagt hij de capaciteit op en maakt hij het plan, en verandert hij niets. De uitkomst is dan `Checked`. `cleanup` en `cleanup-check` ruimen een examen op, zie [Opruimen](#opruimen).
 
 Hij meldt zich aan met het token in `RISE_ARM_ACCESS_TOKEN`, of anders met de aanmelding van de machine (zoals Azure CLI of een managed identity). Net als `rise-run` draai je hem niet vanaf een werkplek tegen Azure.
 
@@ -143,15 +143,33 @@ Het configuratiebestand (JSON, onbekende velden worden geweigerd, paden gelden v
 | `maxVms` | De harde bovengrens aan VM's die de run tegelijk heeft. Een VM telt mee tot Azure het verwijderen bevestigt, dus vervangingen kunnen na verwijderen weer. |
 | `avd` | `resourceGroup` en `location` (metadata) van de AVD-objecten, en optioneel `subscriptionId`, `hostPool`, `applicationGroup`, `workspace` en `redirection`. Alle omleidingen (klembord, schijven, printers, enzovoort) staan uit. |
 | `firewall` | Optioneel: de centrale Azure Firewall die het internet van de examensubnetten beperkt. `policyId` (resource-ID van het firewallbeleid in de hub), `egressManifest` (het bestand `image/egress/<versie>.json` van de imageversie), `priorityFrom` en `priorityTo` (1000 tot 1999: de prioriteiten van de regelgroepen van RISE), `acceptedRules` (andere regelverzamelingen, als `groep/verzameling`, die examenverkeer mogen toestaan), `allowedDirectServiceTags` (servicetags die buiten de firewall om mogen; standaard alleen `WindowsVirtualDesktop`) en `onOpenSubnet` (`excludeRegion` = alleen in de andere regio's starten; `refuse` = niets starten). Zonder dit veld beperkt RISE het internet niet. |
+| `cleanup` | Optioneel, voor het opruimen: `removeHostsWithSessions` (false; `--force` zet het voor één run aan), `parallelism` (10: zoveel verwijderingen tegelijk), `attempts` (4: zoveel ronden), `retryDelaySeconds` (60; langer als Azure dat vraagt), `removeAvdObjects` (true) en `removeFirewallRules` (true). |
 | Overige | `vmResourceGroups`, `deadlineMinutes` (45), `leadTimeMinutes` (25: hoe lang één VM nodig heeft tot hij klaar is), `rolloutStart` (`now` = meteen; `planned` = pas op de geplande start), `startWhenLate` (true: ook starten als er minder tijd is dan `leadTimeMinutes`), `belowTargetAction` (`warn` = starten met een waarschuwing als de slaagkans onder het doel ligt; `block` = niets maken), `diskGiB` (128), `batchSizeFraction` (1), `waitForReserves` (true: wacht ook op de reserves), `recoverDegradedHosts` (true: valt een klare host even weg, bijvoorbeeld door een gemiste heartbeat, en komt hij terug, dan is hij weer klaar; false: vervangen), `degradedMinutes` (10: zo lang mag een klare host weg zijn voordat hij wordt vervangen), `keepAvailableHosts` (true: meldt AVD een klare host als goed, dan blijft hij klaar, ook als een VM-bewerking is mislukt of nog loopt; false: zo'n VM telt als mislukt), `keepHostsWithSessions` (true: zitten er gebruikers op een host die wordt vervangen, dan blijft hij staan en krijgt een mens een melding; false: toch vervangen), `replaceUnknownFailures` (true: mislukt een VM om een reden die RISE niet kent, dan krijgt de plek een nieuwe VM in een andere maat, zone of regio en krijgt een mens een melding; false: alleen de melding), `rolloutAttemptFactor` (1,25: zoveel VM-aanvragen mag de engine doen als veelvoud van het aantal geplande VM's, reserves en geweigerde aanvragen meegeteld), `hostReplacementMinutes` (30), `hostSteps` (tijdslimieten), `avdReadiness` (`acceptNeedsAssistance`, standaard uit; `maximumHeartbeatAgeMinutes`, standaard leeg: de engine volgt de status die AVD meldt), `waveStop` (aan) en `loop` (een tik per 10 seconden). |
 
 Het programma maakt geen resourcegroepen of netwerken: die moeten er zijn, en elk subnet heeft een uitgaand pad nodig. Zonder `firewall` in de configuratie raakt het het uitgaande verkeer niet aan; met `firewall` schrijft het per examen één regelgroep in het firewallbeleid. Het verwijdert nooit een resourcegroep, weigert een VM als er al `maxVms` VM's bestaan en weigert voor VM's en AVD-objecten een andere subscription dan die van de subnetten en de AVD-objecten. De uitkomst is `Ready` of `Checked` (afsluitcode 0), `NotReady` of `NotFeasible` (2), `Aborted` (1), een fout in de configuratie (3) of `Cancelled` (130). Het rapport noemt geen subscription- of tenant-ID's; het bestand met gebeurtenissen kan wel resource-ID's bevatten, dus publiceer dat niet ongefilterd.
 
 Wat nog niet kan:
 
-- De toestand staat alleen in het geheugen. Stopt het proces, dan weet een nieuwe run niets van de oude VM's. Ruim ze op via de tags (`rise-exam`, `delete-after`).
-- Na de run blijven de klare VM's en de regelgroep in de firewall staan; het programma ruimt ze niet op. De Entra-apparaten van de VM's verwijdert een mens.
+- De toestand staat alleen in het geheugen. Stopt het proces, dan weet een nieuwe run niets van de oude VM's. Ruim ze op met `--action cleanup`.
+- Na een run blijven de klare VM's en de regelgroep in de firewall staan tot je opruimt; niets doet dat vanzelf op een tijdstip.
 - Studenten krijgen nog geen recht op de app-groep; daarvoor is een recht nodig om rollen toe te wijzen.
+
+### Opruimen
+
+```text
+dotnet run --project src\Rise.EngineHost\Rise.EngineHost.csproj -c Release -- --config <bestand> --action cleanup [--force] [--report <bestand>]
+```
+
+`cleanup` verwijdert wat er van het examen in Azure staat, ook na een afgebroken run. Hij kijkt in de resourcegroepen van de examen-VM's (uit het subnetbestand) en in de host pool van het examen. Van het examen zijn: VM's en netwerkkaarten met de tags `purpose=rise-proof` en `rise-exam=<examId>`, de OS-schijven van die VM's of met de naam van het examen, en de session hosts van die VM's of met een computernaam van het examen. Het gaat zo:
+
+1. Hij trekt het registratietoken in.
+2. Hij verwijdert session hosts, dan VM's, netwerkkaarten en schijven, en herhaalt dat tot er niets meer is (hoogstens `attempts` keer).
+3. Is er geen host of VM meer, dan verwijdert hij de workspace, de app-groep en de host pool.
+4. Is er geen VM meer, dan verwijdert hij de regelgroep van het examen in de firewall.
+
+Een host met een sessie van een student blijft staan, met zijn VM. Vindt hij de host pool niet, dan blijven alle VM's staan, omdat de sessies niet te zien zijn. `--force` verwijdert die ook. Een VM of netwerkkaart met de naam van het examen maar zonder de tags raakt hij niet aan. Een resourcegroep verwijdert hij nooit. `cleanup-check` kijkt alleen.
+
+De uitkomst is `Clean` (0), `Found` bij `cleanup-check` of `NotClean` (2), `Aborted` (1, als hij niet kan lezen), een fout in de configuratie (3) of `Cancelled` (130). Het rapport telt wat is verwijderd, wat over is en waarom, en noemt de computernamen van het examen. Daarmee zijn de Entra-apparaten te vinden; die verwijdert een mens. Een subnet dat sinds de run uit het subnetbestand is gehaald, ziet hij niet.
 
 ### Het internet beperken (centrale firewall)
 

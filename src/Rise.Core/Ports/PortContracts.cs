@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using Rise.Core.Cleanup;
 
 namespace Rise.Core.Ports;
 
@@ -777,6 +778,26 @@ public interface IExamEgressGateway
     /// <summary>Verwijdert de regelgroep; geslaagd als een GET daarna 404 geeft.</summary>
     Task<PortCallResult<bool>> RemoveAsync(
         string examId,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Opruimen van een examen op basis van wat er in Azure staat, niet van wat een eerdere
+/// run onthield.
+/// </summary>
+public interface IExamCleanupGateway
+{
+    /// <summary>
+    /// De VM's, netwerkkaarten en OS-schijven in de resourcegroepen van het examen en de
+    /// session hosts van zijn host pool; geslaagd alleen als alles is gelezen.
+    /// </summary>
+    Task<PortCallResult<ExamInventory>> ListAsync(
+        string examId,
+        CancellationToken cancellationToken);
+
+    /// <summary>Verwijdert één resource; geslaagd als Azure klaar is of hij al weg was.</summary>
+    Task<PortCallResult<bool>> DeleteAsync(
+        ListedExamResource resource,
         CancellationToken cancellationToken);
 }
 

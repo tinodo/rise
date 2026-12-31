@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Rise.Azure;
 using Rise.Core;
+using Rise.Core.Cleanup;
 using Rise.Core.Ports;
 using Rise.Core.Runtime;
 using Rise.Plan;
@@ -382,6 +383,133 @@ public sealed class EngineHostTests
         Assert.IsNotNull(ports.Ports.HostSteps);
         Assert.IsInstanceOfType<AzureComputeGateway>(ports.Ports.Compute);
         Assert.IsInstanceOfType<AzureExamEgressGateway>(ports.Ports.Egress);
+
+        var cleanup = AzureEnginePorts.CreateCleanup(folder.ComposeCleanup());
+        using var cleanupResources = cleanup.Resources;
+        Assert.IsInstanceOfType<AzureExamCleanupGateway>(cleanup.Ports.Cleanup);
+        Assert.IsInstanceOfType<AzureExamEgressGateway>(cleanup.Ports.Egress);
+    }
+
+    [TestMethod]
+    public async Task Cleanup_KeepsASeatWithASessionAndWhatHasNoTags()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        var world = new CleanupWorld();
+        world.AddSeat(1);
+        world.AddSeat(2, sessions: 1);
+        world.AddSeat(3, tagged: false, registered: false);
+        folder.Egress = new FakeEgress((_, _) => Findings());
+
+        var run = await folder.CleanUpAsync(world, "--action", "cleanup");
+
+        Assert.AreEqual(EngineHostRun.NotReady, run.ExitCode, run.Error + run.Output);
+        var report = folder.Report();
+        Assert.AreEqual("NotClean", report.GetProperty("outcome").GetString());
+        Assert.AreEqual(1, report.GetProperty("removed").GetProperty("virtualMachine").GetInt32());
+        CollectionAssert.AreEquivalent(new[] { world.Machine(2), world.Machine(3) }, world.Machines());
+        CollectionAssert.AreEquivalent(new[] { world.Machine(2) }, world.Hosts.Select(host => host.VirtualMachineId).ToArray());
+        Assert.AreEqual("revoke", world.Calls[0]);
+        Assert.AreEqual("kept", report.GetProperty("avdObjects").GetString());
+        Assert.AreEqual("kept", report.GetProperty("firewallRules").GetString());
+        Assert.IsFalse(world.Calls.Contains("removeAvdObjects"));
+        Assert.AreEqual(0, folder.Egress.Removals.Count);
+        Assert.AreEqual(2, report.GetProperty("kept").EnumerateObject().Count(), run.Output);
+    }
+
+    [TestMethod]
+    public async Task Cleanup_WithForce_RemovesBusySeatsTheExamObjectsAndTheRules()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        var world = new CleanupWorld();
+        world.AddSeat(1);
+        world.AddSeat(2, sessions: 1);
+        folder.Egress = new FakeEgress((_, _) => Findings());
+
+        var run = await folder.CleanUpAsync(world, "--action", "cleanup", "--force");
+
+        Assert.AreEqual(EngineHostRun.Ready, run.ExitCode, run.Error + run.Output);
+        var report = folder.Report();
+        Assert.AreEqual("Clean", report.GetProperty("outcome").GetString());
+        Assert.AreEqual(0, world.Resources.Count + world.Hosts.Count);
+        foreach (var kind in new[] { "sessionHost", "virtualMachine", "networkInterface", "osDisk" })
+        {
+            Assert.AreEqual(2, report.GetProperty("removed").GetProperty(kind).GetInt32(), kind);
+        }
+
+        Assert.AreEqual("removed", report.GetProperty("avdObjects").GetString());
+        Assert.AreEqual("removed", report.GetProperty("firewallRules").GetString());
+        CollectionAssert.AreEqual(new[] { "host-test" }, folder.Egress.Removals);
+        Assert.IsFalse(File.ReadAllText(folder.PathOf("report.json")).Contains(Subscription, StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task CleanupCheck_OnlyLooks()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        var world = new CleanupWorld();
+        world.AddSeat(1);
+
+        var run = await folder.CleanUpAsync(world, "--action", "cleanup-check");
+
+        Assert.AreEqual(EngineHostRun.NotReady, run.ExitCode, run.Error + run.Output);
+        Assert.AreEqual("Found", folder.Report().GetProperty("outcome").GetString());
+        Assert.AreEqual(0, world.Calls.Count);
+        Assert.AreEqual(3, world.Resources.Count);
+    }
+
+    [TestMethod]
+    public async Task Cleanup_WithoutItsHostPool_KeepsTheVms()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        var world = new CleanupWorld { HostPoolFound = false };
+        world.AddSeat(1, registered: false);
+
+        var run = await folder.CleanUpAsync(world, "--action", "cleanup");
+
+        Assert.AreEqual(EngineHostRun.NotReady, run.ExitCode, run.Error + run.Output);
+        CollectionAssert.AreEqual(new[] { world.Machine(1) }, world.Machines());
+        StringAssert.Contains(folder.Report().GetProperty("kept").GetRawText(), "host pool not found");
+    }
+
+    [TestMethod]
+    public async Task Cleanup_TriesAFailedRemovalAgain_AfterTheWaitAzureAsks()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        var world = new CleanupWorld { FailingDeletes = 1 };
+        world.AddSeat(1);
+
+        var run = await folder.CleanUpAsync(world, "--action", "cleanup");
+
+        Assert.AreEqual(EngineHostRun.Ready, run.ExitCode, run.Error + run.Output);
+        Assert.AreEqual(TimeSpan.FromMinutes(2), folder.Delays[0]);
+        Assert.AreEqual(1, folder.Report().GetProperty("problems").EnumerateObject().Count());
+    }
+
+    [TestMethod]
+    public async Task Cleanup_ThatCannotList_RemovesNothing()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        var world = new CleanupWorld { ListFails = true };
+        world.AddSeat(1);
+
+        var run = await folder.CleanUpAsync(world, "--action", "cleanup");
+
+        Assert.AreEqual(EngineHostRun.Unexpected, run.ExitCode, run.Error + run.Output);
+        Assert.AreEqual("Aborted", folder.Report().GetProperty("outcome").GetString());
+        Assert.AreEqual(3, world.Resources.Count);
+    }
+
+    [TestMethod]
+    public async Task Force_GoesOnlyWithCleanup()
+    {
+        using var folder = new DemoFolder(requiredVms: 4, maxVms: 12);
+        var world = new CleanupWorld();
+
+        var run = await folder.CleanUpAsync(world, "--action", "cleanup-check", "--force");
+
+        Assert.AreEqual(EngineHostRun.ConfigurationError, run.ExitCode, run.Output);
+        StringAssert.Contains(run.Error, "--force");
+        Assert.AreEqual(0, world.Calls.Count);
     }
 
     private static PoolCapacityAnswer[] Answers(EngineHostSetup setup, DateTimeOffset nowUtc) =>
@@ -458,6 +586,36 @@ public sealed class EngineHostTests
         public FakeEgress? Egress { get; set; }
 
         public SimulatedAzure? Compute { get; private set; }
+
+        public List<TimeSpan> Delays { get; } = [];
+
+        public EngineHostCleanupSetup ComposeCleanup() =>
+            EngineHostComposer.ComposeCleanup(EngineHostConfigReader.Read(PathOf("config.json")));
+
+        public JsonElement Report()
+        {
+            using var report = JsonDocument.Parse(File.ReadAllText(PathOf("report.json")));
+            return report.RootElement.Clone();
+        }
+
+        public async Task<HostRunResult> CleanUpAsync(CleanupWorld world, params string[] extra)
+        {
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            var exitCode = await EngineHostApplication.RunAsync(
+                ["--config", PathOf("config.json"), "--report", PathOf("report.json"), .. extra],
+                output,
+                error,
+                (_, _) => throw new AssertFailedException("A cleanup does not roll out."),
+                _ => new EngineHostCleanupPorts(new CleanupPorts(world, world, world, Egress)),
+                (wait, _) =>
+                {
+                    Delays.Add(wait);
+                    return Task.CompletedTask;
+                },
+                CancellationToken.None);
+            return new HostRunResult(exitCode, output.ToString(), error.ToString(), null);
+        }
 
         public void SetFirewall(Action<JsonObject>? edit = null)
         {
@@ -555,14 +713,141 @@ public sealed class EngineHostTests
             ExamEgressRequest request,
             CancellationToken cancellationToken) => Call(request, write: true);
 
-        public Task<PortCallResult<bool>> RemoveAsync(string examId, CancellationToken cancellationToken) =>
-            Task.FromResult(new PortCallResult<bool>(true, true));
+        public List<string> Removals { get; } = [];
+
+        public Task<PortCallResult<bool>> RemoveAsync(string examId, CancellationToken cancellationToken)
+        {
+            Removals.Add(examId);
+            return Task.FromResult(new PortCallResult<bool>(true, true));
+        }
 
         private Task<PortCallResult<IReadOnlyList<ExamEgressFinding>>> Call(ExamEgressRequest request, bool write)
         {
             Calls.Add((write, request));
             return Task.FromResult(answer(request, write));
         }
+    }
+
+    // Azure as a cleanup sees it, with the resources and names of the exam 'host-test'.
+    private sealed class CleanupWorld : IExamCleanupGateway, IAvdCommandGateway, IAvdExamObjectsGateway
+    {
+        private const string Providers = $"/subscriptions/{Subscription}/resourceGroups/rg-network/providers";
+        private const string HostPool = $"/subscriptions/{Subscription}/resourceGroups/rg-avd"
+            + "/providers/Microsoft.DesktopVirtualization/hostPools/hp-host-test";
+        private readonly Lock gate = new();
+
+        public List<ListedExamResource> Resources { get; } = [];
+
+        public List<ListedSessionHost> Hosts { get; } = [];
+
+        public List<string> Calls { get; } = [];
+
+        public bool HostPoolFound { get; init; } = true;
+
+        public bool ListFails { get; init; }
+
+        /// <summary>How many removals fail first, asking to wait two minutes.</summary>
+        public int FailingDeletes { get; set; }
+
+        public string Machine(int seat) =>
+            $"{Providers}/Microsoft.Compute/virtualMachines/{NamingPolicy.Default.VmName("host-test", seat, 1)}";
+
+        public string[] Machines() =>
+            [.. Resources.Where(resource => resource.Kind == ExamResourceKind.VirtualMachine).Select(resource => resource.Id)];
+
+        public void AddSeat(int seat, int sessions = 0, bool tagged = true, bool registered = true)
+        {
+            var names = NamingPolicy.Default.For("host-test", seat, 1);
+            var disk = $"{Providers}/Microsoft.Compute/disks/{names.OsDiskName}";
+            var tags = tagged
+                ? new Dictionary<string, string> { ["purpose"] = "rise-proof", ["rise-exam"] = "host-test" }
+                : [];
+            Resources.Add(new(ExamResourceKind.VirtualMachine, Machine(seat), names.VmName, tags, names.ComputerName, disk));
+            Resources.Add(new(
+                ExamResourceKind.NetworkInterface,
+                $"{Providers}/Microsoft.Network/networkInterfaces/{names.NicName}",
+                names.NicName,
+                tags,
+                AttachedToId: Machine(seat)));
+            Resources.Add(new(
+                ExamResourceKind.OsDisk,
+                disk,
+                names.OsDiskName,
+                new Dictionary<string, string>(),
+                AttachedToId: Machine(seat)));
+            if (registered)
+            {
+                Hosts.Add(new($"{HostPool}/sessionHosts/{names.ComputerName}", names.ComputerName, Machine(seat), sessions));
+            }
+        }
+
+        public Task<PortCallResult<ExamInventory>> ListAsync(string examId, CancellationToken cancellationToken)
+        {
+            lock (gate)
+            {
+                return Task.FromResult(ListFails
+                    ? new PortCallResult<ExamInventory>(false, azureErrorCode: "AuthorizationFailed", httpStatus: 403)
+                    : new PortCallResult<ExamInventory>(true, new([.. Resources], [.. Hosts], HostPoolFound)));
+            }
+        }
+
+        // Deleting a VM takes its network card and disk along.
+        public Task<PortCallResult<bool>> DeleteAsync(ListedExamResource resource, CancellationToken cancellationToken)
+        {
+            lock (gate)
+            {
+                Calls.Add("delete");
+                if (FailingDeletes > 0)
+                {
+                    FailingDeletes--;
+                    return Task.FromResult(new PortCallResult<bool>(
+                        false,
+                        azureErrorCode: "TooManyRequests",
+                        httpStatus: 429,
+                        retryAfter: TimeSpan.FromMinutes(2)));
+                }
+
+                Resources.RemoveAll(item => item.Id == resource.Id || item.AttachedToId == resource.Id);
+                return Task.FromResult(new PortCallResult<bool>(true, true));
+            }
+        }
+
+        public Task<PortCallResult<bool>> RemoveSessionHostAsync(
+            AvdSessionHostRemovalRequest request,
+            CancellationToken cancellationToken)
+        {
+            lock (gate)
+            {
+                Calls.Add("removeSessionHost");
+                var removed = Hosts.RemoveAll(host => host.Id == request.SessionHostObjectId
+                    && (request.Force || host.Sessions == 0)) > 0;
+                return Task.FromResult(new PortCallResult<bool>(removed, removed));
+            }
+        }
+
+        public Task<PortCallResult<bool>> RevokeRegistrationTokenAsync(string examId, CancellationToken cancellationToken)
+        {
+            Calls.Add("revoke");
+            return Task.FromResult(new PortCallResult<bool>(true, true));
+        }
+
+        public Task<PortCallResult<bool>> DeleteAsync(
+            AvdExamObjectsRemovalRequest request,
+            CancellationToken cancellationToken)
+        {
+            Calls.Add("removeAvdObjects");
+            return Task.FromResult(new PortCallResult<bool>(true, true));
+        }
+
+        public Task<PortCallResult<bool>> EnsureAsync(AvdExamObjectsRequest request, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public Task<PortCallResult<AvdDrainState>> SetDrainAsync(AvdDrainRequest request, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public Task<PortCallResult<AvdRegistrationToken>> IssueRegistrationTokenAsync(
+            AvdRegistrationTokenRequest request,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 
     private sealed class RecordingCompute : IComputeGateway

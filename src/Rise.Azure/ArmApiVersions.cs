@@ -5,6 +5,10 @@ public static class ArmApiVersions
     // Microsoft Learn, 20 December 2026: Microsoft.Compute/virtualMachines.
     public const string Compute = "2026-04-01";
 
+    // az provider show, 31 December 2026: Microsoft.Compute/disks has its own
+    // versions and does not register the virtual machine version above.
+    public const string Disks = "2025-01-02";
+
     // Microsoft Learn, 20 December 2026: Microsoft.Network/networkInterfaces
     // and Microsoft.Network/virtualNetworks.
     public const string Network = "2026-05-01";
