@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RISE – handleiding</title>
+<link rel="stylesheet" href="../stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="../index.html">Start</a>
+<a href="index.html" aria-current="page">Handleiding</a>
+<a href="../probleem.html">Probleem en doel</a>
+<a href="../werking.html">Hoe het werkt</a>
+<a href="../keuzes.html">Keuzes</a>
+<a href="../kosten.html">Kosten</a>
+<a href="../metingen.html">Metingen</a>
+<a href="../installeren.html">Installeren</a>
+<a href="../image/index.html">Examenimage</a>
+<a href="../begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<ul class="hoofdstukken">
+<li><a href="index.html" aria-current="page">Overzicht</a></li>
+<li><a href="examen-plannen.html">Een examen plannen</a></li>
+<li><a href="capaciteit-en-profielen.html">Capaciteit en profielen</a></li>
+<li><a href="examendag.html">Examendag</a></li>
+<li><a href="rapportage-en-beheer.html">Rapportage en beheer</a></li>
+</ul>
+
+<h1>Handleiding</h1>
+<p class="lead">Met de RISE-app plan je examens, volg je ze op de dag zelf en zie je achteraf wat er is opgeruimd. Studenten zien op <strong>Mijn examen</strong> of hun pc klaarstaat.</p>
+
+<div class="let-op">
+<p><strong>De app draait nu op voorbeeldgegevens.</strong></p>
+<ul>
+<li>Er wordt niets in Azure gemaakt of verwijderd. Ook <strong>Publiceren</strong> maakt geen pc's.</li>
+<li>Wat je invoert, ben je kwijt zodra de app opnieuw start.</li>
+<li>Aanmelden met het account van je instelling is nog niet gebouwd. Iedereen is dezelfde testgebruiker.</li>
+</ul>
+</div>
+
+<h2 id="starten">De app starten</h2>
+
+<h3 id="lokaal">Op je eigen computer</h3>
+<p>Je hebt <a href="https://dotnet.microsoft.com/download/dotnet/10.0">.NET 10 SDK</a> en git nodig.</p>
+<pre><code>git clone https://github.com/tinodo/rise
+cd rise
+dotnet run --project src\Rise.App.Host.Dev</code></pre>
+<p>Open daarna <code>http://127.0.0.1:5088</code> in je browser. Met <code>Ctrl+C</code> in het venster stop je de app. Start je de app opnieuw, dan begint de demo weer bij het begin.</p>
+
+<h3 id="online">Online</h3>
+<p>De workflow <strong>App demo</strong> op GitHub zet de app in Azure, op een gratis <span lang="en">Static Web App</span>. Zo werkt het:</p>
+<ol>
+<li>Start de workflow op <code>main</code>, met <code>actie</code> op <em>uitrollen</em> en <code>toegang</code> op <em>alleen-genodigden</em>.</li>
+<li>De workflow bouwt en test de app en wacht daarna op goedkeuring voor de omgeving <code>azure-proof</code>.</li>
+<li>Na de goedkeuring staat de app in resource group <code>rg-rise-app-demo-we</code>, als <code>swa-rise-app-demo</code>. Het adres staat in de Azure-portal.</li>
+<li>Nodig jezelf uit: open de Static Web App in de Azure-portal, kies <strong>Role management</strong> en daarna <strong>Invite</strong>. Kies GitHub, vul je gebruikersnaam in en geef de rol <code>rise_demo</code>.</li>
+</ol>
+<p>Met <code>actie</code> op <em>opruimen</em> verwijder je de resource group weer. De workflow gebruikt de secrets <code>AZURE_CLIENT_ID</code>, <code>AZURE_TENANT_ID</code> en <code>AZURE_SUBSCRIPTION_ID</code>.</p>
+
+<h2 id="scherm">Het scherm</h2>
+<figure>
+<a href="img/rooster.jpg"><img src="img/rooster.jpg" width="1280" height="860" loading="lazy" alt="Het overzicht van het Rooster, met linksboven de onderdelenkiezer, links het menu en bovenaan zoeken, datum, meldingen en help"></a>
+<figcaption>Rooster, Overzicht.</figcaption>
+</figure>
+<ul>
+<li><strong>Linksboven</strong>, naast RISE, kies je het onderdeel, zoals Rooster of Regiekamer.</li>
+<li><strong>Links</strong> staan de pagina's van dat onderdeel.</li>
+<li><strong>Bovenaan</strong> vind je <strong>Zoek een examen, groep, netwerk of plek</strong>, de datum en tijd, de meldingen, het vraagteken (deze handleiding), <strong>English</strong>, <strong>Donker thema</strong> en de gebruiker.</li>
+<li>De demo begint op donderdag 31 december 2026. De voorbeeldexamens zijn van 11 tot en met 15 januari 2027.</li>
+<li>Klik op de datum om een ander moment te bekijken. Met <strong>Terug naar nu</strong> ga je terug. Onderaan sommige pagina's staan <strong>Voorbeeldmomenten</strong> die je met één klik op een bijzonder moment zetten.</li>
+</ul>
+
+<h2 id="onderdelen">De onderdelen</h2>
+<div class="tabel">
+<table>
+<thead><tr><th>Onderdeel</th><th>Pagina's</th><th>Voor wie</th></tr></thead>
+<tbody>
+<tr><td><a href="examen-plannen.html">Rooster</a></td><td>Overzicht, Week, Nieuw examen, Importeren, Voorzieningen</td><td>Toetscoördinator, examenleider, studentbegeleider, examinator, platformbeheerder</td></tr>
+<tr><td><a href="examendag.html">Regiekamer</a></td><td>Nu, Examenzaal, Besluit, Zoeken, Toezicht, Groot scherm, Mobiel overzicht, Examenmap</td><td>Examenregisseur, examenleider, surveillant, servicedesk, platformbeheerder</td></tr>
+<tr><td><a href="capaciteit-en-profielen.html#capaciteit">Capaciteit</a></td><td>Agenda, Netwerken, Limieten</td><td>Platformbeheerder, toetscoördinator, netwerkteam</td></tr>
+<tr><td><a href="capaciteit-en-profielen.html#profielen">Profielen</a></td><td>Examenprofielen, Apps, Imageversies, Aanvragen, Testsessie</td><td>Applicatiebeheerder, examinator, security en privacy, platformbeheerder</td></tr>
+<tr><td><a href="rapportage-en-beheer.html#rapportage">Rapportage</a></td><td>Rapporten, Kosten, Opruimverslagen, Leren, Logboek</td><td>Platformbeheerder, examencommissie, security en privacy, toetscoördinator</td></tr>
+<tr><td><a href="rapportage-en-beheer.html#beheer">Beheer</a></td><td>Inrichten, Rollen en instellingen, Taal en weergave, Koppelingen, Systeemstatus</td><td>Platformbeheerder, security en privacy</td></tr>
+<tr><td><a href="examendag.html#mijn-examen">Mijn examen</a></td><td>Mijn examen</td><td>Student, platformbeheerder</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 id="rollen">Rollen</h2>
+<p>Je ziet alleen de onderdelen die bij je rol horen, en alleen de knoppen die je mag gebruiken. De examencommissie heeft voor de rapportage ook een leesrol nodig.</p>
+<div class="tabel">
+<table>
+<thead><tr><th>Rol</th><th>Wat je mag</th></tr></thead>
+<tbody>
+<tr><td>Toetscoördinator</td><td>Examens plannen, wijzigen en annuleren; voorzieningen invoeren.</td></tr>
+<tr><td>Examenleider</td><td>Examens plannen; tijdens het examen besluiten nemen, plekken vervangen en tijd verlengen.</td></tr>
+<tr><td>Examenregisseur</td><td>Examens live volgen, plekken zoeken en vervangen, tijd verlengen, besluiten nemen.</td></tr>
+<tr><td>Surveillant</td><td>De stand van de eigen groep bekijken en hulp vragen.</td></tr>
+<tr><td>Servicedesk</td><td>Plekken zoeken en vervangen, namen tonen (met een reden), verlenging voorstellen.</td></tr>
+<tr><td>Studentbegeleider</td><td>Voorzieningen invoeren, zoals extra tijd.</td></tr>
+<tr><td>Examinator</td><td>Testsessies doen, images goedkeuren, licentieaantallen opgeven.</td></tr>
+<tr><td>Applicatiebeheerder</td><td>Imageversies en apps aanvragen, testen, goedkeuren en intrekken.</td></tr>
+<tr><td>Platformbeheerder</td><td>Netwerken vrijgeven, instellingen en koppelingen bekijken, Entra-apparaten opruimen. Keurt niets goed.</td></tr>
+<tr><td>Security en privacy</td><td>Instellingen, leesrollen, privacyverzoeken en woordkeuze beheren; goedkeuren; het logboek lezen.</td></tr>
+<tr><td>Examencommissie</td><td>Rapport en opruimverslagen lezen.</td></tr>
+<tr><td>Netwerkteam</td><td>Netwerken en capaciteit bekijken.</td></tr>
+<tr><td>Student</td><td>Mijn examen.</td></tr>
+</tbody>
+</table>
+</div>
+<p>In de opzet wijs je rollen toe in Microsoft Entra ID. Omdat aanmelden nog niet is gebouwd, stel je de rollen van de testgebruiker nu zo in:</p>
+<ul>
+<li><strong>Op je eigen computer:</strong> de lijst <code>Dev:Rollen</code> in <code>src\Rise.App.Host.Dev\appsettings.json</code>.</li>
+<li><strong>Online:</strong> de instelling <code>Demo__Rollen</code> op de Static Web App, met komma's tussen de rollen. <code>-</code> betekent geen rol.</li>
+</ul>
+<p>Namen die je hier kunt gebruiken: <code>Toetscoordinator</code>, <code>Examenleider</code>, <code>Examenregisseur</code>, <code>Surveillant</code>, <code>Servicedesk</code>, <code>Studentbegeleider</code>, <code>Examinator</code>, <code>ApplicatieBeheerder</code>, <code>Platformbeheerder</code>, <code>SecurityPrivacy</code>, <code>Commissie</code>, <code>Netwerkteam</code> en <code>Student</code>. Stel je niets in, dan ben je Platformbeheerder, ApplicatieBeheerder, SecurityPrivacy en Examinator. Zo zie je alle onderdelen.</p>
+
+<h2 id="proberen">Zelf proberen</h2>
+<ol>
+<li>Kies <strong>Rooster</strong> → <strong>Nieuw examen</strong>, vul de stappen in, kies <strong>Opslaan als concept</strong> en daarna op de pagina van het examen <strong>Publiceren</strong>. Zie <a href="examen-plannen.html#nieuw">Een examen plannen</a>.</li>
+<li>Open op het overzicht het examen <strong>Wiskunde B</strong> en bekijk <strong>Wat kun je doen?</strong></li>
+<li>Kies in de Regiekamer het voorbeeldmoment <strong>Veel pc's vallen uit · di 12 jan 08:41</strong> en bekijk het <a href="examendag.html#besluit">besluit</a>.</li>
+<li>Kies in de Regiekamer <strong>MATLAB start niet · do 14 jan 09:21</strong>.</li>
+<li>Kies bij Rapportage → <strong>Opruimverslagen</strong> het voorbeeldmoment <strong>Opruimverslag direct na het examen · do 14 jan 13:21</strong>.</li>
+<li>Kies bij <strong>Mijn examen</strong> het voorbeeldmoment <strong>Pc staat klaar · do 14 jan 08:52</strong>.</li>
+</ol>
+
+<h2 id="nog-niet">Wat er nog niet is</h2>
+<ul>
+<li>Aanmelden met Microsoft Entra ID.</li>
+<li>De koppeling tussen de app en de engine, die de pc's in Azure maakt.</li>
+<li>Opslag van wat je invoert. Na een herstart is het weg.</li>
+<li>Het bouwen van een nieuwe imageversie vanuit de app.</li>
+<li>Het echte verwijderen van Entra-apparaten. De knop doet in de demo niets in Entra ID.</li>
+<li>Echte cijfers: de kansen, kosten en capaciteit zijn voorbeeldgegevens.</li>
+</ul>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 31 december 2026.</p>
+</footer>
+</body>
+</html>

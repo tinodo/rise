@@ -6,6 +6,17 @@
     </summary>
     <div class="rise-uitklap__inhoud">
         <h2>@T["Shell_Hulp"]</h2>
-        <p>@T["Shell_Hulp_Zoeken"]</p>
+        @if (!BijStudent)
+        {
+            <p>@T["Shell_Hulp_Zoeken"]</p>
+        }
+
+        <p><a href="@Handleiding" target="_blank" rel="noopener noreferrer">@T["Shell_Hulp_Handleiding"]</a></p>
     </div>
 </details>
+
+@code {
+    private bool BijStudent => Paden.AppVan(Navigatie.ToBaseRelativePath(Navigatie.Uri)) == RiseApp.MijnExamen;
+
+    private string Handleiding => "https://tinodo.github.io/rise/handleiding/" + (BijStudent ? "examendag.html#mijn-examen" : string.Empty);
+}

@@ -67,6 +67,17 @@ public sealed class RoosterEindpuntenTests
     }
 
     [TestMethod]
+    public async Task Een_examen_waaraan_niets_veranderde_houdt_precies_zijn_kans()
+    {
+        var api = Maak();
+
+        var examen = await Ok<ExamenDetailDto>(api, Lees("/api/rooster/examen/e-natuurkunde-2"));
+
+        Assert.AreEqual(0.995, examen.Kaart.Verwachting.Kans);
+        Assert.AreEqual(StatusTaal.OpDoel, examen.Kaart.Verwachting.Status);
+    }
+
+    [TestMethod]
     public async Task Een_opdracht_zonder_de_eigen_kop_wordt_niet_uitgevoerd()
     {
         var api = Maak();
@@ -139,5 +150,23 @@ public sealed class RoosterEindpuntenTests
         var nieuw = week.Examens.Single();
         Assert.AreEqual("Proefexamen", nieuw.Naam);
         Assert.AreEqual(ExamenFase.Concept, nieuw.Fase);
+    }
+
+    [TestMethod]
+    public async Task Publiceren_zet_een_concept_in_de_planning_en_daarna_kan_het_niet_nog_eens()
+    {
+        var api = Maak();
+        const string tekst = "Examen\tDatum\tStart\tDuur\tAantal\tProfiel\n"
+            + "Proefexamen\t20-01-2027\t09:00\t2:00\t40\tBasis Windows 11\n";
+        await Ok<UitkomstDto>(api, Stuur("/api/rooster/import", new ImportOpdrachtDto(tekst, false)));
+        var concept = (await Ok<RoosterOverzichtDto>(api, Lees("/api/rooster", query: ("week", "3")))).Examens.Single();
+        var publiceren = Stuur("/api/rooster/actie", new RoosterActieDto(ActieSoort.Publiceren, concept.Id), Rollen.Examenleider);
+
+        await Ok<UitkomstDto>(api, publiceren);
+        var daarna = await Ok<ExamenDetailDto>(api, Lees($"/api/rooster/examen/{concept.Id}"));
+        var nogEens = await api.VerwerkAsync(publiceren, CancellationToken.None);
+
+        Assert.AreNotEqual(ExamenFase.Concept, daarna.Kaart.Fase);
+        Assert.AreEqual(409, nogEens.Status);
     }
 }

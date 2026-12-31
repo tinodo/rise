@@ -69,7 +69,8 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
 
         var oorspronkelijk = Voorbeeldinstelling.Examens.First(e => e.Id == examen.Id);
         var uitgangspunt = Capaciteitsmodel.Kans(Druk(oorspronkelijk, Voorbeeldinstelling.Examens), Aanbod(gpu), gpu);
-        return Math.Clamp(basis + model - uitgangspunt, 0.5, 0.999);
+        // De haakjes zijn nodig: zonder verandering moet hier exact de basis uitkomen, anders valt 99,5 % net onder het doel.
+        return Math.Clamp(basis + (model - uitgangspunt), 0.5, 0.999);
     }
 
     public IReadOnlyList<FeedVoorwaarde> Voorwaarden(Examen examen, IReadOnlyList<Examen>? wereld = null)

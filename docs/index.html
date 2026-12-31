@@ -11,6 +11,7 @@
 <a class="brand" href="index.html">RISE</a>
 <nav aria-label="Hoofdmenu">
 <a href="index.html" aria-current="page">Start</a>
+<a href="handleiding/index.html">Handleiding</a>
 <a href="probleem.html">Probleem en doel</a>
 <a href="werking.html">Hoe het werkt</a>
 <a href="keuzes.html">Keuzes</a>
@@ -30,13 +31,15 @@
 <h2>Kort antwoord</h2>
 <ul>
 <li>Het belangrijkste doel van RISE is dat een gepland examen op het afgesproken tijdstip kan plaatsvinden. Dat geldt ook als Azure in de gekozen regio onvoldoende capaciteit voor de gekozen VM-size heeft. Daarvoor moet er voor elke student een werkende VM klaarstaan.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
-<li>Wat er nu is: een ontwerp van de engine (de basis van RISE), code voor de eerste onderdelen van de engine en een aantal kleine proeven. De engine moet de VM's voor een examen klaarzetten, controleren en daarna opruimen. Er is nog geen werkend product.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup><sup class="ref"><a href="#b-meting">[meting]</a></sup><sup class="ref"><a href="#b-code">[code]</a></sup></li>
-<li>Wat nog moet komen: de rest van het platform, zoals een applicatie voor het beheer van examens. Het ontwerp van de engine laat daar ruimte voor: de applicatie geeft opdrachten via een queue, zonder dat de engine verandert.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Wat er nu is: een ontwerp van de engine (de basis van RISE), code voor de eerste onderdelen van de engine, een aantal kleine proeven en de applicatie voor het beheer van examens, die op voorbeeldgegevens draait. De engine moet de VM's voor een examen klaarzetten, controleren en daarna opruimen. Er is nog geen werkend product.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup><sup class="ref"><a href="#b-meting">[meting]</a></sup><sup class="ref"><a href="#b-code">[code]</a></sup></li>
+<li>Wat nog moet komen: aanmelden met het account van de instelling, de koppeling tussen de applicatie en de engine, het opslaan van gegevens en het echte verwijderen van Entra-apparaten. De applicatie geeft opdrachten aan de engine via een queue, zonder dat de engine verandert.<sup class="ref"><a href="#b-ontwerp">[ontwerp]</a></sup></li>
+<li>Hoe je de applicatie start en gebruikt, staat in de <a href="handleiding/index.html">Handleiding</a>.</li>
 </ul>
 </div>
 
 <h2 id="beginnen">Waar je kunt beginnen</h2>
 <ul>
+<li><a href="handleiding/index.html">Handleiding</a>: de applicatie starten en gebruiken, met schermafbeeldingen: examens plannen, de examendag, rapportage en beheer.</li>
 <li><a href="probleem.html">Probleem en doel</a>: waarom een examen kan mislukken door gebrek aan capaciteit en wat RISE daaraan doet.</li>
 <li><a href="werking.html">Hoe het werkt</a>: de stappen van een examen, van opdracht tot opruimen.</li>
 <li><a href="keuzes.html">Keuzes</a>: welke Azure-diensten zijn gekozen, welke alternatieven zijn afgevallen en waarom.</li>
@@ -60,6 +63,7 @@
 <h2 id="status">Stand van het project</h2>
 <p>Er is een technisch ontwerp van de engine. Een aantal onderdelen is in kleine proeven getest, soms in Azure en soms in een computermodel. De proeven lieten ook punten zien waarop het ontwerp nog niet klopt of nog niet getest is. Zo lukte het uitrollen van de code in een proef alleen met een connection string en ingeschakelde account keys. Met een identiteit gaf het een 403-fout. In een vervolgproef lukte het uitrollen ook zonder sleutels, maar alleen met een extra eigenschap in de roltoewijzing voor identiteiten uit een andere tenant. Die proef gebruikte het pakket als <code>config-zip</code> en niet de knop Deploy to Azure. Het computermodel van de failover liet ook fouten zien. Zie <a href="metingen.html">Metingen</a> en <a href="installeren.html">Installeren</a>.<sup class="ref"><a href="#b-meting">[meting]</a></sup></p>
 <p>De engine is nog niet af. De repository van RISE bevat code voor de eerste onderdelen van de engine.<sup class="ref"><a href="#b-code">[code]</a></sup> In een kleine proef op echte Azure zette de engine alle gevraagde sessiehosts klaar (zie <a href="metingen.html#engine">Metingen</a>).<sup class="ref"><a href="#b-meting">[meting]</a></sup></p>
+<p>De applicatie voor het beheer van examens werkt met voorbeeldgegevens: examens plannen en publiceren, de regiekamer op de examendag, capaciteit, profielen, rapportage, beheer en Mijn examen. Er wordt niets in Azure gemaakt en wat je invoert, is na een herstart weg. Zie de <a href="handleiding/index.html">Handleiding</a>.<sup class="ref"><a href="#b-code">[code]</a></sup></p>
 <p>Het examenimage is in Azure gebouwd: de versies 2026.12.10 tot en met 2026.12.18, en vanaf 2026.12.12 is elke versie op een verse VM volledig getest, ook met een aanval als student. In de gallery staan nu nog 2026.12.17 en .18. Een echte studentaanmelding in AVD is niet gemeten. Zie <a href="image/index.html">Examenimage</a>.</p>
 
 <h2 id="bronnen">Bronnen</h2>
@@ -73,12 +77,12 @@
 <ul class="bronnen">
 <li id="b-ontwerp">Visie en ontwerp van RISE (projectdocumenten): <span>de naam</span>, <span>het platform</span>, <span>de examenomgevingen</span>, <span>het belangrijkste doel</span> en <span>de rest van het platform</span>.</li>
 <li id="b-meting">Meetresultaten van de proeven: <span>het uitrollen van de code</span>, <span>de vervolgproef met de extra eigenschap</span> en <span>de failover in een computermodel</span>.</li>
-<li id="b-code">Stand van de code (projectdocument): <span>de eerste onderdelen van de engine</span>.</li>
+<li id="b-code">Stand van de code (projectdocument): <span>de eerste onderdelen van de engine</span> en <span>de applicatie op voorbeeldgegevens</span>.</li>
 </ul>
 </main>
 
 <footer>
-<p>Laatst bijgewerkt op 20 december 2026.</p>
+<p>Laatst bijgewerkt op 31 december 2026.</p>
 </footer>
 </body>
 </html>

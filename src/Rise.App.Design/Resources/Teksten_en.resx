@@ -163,6 +163,7 @@
   <data name="Shell_Meldingen_Geen" xml:space="preserve"><value>There are no notifications.</value></data>
   <data name="Shell_Hulp" xml:space="preserve"><value>Help</value></data>
   <data name="Shell_Hulp_Zoeken" xml:space="preserve"><value>Search by exam, group, network or seat code.</value></data>
+  <data name="Shell_Hulp_Handleiding" xml:space="preserve"><value>User manual (in Dutch)</value></data>
   <data name="Shell_Tijd_Gekozen" xml:space="preserve"><value>Chosen moment</value></data>
   <data name="Shell_Tijd_Moment" xml:space="preserve"><value>Moment to view</value></data>
   <data name="Shell_Tijd_Terug" xml:space="preserve"><value>Back to now</value></data>
@@ -307,7 +308,7 @@
   <data name="Nieuw_Onvolledig" xml:space="preserve"><value>Complete the previous steps first to see the chance.</value></data>
   <data name="Nieuw_Voorzieningen_Uitleg" xml:space="preserve"><value>Add extra time and tools per group under Accommodations, after the exam is published.</value></data>
   <data name="Nieuw_Moment" xml:space="preserve"><value>{0}, {1} to {2}</value></data>
-  <data name="Nieuw_Concept_Uitleg" xml:space="preserve"><value>Save as a draft. Nothing is planned or created yet.</value></data>
+  <data name="Nieuw_Concept_Uitleg" xml:space="preserve"><value>Save as a draft. Then publish it on the exam page.</value></data>
   <data name="Nieuw_Ontbreekt" xml:space="preserve"><value>Still needed: {0}.</value></data>
   <data name="Ontbreekt_Naam" xml:space="preserve"><value>a name</value></data>
   <data name="Ontbreekt_Datum" xml:space="preserve"><value>a date</value></data>
@@ -536,6 +537,7 @@
   <data name="ActieSoort_Annuleren" xml:space="preserve"><value>Cancel exam</value></data>
   <data name="ActieSoort_WatKanIk" xml:space="preserve"><value>What can I do?</value></data>
   <data name="ActieSoort_StelStartVoor" xml:space="preserve"><value>Propose this start time</value></data>
+  <data name="ActieSoort_Publiceren" xml:space="preserve"><value>Publish</value></data>
   <data name="ZoekSoort_Examen" xml:space="preserve"><value>Exam</value></data>
   <data name="ZoekSoort_Groep" xml:space="preserve"><value>Group</value></data>
   <data name="ZoekSoort_Netwerk" xml:space="preserve"><value>Network</value></data>
@@ -642,6 +644,7 @@
   <data name="BerichtSoort_LogGeannuleerd" xml:space="preserve"><value>Exam cancelled</value></data>
   <data name="BerichtSoort_LogConcept" xml:space="preserve"><value>Draft saved</value></data>
   <data name="BerichtSoort_LogVoorziening" xml:space="preserve"><value>Accommodation recorded for {0} seats</value></data>
+  <data name="BerichtSoort_LogGepubliceerd" xml:space="preserve"><value>Published</value></data>
 
   <!-- Messages: result of a command -->
   <data name="BerichtSoort_GedaanNetwerkAangevraagd" xml:space="preserve"><value>Network requested. Once it is designated, RISE can test it.</value></data>
@@ -653,6 +656,7 @@
   <data name="BerichtSoort_GedaanConcept" xml:space="preserve"><value>Saved as a draft. Nothing has been published.</value></data>
   <data name="BerichtSoort_GedaanGeimporteerd" xml:space="preserve"><value>Imported as drafts: {0}.</value></data>
   <data name="BerichtSoort_GedaanVoorziening" xml:space="preserve"><value>Accommodation recorded. The group ends at {0}.</value></data>
+  <data name="BerichtSoort_GedaanGepubliceerd" xml:space="preserve"><value>The exam has been published.</value></data>
   <data name="BerichtSoort_GedaanNetwerkAangewezen" xml:space="preserve"><value>Network {0} is designated. It counts after a successful network test.</value></data>
   <data name="BerichtSoort_GedaanNetwerkverzoek" xml:space="preserve"><value>Network request {0} has been created. Copy it and send it to your network team.</value></data>
 
@@ -674,6 +678,7 @@
   <data name="BerichtSoort_RegelNetwerkTeKlein" xml:space="preserve"><value>This network is too small for exams. Choose a subnet with more free addresses.</value></data>
   <data name="BerichtSoort_RegelImportFouten" xml:space="preserve"><value>Some rows have an error. Fix them or import only the rows without errors.</value></data>
   <data name="BerichtSoort_RegelImportLeeg" xml:space="preserve"><value>There is no row to import.</value></data>
+  <data name="BerichtSoort_RegelGeenConcept" xml:space="preserve"><value>Only a draft can be published.</value></data>
 
   <!-- Messages: import -->
   <data name="BerichtSoort_ImportOk" xml:space="preserve"><value>ready to import</value></data>

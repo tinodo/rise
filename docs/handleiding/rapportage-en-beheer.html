@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RISE – handleiding: rapportage en beheer</title>
+<link rel="stylesheet" href="../stijl.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+<a class="brand" href="../index.html">RISE</a>
+<nav aria-label="Hoofdmenu">
+<a href="../index.html">Start</a>
+<a href="index.html" aria-current="page">Handleiding</a>
+<a href="../probleem.html">Probleem en doel</a>
+<a href="../werking.html">Hoe het werkt</a>
+<a href="../keuzes.html">Keuzes</a>
+<a href="../kosten.html">Kosten</a>
+<a href="../metingen.html">Metingen</a>
+<a href="../installeren.html">Installeren</a>
+<a href="../image/index.html">Examenimage</a>
+<a href="../begrippen.html">Begrippen</a>
+</nav>
+</div></header>
+
+<main class="wrap">
+<ul class="hoofdstukken">
+<li><a href="index.html">Overzicht</a></li>
+<li><a href="examen-plannen.html">Een examen plannen</a></li>
+<li><a href="capaciteit-en-profielen.html">Capaciteit en profielen</a></li>
+<li><a href="examendag.html">Examendag</a></li>
+<li><a href="rapportage-en-beheer.html" aria-current="page">Rapportage en beheer</a></li>
+</ul>
+
+<h1>Rapportage en beheer</h1>
+<p class="lead">Na het examen zie je bij <strong>Rapportage</strong> wat er is gebeurd, wat het heeft gekost en wat er is opgeruimd. Bij <strong>Beheer</strong> richt je RISE in.</p>
+
+<h2 id="rapportage">Rapportage</h2>
+<p>Voor de platformbeheerder, examencommissie, security en privacy en toetscoördinator. Kosten en <strong>Leren</strong> zijn niet voor de examencommissie. Het logboek is alleen voor security en privacy en de platformbeheerder.</p>
+
+<h3 id="rapporten">Rapporten</h3>
+<p>Het <strong>Examenrapport</strong> voor de examencommissie toont de afgeronde examens, hoeveel pc's op tijd klaar waren, de plekken met een voorziening en de opruimverslagen. Met <strong>Afdrukken</strong> maak je papier of een PDF. Volgens het ontwerp krijgt de commissie het rapport ook elk kwartaal per mail; de demo verstuurt niets.</p>
+
+<h3 id="opruimverslagen">Opruimverslagen</h3>
+<p>Per examen zie je wat er is verwijderd en gecontroleerd, wat is mislukt en wat nog openstaat. Er kunnen apparaten in Microsoft Entra ID achterblijven, omdat het verwijderen van een VM het apparaat niet weghaalt.</p>
+<figure>
+<a href="img/opruimverslagen.jpg"><img src="img/opruimverslagen.jpg" width="1280" height="860" loading="lazy" alt="Opruimverslagen per examen, met bij een examen een waarschuwing over apparaten in Entra"></a>
+<figcaption>Opruimverslagen.</figcaption>
+</figure>
+<p>De platformbeheerder of security en privacy ruimt die apparaten op:</p>
+<ol>
+<li>Open het examen en kies <strong>Entra-apparaten opruimen</strong>.</li>
+<li>Bevestig met <strong>Ja, verwijder … apparaten</strong>. Je verwijdert ze met je eigen rechten in Entra ID; RISE zelf heeft daar geen rechten voor.</li>
+</ol>
+<div class="let-op">
+<p>In de demo gebeurt er niets in Entra ID. Het echte verwijderen is ontworpen maar nog niet gebouwd. Je hebt daar dan een rol in Entra ID voor nodig die apparaten mag verwijderen, zoals <strong>Cloud Device Administrator</strong>.</p>
+</div>
+
+<h3 id="kosten">Kosten</h3>
+<p>De kosten per examen, per faculteit of per maand. Je ziet de schatting vooraf, de schatting achteraf en de werkelijke kosten uit Azure Cost Management. De werkelijke kosten lopen ongeveer 2 dagen achter. Komt een examen boven het maximale budget, dan zie je een waarschuwing. De schattingen gebruiken de standaardprijzen van Azure. Het scherm toont ook de vaste kosten van RISE zonder examens; in de demo is dat een voorbeeldbedrag van € 6,50 per maand. De raming voor de engine staat bij <a href="../kosten.html">Kosten</a>.</p>
+<figure>
+<a href="img/kosten.jpg"><img src="img/kosten.jpg" width="1280" height="860" loading="lazy" alt="Kosten per examen met schatting en werkelijke kosten en een waarschuwing over het budget"></a>
+<figcaption>Kosten.</figcaption>
+</figure>
+
+<h3 id="leren">Leren</h3>
+<p>Hier zie je of de kansen die RISE vooraf gaf, achteraf klopten en hoe vaak het maken van een pc in één keer lukte. Tot er 30 examens en 1000 pogingen zijn, blijft het een schatting.</p>
+
+<h3 id="logboek">Logboek</h3>
+<p>Alles wat in RISE is gedaan, met medewerkercode en tijd. Je filtert op <strong>Alles</strong>, <strong>Examen</strong>, <strong>Regiekamer</strong>, <strong>Profielen</strong>, <strong>Beheer</strong> of <strong>Opruimen</strong> en op medewerkercode. Met <strong>Afdrukken</strong> of <strong>Bestand (JSON)</strong> neem je het mee. Het logboek wordt 90 dagen bewaard.</p>
+
+<h2 id="beheer">Beheer</h2>
+<p>Voor de platformbeheerder en security en privacy. Instellingen wijzigt alleen security en privacy.</p>
+
+<h3 id="inrichten">Inrichten</h3>
+<p>In zes stappen maak je RISE klaar: <strong>Verbinden</strong>, <strong>Rechten geven</strong>, <strong>Inventariseren</strong>, <strong>Netwerken vrijgeven</strong>, <strong>Voorbeeldplan</strong> (20 plekken) en <strong>Proefdraaien</strong> (twee testpc's per netwerk). Bij <strong>Vóór het eerste examen</strong> staat wat er nog nodig is: toestemming van de beheerder, rollen, vrijgegeven netwerken, privacyafspraken, een dienstrooster voor besluiten en meldingen in Teams.</p>
+<figure>
+<a href="img/inrichten.jpg"><img src="img/inrichten.jpg" width="1280" height="860" loading="lazy" alt="Inrichten met zes stappen en de lijst van wat er voor het eerste examen nodig is"></a>
+<figcaption>Inrichten.</figcaption>
+</figure>
+
+<h3 id="rollen">Rollen en instellingen</h3>
+<p>Hier staan de grenzen waarbinnen RISE werkt:</p>
+<ul>
+<li>de laagste gewenste zekerheid, het maximale budget per examen en de standaardreserve;</li>
+<li>hoe lang logboek en namen worden bewaard;</li>
+<li>waarop je een student zoekt (studentnummer, aanmeldnaam, medewerker-ID of niet);</li>
+<li>wanneer de rapportmail wordt verstuurd en hoeveel RISE zelf doet.</li>
+</ul>
+<p>Elke wijziging komt met je medewerkercode en de tijd in het logboek. Hier geef je ook een <strong>leesrol</strong> per faculteit en periode, met een einddatum, en behandel je <strong>privacyverzoeken</strong> (inzage, wissen of correctie). Beantwoord een verzoek binnen een maand.</p>
+<figure>
+<a href="img/rollen.jpg"><img src="img/rollen.jpg" width="1280" height="860" loading="lazy" alt="Rollen en instellingen met grenzen, leesrollen en privacyverzoeken"></a>
+<figcaption>Rollen en instellingen.</figcaption>
+</figure>
+
+<h3 id="weergave">Taal en weergave</h3>
+<p>De standaardtaal (Nederlands of Engels) en de woorden die je instelling gebruikt: Groep, Zaal of Klas, en Plek, Stoel of Werkplek.</p>
+
+<h3 id="koppelingen">Koppelingen en systeemstatus</h3>
+<p><strong>Koppelingen</strong> toont de status van het toetssysteem, Teams, het aanmeldsysteem, Azure Resource Graph, de Azure-limieten, Azure Cost Management en de rapportmail, met het laatste signaal.</p>
+<p><strong>Systeemstatus</strong> laat zien of RISE draait. Zonder examens staat RISE uit en start het op tijd voor de volgende opbouw. Valt RISE uit, dan ga je met <strong>Examenmap openen</strong> verder.</p>
+<figure>
+<a href="img/systeemstatus.jpg"><img src="img/systeemstatus.jpg" width="1280" height="860" loading="lazy" alt="Systeemstatus met de volgende start van RISE en de link naar de examenmap"></a>
+<figcaption>Systeemstatus.</figcaption>
+</figure>
+</main>
+
+<footer>
+<p>Laatst bijgewerkt op 31 december 2026.</p>
+</footer>
+</body>
+</html>
