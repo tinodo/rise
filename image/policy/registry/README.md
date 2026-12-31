@@ -24,7 +24,7 @@ De websitelijst en de startpagina van Edge staan niet in `edge.json`. Ze komen u
 - `nonadmin` wordt de `Registry.pol` van de laag voor niet-beheerders (S-1-5-32-545). De sleutels staan onder HKCU en gelden alleen voor studenten.
 - Edge-beleid staat op machineniveau (besluit 9 en 17).
 - De RISE-shell staat alleen per gebruiker (`nonadmin`), als waarde `Shell` van het beleid 'Custom User Interface' (in-box `WinLogon.admx`). Beheerders houden Verkenner.
-- 'Start a program on connection' (TS `InitialProgram`) is niet gebruikt: op Windows 11 voert Windows het niet uit. Bij de eerste aanmelding in AVD startte Verkenner, die AppLocker voor studenten weigert, en bleef de aanmelding op 'Welkom' staan [GEMETEN 31 december 2026].
+- 'Start a program on connection' (TS `InitialProgram`) is niet gebruikt, niet per gebruiker (`TS_START_PROGRAM_1`) en niet per computer (`TS_START_PROGRAM_2`, die ook voor beheerders zou gelden): bij de eerste aanmelding in AVD voerde Windows 11 het niet uit. Verkenner startte, AppLocker weigert die voor studenten, en de aanmelding bleef op 'Welkom' staan [GEMETEN 31 december 2026].
 
 ## Bewijsstatus in de notes
 
