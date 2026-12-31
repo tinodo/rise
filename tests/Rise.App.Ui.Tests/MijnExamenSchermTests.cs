@@ -50,6 +50,32 @@ public sealed class MijnExamenSchermTests : UiTestBasis
         Assert.AreEqual(0, Schil().FindAll("[role=search], .rise-meldingen").Count);
     }
 
+    [TestMethod]
+    public void De_kop_toont_wie_er_is_ingelogd_met_uitloggen()
+    {
+        this.VoegDemoToe(new TestTijd(Nu), Rollen.Platformbeheerder);
+        Services.AddSingleton(DemoDiensten.Aanmelding(
+            """{"clientPrincipal":{"userDetails":"sam.devries","claims":[{"typ":"name","val":"Sam de Vries"}]}}"""));
+
+        var schil = Schil();
+
+        schil.WaitForAssertion(() => Assert.AreEqual("Sam de Vries", schil.Find(".rise-account fluent-avatar").GetAttribute("name")));
+        var uitloggen = schil.Find(".rise-account a");
+        Assert.AreEqual("/.auth/logout?post_logout_redirect_uri=/uitgelogd.html", uitloggen.GetAttribute("href"));
+        Assert.AreEqual("_top", uitloggen.GetAttribute("target"));
+    }
+
+    [TestMethod]
+    public void Zonder_login_staat_er_geen_letter_in_de_kop()
+    {
+        this.VoegDemoToe(new TestTijd(Nu), Rollen.Platformbeheerder);
+
+        var schil = Schil();
+
+        Assert.IsNull(schil.Find("fluent-avatar").GetAttribute("name"));
+        Assert.AreEqual(0, schil.FindAll(".rise-account").Count);
+    }
+
     // De schil kent de gebruiker pas als de avatar er staat.
     private IRenderedComponent<MainLayout> Schil()
     {

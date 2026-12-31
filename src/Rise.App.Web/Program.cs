@@ -19,6 +19,7 @@ builder.Services.AddScoped<IRiseClient, RiseClient>();
 builder.Services.AddScoped<Tijdkeuze>();
 builder.Services.AddScoped<IRiseGegevens, RiseGegevens>();
 builder.Services.AddScoped<GebruikerInfo>();
+builder.Services.AddScoped<Aanmelding>();
 
 var host = builder.Build();
 

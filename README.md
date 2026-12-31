@@ -97,7 +97,7 @@ De workflow `app-demo.yml` (handmatig, alleen op `main`) zet de app op voorbeeld
 Wat anders is dan op de ontwikkelmachine:
 
 - De voorbeeldgegevens staan in het geheugen van de functions. Een koude start of een tweede instantie begint opnieuw, dus wat je in de demo verandert kan verdwijnen.
-- Iedereen is dezelfde voorbeeldgebruiker. De app-instellingen `Demo__Rollen` (standaard `Platformbeheerder,ApplicatieBeheerder,SecurityPrivacy,Examinator`; `-` is geen rol) en `Api__TijdreizenToegestaan` (standaard aan) stel je in de portal in.
+- Iedereen is dezelfde voorbeeldgebruiker: de kop toont wie er is ingelogd (met uitloggen), maar rollen en gegevens hangen daar niet van af. De app-instellingen `Demo__Rollen` (standaard `Platformbeheerder,ApplicatieBeheerder,SecurityPrivacy,Examinator`; `-` is geen rol) en `Api__TijdreizenToegestaan` (standaard aan) stel je in de portal in.
 - Het ontwerp van de app gaat uit van Flex Consumption met zone-redundantie. Voor de demo zijn het de gratis meegeleverde functions; de API zelf blijft dezelfde C#.
 
 ## Eisen in plaats van maten

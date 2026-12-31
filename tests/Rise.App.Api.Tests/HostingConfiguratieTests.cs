@@ -46,6 +46,10 @@ public sealed class HostingConfiguratieTests
         var routes = entra.GetProperty("routes").EnumerateArray().ToDictionary(r => r.GetProperty("route").GetString()!);
         Assert.AreEqual(404, routes["/.auth/login/github"].GetProperty("statusCode").GetInt32());
         Assert.AreEqual("authenticated", routes["/*"].GetProperty("allowedRoles").EnumerateArray().Single().GetString());
+        // De eerste passende route telt: de uitlogpagina moet vóór /* staan, anders logt Entra je meteen weer in.
+        var volgorde = entra.GetProperty("routes").EnumerateArray().Select(r => r.GetProperty("route").GetString()).ToList();
+        Assert.IsTrue(volgorde.IndexOf("/uitgelogd.html") < volgorde.IndexOf("/*"));
+        CollectionAssert.Contains(routes["/uitgelogd.html"].GetProperty("allowedRoles").EnumerateArray().Select(r => r.GetString()).ToList(), "anonymous");
         StringAssert.StartsWith(entra.GetProperty("responseOverrides").GetProperty("401").GetProperty("redirect").GetString(), "/.auth/login/aad");
         Assert.IsFalse(openbaar.TryGetProperty("routes", out _));
     }

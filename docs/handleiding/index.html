@@ -40,7 +40,7 @@
 <ul>
 <li>Er wordt niets in Azure gemaakt of verwijderd. Ook <strong>Publiceren</strong> maakt geen pc's.</li>
 <li>Wat je invoert, ben je kwijt zodra de app opnieuw start.</li>
-<li>De app herkent je nog niet. Iedereen is dezelfde testgebruiker, ook na het inloggen op de online demo.</li>
+<li>Op de online demo staan rechtsboven je initialen. Klik erop voor je naam en <strong>Uitloggen</strong>. De rollen komen nog niet van je eigen account: iedereen krijgt de rollen en gegevens van dezelfde testgebruiker.</li>
 </ul>
 </div>
 
@@ -71,7 +71,7 @@ dotnet run --project src\Rise.App.Host.Dev</code></pre>
 <ul>
 <li><strong>Linksboven</strong>, naast RISE, kies je het onderdeel, zoals Rooster of Regiekamer.</li>
 <li><strong>Links</strong> staan de pagina's van dat onderdeel.</li>
-<li><strong>Bovenaan</strong> vind je <strong>Zoek een examen, groep, netwerk of plek</strong>, de datum en tijd, de meldingen, het vraagteken (deze handleiding), <strong>English</strong>, <strong>Donker thema</strong> en de gebruiker.</li>
+<li><strong>Bovenaan</strong> vind je <strong>Zoek een examen, groep, netwerk of plek</strong>, de datum en tijd, de meldingen, het vraagteken (deze handleiding), <strong>English</strong>, <strong>Donker thema</strong> en, op de online demo, je initialen met je naam en <strong>Uitloggen</strong> erachter.</li>
 <li>De demo begint op donderdag 31 december 2026. De voorbeeldexamens zijn van 11 tot en met 15 januari 2027.</li>
 <li>Klik op de datum om een ander moment te bekijken. Met <strong>Terug naar nu</strong> ga je terug. Onderaan sommige pagina's staan <strong>Voorbeeldmomenten</strong> die je met één klik op een bijzonder moment zetten.</li>
 </ul>
@@ -114,7 +114,7 @@ dotnet run --project src\Rise.App.Host.Dev</code></pre>
 </tbody>
 </table>
 </div>
-<p>In de opzet wijs je rollen toe in Microsoft Entra ID. Omdat aanmelden nog niet is gebouwd, stel je de rollen van de testgebruiker nu zo in:</p>
+<p>In de opzet wijs je rollen toe in Microsoft Entra ID. De app gebruikt je login daar nog niet voor; daarom stel je de rollen van de testgebruiker nu zo in:</p>
 <ul>
 <li><strong>Op je eigen computer:</strong> de lijst <code>Dev:Rollen</code> in <code>src\Rise.App.Host.Dev\appsettings.json</code>.</li>
 <li><strong>Online:</strong> de instelling <code>Demo__Rollen</code> op de Static Web App, met komma's tussen de rollen. <code>-</code> betekent geen rol.</li>
@@ -133,7 +133,7 @@ dotnet run --project src\Rise.App.Host.Dev</code></pre>
 
 <h2 id="nog-niet">Wat er nog niet is</h2>
 <ul>
-<li>Aanmelden met Microsoft Entra ID.</li>
+<li>Rollen en gegevens op basis van je eigen Entra-account.</li>
 <li>De koppeling tussen de app en de engine, die de pc's in Azure maakt.</li>
 <li>Opslag van wat je invoert. Na een herstart is het weg.</li>
 <li>Het bouwen van een nieuwe imageversie vanuit de app.</li>

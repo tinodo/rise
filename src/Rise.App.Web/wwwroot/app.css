@@ -79,6 +79,8 @@ a { color: var(--colorBrandForegroundLink, #006783); }
     box-shadow: var(--shadow8, 0 4px 8px rgb(0 0 0 / 14%));
 }
 .rise-kop__rechts .rise-uitklap__inhoud { left: auto; right: 0; }
+.rise-account > summary { padding: 0 2px; border-radius: 16px; }
+.rise-account .rise-uitklap__inhoud { overflow-wrap: anywhere; }
 .rise-uitklap__inhoud h2 { font: 600 14px/20px var(--fontFamilyBase, system-ui); margin: 0 0 8px; }
 .rise-uitklap__inhoud ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .rise-uitklap__inhoud li a { display: block; padding: 4px 6px; border-radius: 4px; text-decoration: none; }
@@ -524,7 +526,8 @@ div.rise-keuzes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
     .rise-rail a { white-space: nowrap; }
     .rise-actiebalk { position: sticky; bottom: 0; z-index: 2; margin: 0 -12px; padding: 8px 12px; background: var(--colorNeutralBackground1, #fff); border-top: 1px solid var(--colorNeutralStroke2, #e0e0e0); }
     .rise-zijpaneel { position: static; }
-    .rise-kop .rise-uitklap__inhoud { position: fixed; left: 8px; right: 8px; top: 56px; max-width: none; }
+    /* Met top: auto staat het menu direct onder zijn eigen knop, ook als de kop op twee regels staat. */
+    .rise-kop .rise-uitklap__inhoud { position: fixed; left: 8px; right: 8px; top: auto; margin-top: 4px; max-width: none; }
     .rise-kop__rechts { flex-wrap: wrap; justify-content: flex-end; gap: 2px; }
     .rise-kop__rechts fluent-button { min-width: 0; white-space: nowrap; }
     .rise-muur { padding: 16px; }
