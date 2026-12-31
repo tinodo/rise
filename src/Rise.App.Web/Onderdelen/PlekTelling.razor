@@ -5,7 +5,9 @@
     {
         <li class="rise-telling--@Stoelenplan.Klasse(toestand)">
             <strong>@T.Opmaak.Aantal(aantal)</strong>
-            @(Surveillant && toestand == PlekToestand.Klaar ? T["Plek_WachtOpStudent"] : T.Woord(toestand))
+            @(Surveillant && toestand == PlekToestand.Klaar ? T["Plek_WachtOpStudent"]
+                : toestand == PlekToestand.Probleem ? T["Plek_MetProbleem"]
+                : T.Woord(toestand))
         </li>
     }
 </ul>

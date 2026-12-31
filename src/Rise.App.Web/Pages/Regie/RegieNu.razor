@@ -42,11 +42,13 @@
                             <li @key="examen.Id">
                                 <FluentCard Class="rise-paneel">
                                     <h2><a href="@Adres("regie/zaal", ("examen", examen.Id))">@examen.Naam</a></h2>
-                                    <p class="rise-zacht">@T["Regie_Tijdvak", O.Tijd(examen.Start), O.Tijd(examen.Einde), O.Aantal(examen.Plekken)]</p>
-                                    @if (examen.Gpu)
-                                    {
-                                        <span class="rise-badge">@T["Regie_Gpu"]</span>
-                                    }
+                                    <p class="rise-zacht rise-examenkaart__tijd">
+                                        <span>@T["Regie_Tijdvak", O.Tijd(examen.Start), O.Tijd(examen.Einde), O.Aantal(examen.Plekken)]</span>
+                                        @if (examen.Gpu)
+                                        {
+                                            <span class="rise-badge">@T["Regie_Gpu"]</span>
+                                        }
+                                    </p>
                                     <p><Gereedheid Bewijs="examen.Bewijs" Start="examen.Start" /></p>
                                     <PlekTelling Telling="examen.Telling" />
                                 </FluentCard>

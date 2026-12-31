@@ -727,6 +727,7 @@
   <data name="Nav_Map" xml:space="preserve"><value>Exam folder</value></data>
   <data name="Plek_Label" xml:space="preserve"><value>Seat {0}: {1}</value></data>
   <data name="Plek_WachtOpStudent" xml:space="preserve"><value>waiting for student</value></data>
+  <data name="Plek_MetProbleem" xml:space="preserve"><value>with a problem</value></data>
   <data name="Regie_GereedVoorStart" xml:space="preserve"><value>Ready at {0}, before the start</value></data>
   <data name="Voorbeeld_Momenten" xml:space="preserve"><value>Example moments</value></data>
   <data name="Regie_Reden" xml:space="preserve"><value>Reason</value></data>

@@ -17,39 +17,49 @@
 <Paginakader Uitkomst="Uitkomst" Melding="Melding" Terugkoppeling="Terugkoppeling" HeeftGegevens="Waarde is not null">
     @if (Waarde is { } overzicht)
     {
+        var rijen = Dagen(overzicht).Select(d => overzicht.Examens.Count(e => e.Dag == d)).DefaultIfEmpty().Max();
+
         <div class="rise-kolommen">
-            <div class="rise-kolom rise-week">
+            @* Kop, een rij per examen en een lege sluitrij; alle dagen delen die rijen, zodat elk vakje even groot is. *@
+            <div class="rise-kolom rise-week" style="--dag-rijen: @(rijen + 2); --rij-hoogtes: auto @(string.Concat(Enumerable.Repeat("1fr ", rijen)))0px">
                 @foreach (var dag in Dagen(overzicht))
                 {
                     <section class="rise-dag" aria-labelledby="@($"dag-{dag:yyyy-MM-dd}")">
-                        <h2 id="@($"dag-{dag:yyyy-MM-dd}")">@O.DatumKort(dag)</h2>
-                        @if (Krap(overzicht, dag))
-                        {
-                            <span class="rise-badge rise-badge--aandacht">@T["Week_Krap"]</span>
-                        }
+                        <div class="rise-dag__kop">
+                            <h2 id="@($"dag-{dag:yyyy-MM-dd}")">@O.DatumKort(dag)</h2>
+                            @if (Krap(overzicht, dag))
+                            {
+                                <span class="rise-badge rise-badge--aandacht">@T["Week_Krap"]</span>
+                            }
+                        </div>
 
                         @foreach (var examen in overzicht.Examens.Where(e => e.Dag == dag))
                         {
+                            var zonderRaming = examen.Fase is ExamenFase.Concept or ExamenFase.Geannuleerd;
                             <button type="button" class="rise-kaart" aria-pressed="@(examen.Id == _gekozen ? "true" : "false")"
                                     @onclick="@(() => Kies(examen.Id))">
-                                @if (examen.Fase is not (ExamenFase.Concept or ExamenFase.Geannuleerd))
-                                {
-                                    <VerwachtingsRing Status="examen.Verwachting.Status" Kans="examen.Verwachting.Kans" Doel="examen.Verwachting.Doel"
-                                                      Vulling="examen.Verwachting.Vulling" DoelVulling="examen.Verwachting.DoelVulling" Raming="examen.Verwachting.Raming" Grootte="44" />
-                                }
+                                <span class="rise-kaart__kans">
+                                    @if (!zonderRaming)
+                                    {
+                                        <VerwachtingsRing Status="examen.Verwachting.Status" Kans="examen.Verwachting.Kans" Doel="examen.Verwachting.Doel"
+                                                          Vulling="examen.Verwachting.Vulling" DoelVulling="examen.Verwachting.DoelVulling" Raming="examen.Verwachting.Raming" Grootte="44" />
+                                    }
+                                </span>
 
                                 <span class="rise-kaart__naam">@examen.Naam</span>
                                 <span class="rise-zacht">@(examen.VraagtGpu
                                         ? T["Week_Kaart_Gpu", O.Tijd(examen.Start), O.Aantal(examen.Plekken)]
                                         : T["Week_Kaart", O.Tijd(examen.Start), O.Aantal(examen.Plekken)])</span>
-                                @if (examen.Fase is ExamenFase.Concept or ExamenFase.Geannuleerd)
-                                {
-                                    <span>@T.Woord(examen.Fase)</span>
-                                }
-                                else
-                                {
-                                    <StatusLabel Status="examen.Verwachting.Status" />
-                                }
+                                <span class="rise-kaart__stand">
+                                    @if (zonderRaming)
+                                    {
+                                        <span class="rise-badge">@T.Woord(examen.Fase)</span>
+                                    }
+                                    else
+                                    {
+                                        <StatusLabel Status="examen.Verwachting.Status" />
+                                    }
+                                </span>
                             </button>
                         }
                     </section>
