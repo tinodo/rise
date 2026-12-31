@@ -118,7 +118,7 @@
   <data name="Profiel_Naam_MetGpu" xml:space="preserve"><value>met GPU</value></data>
   <data name="Profiel_Naam_Alles" xml:space="preserve"><value>alle profielen</value></data>
   <data name="Paneel_Weer_Kop" xml:space="preserve"><value>Nodig en beschikbaar per uur ({0})</value></data>
-  <data name="Paneel_Weer_Toelichting" xml:space="preserve"><value>Beschikbaar is wat op tijd opgebouwd kan worden. Gearceerd: extra mogelijk als aan de voorwaarden is voldaan.</value></data>
+  <data name="Paneel_Weer_Toelichting" xml:space="preserve"><value>Beschikbaar is wat op tijd opgebouwd kan worden. Mogelijk extra is wat erbij kan als aan de voorwaarden is voldaan.</value></data>
   <data name="Paneel_Beperking_Kop" xml:space="preserve"><value>Wat beperkt het aantal?</value></data>
   <data name="Beperking_Geen" xml:space="preserve"><value>Er is nog geen netwerk klaar voor gebruik.</value></data>
   <data name="Beperking_Gpu" xml:space="preserve"><value>Het aantal GPU-pc's hangt af van de GPU-pool, niet van een netwerk.</value></data>

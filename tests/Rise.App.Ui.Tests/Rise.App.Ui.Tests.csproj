@@ -21,9 +21,5 @@
       <Link>Css\rise.css</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
-    <None Include="..\..\src\Rise.App.Web\wwwroot\app.css">
-      <Link>Css\app.css</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
   </ItemGroup>
 </Project>

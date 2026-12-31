@@ -14,7 +14,7 @@ public sealed partial class ContrastTests
     // De ondergronden van de app in het lichte thema: kaart (colorNeutralBackground1) en pagina (colorNeutralBackground2).
     private static readonly string[] Ondergronden = ["#ffffff", "#fafafa"];
 
-    // Decoratief of met een tekstueel equivalent: het spoor van de ring, de grijze balken en de gearceerde balken
+    // Decoratief of met een tekstueel equivalent: het spoor van de ring, de grijze balken en de lichte balken
     // staan ook in de verborgen tabel en de legenda onder de grafiek.
     private static readonly string[] Uitzonderingen =
     [
@@ -95,7 +95,6 @@ public sealed partial class ContrastTests
 
     [TestMethod]
     [DataRow("rise.css")]
-    [DataRow("app.css")]
     public void Elk_tekstkleurpaar_in_de_opmaak_haalt_vier_komma_vijf_tegen_zijn_ondergrond(string bestand)
     {
         var gecontroleerd = 0;
@@ -166,8 +165,18 @@ public sealed partial class ContrastTests
 
         var selectors = regels.SelectMany(r => r.Groups[1].Value.Split(',', StringSplitOptions.TrimEntries)).ToList();
 
-        // .rise-groen is de enige klasse met groen; BewijsUitkomst is de enige component die hem gebruikt.
-        CollectionAssert.AreEquivalent(new[] { ".rise-groen", ".rise-bewijs__laag--geldig svg" }, selectors);
+        // Groen is bewijs (.rise-groen, alleen in BewijsUitkomst) en de standen Goed, Gezond en Bewezen.
+        CollectionAssert.AreEquivalent(
+            new[]
+            {
+                ".rise-groen",
+                ".rise-bewijs__laag--geldig svg",
+                ".rise-stand[data-stand=\"Goed\"]",
+                ".rise-stand[data-stand=\"Gezond\"]",
+                ".rise-stand[data-stand=\"Bewezen\"]",
+                ".rise-tijdlijn__stap[data-stand=\"Bewezen\"]::before",
+            },
+            selectors);
     }
 
     [GeneratedRegex(@"(?<naam>--[\w-]+)\s*:\s*(?<waarde>[^;]+);")]
