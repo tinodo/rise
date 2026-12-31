@@ -383,6 +383,96 @@ try {
         Assert-Equal 3 $run.ExitCode 'post-DELETE 403 is Onbekend'
     }
 
+    Invoke-RiseTest -Name 'Imageonderhoud: environment en variabele gaan pas weg als haar identiteit en credential ontbreken' -Action {
+        foreach ($subject in @(
+            $null,
+            'repo:owner@271/repository@314:environment:azure-maintenance'
+        )) {
+            Reset-FakeCloud
+            $global:RISE_FAKE.Groups.Clear()
+            $global:RISE_FAKE.Roles.Clear()
+            $global:RISE_FAKE.FederatedCredentialPresent = $false
+            $global:RISE_FAKE.MaintenanceFederatedSubject = $subject
+            $global:RISE_FAKE.MaintenanceEnvironment =
+                @{ name = 'azure-maintenance' }
+            $global:RISE_FAKE.GitHubVariables[
+                'RISE_MAINTENANCE_ENVIRONMENT'] = 'azure-maintenance'
+            $case = if ($subject) { 'fic' } else { 'weg' }
+            $plan = Read-Plan -Run (Invoke-TeardownScript `
+                -PlanName "maintenance-github-$case.json" `
+                -GitHubRepository 'owner/repository' `
+                -IncludeGitHub `
+                -SkipEntra)
+            Assert-Equal 'delete' (Item -Plan $plan `
+                -Type 'GitHubEnvironment' `
+                -Identifier 'azure-maintenance').action `
+                'onderhoudsenvironment staat op het plan'
+            Assert-Equal 'delete' (Item -Plan $plan `
+                -Type 'GitHubVariable' `
+                -Identifier 'RISE_MAINTENANCE_ENVIRONMENT').action `
+                'onderhoudsvariabele staat op het plan'
+            $run = Execute-WithHash `
+                -PlanName "maintenance-github-$case-execute.json" `
+                -Plan $plan `
+                -Arguments @{ IncludeGitHub = $true }
+            # -SkipEntra laat Entra ongecontroleerd, dus altijd exit 3.
+            Assert-Equal 3 $run.ExitCode 'Entra bewust overgeslagen'
+            if ($subject) {
+                Assert-True -Condition (
+                    $null -ne $global:RISE_FAKE.MaintenanceEnvironment
+                ) 'environment blijft bij een bestaande credential'
+                Assert-Equal 1 $global:RISE_FAKE.GitHubVariables.Count `
+                    'variabele blijft bij een bestaande credential'
+            }
+            else {
+                Assert-True -Condition (
+                    $null -eq $global:RISE_FAKE.MaintenanceEnvironment
+                ) 'onderhoudsenvironment verwijderd'
+                Assert-Equal 0 $global:RISE_FAKE.GitHubVariables.Count `
+                    'onderhoudsvariabele verwijderd'
+            }
+        }
+    }
+
+    Invoke-RiseTest -Name 'Imageonderhoud: haar rol en toewijzing met de naam van de setup horen bij RISE' -Action {
+        Reset-FakeCloud
+        $global:RISE_FAKE.Groups.Clear()
+        $global:RISE_FAKE.Roles.Clear()
+        $global:RISE_FAKE.RoleAssignments.Clear()
+        $scope = '/subscriptions/00000000-0000-0000-0000-000000000000'
+        $roleName = 'RISE Image Maintenance Read'
+        $roleId = Get-RiseStableGuid -Value (
+            "rise-maintenance-role|$($scope.Split('/')[-1])|$roleName")
+        $global:RISE_FAKE.Roles.Add([pscustomobject]@{
+            id = "$scope/providers/Microsoft.Authorization/roleDefinitions/$roleId"
+            name = $roleId
+            roleName = $roleName
+            description = 'RISE-OWNED: image maintenance'
+            assignableScopes = @($scope)
+            permissions = @()
+        })
+        $name = Get-RiseStableGuid -Value (
+            "rise-maintenance-assignment|$scope|principal-maintenance|$roleId")
+        $global:RISE_FAKE.RoleAssignments.Add([pscustomobject]@{
+            id = "$scope/providers/Microsoft.Authorization/roleAssignments/$name"
+            name = $name
+            roleDefinitionId = "$scope/providers/Microsoft.Authorization/roleDefinitions/$roleId"
+            roleDefinitionName = $roleName
+            principalId = 'principal-maintenance'
+            principalType = 'ServicePrincipal'
+            scope = $scope
+            description = 'RISE-OWNED: image maintenance'
+        })
+        $plan = Read-Plan -Run (Invoke-TeardownScript `
+            -PlanName 'maintenance-role.json' `
+            -SkipEntra)
+        foreach ($type in @('RoleAssignment', 'RoleDefinition')) {
+            Assert-Equal 1 @($plan.items | Where-Object {
+                $_.type -eq $type -and $_.action -eq 'delete'
+            }).Count "onderhouds-$type wordt opgeruimd"
+        }
+    }
+
     Invoke-RiseTest -Name 'A05: Entra requires join deviceId, tenant and exact identity' -Action {
         Reset-FakeCloud
         @($global:RISE_FAKE.Groups | Where-Object {

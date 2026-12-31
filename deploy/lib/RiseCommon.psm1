@@ -480,6 +480,97 @@ function Get-RiseDeterministicGuid {
     return ([guid]::new($bytes)).ToString()
 }
 
+# De naamregel van image\setup\Install-ImageMaintenance.ps1 voor rollen en roltoewijzingen.
+function Get-RiseStableGuid {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $Value
+    )
+
+    $md5 = [Security.Cryptography.MD5]::Create()
+    try {
+        return ([guid]::new($md5.ComputeHash(
+            [Text.Encoding]::UTF8.GetBytes($Value.ToLowerInvariant())))).ToString()
+    }
+    finally {
+        $md5.Dispose()
+    }
+}
+
+function Get-RiseImageMaintenance {
+    <#
+    Wat de setup van het imageonderhoud in dit abonnement maakt: de identiteit
+    en de rollen met hun scope. Alles komt uit de bestanden onder image\ zelf,
+    zodat installer en opruimen dezelfde namen gebruiken als die setup.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string] $SubscriptionId
+    )
+
+    $setupFile = Join-Path $script:RepositoryRoot 'image\setup\Install-ImageMaintenance.ps1'
+    $rolesFile = Join-Path $script:RepositoryRoot 'image\setup\maintenance-roles.json'
+    $configFile = Join-Path $script:RepositoryRoot 'image\config\rise-maintenance.json'
+    foreach ($file in $setupFile, $rolesFile, $configFile) {
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+            return $null
+        }
+    }
+
+    $defaults = @{}
+    $ast = [Management.Automation.Language.Parser]::ParseFile(
+        $setupFile, [ref] $null, [ref] $null)
+    foreach ($parameter in $ast.ParamBlock.Parameters) {
+        if ($parameter.DefaultValue) {
+            $defaults[$parameter.Name.VariablePath.UserPath] =
+                [string] $parameter.DefaultValue.SafeGetValue()
+        }
+    }
+
+    $config = Get-Content -LiteralPath $configFile -Raw | ConvertFrom-Json
+    $galleryGroups = @(
+        foreach ($path in @($config.configs)) {
+            $imageConfig = Get-Content -LiteralPath (
+                Join-Path $script:RepositoryRoot $path) -Raw | ConvertFrom-Json
+            $imageConfig.galleries.resourceGroup
+        }
+    ) | Sort-Object -Unique
+
+    $subscriptionScope = "/subscriptions/$SubscriptionId"
+    $roles = foreach ($role in (
+            Get-Content -LiteralPath $rolesFile -Raw | ConvertFrom-Json).roles) {
+        $groups = switch ([string] $role.scope) {
+            'buildResourceGroup' { @($config.buildResourceGroup) }
+            'galleryResourceGroups' { @($galleryGroups) }
+            default { @() }
+        }
+        [pscustomobject]@{
+            Name = [string] $role.name
+            Definition = Get-RiseStableGuid `
+                "rise-maintenance-role|$SubscriptionId|$($role.name)"
+            Scopes = @(
+                if ([string] $role.scope -eq 'subscription') {
+                    $subscriptionScope
+                }
+                foreach ($group in $groups) {
+                    "$subscriptionScope/resourceGroups/$group"
+                }
+            )
+        }
+    }
+
+    return [pscustomobject]@{
+        IdentityResourceGroup = $defaults['IdentityResourceGroup']
+        IdentityName = $defaults['IdentityName']
+        Environment = $defaults['Environment']
+        IdentityId = "$subscriptionScope/resourceGroups/$($defaults['IdentityResourceGroup'])/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($defaults['IdentityName'])"
+        Variable = 'RISE_MAINTENANCE_ENVIRONMENT'
+        Roles = @($roles)
+    }
+}
+
 function Get-RiseFingerprint {
     [CmdletBinding()]
     param(
@@ -1739,6 +1830,8 @@ Export-ModuleMember -Function @(
     'Get-RiseArmAccessToken',
     'Get-RiseDeterministicGuid',
     'Get-RiseFingerprint',
+    'Get-RiseImageMaintenance',
+    'Get-RiseStableGuid',
     'Get-RiseObjectValue',
     'Get-RiseObjectFingerprint',
     'Get-RisePlanDocument',

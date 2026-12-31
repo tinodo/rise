@@ -114,7 +114,9 @@ function Assert-RiseGhApiContract {
         @('DELETE', '^repos/[^/]+/[^/]+/environments/[^/]+$'),
         @('GET', '^repos/[^/]+/[^/]+/environments/[^/]+/secrets$'),
         @('GET', '^repos/[^/]+/[^/]+/environments/[^/]+/deployment-branch-policies$'),
-        @('POST', '^repos/[^/]+/[^/]+/environments/[^/]+/deployment-branch-policies$')
+        @('POST', '^repos/[^/]+/[^/]+/environments/[^/]+/deployment-branch-policies$'),
+        @('GET', '^repos/[^/]+/[^/]+/actions/variables/[^/]+$'),
+        @('DELETE', '^repos/[^/]+/[^/]+/actions/variables/[^/]+$')
     )
     Assert-True -Condition (
         @($contracts | Where-Object {

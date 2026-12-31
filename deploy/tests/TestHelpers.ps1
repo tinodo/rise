@@ -551,6 +551,9 @@ function Reset-FakeCloud {
             use_immutable_subject = $true
         }
         GitHubEnvironment = $null
+        MaintenanceEnvironment = $null
+        MaintenanceFederatedSubject = $null
+        GitHubVariables = @{}
         GitHubBranchPolicies = @()
         GitHubSecrets = @()
         GitHubSecretsNoList = $false
@@ -1545,6 +1548,20 @@ function global:az {
     }
     if ($subCommand.StartsWith(
         'identity federated-credential show')) {
+        if ($name -eq 'fic-rise-azure-maintenance') {
+            if (-not $global:RISE_FAKE.MaintenanceFederatedSubject) {
+                $global:LASTEXITCODE = 1
+                'ResourceNotFound'
+                return
+            }
+            @{
+                name = $name
+                issuer = 'https://token.actions.githubusercontent.com'
+                subject = $global:RISE_FAKE.MaintenanceFederatedSubject
+                audiences = @('api://AzureADTokenExchange')
+            } | ConvertTo-Json -Depth 8 -Compress
+            return
+        }
         if (-not $global:RISE_FAKE.FederatedCredentialPresent) {
             $global:LASTEXITCODE = 1
             'ResourceNotFound'
@@ -2082,6 +2099,37 @@ function global:gh {
         }
         if ($pathNoQuery -like 'repos/*/actions/oidc/customization/sub') {
             $global:RISE_FAKE.GitHubOidc |
+                ConvertTo-Json -Depth 8 -Compress
+            return
+        }
+        if ($pathNoQuery -like 'repos/*/actions/variables/*') {
+            $variable = $pathNoQuery.Split('/')[-1]
+            if (-not $global:RISE_FAKE.GitHubVariables.ContainsKey($variable)) {
+                $global:LASTEXITCODE = 1
+                'HTTP 404'
+                return
+            }
+            if ($method -eq 'DELETE') {
+                $global:RISE_FAKE.GitHubVariables.Remove($variable)
+                return
+            }
+            @{
+                name = $variable
+                value = $global:RISE_FAKE.GitHubVariables[$variable]
+            } | ConvertTo-Json -Depth 8 -Compress
+            return
+        }
+        if ($pathNoQuery -like 'repos/*/environments/azure-maintenance') {
+            if ($null -eq $global:RISE_FAKE.MaintenanceEnvironment) {
+                $global:LASTEXITCODE = 1
+                'HTTP 404'
+                return
+            }
+            if ($method -eq 'DELETE') {
+                $global:RISE_FAKE.MaintenanceEnvironment = $null
+                return
+            }
+            $global:RISE_FAKE.MaintenanceEnvironment |
                 ConvertTo-Json -Depth 8 -Compress
             return
         }

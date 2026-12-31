@@ -602,6 +602,66 @@ Invoke-RiseTest -Name 'Bootstrap: rechten vooraf kunnen blokkeren' -Action {
     ).Count 'geen schrijfactie na rechtblok'
 }
 
+Invoke-RiseTest -Name 'Bootstrap: de identiteit van het imageonderhoud is bekend met precies haar eigen rollen' -Action {
+    Reset-FakeBootstrapCloud -Full
+    $maintenance = Get-RiseImageMaintenance `
+        -SubscriptionId '00000000-0000-0000-0000-000000000000'
+    $global:RISE_FAKE.Identities[$maintenance.IdentityResourceGroup] =
+        [System.Collections.Generic.List[object]]::new()
+    $global:RISE_FAKE.Identities[$maintenance.IdentityResourceGroup].Add(
+        [pscustomobject]@{
+            id = $maintenance.IdentityId
+            name = $maintenance.IdentityName
+            resourceGroup = $maintenance.IdentityResourceGroup
+            principalId = 'principal-maintenance'
+            tags = @{ 'rise-owner' = 'rise'; workload = 'rise' }
+        })
+    $assignment = 0
+    foreach ($role in $maintenance.Roles) {
+        foreach ($scope in $role.Scopes) {
+            $assignment++
+            $global:RISE_FAKE.RoleAssignments.Add([pscustomobject]@{
+                id = "$scope/providers/Microsoft.Authorization/roleAssignments/maintenance-$assignment"
+                name = "maintenance-$assignment"
+                roleDefinitionId = "/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleDefinitions/$($role.Definition)"
+                roleDefinitionName = $role.Name
+                principalId = 'principal-maintenance'
+                principalType = 'ServicePrincipal'
+                scope = $scope
+                condition = ''
+                description = 'RISE-OWNED: image maintenance'
+            })
+        }
+    }
+    Assert-True -Condition ($assignment -ge 3) 'alle onderhoudsrollen hebben een scope'
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'maintenance-known.json')
+    Assert-True -Condition ($null -eq (Get-PlanItem `
+        -Plan $plan `
+        -Type 'IdentityAcceptance' `
+        -Identifier $maintenance.IdentityName)) `
+        -Message 'de eigen onderhoudsrollen blokkeren niet'
+
+    $global:RISE_FAKE.RoleAssignments.Add([pscustomobject]@{
+        id = '/subscriptions/00000000-0000-0000-0000-000000000000/providers/Microsoft.Authorization/roleAssignments/maintenance-extra'
+        name = 'maintenance-extra'
+        roleDefinitionId = '/providers/Microsoft.Authorization/roleDefinitions/owner'
+        roleDefinitionName = 'Owner'
+        principalId = 'principal-maintenance'
+        principalType = 'ServicePrincipal'
+        scope = '/subscriptions/00000000-0000-0000-0000-000000000000'
+        condition = ''
+        description = 'external'
+    })
+    $plan = Read-Plan -Run (Invoke-BootstrapScript `
+        -PlanName 'maintenance-extra.json')
+    Assert-Equal 'block' (Get-PlanItem `
+        -Plan $plan `
+        -Type 'IdentityAcceptance' `
+        -Identifier $maintenance.IdentityName).action `
+        'een extra rol blokkeert wel'
+}
+
 Invoke-RiseTest -Name 'Bootstrap: uitzonderingen zijn per identiteit en scope' -Action {
     Reset-FakeBootstrapCloud -Full
     $foreignGroup = 'rg-shared'
