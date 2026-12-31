@@ -48,6 +48,24 @@ public enum RedenCode
     Anders = 5,
 }
 
+/// <summary>Wat er speelde bij reden Anders: ook een code uit een lijst.</summary>
+public enum SubRedenCode
+{
+    Examenvoorziening = 1,
+    Plaatswissel = 2,
+    VerkeerdeIndeling = 3,
+    Controle = 4,
+    Noodsituatie = 5,
+}
+
+public static class RedenRegel
+{
+    /// <summary>Elke reden komt uit de lijst; bij Anders hoort altijd een subcode, bij de andere nooit.</summary>
+    public static bool Klopt(RedenCode reden, SubRedenCode? subreden) =>
+        Enum.IsDefined(reden)
+        && (reden == RedenCode.Anders ? subreden is { } code && Enum.IsDefined(code) : subreden is null);
+}
+
 /// <summary>Het kenmerk waarop de instelling een student laat zoeken.</summary>
 public enum ZoekKenmerk
 {
@@ -63,6 +81,7 @@ public enum ZoekHandeling
     IdentiteitGetoond = 1,
     Vervangen = 2,
     VerlengingVoorgesteld = 3,
+    Verlengd = 4,
 }
 
 public enum BesluitOptie
@@ -115,7 +134,7 @@ public sealed record OpenBesluitDto(string Id, string Examen, int Plekken, strin
 
 public sealed record RegieIncidentKortDto(string Id, string ExamenId, string Examen, string Groep, BerichtDto Omschrijving, int Plekken, DateTimeOffset Sinds, bool Gekozen);
 
-public sealed record VoorstelDto(string Id, string ExamenId, string Examen, string Plek, int Minuten, RedenCode Reden, string Door, DateTimeOffset Tijdstip);
+public sealed record VoorstelDto(string Id, string ExamenId, string Examen, string Plek, int Minuten, RedenCode Reden, string Door, DateTimeOffset Tijdstip, SubRedenCode? Subreden = null);
 
 public sealed record HulpvraagDto(string Id, string ExamenId, string Examen, string Groep, string? Plek, DateTimeOffset Tijdstip, DateTimeOffset? GezienOp);
 
@@ -235,7 +254,7 @@ public sealed record RegieBesluitenDto(
 
 public sealed record ZoekUitslagDto(string ExamenId, string Examen, RegiePlekDto Plek, DateTimeOffset LaatsteLevensteken);
 
-public sealed record ZoekLogregelDto(DateTimeOffset Tijdstip, string Door, string Plek, ZoekHandeling Handeling, RedenCode? Reden);
+public sealed record ZoekLogregelDto(DateTimeOffset Tijdstip, string Door, string Plek, ZoekHandeling Handeling, RedenCode? Reden, SubRedenCode? Subreden = null);
 
 /// <param name="Beschikbaar">Zoeken op een student kan pas als het kenmerk is gekozen en de koppeling is getest.</param>
 public sealed record RegieZoekenDto(
@@ -294,9 +313,10 @@ public sealed record MapExamenDto(string Id, string Naam, TimeOnly Start, TimeOn
 /// <summary>De examenmap van een dag: zonder studentgegevens, bruikbaar als RISE niet werkt.</summary>
 public sealed record RegieExamenmapDto(DateOnly Dag, IReadOnlyList<MapExamenDto> Examens, IReadOnlyList<VoorbeeldMomentDto> Voorbeeldmomenten);
 
-public sealed record VervangOpdrachtDto(string ExamenId, string Plek, RedenCode? Reden);
+/// <param name="Subreden">Alleen en altijd bij reden Anders; dat geldt voor elke opdracht met een reden.</param>
+public sealed record VervangOpdrachtDto(string ExamenId, string Plek, RedenCode Reden, SubRedenCode? Subreden = null);
 
-public sealed record VerlengOpdrachtDto(string ExamenId, string Plek, int Minuten, RedenCode Reden);
+public sealed record VerlengOpdrachtDto(string ExamenId, string Plek, int Minuten, RedenCode Reden, SubRedenCode? Subreden = null);
 
 public sealed record VoorstelToekennenDto(string Id);
 
@@ -310,6 +330,6 @@ public sealed record ZaalberichtOpdrachtDto(string Id);
 
 public sealed record IncidentKeuzeDto(string Id, IncidentOptie Optie);
 
-public sealed record ZoekOpdrachtDto(string Waarde, RedenCode Reden);
+public sealed record ZoekOpdrachtDto(string Waarde, RedenCode Reden, SubRedenCode? Subreden = null);
 
-public sealed record IdentiteitOpdrachtDto(string ExamenId, string Plek, RedenCode Reden);
+public sealed record IdentiteitOpdrachtDto(string ExamenId, string Plek, RedenCode Reden, SubRedenCode? Subreden = null);

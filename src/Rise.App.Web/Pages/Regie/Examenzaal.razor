@@ -239,17 +239,24 @@
                             <dt>@T["Kolom_Einde"]</dt>
                             <dd>@O.Tijd(s.Einde)</dd>
                         </dl>
-                        @if (s.Vervangbaar && Mag(RolToegang.PlekVervangen))
+                        @{
+                            var vervangbaar = s.Vervangbaar && Mag(RolToegang.PlekVervangen);
+                            var verlengbaar = Mag(RolToegang.Verlengen) && s.Toestand != PlekToestand.Afgelopen;
+                        }
+                        @if (vervangbaar || verlengbaar)
                         {
-                            <FluentButton Appearance="ButtonAppearance.Primary" Disabled="Opdracht" aria-label="@T["Regie_VervangPlek", s.Code]" OnClick="@(() => VervangAsync(examen.Id, s.Code))">@T["Regie_Vervangen"]</FluentButton>
+                            <RedenKeuze Gekozen="_reden" OnKies="@(r => _reden = r)" />
+                        }
+                        @if (vervangbaar)
+                        {
+                            <FluentButton Appearance="ButtonAppearance.Primary" Disabled="Opdracht || !_reden.Volledig" aria-label="@T["Regie_VervangPlek", s.Code]" OnClick="@(() => VervangAsync(examen.Id, s.Code))">@T["Regie_Vervangen"]</FluentButton>
                             <p class="rise-zacht">@Vervangtijd(s.Vervangen)</p>
                             <p class="rise-toelichting">@T["Zaal_VervangUitleg"]</p>
                         }
-                        @if (Mag(RolToegang.Verlengen) && s.Toestand != PlekToestand.Afgelopen)
+                        @if (verlengbaar)
                         {
-                            <RedenKeuze Gekozen="_reden" OnKies="@(r => _reden = r)" />
                             <MinutenKeuze Gekozen="_minuten" OnKies="@(m => _minuten = m)" />
-                            <FluentButton Appearance="ButtonAppearance.Outline" Disabled="Opdracht || _reden is null" OnClick="@(() => VerlengAsync(examen.Id, s.Code))">@T["Zaal_Verleng", _minuten]</FluentButton>
+                            <FluentButton Appearance="ButtonAppearance.Outline" Disabled="Opdracht || !_reden.Volledig" OnClick="@(() => VerlengAsync(examen.Id, s.Code))">@T["Zaal_Verleng", _minuten]</FluentButton>
                         }
                     </aside>
                 }
@@ -274,7 +281,7 @@
     private string? _plek;
     private string? _examenVraag;
     private string? _groepVraag;
-    private RedenCode? _reden;
+    private GekozenReden _reden;
     private int _minuten = MinutenKeuze.Standaard;
 
     [SupplyParameterFromQuery(Name = "examen")]
@@ -330,7 +337,7 @@
 
     private void Kies(string? plek)
     {
-        (_plek, _reden, _minuten) = (plek, null, MinutenKeuze.Standaard);
+        (_plek, _reden, _minuten) = (plek, default, MinutenKeuze.Standaard);
     }
 
     private RegiePlekDto? Gekozen(RegieZaalDto gegevens) =>
@@ -355,14 +362,19 @@
 
     private string Punt(RegiePlekDto plek) => plek.Punt == PlekPunt.Geen ? "–" : T.Woord(plek.Punt);
 
-    private Task VervangAsync(string examen, string plek) =>
-        DoeAsync("api/regie/plek/vervangen", new VervangOpdrachtDto(examen, plek, null));
+    private async Task VervangAsync(string examen, string plek)
+    {
+        if (_reden.Volledig && await VervangPlekAsync(examen, plek, _reden) is not null)
+        {
+            _reden = default;
+        }
+    }
 
     private async Task VerlengAsync(string examen, string plek)
     {
-        if (_reden is { } reden && await DoeAsync("api/regie/plek/verlengen", new VerlengOpdrachtDto(examen, plek, _minuten, reden)) is not null)
+        if (_reden is { Volledig: true, Code: { } code, Subcode: var subcode } && await DoeAsync("api/regie/plek/verlengen", new VerlengOpdrachtDto(examen, plek, _minuten, code, subcode)) is not null)
         {
-            _reden = null;
+            _reden = default;
         }
     }
 

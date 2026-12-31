@@ -179,7 +179,9 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
                 g.Door is null ? null : Voorbeeldinstelling.Code(g.Door),
                 g.Soort,
                 MetCodes(g.Bericht),
-                g.ExamenId is null ? null : namen.GetValueOrDefault(g.ExamenId)))
+                g.ExamenId is null ? null : namen.GetValueOrDefault(g.ExamenId),
+                g.Reden,
+                g.Subreden))
             .ToList();
         return ValueTask.FromResult(new AuditDto(regels, bewaren, Certificaatmomenten));
     }
@@ -444,7 +446,8 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
                 g.Tijdstip,
                 g.Bericht,
                 zonderPersonen || g.Door is null ? null : Voorbeeldinstelling.Code(g.Door),
-                zonderPersonen ? null : g.Reden))
+                zonderPersonen ? null : g.Reden,
+                zonderPersonen ? null : g.Subreden))
             .ToList();
 
         return new(
@@ -575,10 +578,12 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
             .Select(s => new Gebeurtenis(examen.Begin.AddMinutes(s.Minuten), BerichtDto.Van(BerichtSoort.RegieVerbindingVerbroken, s.Plek))));
         regels.AddRange(regie.Vervangingen
             .Where(v => v.ExamenId == examen.Id)
-            .Select(v => new Gebeurtenis(v.Tijdstip, BerichtDto.Van(BerichtSoort.RegieVervangen, v.Plek), v.Door, v.Reden)));
+            .Select(v => new Gebeurtenis(
+                v.Tijdstip, BerichtDto.Van(BerichtSoort.RegieVervangen, v.Plek), v.Door, v.Reden, v.Subreden)));
         regels.AddRange(regie.Verlengingen
             .Where(v => v.ExamenId == examen.Id)
-            .Select(v => new Gebeurtenis(v.Tijdstip, BerichtDto.Van(BerichtSoort.RegieVerlengd, v.Plek, v.Minuten), v.Door, v.Reden)));
+            .Select(v => new Gebeurtenis(
+                v.Tijdstip, BerichtDto.Van(BerichtSoort.RegieVerlengd, v.Plek, v.Minuten), v.Door, v.Reden, v.Subreden)));
         return [.. regels.Where(r => r.Tijdstip <= stand.Nu)];
     }
 
@@ -609,6 +614,8 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
                 voorstel.Tijdstip,
                 BerichtDto.Van(BerichtSoort.AuditVerlengvoorstel, voorstel.Plek, voorstel.Minuten),
                 voorstel.Door,
+                voorstel.Reden,
+                voorstel.Subreden,
                 ExamenId: voorstel.ExamenId);
         }
 
@@ -620,7 +627,7 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
         foreach (var zoek in regie.Zoeklog.Where(z => z.Handeling is ZoekHandeling.Gezocht or ZoekHandeling.IdentiteitGetoond))
         {
             var soort = zoek.Handeling == ZoekHandeling.Gezocht ? BerichtSoort.AuditGezocht : BerichtSoort.AuditIdentiteit;
-            yield return new(zoek.Tijdstip, BerichtDto.Van(soort, zoek.Plek), zoek.Door, zoek.Reden);
+            yield return new(zoek.Tijdstip, BerichtDto.Van(soort, zoek.Plek), zoek.Door, zoek.Reden, zoek.Subreden);
         }
 
         foreach (var akkoord in atelier.Akkoorden)
@@ -715,6 +722,7 @@ public sealed class DemoInzicht(DemoWereld wereld) : IInzichtBron
         BerichtDto Bericht,
         string? Door = null,
         RedenCode? Reden = null,
+        SubRedenCode? Subreden = null,
         AuditSoort Soort = AuditSoort.Regiekamer,
         string? ExamenId = null);
 

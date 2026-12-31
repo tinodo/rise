@@ -2,7 +2,7 @@ using Rise.App.Contracts;
 
 namespace Rise.App.Demo;
 
-internal sealed record Vervanging(string Id, string ExamenId, string Plek, RedenCode? Reden, string Door, DateTimeOffset Tijdstip);
+internal sealed record Vervanging(string Id, string ExamenId, string Plek, RedenCode Reden, SubRedenCode? Subreden, string Door, DateTimeOffset Tijdstip);
 
 internal sealed record Verlenging(
     string Id,
@@ -10,11 +10,13 @@ internal sealed record Verlenging(
     string Plek,
     int Minuten,
     RedenCode Reden,
+    SubRedenCode? Subreden,
     string Door,
     DateTimeOffset Tijdstip,
     string? VoorstelId = null);
 
-internal sealed record Verlengvoorstel(string Id, string ExamenId, string Plek, int Minuten, RedenCode Reden, string Door, DateTimeOffset Tijdstip);
+internal sealed record Verlengvoorstel(
+    string Id, string ExamenId, string Plek, int Minuten, RedenCode Reden, SubRedenCode? Subreden, string Door, DateTimeOffset Tijdstip);
 
 internal sealed record Hulp(string Id, string ExamenId, string Groep, string? Plek, DateTimeOffset Tijdstip);
 
@@ -31,7 +33,8 @@ internal sealed record Zoekregel(
     string Door,
     string Plek,
     ZoekHandeling Handeling,
-    RedenCode? Reden);
+    RedenCode Reden,
+    SubRedenCode? Subreden);
 
 /// <summary>Wat er in de Regiekamer is gedaan; een handeling telt vanaf het moment waarop zij is gedaan.</summary>
 internal sealed record RegieStaat(

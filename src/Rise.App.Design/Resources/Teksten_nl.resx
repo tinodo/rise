@@ -201,6 +201,7 @@
   <data name="Knop_OpenExamen" xml:space="preserve"><value>Open examen</value></data>
   <data name="Knop_SleepEnZie" xml:space="preserve"><value>Verschuiven en effect zien</value></data>
   <data name="Knop_Sluiten" xml:space="preserve"><value>Sluiten</value></data>
+  <data name="Knop_Annuleren" xml:space="preserve"><value>Annuleren</value></data>
   <data name="Knop_Kopieer" xml:space="preserve"><value>Kopiëren</value></data>
   <data name="Knop_Afdrukken" xml:space="preserve"><value>Afdrukken</value></data>
   <data name="Kolom_Aangeleverd" xml:space="preserve"><value>Aangeleverd</value></data>
@@ -751,6 +752,9 @@
   <data name="Voorbeeld_Momenten" xml:space="preserve"><value>Voorbeeldmomenten</value></data>
   <data name="Regie_Reden" xml:space="preserve"><value>Reden</value></data>
   <data name="Regie_KiesReden" xml:space="preserve"><value>Kies een reden</value></data>
+  <data name="Regie_Subreden" xml:space="preserve"><value>Subcode</value></data>
+  <data name="Regie_KiesSubreden" xml:space="preserve"><value>Kies een subcode</value></data>
+  <data name="Regie_RedenMetSubcode" xml:space="preserve"><value>{0}: {1}</value></data>
   <data name="Regie_Minuten" xml:space="preserve"><value>Minuten</value></data>
   <data name="Regie_Vervangtijd" xml:space="preserve"><value>{0} tot {1} min · {2} pogingen in dit netwerk</value></data>
   <data name="Regie_VervangtijdRaming" xml:space="preserve"><value>Raming {0} tot {1} min</value></data>
@@ -930,6 +934,11 @@
   <data name="RedenCode_VerzoekVanSurveillant" xml:space="preserve"><value>Verzoek van de surveillant</value></data>
   <data name="RedenCode_Incident" xml:space="preserve"><value>Incident</value></data>
   <data name="RedenCode_Anders" xml:space="preserve"><value>Anders</value></data>
+  <data name="SubRedenCode_Examenvoorziening" xml:space="preserve"><value>Examenvoorziening</value></data>
+  <data name="SubRedenCode_Plaatswissel" xml:space="preserve"><value>Plaatswissel</value></data>
+  <data name="SubRedenCode_VerkeerdeIndeling" xml:space="preserve"><value>Verkeerde indeling</value></data>
+  <data name="SubRedenCode_Controle" xml:space="preserve"><value>Controle</value></data>
+  <data name="SubRedenCode_Noodsituatie" xml:space="preserve"><value>Noodsituatie</value></data>
   <data name="ZoekKenmerk_Studentnummer" xml:space="preserve"><value>Studentnummer</value></data>
   <data name="ZoekKenmerk_Aanmeldnaam" xml:space="preserve"><value>Aanmeldnaam</value></data>
   <data name="ZoekKenmerk_MedewerkerId" xml:space="preserve"><value>Medewerker-ID</value></data>
@@ -937,6 +946,7 @@
   <data name="ZoekHandeling_IdentiteitGetoond" xml:space="preserve"><value>Identiteit getoond</value></data>
   <data name="ZoekHandeling_Vervangen" xml:space="preserve"><value>Vervangen</value></data>
   <data name="ZoekHandeling_VerlengingVoorgesteld" xml:space="preserve"><value>Verlenging voorgesteld</value></data>
+  <data name="ZoekHandeling_Verlengd" xml:space="preserve"><value>Verlengd</value></data>
   <data name="BesluitOptie_ReserveInzetten" xml:space="preserve"><value>Reserve inzetten</value></data>
   <data name="BesluitOptie_ElderVersnellen" xml:space="preserve"><value>Uitrol versnellen in ander netwerk</value></data>
   <data name="BesluitOptie_StartUitstellen" xml:space="preserve"><value>Start 15 minuten uitstellen</value></data>

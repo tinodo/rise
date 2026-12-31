@@ -49,6 +49,7 @@
                                     <th scope="col">@T["Kolom_Soort"]</th>
                                     <th scope="col">@T["Kolom_Code"]</th>
                                     <th scope="col">@T["Kolom_Gebeurtenis"]</th>
+                                    <th scope="col">@T["Kolom_Reden"]</th>
                                     <th scope="col">@T["Kolom_Examen"]</th>
                                 </tr>
                             </thead>
@@ -60,6 +61,7 @@
                                         <td>@T.Woord(regel.Soort)</td>
                                         <td>@(regel.Code ?? T["Certificaat_DoorRise"])</td>
                                         <td>@T.Bericht(regel.Bericht)</td>
+                                        <td>@(regel.Reden is { } reden ? T.Reden(reden, regel.Subreden) : "–")</td>
                                         <td>@regel.Examen</td>
                                     </tr>
                                 }

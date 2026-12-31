@@ -189,6 +189,38 @@ public sealed class RegieEindpuntenTests
     }
 
     [TestMethod]
+    public async Task Zonder_geldige_reden_gebeurt_er_niets()
+    {
+        var api = Maak();
+        const string Vervang = "/api/regie/plek/vervangen", Verleng = "/api/regie/plek/verlengen", Zoek = "/api/regie/zoeken";
+
+        Assert.AreEqual(400, (await Doe(api, Vervang, new { examenId = WiskundeB, plek = "A-052" }, Incidentmoment)).Status);
+        Assert.AreEqual(400, (await Doe(api, Verleng, new { examenId = WiskundeB, plek = "A-031", minuten = 10 }, Incidentmoment)).Status);
+        Assert.AreEqual(400, (await Doe(api, Zoek, new { waarde = "S1234567" }, Incidentmoment)).Status);
+        foreach (var (reden, subreden) in new (RedenCode, SubRedenCode?)[] { (RedenCode.Anders, null), (RedenCode.Incident, SubRedenCode.Controle) })
+        {
+            Geweigerd(await Doe(api, Vervang, new VervangOpdrachtDto(WiskundeB, "A-052", reden, subreden), Incidentmoment), BerichtSoort.RegelReden);
+            Geweigerd(await Doe(api, Verleng, new VerlengOpdrachtDto(WiskundeB, "A-031", 10, reden, subreden), Incidentmoment), BerichtSoort.RegelReden);
+            Geweigerd(await Doe(api, Zoek, new ZoekOpdrachtDto("S1234567", reden, subreden), Incidentmoment), BerichtSoort.RegelReden);
+        }
+    }
+
+    [TestMethod]
+    public async Task Een_reden_met_subcode_staat_in_het_zoeklogboek_en_in_de_audit()
+    {
+        var api = Maak();
+
+        await Gedaan(
+            api, "/api/regie/plek/verlengen", new VerlengOpdrachtDto(WiskundeB, "A-031", 10, RedenCode.Anders, SubRedenCode.Noodsituatie), Incidentmoment);
+        var zoeklog = (await Haal<RegieZoekenDto>(api, "/api/regie/zoeken", Incidentmoment, Rollen.Servicedesk)).Vandaag;
+        var audit = (await Haal<AuditDto>(api, "/api/inzicht/audit", Incidentmoment, Rollen.SecurityPrivacy)).Regels;
+
+        var regel = zoeklog.Single();
+        Assert.AreEqual((ZoekHandeling.Verlengd, RedenCode.Anders, SubRedenCode.Noodsituatie), (regel.Handeling, regel.Reden, regel.Subreden));
+        Assert.AreEqual(1, audit.Count(r => r.Reden == RedenCode.Anders && r.Subreden == SubRedenCode.Noodsituatie));
+    }
+
+    [TestMethod]
     public async Task Een_reserveplek_heeft_geen_identiteit()
     {
         var api = Maak();

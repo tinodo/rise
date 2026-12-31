@@ -45,8 +45,7 @@
                         <p class="rise-zacht">@T["Regie_Sinds", T.Woord(u.Punt), O.TijdKort(u.Sinds)]</p>
                         @if (u.Vervangen is { } duur && Mag(RolToegang.PlekVervangen))
                         {
-                            <FluentButton Appearance="ButtonAppearance.Primary" Disabled="Opdracht" OnClick="@(() => VervangAsync(u.ExamenId, u.Plek))">@T["Regie_VervangPlek", u.Plek]</FluentButton>
-                            <p class="rise-zacht">@Vervangtijd(duur)</p>
+                            <VervangActie @key="@($"{u.ExamenId}/{u.Plek}")" Plek="@u.Plek" Duur="@Vervangtijd(duur)" Opschrift="@T["Regie_VervangPlek", u.Plek]" Bezig="Opdracht" OnVervang="@(reden => VervangPlekAsync(u.ExamenId, u.Plek, reden))" />
                         }
                     </FluentCard>
                 }
@@ -79,7 +78,4 @@
 
 @code {
     protected override string Pad => "api/regie/nu";
-
-    private Task VervangAsync(string examen, string plek) =>
-        DoeAsync("api/regie/plek/vervangen", new VervangOpdrachtDto(examen, plek, null));
 }

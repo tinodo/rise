@@ -23,14 +23,19 @@ public sealed class RegieSchermTests : UiTestBasis
     }
 
     [TestMethod]
-    public void Een_uitzondering_wordt_vanaf_het_overzicht_vervangen()
+    public void Een_uitzondering_wordt_vanaf_het_overzicht_met_een_reden_vervangen()
     {
         Als(Incidentmoment, Rollen.Examenregisseur);
         var cut = Toon<RegieNu>();
         var knop = cut.Find(".rise-actie__knop fluent-button[aria-label]");
-        var naam = knop.GetAttribute("aria-label");
+        var naam = knop.GetAttribute("aria-label")!;
 
         knop.Click();
+        Assert.IsTrue(Knop(cut, naam).HasAttribute("disabled"), "Zonder reden gaat er niets de deur uit.");
+        cut.Find(".rise-bevestiging select").Change(nameof(RedenCode.Anders));
+        Assert.IsTrue(Knop(cut, naam).HasAttribute("disabled"), "Anders vraagt om een subcode.");
+        cut.FindAll(".rise-bevestiging select")[1].Change(nameof(SubRedenCode.Plaatswissel));
+        Knop(cut, naam).Click();
 
         cut.WaitForState(() => cut.FindAll(".rise-melding[role=status]").Count > 0);
         Assert.IsTrue(cut.FindAll("fluent-button").All(b => b.GetAttribute("aria-label") != naam), "De plek wordt al vervangen.");

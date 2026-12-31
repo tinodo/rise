@@ -147,7 +147,7 @@
                                         <td>@O.TijdKort(gebeurtenis.Tijdstip)</td>
                                         <td>@T.Bericht(gebeurtenis.Bericht)</td>
                                         <td>@(gebeurtenis.Medewerker ?? T["Certificaat_DoorRise"])</td>
-                                        <td>@(gebeurtenis.Reden is { } reden ? T.Woord(reden) : T["Certificaat_Geen"])</td>
+                                        <td>@(gebeurtenis.Reden is { } reden ? T.Reden(reden, gebeurtenis.Subreden) : T["Certificaat_Geen"])</td>
                                     </tr>
                                 }
                             </tbody>

@@ -1,0 +1,68 @@
+@inject ITeksten T
+
+@if (_open)
+{
+    <div class="rise-bevestiging" role="group" tabindex="-1" aria-label="@T["Regie_VervangPlek", Plek]" @ref="_blok">
+        <p class="rise-toelichting">@T["Zaal_VervangUitleg"]</p>
+        <p class="rise-zacht">@Duur</p>
+        <RedenKeuze Gekozen="_reden" OnKies="@(reden => _reden = reden)" />
+        <div class="rise-stapknoppen">
+            <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Bezig || !_reden.Volledig)" OnClick="@(() => OnVervang.InvokeAsync(_reden))">@T["Regie_VervangPlek", Plek]</FluentButton>
+            <FluentButton Appearance="ButtonAppearance.Subtle" OnClick="Sluiten">@T["Knop_Annuleren"]</FluentButton>
+        </div>
+    </div>
+}
+else
+{
+    <div class="rise-actie__knop">
+        <FluentButton Appearance="@Stijl" Disabled="Bezig" aria-label="@T["Regie_VervangPlek", Plek]" OnClick="Openen">@Opschrift</FluentButton>
+        <span class="rise-zacht">@Duur</span>
+    </div>
+}
+
+@code {
+    private bool _open;
+    private bool _focus;
+    private GekozenReden _reden;
+    private ElementReference _blok;
+
+    [Parameter, EditorRequired]
+    public string Plek { get; set; } = string.Empty;
+
+    /// <summary>Hoe lang de vervanging duurt, met het aantal metingen of als raming.</summary>
+    [Parameter, EditorRequired]
+    public string Duur { get; set; } = string.Empty;
+
+    [Parameter, EditorRequired]
+    public string Opschrift { get; set; } = string.Empty;
+
+    [Parameter]
+    public ButtonAppearance Stijl { get; set; } = ButtonAppearance.Primary;
+
+    [Parameter]
+    public bool Bezig { get; set; }
+
+    [Parameter]
+    public EventCallback<GekozenReden> OnVervang { get; set; }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (_focus)
+        {
+            _focus = false;
+            await _blok.FocusAsync();
+        }
+    }
+
+    private void Openen()
+    {
+        _open = true;
+        _focus = true;
+    }
+
+    private void Sluiten()
+    {
+        _open = false;
+        _reden = default;
+    }
+}
