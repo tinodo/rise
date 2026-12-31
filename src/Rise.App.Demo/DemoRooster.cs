@@ -21,7 +21,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
     internal const decimal PrijsPerUur = 0.1786m;
 
     /// <summary>De raming per bureaublad per uur; een GPU-bureaublad kost een veelvoud.</summary>
-    internal static decimal PrijsPerUurVan(Examen examen) => Examenstand.Gpu(examen) ? 0.90m : PrijsPerUur;
+    internal static decimal PrijsPerUurVan(bool gpu) => gpu ? 0.90m : PrijsPerUur;
 
     private static readonly double[] Doelen = [0.99, StandaardDoel, 0.999];
     private static readonly TimeOnly Middaggrens = new(12, 0);
@@ -51,7 +51,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
             zondag,
             Acties(stand, examens),
             [.. examens.Select(stand.Kaart)],
-            Weer(maandag, examens),
+            Weer(stand, maandag, examens),
             startcontroles.Count > 0 ? startcontroles[0] : null));
     }
 
@@ -66,7 +66,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
     {
         var stand = Stand(nu);
         return Klaar(new RoosterKeuzesDto(
-            [.. Voorbeeldinstelling.Profielen.Select(p => new ProfielKeuzeDto(p.Id, p.Naam, p.Gpu, p.Apps))],
+            [.. stand.Atelier.Profielen.Select(p => new ProfielKeuzeDto(p.Id, p.Naam, p.Gpu, p.Apps))],
             [.. stand.Netwerken.Select(n => new NetwerkKeuzeDto(n.Naam, n.Plekken, n.Aangewezen, n.QuotumTekortVcpu))],
             LaagsteDoel(stand),
             ToegestaneDoelen(stand),
@@ -90,11 +90,11 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
 
         var verschoven = examen with { Start = examen.Start.AddMinutes(minuten) };
         var straks = Verschuif(stand, examen.Id, minuten);
-        var gpu = Examenstand.Gpu(examen);
+        var gpu = stand.Gpu(examen);
         List<EffectDto> effecten =
         [
             .. stand.Gepubliceerd
-                .Where(a => a.Dag == examen.Dag && Examenstand.Gpu(a) == gpu)
+                .Where(a => a.Dag == examen.Dag && stand.Gpu(a) == gpu)
                 .OrderBy(a => a.Start)
                 .ThenBy(a => a.Naam, StringComparer.Ordinal)
                 .Select(a =>
@@ -224,14 +224,14 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
     /// <summary>Een aanvraag moet minstens acht dagen vooruit: dan passen proefzitting en vriesdatum nog.</summary>
     internal static DateOnly VroegsteDag(Examenstand stand) => stand.Vandaag.AddDays(8);
 
-    internal static Examen AlsExamen(string id, NieuwExamenDto aanvraag, IReadOnlyList<string> netwerken, int reservePercentage) => new(
+    internal static Examen AlsExamen(string id, NieuwExamenDto aanvraag, IReadOnlyList<string> netwerken, int reservePercentage, bool gpu) => new(
         id,
         aanvraag.Naam?.Trim() ?? string.Empty,
         aanvraag.Dag,
         aanvraag.Start,
         aanvraag.DuurMinuten,
         aanvraag.Plekken,
-        ReserveBijDoel(aanvraag.Plekken, aanvraag.Doel, Voorbeeldinstelling.Profiel(aanvraag.ProfielId).Gpu, reservePercentage),
+        ReserveBijDoel(aanvraag.Plekken, aanvraag.Doel, gpu, reservePercentage),
         aanvraag.ProfielId,
         aanvraag.Doel,
         Voorbeeldinstelling.Coordinator,
@@ -294,11 +294,11 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
         {
             case StatusTaal.Onhaalbaar:
                 return (BerichtDto.Van(BerichtSoort.TeGroot), new(ActieSoort.Openen, examen.Id));
-            case StatusTaal.OnderDoel when Examenstand.Gpu(examen):
+            case StatusTaal.OnderDoel when stand.Gpu(examen):
                 return (BerichtDto.Van(BerichtSoort.GpuBufferTeKlein, examen.Plekken, Capaciteitsmodel.GpuPool), new(ActieSoort.NaarQuotum));
             case StatusTaal.OnderDoel:
                 var vraag = stand.Gepubliceerd
-                    .Where(a => a.Dag == examen.Dag && !Examenstand.Gpu(a) && a.Start <= examen.Start && examen.Start < a.Einde)
+                    .Where(a => a.Dag == examen.Dag && !stand.Gpu(a) && a.Start <= examen.Start && examen.Start < a.Einde)
                     .Sum(a => a.Plekken);
                 return (
                     BerichtDto.Van(BerichtSoort.TekortZonderGpu, examen.Dag, examen.Start, vraag, Examenstand.GewoonAanbod),
@@ -309,10 +309,12 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
                         ? BerichtDto.Van(BerichtSoort.LicentieTeWeinig, aantal, tekort.Naam, tekort.Nodig)
                         : BerichtDto.Van(BerichtSoort.LicentieNietOpgegeven, tekort.Naam),
                     new(ActieSoort.VraagLicentieAantal, examen.Eigenaar));
-            case StatusTaal.NietGekwalificeerd when !stand.Atelier.ImageInOrde(Voorbeeldinstelling.Profiel(examen.ProfielId)):
+            case StatusTaal.NietGekwalificeerd when !stand.Atelier.ImageInOrde(stand.Atelier.Profiel(examen.ProfielId)):
                 return (
-                    BerichtDto.Van(BerichtSoort.ImageNietGoedgekeurd, stand.Atelier.VersieVan(Voorbeeldinstelling.Profiel(examen.ProfielId))),
+                    BerichtDto.Van(BerichtSoort.ImageNietGoedgekeurd, stand.Atelier.VersieVan(stand.Atelier.Profiel(examen.ProfielId))),
                     new(ActieSoort.Openen, examen.Id));
+            case StatusTaal.NietGekwalificeerd when stand.Gpu(examen) && !stand.Atelier.Profiel(examen.ProfielId).GpuPool:
+                return (BerichtDto.Van(BerichtSoort.GeenGpuPool), new(ActieSoort.NaarQuotum));
             case StatusTaal.NietGekwalificeerd:
                 var netwerk = examen.Netwerken.Select(stand.Netwerk).FirstOrDefault(n => !n.Aangewezen);
                 return netwerk is null
@@ -323,10 +325,10 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
         }
     }
 
-    private static List<DagdeelDto> Weer(DateOnly maandag, IReadOnlyList<Examen> examens)
+    private static List<DagdeelDto> Weer(Examenstand stand, DateOnly maandag, IReadOnlyList<Examen> examens)
     {
         var dagen = Enumerable.Range(0, 5).Select(maandag.AddDays).Concat(examens.Select(e => e.Dag)).Distinct().Order();
-        var gewoon = examens.Where(e => e.Gepubliceerd && !Examenstand.Gpu(e)).ToList();
+        var gewoon = examens.Where(e => e.Gepubliceerd && !stand.Gpu(e)).ToList();
         var weer = new List<DagdeelDto>();
         foreach (var dag in dagen)
         {
@@ -373,7 +375,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
 
     private static ZwaksteSchakelDto? ZwaksteSchakel(Examenstand stand, Examen examen)
     {
-        if (Examenstand.Gpu(examen))
+        if (stand.Gpu(examen))
         {
             return new(BerichtDto.Van(BerichtSoort.SchakelGpu), null, [BeperkingsFactor.Quotum]);
         }
@@ -407,7 +409,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
             return opties;
         }
 
-        if (Examenstand.Gpu(examen))
+        if (stand.Gpu(examen))
         {
             opties.Add(new(
                 BerichtDto.Van(BerichtSoort.OptieGpuQuotum),
@@ -432,7 +434,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
         }
 
         var ander = stand.Gepubliceerd
-            .Where(a => a.Id != examen.Id && a.Dag == examen.Dag && !Examenstand.Gpu(a) && a.Start < examen.Einde && examen.Start < a.Einde)
+            .Where(a => a.Id != examen.Id && a.Dag == examen.Dag && !stand.Gpu(a) && a.Start < examen.Einde && examen.Start < a.Einde)
             .MaxBy(a => a.Plekken);
         if (ander is not null)
         {
@@ -506,8 +508,8 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
 
     private static ProfielStapelDto Stapel(Examenstand stand, Examen examen)
     {
-        var profiel = Voorbeeldinstelling.Profiel(examen.ProfielId);
         var atelier = stand.Atelier;
+        var profiel = atelier.Profiel(examen.ProfielId);
         var versie = atelier.VersieVan(profiel);
         var vriesdatum = examen.Dag.AddDays(-Atelierstand.BevriesDagen);
         return new(
@@ -550,13 +552,13 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
 
     private static BerichtDto? WaaromNiet(Examenstand stand, Examen examen)
     {
-        if (Examenstand.Gpu(examen) || examen.Doel >= 0.999)
+        if (stand.Gpu(examen) || examen.Doel >= 0.999)
         {
             return null;
         }
 
         var reserve = ReserveBijDoel(examen.Studenten, 0.999, false, stand.Beeld.Beheer.Vangrails.ReservePercentage);
-        var ruimte = Examenstand.GewoonAanbod - (Examenstand.Druk(examen, stand.Gepubliceerd) - examen.Plekken);
+        var ruimte = Examenstand.GewoonAanbod - (stand.Druk(examen, stand.Gepubliceerd) - examen.Plekken);
         var tekort = (int)Math.Ceiling(examen.Studenten + reserve - ruimte);
         return tekort <= 0
             ? null
@@ -591,7 +593,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
 
     private static (BerichtDto Regel, string Veld)? Controleer(Examenstand stand, NieuwExamenDto examen)
     {
-        if (examen.ProfielId is null || Voorbeeldinstelling.ZoekProfiel(examen.ProfielId) is null)
+        if (examen.ProfielId is null || stand.Atelier.ZoekProfiel(examen.ProfielId) is null)
         {
             return (BerichtDto.Van(BerichtSoort.RegelProfiel), "profielId");
         }
@@ -625,7 +627,8 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
     private static SchattingDto Schatting(Examenstand stand, NieuwExamenDto aanvraag)
     {
         var netwerken = NetwerkIds(stand, aanvraag.Netwerken)!;
-        var nieuw = AlsExamen("nieuw", aanvraag, netwerken, stand.Beeld.Beheer.Vangrails.ReservePercentage);
+        var nieuw = AlsExamen("nieuw", aanvraag, netwerken, stand.Beeld.Beheer.Vangrails.ReservePercentage,
+            stand.Atelier.Profiel(aanvraag.ProfielId).Gpu);
         return new(
             [.. ToegestaneDoelen(stand).Select(doel => DoelPrijs(stand, aanvraag, netwerken, doel))],
             stand.Verwachting(nieuw, [.. stand.Gepubliceerd, nieuw]),
@@ -634,10 +637,10 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
 
     private static DoelPrijsDto DoelPrijs(Examenstand stand, NieuwExamenDto aanvraag, IReadOnlyList<string> netwerken, double doel)
     {
-        var examen = AlsExamen("nieuw", aanvraag with { Doel = doel }, netwerken, stand.Beeld.Beheer.Vangrails.ReservePercentage);
+        var gpu = stand.Atelier.Profiel(aanvraag.ProfielId).Gpu;
+        var examen = AlsExamen("nieuw", aanvraag with { Doel = doel }, netwerken, stand.Beeld.Beheer.Vangrails.ReservePercentage, gpu);
         var bureaubladen = examen.Plekken;
-        var anderen = Examenstand.Druk(examen, stand.Gepubliceerd) - bureaubladen;
-        var gpu = Examenstand.Gpu(examen);
+        var anderen = stand.Druk(examen, stand.Gepubliceerd) - bureaubladen;
         var gekozen = netwerken.Sum(id => Voorbeeldinstelling.Netwerk(id).Plekken);
         var ruimte = gpu ? Capaciteitsmodel.GpuPool - Capaciteitsmodel.GpuBuffer - anderen
             : doel >= 0.999 ? Math.Min(gekozen, Examenstand.GewoonAanbod - anderen)
@@ -655,7 +658,7 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
         }
 
         var uren = (aanvraag.DuurMinuten / 60m) + 1;
-        var prijs = Math.Round(bureaubladen * uren * PrijsPerUurVan(examen), 0, MidpointRounding.AwayFromZero);
+        var prijs = Math.Round(bureaubladen * uren * PrijsPerUurVan(gpu), 0, MidpointRounding.AwayFromZero);
         var opmerking = doel <= LaagsteDoel(stand) ? BerichtDto.Van(BerichtSoort.PrijsMinimum)
             : doel <= StandaardDoel ? BerichtDto.Van(BerichtSoort.PrijsStandaard)
             : null;
@@ -665,7 +668,8 @@ public sealed class DemoRooster(DemoWereld wereld) : IRoosterBron
     private static string BewaarConcept(Wereldstaat staat, NieuwExamenDto aanvraag, IReadOnlyList<string> netwerken, Gebruiker door, DateTimeOffset nu)
     {
         var id = staat.NieuwExamenId();
-        staat.Examens.Add(AlsExamen(id, aanvraag, netwerken, staat.Beheer.Vangrails.ReservePercentage) with
+        var gpu = staat.Atelier.Profielen.First(p => p.Id == aanvraag.ProfielId).Gpu;
+        staat.Examens.Add(AlsExamen(id, aanvraag, netwerken, staat.Beheer.Vangrails.ReservePercentage, gpu) with
         {
             Concept = true,
             Groepen = Voorbeeldinstelling.Verdeel(aanvraag.Plekken, netwerken),

@@ -50,6 +50,21 @@ public sealed class InzichtBeheerEindpuntenTests
     }
 
     [TestMethod]
+    public async Task Certificaat_noemt_de_goedkeuringen_en_de_commissie_ziet_geen_namen()
+    {
+        var api = Maak();
+        var pad = $"/api/inzicht/certificaat/{WiskundeB}";
+
+        var alles = await Ok<CertificaatDto>(api, Op(Lees(pad), Vrijdagmiddag));
+        var commissie = await Ok<CertificaatDto>(api, Op(Lees(pad, Rollen.Commissie), Vrijdagmiddag));
+
+        Assert.IsTrue(alles.Akkoorden.Count > 0);
+        Assert.IsTrue(alles.Akkoorden.All(a => a.Stand == AkkoordStand.Akkoord && a.Persoon is not null && a.Moment is not null));
+        Assert.IsTrue(commissie.Akkoorden.All(a => a.Persoon is null && a.Opmerking is null));
+        CollectionAssert.AreEqual(alles.Akkoorden.Select(a => a.Moment).ToList(), commissie.Akkoorden.Select(a => a.Moment).ToList());
+    }
+
+    [TestMethod]
     public async Task Entra_apparaten_opruimen_kan_een_keer_en_niet_door_de_commissie()
     {
         var api = Maak();

@@ -17,12 +17,26 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
     public ValueTask<AtelierProfielenDto> ProfielenAsync(DateTimeOffset nu, CancellationToken cancellationToken)
     {
         var stand = Stand(nu);
-        var profielen = Voorbeeldinstelling.Profielen
+        var atelier = stand.Atelier;
+        var profielen = atelier.Profielen
             .Select(p => Kaart(stand, p))
             .OrderByDescending(p => p.Ontbreekt is not null)
             .ToList();
-        return ValueTask.FromResult(new AtelierProfielenDto(stand.Vandaag, profielen, profielen.Any(p => p.Vriesdatum == stand.Vandaag)));
+        var images = atelier.Versies
+            .Where(v => atelier.Replicas(v) == Atelierstand.Regios)
+            .Select(v => new ImageKeuzeDto(
+                v.Versie,
+                [.. AppsIn(atelier, v).Select(a => new KiesbareAppDto(a.Volledig, a.VoertCodeUit, a.Licentie, a.Licentieserver, a.Poort))]))
+            .ToList();
+        return ValueTask.FromResult(new AtelierProfielenDto(
+            stand.Vandaag,
+            profielen,
+            profielen.Any(p => p.Vriesdatum == stand.Vandaag),
+            images,
+            [Hardware(gpu: false), Hardware(gpu: true)]));
     }
+
+    private static HardwareKeuzeDto Hardware(bool gpu) => new(gpu, Vcpu: 4, GeheugenGb: gpu ? 28 : 16, SchijfGb);
 
     public ValueTask<AtelierVersiesDto> VersiesAsync(DateTimeOffset nu, CancellationToken cancellationToken)
     {
@@ -31,7 +45,7 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
         var versies = atelier.Versies;
         return ValueTask.FromResult(new AtelierVersiesDto(
             [.. versies.Select(v => Regel(stand, v))],
-            [.. Voorbeeldinstelling.Profielen.Select(p => ProfielVersie(atelier, p))],
+            [.. atelier.Profielen.Select(p => ProfielVersie(atelier, p))],
             versies.FirstOrDefault(atelier.InBehandeling)?.Versie));
     }
 
@@ -49,10 +63,11 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
         var stand = Stand(nu);
         var atelier = stand.Atelier;
         var versies = atelier.Versies;
-        var komende = Voorbeeldinstelling.Profielen
+        // Een nieuw profiel vraagt om akkoorden voordat er een examen op staat.
+        var komende = atelier.Profielen
             .Select(p => (Profiel: p, Examens: atelier.Komende(p.Id).ToList()))
-            .Where(p => p.Examens.Count > 0)
-            .OrderBy(p => atelier.Vriesdatum(p.Profiel.Id))
+            .Where(p => p.Examens.Count > 0 || p.Profiel.Aangemaakt is not null)
+            .OrderBy(p => atelier.Vriesdatum(p.Profiel.Id) ?? DateOnly.MaxValue)
             .ThenBy(p => p.Profiel.Naam, StringComparer.Ordinal)
             .ToList();
 
@@ -83,14 +98,58 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
 
         // Zonder keuze eerst het profiel dat het dringendst een proefzitting nodig heeft.
         var profiel = profielId is null
-            ? Voorbeeldinstelling.Profielen
+            ? atelier.Profielen
                 .OrderBy(p => atelier.Akkoord(GoedkeurDoel.Proefzitting, p.Id, GoedkeurRol.Examinator, vanaf: atelier.Gewisseld(p.Id)) is { Gegeven: true })
                 .ThenBy(p => atelier.Vriesdatum(p.Id) ?? DateOnly.MaxValue)
                 .ThenBy(p => p.Naam, StringComparer.Ordinal)
                 .First()
-            : Zoek(profielId);
+            : atelier.ZoekProfiel(profielId);
         return ValueTask.FromResult(profiel is null ? null : Zitting(atelier, profiel));
     }
+
+    public ValueTask<OpdrachtResultaat> MaakProfielAsync(
+        NieuwProfielDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken) =>
+        Wijzig(nu, (staat, atelier) =>
+        {
+            var naam = opdracht.Naam?.Trim();
+            var apps = opdracht.Apps?.Distinct().ToList() ?? [];
+            var regels = opdracht.Regels?.Distinct().Order().ToList() ?? [];
+            if (string.IsNullOrEmpty(naam) || naam.Length > Grenzen.MaxNaam || regels.Any(r => !Enum.IsDefined(r)))
+            {
+                return Weiger(BerichtSoort.RegelProfielVelden, "naam");
+            }
+
+            if (atelier.Staat.Profielen.Any(p => string.Equals(p.Naam, naam, StringComparison.OrdinalIgnoreCase)))
+            {
+                return OpdrachtResultaat.Weiger(BerichtDto.Van(BerichtSoort.RegelProfielBestaat, naam), "naam");
+            }
+
+            if (atelier.Versie(opdracht.ImageVersie ?? "") is not { } versie || atelier.Replicas(versie) < Atelierstand.Regios)
+            {
+                return Weiger(BerichtSoort.RegelVersieNietKiesbaar, "versie");
+            }
+
+            var inImage = AppsIn(atelier, versie).ToList();
+            if (apps.Count == 0 || apps.Any(a => !inImage.Any(i => i.Is(a))))
+            {
+                return Weiger(BerichtSoort.RegelProfielVelden, "apps");
+            }
+
+            var hardware = Hardware(opdracht.Gpu);
+            var profiel = new Profiel(
+                NieuwId(naam, atelier.Staat.Profielen),
+                naam,
+                opdracht.Gpu,
+                apps,
+                hardware.Vcpu,
+                hardware.GeheugenGb,
+                versie.Versie,
+                regels,
+                Aangemaakt: atelier.Nu,
+                AangemaaktDoor: door.Code);
+            staat.Atelier.Profielen.Add(profiel);
+            return OpdrachtResultaat.Klaar(BerichtDto.Van(BerichtSoort.GedaanProfielGemaakt, naam), profiel.Id);
+        });
 
     public ValueTask<OpdrachtResultaat> VraagVersieAsync(
         NieuweVersieDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken) =>
@@ -144,7 +203,7 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
             }
             else
             {
-                if (Zoek(opdracht.Onderwerp) is not { } profiel)
+                if (atelier.ZoekProfiel(opdracht.Onderwerp) is not { } profiel)
                 {
                     return OpdrachtResultaat.NietGevonden;
                 }
@@ -201,7 +260,7 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
         KiesVersieDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken) =>
         Wijzig(nu, (staat, atelier) =>
         {
-            if (Zoek(opdracht.ProfielId) is not { } profiel || atelier.Versie(opdracht.Versie) is not { } versie)
+            if (atelier.ZoekProfiel(opdracht.ProfielId) is not { } profiel || atelier.Versie(opdracht.Versie) is not { } versie)
             {
                 return OpdrachtResultaat.NietGevonden;
             }
@@ -282,7 +341,7 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
         VraagLicentieDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken) =>
         Wijzig(nu, (staat, atelier) =>
         {
-            foreach (var examen in Zoek(opdracht.ProfielId) is { } profiel ? atelier.Komende(profiel.Id) : [])
+            foreach (var examen in atelier.ZoekProfiel(opdracht.ProfielId) is { } profiel ? atelier.Komende(profiel.Id) : [])
             {
                 if (atelier.OntbrekendeLicentie(examen) is not { } tekort)
                 {
@@ -306,7 +365,7 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
         ProefStartDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken) =>
         Wijzig(nu, (staat, atelier) =>
         {
-            if (Zoek(opdracht.ProfielId) is not { } profiel)
+            if (atelier.ZoekProfiel(opdracht.ProfielId) is not { } profiel)
             {
                 return OpdrachtResultaat.NietGevonden;
             }
@@ -331,7 +390,7 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
         ProefVinkDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken) =>
         Wijzig(nu, (staat, atelier) =>
         {
-            if (Zoek(opdracht.ProfielId) is not { } profiel
+            if (atelier.ZoekProfiel(opdracht.ProfielId) is not { } profiel
                 || !Atelierstand.Controlepunten(profiel, atelier.Staat.Apps).Contains((opdracht.Punt, opdracht.Onderwerp)))
             {
                 return OpdrachtResultaat.NietGevonden;
@@ -362,7 +421,23 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
 
     private static OpdrachtResultaat Weiger(BerichtSoort regel, string? veld = null) => OpdrachtResultaat.Weiger(BerichtDto.Van(regel), veld);
 
-    private static Profiel? Zoek(string? profielId) => Voorbeeldinstelling.Profielen.FirstOrDefault(p => p.Id == profielId);
+    /// <summary>Wat er in een imageversie zit: de apps die er al waren toen de versie werd aangevraagd.</summary>
+    private static IEnumerable<CatalogusApp> AppsIn(Atelierstand atelier, Imageversie versie) =>
+        atelier.Staat.Apps.Where(a => a.Aangevraagd is null || a.Aangevraagd <= versie.Aangevraagd);
+
+    private static string NieuwId(string naam, IReadOnlyList<Profiel> bestaand)
+    {
+        var tekens = new string([.. naam.ToLowerInvariant().Select(c => char.IsLetterOrDigit(c) ? c : ' ')]);
+        var basis = string.Join('-', tekens.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        basis = basis.Length == 0 ? "profiel" : basis;
+        var id = basis;
+        for (var n = 2; bestaand.Any(p => p.Id == id); n++)
+        {
+            id = string.Create(CultureInfo.InvariantCulture, $"{basis}-{n}");
+        }
+
+        return id;
+    }
 
     private static bool IsOuder(string versie, string dan) => Version.Parse(versie) < Version.Parse(dan);
 
@@ -474,14 +549,15 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
                 ? new ProfielAppDto(app.Volledig, app.VoertCodeUit, app.Licentie)
                 : new ProfielAppDto(naam, false, LicentieVorm.Geen))],
             [.. atelier.Licenties(profiel).Select(atelier.Licentie)],
-            Regels,
+            profiel.Regels ?? Regels,
             profiel.Apps.Any(n => atelier.App(n) is { Licentieserver: true }),
             atelier.VersieVan(profiel),
             atelier.Profielakkoorden(profiel),
             atelier.Vriesdatum(profiel.Id),
             atelier.Bevroren(profiel.Id),
             Ontbreekt(stand, komende),
-            komende.Count);
+            komende.Count,
+            profiel.GpuPool);
     }
 
     private static OntbreektDto? Ontbreekt(Examenstand stand, IReadOnlyList<Examen> komende)
@@ -553,7 +629,7 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
             return null;
         }
 
-        var profiel = Voorbeeldinstelling.Profiel(examen.ProfielId);
+        var profiel = stand.Atelier.Profiel(examen.ProfielId);
         return stand.Atelier.VersieVan(profiel, IncidentDonderdag.Gezien(examen)) == versie.Versie
             ? BerichtDto.Van(BerichtSoort.MeldingIncidentHardware, IncidentDonderdag.Id, "MATLAB")
             : null;
@@ -599,7 +675,7 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
         app.Licentieserver,
         app.Poort,
         app.VoertCodeUit,
-        Voorbeeldinstelling.Profielen.Count(p => p.Apps.Any(n => atelier.App(n) == app)),
+        atelier.Profielen.Count(p => p.Apps.Any(n => atelier.App(n) == app)),
         app.Aangevraagd is null ? AppStatus.Beschikbaar : AppStatus.Aangevraagd,
         app.Methode,
         app.NamedUserBevestigd);
@@ -626,6 +702,6 @@ public sealed class DemoAtelier(DemoWereld wereld) : IAtelierBron
             Atelierstand.ProefKosten,
             punten,
             [atelier.Akkoordstand(GoedkeurDoel.Proefzitting, profiel.Id, GoedkeurRol.Examinator, proef?.Gestart ?? atelier.Gewisseld(profiel.Id))],
-            [.. Voorbeeldinstelling.Profielen.Select(p => new ProefProfielDto(p.Id, p.Naam))]);
+            [.. atelier.Profielen.Select(p => new ProefProfielDto(p.Id, p.Naam))]);
     }
 }

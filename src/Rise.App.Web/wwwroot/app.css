@@ -205,6 +205,8 @@ a { color: var(--colorBrandForegroundLink, #006783); }
 .rise-actie__tekst > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .rise-actie__naam { font-weight: 600; }
 .rise-actie__knop { margin-left: auto; }
+.rise-bevestiging { flex-basis: 100%; display: grid; gap: 8px; }
+.rise-bevestiging p { margin: 0; }
 .rise-weertabel { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .rise-weertabel th, .rise-weertabel td { padding: 6px 4px; text-align: center; font-weight: 400; border: 1px solid var(--colorNeutralStroke2, #e0e0e0); }
 .rise-weertabel thead th { font-size: 12px; font-weight: 600; }
@@ -394,6 +396,7 @@ div.rise-keuzes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
 .rise-smal { max-width: 720px; }
 .rise-kiezer { display: grid; grid-template-columns: minmax(200px, 260px) minmax(0, 1fr); gap: 14px; align-items: start; }
 .rise-profielen { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.rise-profielen__nieuw { margin-top: 10px; }
 .rise-profielen a {
     display: grid;
     gap: 2px;

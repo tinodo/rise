@@ -107,6 +107,8 @@ public interface IAtelierBron
     ValueTask<OpdrachtResultaat> StartProefAsync(ProefStartDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
 
     ValueTask<OpdrachtResultaat> VinkProefAsync(ProefVinkDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> MaakProfielAsync(NieuwProfielDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -188,6 +190,8 @@ public interface IRegieBron
     ValueTask<RegieZoekenDto> ZoekenAsync(string? plek, DateTimeOffset nu, CancellationToken cancellationToken);
 
     ValueTask<RegieExamenmapDto> ExamenmapAsync(DateTimeOffset nu, CancellationToken cancellationToken);
+
+    ValueTask<OpdrachtResultaat> BevestigExamenmapAsync(MapBevestigenDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
 
     ValueTask<OpdrachtResultaat> VervangAsync(VervangOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken);
 

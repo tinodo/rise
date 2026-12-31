@@ -483,9 +483,16 @@ public sealed partial class GeenVasteTekstTests
         await Toets<RegieNu>("nu zonder examen");
         await Toets<RegieNu>("nu rustig", rustig);
         await Toets<RegieNu>("nu met vragen", incident, vooraf: Vragen);
+        await Toets<RegieNu>("nu vervangen bevestigen", incident, daarna: c =>
+        {
+            c.Find(".rise-actie__knop fluent-button[aria-label]").Click();
+            c.Find(".rise-bevestiging select").Change(nameof(RedenCode.Anders));
+        });
         await Toets<RegieNu>("nu na vervangen", incident, daarna: c =>
         {
             c.Find(".rise-actie__knop fluent-button[aria-label]").Click();
+            c.Find(".rise-bevestiging select").Change(nameof(RedenCode.Incident));
+            c.Find(".rise-bevestiging fluent-button").Click();
             c.WaitForState(() => c.FindAll(".rise-melding[role=status]").Count > 0);
         });
 

@@ -1,3 +1,5 @@
+using Rise.App.Contracts;
+
 namespace Rise.App.Demo;
 
 /// <summary>Een vaste kopie van de wereld, zodat een verzoek overal hetzelfde ziet.</summary>
@@ -66,6 +68,7 @@ internal sealed class Wereldstaat
             "r-0",
             IncidentDonderdag.ExamenId,
             DemoMijnExamen.Plek,
+            RedenCode.StudentMeldtProbleem,
             null,
             Voorbeeldinstelling.Begeleider,
             Demotijd.Op(IncidentDonderdag.Dag, new(9, 19))));

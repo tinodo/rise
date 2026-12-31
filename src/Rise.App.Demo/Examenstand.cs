@@ -41,12 +41,12 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
     /// <summary>Alles bij elkaar, ook wat nog niet is aangewezen: meer kan het niet worden.</summary>
     public static int MaximaalAanbod { get; } = Voorbeeldinstelling.Netwerken.Sum(n => n.Plekken);
 
-    public static bool Gpu(Examen examen) => Voorbeeldinstelling.Profiel(examen.ProfielId).Gpu;
+    public bool Gpu(Examen examen) => Atelier.Profiel(examen.ProfielId).Gpu;
 
     public static int Aanbod(bool gpu) => gpu ? Capaciteitsmodel.GpuPool : GewoonAanbod;
 
     /// <summary>De eigen plekken plus die van examens rond dezelfde tijd, lichter naarmate ze verder uit elkaar starten.</summary>
-    public static double Druk(Examen examen, IEnumerable<Examen> anderen)
+    public double Druk(Examen examen, IEnumerable<Examen> anderen)
     {
         var gpu = Gpu(examen);
         return examen.Plekken + anderen
@@ -74,7 +74,7 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
 
     public IReadOnlyList<FeedVoorwaarde> Voorwaarden(Examen examen, IReadOnlyList<Examen>? wereld = null)
     {
-        var profiel = Voorbeeldinstelling.Profiel(examen.ProfielId);
+        var profiel = Atelier.Profiel(examen.ProfielId);
         var voorwaarden = new List<FeedVoorwaarde>();
         foreach (var netwerk in NetwerkenVan(examen))
         {
@@ -105,8 +105,8 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
         {
             voorwaarden.Add(new(
                 VoorwaardeSoort.GpuBeschikbaar,
-                examen.Plekken + Capaciteitsmodel.GpuBuffer <= Capaciteitsmodel.GpuPool
-                    ? FeedVoorwaardeToestand.InOrde
+                !profiel.GpuPool ? FeedVoorwaardeToestand.Ontbreekt
+                    : examen.Plekken + Capaciteitsmodel.GpuBuffer <= Capaciteitsmodel.GpuPool ? FeedVoorwaardeToestand.InOrde
                     : FeedVoorwaardeToestand.Onhaalbaar));
         }
         else if (Druk(examen, wereld ?? Gepubliceerd) > MaximaalAanbod)
@@ -239,7 +239,7 @@ internal sealed class Examenstand(Momentopname beeld, DateTimeOffset nu)
 
     public ExamenKaartDto Kaart(Examen examen)
     {
-        var profiel = Voorbeeldinstelling.Profiel(examen.ProfielId);
+        var profiel = Atelier.Profiel(examen.ProfielId);
         var bewezen = examen.Gepubliceerd && Bewijs(examen).BewezenGereed;
         return new(
             examen.Id,

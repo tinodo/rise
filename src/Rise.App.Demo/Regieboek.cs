@@ -2,7 +2,7 @@ using Rise.App.Contracts;
 
 namespace Rise.App.Demo;
 
-internal sealed record Vervanging(string Id, string ExamenId, string Plek, RedenCode? Reden, string Door, DateTimeOffset Tijdstip);
+internal sealed record Vervanging(string Id, string ExamenId, string Plek, RedenCode Reden, SubRedenCode? Subreden, string Door, DateTimeOffset Tijdstip);
 
 internal sealed record Verlenging(
     string Id,
@@ -10,11 +10,13 @@ internal sealed record Verlenging(
     string Plek,
     int Minuten,
     RedenCode Reden,
+    SubRedenCode? Subreden,
     string Door,
     DateTimeOffset Tijdstip,
     string? VoorstelId = null);
 
-internal sealed record Verlengvoorstel(string Id, string ExamenId, string Plek, int Minuten, RedenCode Reden, string Door, DateTimeOffset Tijdstip);
+internal sealed record Verlengvoorstel(
+    string Id, string ExamenId, string Plek, int Minuten, RedenCode Reden, SubRedenCode? Subreden, string Door, DateTimeOffset Tijdstip);
 
 internal sealed record Hulp(string Id, string ExamenId, string Groep, string? Plek, DateTimeOffset Tijdstip);
 
@@ -26,12 +28,15 @@ internal sealed record Incidentkeuze(string Id, IncidentOptie Optie, string Door
 
 internal sealed record Zaalbericht(string BesluitId, DateTimeOffset Tijdstip);
 
+internal sealed record Mapbevestiging(string ExamenId, string Door, DateTimeOffset Tijdstip);
+
 internal sealed record Zoekregel(
     DateTimeOffset Tijdstip,
     string Door,
     string Plek,
     ZoekHandeling Handeling,
-    RedenCode? Reden);
+    RedenCode Reden,
+    SubRedenCode? Subreden);
 
 /// <summary>Wat er in de Regiekamer is gedaan; een handeling telt vanaf het moment waarop zij is gedaan.</summary>
 internal sealed record RegieStaat(
@@ -43,7 +48,8 @@ internal sealed record RegieStaat(
     IReadOnlyList<Besluitkeuze> Keuzes,
     IReadOnlyList<Incidentkeuze> Incidentkeuzes,
     IReadOnlyList<Zaalbericht> Zaalberichten,
-    IReadOnlyList<Zoekregel> Zoeklog);
+    IReadOnlyList<Zoekregel> Zoeklog,
+    IReadOnlyList<Mapbevestiging> Mapbevestigingen);
 
 internal sealed class Regieboek
 {
@@ -65,6 +71,8 @@ internal sealed class Regieboek
 
     public List<Zoekregel> Zoeklog { get; } = [];
 
+    public List<Mapbevestiging> Mapbevestigingen { get; } = [];
+
     public RegieStaat Kopie() => new(
         [.. Vervangingen],
         [.. Verlengingen],
@@ -74,5 +82,6 @@ internal sealed class Regieboek
         [.. Keuzes],
         [.. Incidentkeuzes],
         [.. Zaalberichten],
-        [.. Zoeklog]);
+        [.. Zoeklog],
+        [.. Mapbevestigingen]);
 }

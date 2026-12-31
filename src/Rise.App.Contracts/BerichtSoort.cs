@@ -12,6 +12,7 @@ public enum BerichtSoort
     TeGroot,
     SchakelNetwerk,
     SchakelGpu,
+    GeenGpuPool,
 
     // Opties: titel, effect, duur en kosten.
     OptieNetwerkAanwijzen,
@@ -155,6 +156,9 @@ public enum BerichtSoort
     GedaanBesluit,
     GedaanZaalbericht,
     GedaanGevonden,
+    GedaanExamenmap,
+    RegelExamenmapTeVroeg,
+    RegelExamenmapVoorbij,
     RegelPlekOnbekend,
     RegelNietVervangbaar,
     RegelAlVervangen,
@@ -175,6 +179,7 @@ public enum BerichtSoort
     GedaanLicentieAantal,
     GedaanProefGestart,
     GedaanProefPunt,
+    GedaanProfielGemaakt,
 
     // Atelier: regels en meldingen.
     RegelVersieBezig,
@@ -193,6 +198,8 @@ public enum BerichtSoort
     RegelAppBestaat,
     RegelPoort,
     RegelAantal,
+    RegelProfielVelden,
+    RegelProfielBestaat,
     MeldingIncidentHardware,
 
     // Beheer: wat er in het logboek van de instellingen komt.
@@ -284,6 +291,8 @@ public enum BerichtSoort
     AuditVerlengvoorstel,
     AuditApparatenOpgeruimd,
     AuditOpslagOpnieuw,
+    AuditProfielGemaakt,
+    AuditExamenmapBevestigd,
     GedaanApparaten,
     GedaanOpslagOpnieuw,
     GedaanVoorstelOvergenomen,

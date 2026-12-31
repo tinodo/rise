@@ -1,3 +1,4 @@
+using System.Globalization;
 using Rise.App.Api;
 using Rise.App.Contracts;
 using Rise.App.Demo;
@@ -189,6 +190,38 @@ public sealed class RegieEindpuntenTests
     }
 
     [TestMethod]
+    public async Task Zonder_geldige_reden_gebeurt_er_niets()
+    {
+        var api = Maak();
+        const string Vervang = "/api/regie/plek/vervangen", Verleng = "/api/regie/plek/verlengen", Zoek = "/api/regie/zoeken";
+
+        Assert.AreEqual(400, (await Doe(api, Vervang, new { examenId = WiskundeB, plek = "A-052" }, Incidentmoment)).Status);
+        Assert.AreEqual(400, (await Doe(api, Verleng, new { examenId = WiskundeB, plek = "A-031", minuten = 10 }, Incidentmoment)).Status);
+        Assert.AreEqual(400, (await Doe(api, Zoek, new { waarde = "S1234567" }, Incidentmoment)).Status);
+        foreach (var (reden, subreden) in new (RedenCode, SubRedenCode?)[] { (RedenCode.Anders, null), (RedenCode.Incident, SubRedenCode.Controle) })
+        {
+            Geweigerd(await Doe(api, Vervang, new VervangOpdrachtDto(WiskundeB, "A-052", reden, subreden), Incidentmoment), BerichtSoort.RegelReden);
+            Geweigerd(await Doe(api, Verleng, new VerlengOpdrachtDto(WiskundeB, "A-031", 10, reden, subreden), Incidentmoment), BerichtSoort.RegelReden);
+            Geweigerd(await Doe(api, Zoek, new ZoekOpdrachtDto("S1234567", reden, subreden), Incidentmoment), BerichtSoort.RegelReden);
+        }
+    }
+
+    [TestMethod]
+    public async Task Een_reden_met_subcode_staat_in_het_zoeklogboek_en_in_de_audit()
+    {
+        var api = Maak();
+
+        await Gedaan(
+            api, "/api/regie/plek/verlengen", new VerlengOpdrachtDto(WiskundeB, "A-031", 10, RedenCode.Anders, SubRedenCode.Noodsituatie), Incidentmoment);
+        var zoeklog = (await Haal<RegieZoekenDto>(api, "/api/regie/zoeken", Incidentmoment, Rollen.Servicedesk)).Vandaag;
+        var audit = (await Haal<AuditDto>(api, "/api/inzicht/audit", Incidentmoment, Rollen.SecurityPrivacy)).Regels;
+
+        var regel = zoeklog.Single();
+        Assert.AreEqual((ZoekHandeling.Verlengd, RedenCode.Anders, SubRedenCode.Noodsituatie), (regel.Handeling, regel.Reden, regel.Subreden));
+        Assert.AreEqual(1, audit.Count(r => r.Reden == RedenCode.Anders && r.Subreden == SubRedenCode.Noodsituatie));
+    }
+
+    [TestMethod]
     public async Task Een_reserveplek_heeft_geen_identiteit()
     {
         var api = Maak();
@@ -236,6 +269,34 @@ public sealed class RegieEindpuntenTests
         Assert.AreEqual(new DateOnly(2027, 1, 14), map.Dag);
         Assert.AreEqual(nu.Examens.Sum(e => e.Telling.Probleem), muur.Probleem);
         Assert.AreEqual(nu.Uitzonderingen[0].Plek, muur.Eerste!.Plek);
+    }
+
+    [TestMethod]
+    public async Task De_examenregisseur_bevestigt_de_examenmap_vanaf_T60_tot_het_einde_van_het_examen()
+    {
+        var api = Maak();
+        const string Bevestig = "/api/regie/examenmap/bevestigen";
+        const string Voor = "2027-01-14T07:59:00+01:00", Vanaf = "2027-01-14T08:00:00+01:00";
+        var opdracht = new MapBevestigenDto(WiskundeB);
+
+        Geweigerd(await Doe(api, Bevestig, opdracht, Voor), BerichtSoort.RegelExamenmapTeVroeg);
+        Geweigerd(await Doe(api, Bevestig, opdracht, "2027-01-14T12:00:00+01:00"), BerichtSoort.RegelExamenmapVoorbij);
+        Assert.AreEqual(403, (await Doe(api, Bevestig, opdracht, Vanaf, Rollen.Examenleider)).Status);
+        Assert.AreEqual(404, (await Doe(api, Bevestig, new MapBevestigenDto("e-onbekend"), Vanaf)).Status);
+        Assert.IsFalse((await Kaart(Voor)).KanBevestigen);
+        Assert.IsTrue((await Kaart(Vanaf)).KanBevestigen);
+
+        await Gedaan(api, Bevestig, opdracht, Vanaf);
+
+        var bevestigd = await Kaart(Incidentmoment);
+        Assert.AreEqual(DateTimeOffset.Parse(Vanaf, CultureInfo.InvariantCulture), bevestigd.BevestigdOm);
+        Assert.IsNotNull(bevestigd.BevestigdDoor);
+        Assert.IsFalse(bevestigd.KanBevestigen);
+        Assert.IsNull((await Kaart(Voor)).BevestigdOm);
+        Geweigerd(await Doe(api, Bevestig, opdracht, Incidentmoment), BerichtSoort.RegelAlGedaan);
+
+        async Task<MapExamenDto> Kaart(string moment) =>
+            (await Haal<RegieExamenmapDto>(api, "/api/regie/examenmap", moment)).Examens.Single(e => e.Id == WiskundeB);
     }
 
     [TestMethod]

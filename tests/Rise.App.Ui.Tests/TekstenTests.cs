@@ -80,6 +80,7 @@ public sealed partial class TekstenTests
             .Concat(Enum.GetValues<PlekPunt>().Where(p => p != PlekPunt.Geen).Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<AutopilotNiveau>().Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<RedenCode>().Select(Teksten.Sleutel))
+            .Concat(Enum.GetValues<SubRedenCode>().Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<ZoekKenmerk>().Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<ZoekHandeling>().Select(Teksten.Sleutel))
             .Concat(Enum.GetValues<BesluitOptie>().Select(Teksten.Sleutel))

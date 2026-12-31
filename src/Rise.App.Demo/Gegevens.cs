@@ -10,7 +10,11 @@ internal sealed record Profiel(
     IReadOnlyList<string> Apps,
     int Vcpu = 4,
     int GeheugenGb = 16,
-    string ImageVersie = "2026.12.4");
+    string ImageVersie = "2026.12.4",
+    IReadOnlyList<ProfielRegel>? Regels = null,
+    bool GpuPool = false,
+    DateTimeOffset? Aangemaakt = null,
+    string? AangemaaktDoor = null);
 
 /// <summary>Een netwerk van de instelling. <c>Aangewezen</c> is de beginstand; wat er daarna gebeurt staat in de wereld.</summary>
 internal sealed record Netwerk(
@@ -121,7 +125,7 @@ internal static class Voorbeeldinstelling
         new("natuurkunde", "Natuurkunde met Python", false, ["Python 3.13", "Jupyter"]),
         new("scheikunde", "Scheikunde met ChemDraw", false, ["ChemDraw 23"]),
         new("informatica", "Informatica met Visual Studio", false, ["Visual Studio 2026", "Git"]),
-        new("tekenen", "Technisch Tekenen", true, ["AutoCAD 2027", "ArcGIS Pro 3.6"], GeheugenGb: 28),
+        new("tekenen", "Technisch Tekenen", true, ["AutoCAD 2027", "ArcGIS Pro 3.6"], GeheugenGb: 28, GpuPool: true),
     ];
 
     public static readonly IReadOnlyList<Netwerk> Netwerken =

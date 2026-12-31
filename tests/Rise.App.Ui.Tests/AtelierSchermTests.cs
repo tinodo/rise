@@ -32,12 +32,28 @@ public sealed class AtelierSchermTests : UiTestBasis
     }
 
     [TestMethod]
+    public void Een_nieuw_profiel_vraagt_een_naam_en_een_app_en_staat_daarna_in_de_lijst()
+    {
+        Als(Rollen.ApplicatieBeheerder);
+        var cut = Toon<Profielen>();
+
+        Knop(cut, Teksten["Atelier_NieuwProfiel"]).Click();
+        cut.Find("input[type=text]").Input("Statistiek met R");
+        Assert.IsTrue(Knop(cut, Teksten["Atelier_ProfielMaken"]).HasAttribute("disabled"));
+        cut.Find("fieldset input[type=checkbox]").Change(true);
+        Knop(cut, Teksten["Atelier_ProfielMaken"]).Click();
+
+        cut.WaitForState(() => cut.FindAll(".rise-profielen a").Any(a => a.TextContent.Contains("Statistiek met R", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
     public void Security_keurt_het_profiel_maar_kan_niets_vragen_of_opgeven()
     {
         Als(Rollen.SecurityPrivacy);
         var cut = Toon<Profielen>();
         var knoppen = cut.FindAll("fluent-button").Select(b => b.TextContent.Trim()).ToList();
 
+        Assert.IsFalse(knoppen.Contains(Teksten["Atelier_NieuwProfiel"]));
         Assert.IsFalse(knoppen.Contains(Teksten["Atelier_Vraag", Examinator]));
         Assert.AreEqual(0, cut.FindAll("input[type=number]").Count);
         Assert.IsTrue(knoppen.Contains(Teksten["Akkoord_Keur"]));

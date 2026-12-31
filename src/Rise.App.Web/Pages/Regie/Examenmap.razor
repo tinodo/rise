@@ -25,6 +25,22 @@
                 <FluentCard Class="rise-paneel" @key="examen.Id">
                     <h2>@examen.Naam</h2>
                     <p>@T["Map_Tijden", O.Tijd(examen.Start), O.Tijd(examen.Einde), O.Aantal(examen.Reserve)]</p>
+                    @if (examen.BevestigdOm is { } bevestigd)
+                    {
+                        <p>@T["Map_Bevestigd", O.TijdKort(bevestigd), examen.BevestigdDoor!]</p>
+                    }
+                    else if (Nu < examen.VersieT60)
+                    {
+                        <p>@T["Map_VersieKomt", O.TijdKort(examen.VersieT60)]</p>
+                    }
+                    else
+                    {
+                        <p>@T["Map_NietBevestigd"]</p>
+                        @if (examen.KanBevestigen && Mag(RolToegang.ExamenmapBevestigen))
+                        {
+                            <FluentButton Appearance="ButtonAppearance.Primary" OnClick="() => BevestigAsync(examen.Id)">@T["Knop_ExamenmapBevestigen"]</FluentButton>
+                        }
+                    }
                     <Schuifvlak Naam="@examen.Naam">
                         <table class="rise-tabel">
                             <caption class="rise-visueel-verborgen">@examen.Naam</caption>
@@ -88,4 +104,7 @@
     protected override string Pad => "api/regie/examenmap";
 
     private async Task DrukAfAsync() => await Script.InvokeVoidAsync("print");
+
+    private Task<UitkomstDto?> BevestigAsync(string examen) =>
+        DoeAsync("api/regie/examenmap/bevestigen", new MapBevestigenDto(examen));
 }

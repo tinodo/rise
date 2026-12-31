@@ -70,6 +70,9 @@ public static class RolToegang
     /// <summary>Wie in de Regiekamer alles ziet: het overzicht, de examenzaal en de besluiten.</summary>
     public static readonly IReadOnlyList<string> RegieOverzicht = [Rollen.Examenregisseur, Rollen.Examenleider, Rollen.Platformbeheerder];
 
+    /// <summary>Wie bevestigt dat de examenmap van T-60 is uitgedeeld.</summary>
+    public static readonly IReadOnlyList<string> ExamenmapBevestigen = [Rollen.Examenregisseur, Rollen.Platformbeheerder];
+
     /// <summary>Wie op een student mag zoeken en de identiteit mag tonen.</summary>
     public static readonly IReadOnlyList<string> RegieZoeken = [Rollen.Servicedesk, Rollen.Examenregisseur, Rollen.Platformbeheerder];
 

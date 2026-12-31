@@ -39,9 +39,21 @@ internal sealed class Atelierstand(AtelierStaat staat, IReadOnlyList<Examen> gep
         }
 
         yield return (ProefPunt.Voorbeeldopgave, null);
-        yield return (ProefPunt.GeenInternet, null);
+        if (profiel.Regels?.Contains(ProfielRegel.GeenInternet) != false)
+        {
+            yield return (ProefPunt.GeenInternet, null);
+        }
+
         yield return (ProefPunt.Opslaan, null);
     }
+
+    public IReadOnlyList<Profiel> Profielen =>
+        [.. staat.Profielen.Where(p => p.Aangemaakt is not { } op || op <= nu)];
+
+    public Profiel? ZoekProfiel(string? id) => Profielen.FirstOrDefault(p => p.Id == id);
+
+    /// <summary>Het profiel van een examen; dat verwijst altijd naar een bestaand profiel.</summary>
+    public Profiel Profiel(string id) => staat.Profielen.First(p => p.Id == id);
 
     public CatalogusApp? App(string profielApp) => staat.Apps.FirstOrDefault(a => a.Is(profielApp));
 
@@ -68,9 +80,9 @@ internal sealed class Atelierstand(AtelierStaat staat, IReadOnlyList<Examen> gep
                 && a.Tijdstip <= (moment ?? nu) && a.Tijdstip >= (vanaf ?? DateTimeOffset.MinValue)),
             a => a.Tijdstip);
 
-    public AkkoordDto Akkoordstand(GoedkeurDoel doel, string onderwerp, GoedkeurRol rol, DateTimeOffset? vanaf = null)
+    public AkkoordDto Akkoordstand(GoedkeurDoel doel, string onderwerp, GoedkeurRol rol, DateTimeOffset? vanaf = null, DateTimeOffset? moment = null)
     {
-        var regel = Akkoord(doel, onderwerp, rol, vanaf: vanaf);
+        var regel = Akkoord(doel, onderwerp, rol, moment, vanaf);
         var stand = regel is null ? AkkoordStand.Open : regel.Gegeven ? AkkoordStand.Akkoord : AkkoordStand.Afgewezen;
         return new(doel, rol, regel?.Persoon, regel?.Tijdstip, stand, regel?.Opmerking);
     }
@@ -103,21 +115,22 @@ internal sealed class Atelierstand(AtelierStaat staat, IReadOnlyList<Examen> gep
     }
 
     /// <summary>Goedkeuringen van een profiel en proefzitting gelden vanaf de laatste versiewissel.</summary>
-    public DateTimeOffset Gewisseld(string profielId) =>
-        staat.Keuzes.Where(k => k.ProfielId == profielId && k.Tijdstip <= nu).Select(k => k.Tijdstip).DefaultIfEmpty(DateTimeOffset.MinValue).Max();
+    public DateTimeOffset Gewisseld(string profielId, DateTimeOffset? moment = null) =>
+        staat.Keuzes.Where(k => k.ProfielId == profielId && k.Tijdstip <= (moment ?? nu)).Select(k => k.Tijdstip).DefaultIfEmpty(DateTimeOffset.MinValue).Max();
 
-    public IReadOnlyList<AkkoordDto> Versieakkoorden(string versie) =>
-        [.. Versierollen.Select(rol => Akkoordstand(GoedkeurDoel.Imageversie, versie, rol))];
+    public IReadOnlyList<AkkoordDto> Versieakkoorden(string versie, DateTimeOffset? moment = null) =>
+        [.. Versierollen.Select(rol => Akkoordstand(GoedkeurDoel.Imageversie, versie, rol, moment: moment))];
 
-    public IReadOnlyList<AkkoordDto> Profielakkoorden(Profiel profiel)
+    /// <summary>De goedkeuringen van het image en het profiel zoals ze op dat moment golden; zonder moment nu.</summary>
+    public IReadOnlyList<AkkoordDto> Profielakkoorden(Profiel profiel, DateTimeOffset? moment = null)
     {
-        var vanaf = Gewisseld(profiel.Id);
+        var vanaf = Gewisseld(profiel.Id, moment);
         return
         [
-            .. Versieakkoorden(VersieVan(profiel)),
-            Akkoordstand(GoedkeurDoel.Profiel, profiel.Id, GoedkeurRol.Examinator, vanaf),
-            Akkoordstand(GoedkeurDoel.Profiel, profiel.Id, GoedkeurRol.Security, vanaf),
-            Akkoordstand(GoedkeurDoel.Proefzitting, profiel.Id, GoedkeurRol.Examinator, vanaf),
+            .. Versieakkoorden(VersieVan(profiel, moment), moment),
+            Akkoordstand(GoedkeurDoel.Profiel, profiel.Id, GoedkeurRol.Examinator, vanaf, moment),
+            Akkoordstand(GoedkeurDoel.Profiel, profiel.Id, GoedkeurRol.Security, vanaf, moment),
+            Akkoordstand(GoedkeurDoel.Proefzitting, profiel.Id, GoedkeurRol.Examinator, vanaf, moment),
         ];
     }
 
@@ -171,7 +184,7 @@ internal sealed class Atelierstand(AtelierStaat staat, IReadOnlyList<Examen> gep
         Status(versie) is VersieStatus.InOpbouw or VersieStatus.WachtOpAkkoord or VersieStatus.Repliceren;
 
     public IReadOnlyList<Profiel> Gebruikers(string versie) =>
-        [.. Voorbeeldinstelling.Profielen.Where(p => VersieVan(p) == versie)];
+        [.. Profielen.Where(p => VersieVan(p) == versie)];
 
     /// <summary>De vorige goedgekeurde, niet ingetrokken versie: daar kan een profiel op terugvallen.</summary>
     public string? Vorige(string versie)
@@ -197,12 +210,12 @@ internal sealed class Atelierstand(AtelierStaat staat, IReadOnlyList<Examen> gep
     public int Nodig(string licentie, Examen examen, IReadOnlyList<Examen>? wereld = null) =>
         examen.Plekken + (wereld ?? gepubliceerd)
             .Where(a => a.Id != examen.Id && a.Begin < examen.Eind && examen.Begin < a.Eind
-                && Licenties(Voorbeeldinstelling.Profiel(a.ProfielId)).Contains(licentie))
+                && Licenties(Profiel(a.ProfielId)).Contains(licentie))
             .Sum(a => a.Plekken);
 
     public Licentietekort? OntbrekendeLicentie(Examen examen, IReadOnlyList<Examen>? wereld = null)
     {
-        foreach (var licentie in Licenties(Voorbeeldinstelling.Profiel(examen.ProfielId)))
+        foreach (var licentie in Licenties(Profiel(examen.ProfielId)))
         {
             var nodig = Nodig(licentie, examen, wereld);
             var opgave = Opgave(licentie);

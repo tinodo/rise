@@ -74,6 +74,21 @@ public sealed class BeheerSchermTests : UiTestBasis
     }
 
     [TestMethod]
+    [DataRow(Rollen.SecurityPrivacy, true)]
+    [DataRow(Rollen.Commissie, false)]
+    public void Het_certificaat_toont_de_akkoorden_en_de_commissie_ziet_geen_namen(string rol, bool metNamen)
+    {
+        Als(rol);
+        Services.GetRequiredService<Tijdkeuze>().Kies(new(2027, 1, 16, 10, 0, 0, Voorbeeld.Amsterdam));
+
+        var cut = Toon<Certificaat>(p => p.Add(x => x.Id, "e-wiskunde-b"));
+
+        var regels = cut.FindAll(".rise-akkoord .rise-zacht").Select(e => e.TextContent).ToList();
+        Assert.IsTrue(regels.Count > 0);
+        Assert.IsTrue(regels.All(r => r.Contains('·') == metNamen));
+    }
+
+    [TestMethod]
     [DataRow("2026-12-31T10:20:00+01:00", "Examenrapport december 2026", false)]
     [DataRow("2027-02-01T08:00:00+01:00", "Examenrapport december 2026 tot en met januari 2027", true)]
     public void Het_rapport_noemt_een_maand_niet_twee_keer(string moment, string titel, bool afgerond)

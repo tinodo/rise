@@ -135,9 +135,32 @@ public sealed record ProfielDto(
     DateOnly? Vriesdatum,
     bool Bevroren,
     OntbreektDto? Ontbreekt,
-    int Examens);
+    int Examens,
+    bool GpuPool);
 
-public sealed record AtelierProfielenDto(DateOnly Vandaag, IReadOnlyList<ProfielDto> Profielen, bool VriesdatumVandaag);
+/// <summary>Een app die een nieuw profiel kan kiezen, met wat hij van netwerk en licentie vraagt.</summary>
+public sealed record KiesbareAppDto(string Naam, bool VoertCodeUit, LicentieVorm Licentie, bool Licentieserver, int? Poort);
+
+/// <summary>Een imageversie waarop een nieuw profiel kan beginnen, met de apps die erin zitten.</summary>
+public sealed record ImageKeuzeDto(string Versie, IReadOnlyList<KiesbareAppDto> Apps);
+
+/// <summary>De VM-maat die bij een profiel met of zonder GPU hoort.</summary>
+public sealed record HardwareKeuzeDto(bool Gpu, int Vcpu, int GeheugenGb, int SchijfGb);
+
+public sealed record AtelierProfielenDto(
+    DateOnly Vandaag,
+    IReadOnlyList<ProfielDto> Profielen,
+    bool VriesdatumVandaag,
+    IReadOnlyList<ImageKeuzeDto> Images,
+    IReadOnlyList<HardwareKeuzeDto> Hardware);
+
+/// <summary>Een profiel versmalt het image: het kiest uit de apps die erin zitten en zet daar regels op.</summary>
+public sealed record NieuwProfielDto(
+    string? Naam,
+    string? ImageVersie,
+    IReadOnlyList<string>? Apps,
+    IReadOnlyList<ProfielRegel>? Regels,
+    bool Gpu);
 
 public sealed record VersieStapDto(
     VersieStap Stap,

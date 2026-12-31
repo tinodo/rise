@@ -15,7 +15,7 @@ public sealed class DemoFeedBron(DemoWereld wereld, IPlanningsklok klok, TimePro
         return ValueTask.FromResult<EngineFeed?>(new(
             1,
             tijd.GetUtcNow().ToOffset(Demotijd.Offset),
-            [.. Voorbeeldinstelling.Profielen.Select(p => new FeedProfile(p.Id, p.Naam, p.Gpu))],
+            [.. stand.Atelier.Profielen.Select(p => new FeedProfile(p.Id, p.Naam, p.Gpu))],
             [.. stand.Gepubliceerd.Select(e => stand.AlsFeedExam(e))],
             [
                 .. stand.Netwerken.Select(n => new FeedNetwork(
@@ -28,7 +28,7 @@ public sealed class DemoFeedBron(DemoWereld wereld, IPlanningsklok klok, TimePro
                     [.. Enumerable.Range(EersteUur, AantalUren).Select(uur => new FeedUurAanbod(uur, n.Plekken))])),
             ],
             [
-                .. Voorbeeldinstelling.Profielen.Where(p => p.Gpu).Select(p => new FeedGpuPool(
+                .. stand.Atelier.Profielen.Where(p => p.Gpu && p.GpuPool).Select(p => new FeedGpuPool(
                     p.Id,
                     Capaciteitsmodel.GpuPool,
                     Gepland(stand, p.Id),

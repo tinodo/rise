@@ -23,14 +23,19 @@ public sealed class RegieSchermTests : UiTestBasis
     }
 
     [TestMethod]
-    public void Een_uitzondering_wordt_vanaf_het_overzicht_vervangen()
+    public void Een_uitzondering_wordt_vanaf_het_overzicht_met_een_reden_vervangen()
     {
         Als(Incidentmoment, Rollen.Examenregisseur);
         var cut = Toon<RegieNu>();
         var knop = cut.Find(".rise-actie__knop fluent-button[aria-label]");
-        var naam = knop.GetAttribute("aria-label");
+        var naam = knop.GetAttribute("aria-label")!;
 
         knop.Click();
+        Assert.IsTrue(Knop(cut, naam).HasAttribute("disabled"), "Zonder reden gaat er niets de deur uit.");
+        cut.Find(".rise-bevestiging select").Change(nameof(RedenCode.Anders));
+        Assert.IsTrue(Knop(cut, naam).HasAttribute("disabled"), "Anders vraagt om een subcode.");
+        cut.FindAll(".rise-bevestiging select")[1].Change(nameof(SubRedenCode.Plaatswissel));
+        Knop(cut, naam).Click();
 
         cut.WaitForState(() => cut.FindAll(".rise-melding[role=status]").Count > 0);
         Assert.IsTrue(cut.FindAll("fluent-button").All(b => b.GetAttribute("aria-label") != naam), "De plek wordt al vervangen.");
@@ -145,6 +150,32 @@ public sealed class RegieSchermTests : UiTestBasis
 
         Assert.AreEqual(0, cut.FindAll("button, input, select").Count);
         Assert.IsTrue(cut.FindAll("fluent-button").All(b => b.Closest(".rise-momenten") is not null));
+    }
+
+    [TestMethod]
+    public void De_examenmap_van_T60_wordt_per_examen_bevestigd()
+    {
+        Als(Incidentmoment, Rollen.Examenregisseur);
+        var cut = Toon<Examenmap>();
+        var open = AantalKnoppen();
+        Assert.IsTrue(open > 1);
+
+        Knop(cut, Teksten["Knop_ExamenmapBevestigen"]).Click();
+
+        cut.WaitForState(() => AantalKnoppen() == open - 1);
+        Assert.AreEqual(open - 1, cut.FindAll("p").Count(p => p.TextContent.Trim() == Teksten["Map_NietBevestigd"]));
+
+        int AantalKnoppen() => Knoppen(cut).Count(t => t == Teksten["Knop_ExamenmapBevestigen"]);
+    }
+
+    [TestMethod]
+    public void Voor_T60_staat_er_wanneer_de_examenmap_komt_en_valt_er_niets_te_bevestigen()
+    {
+        Als(Incidentmoment.AddHours(-2), Rollen.Examenregisseur);
+        var cut = Toon<Examenmap>();
+
+        CollectionAssert.DoesNotContain(Knoppen(cut), Teksten["Knop_ExamenmapBevestigen"]);
+        StringAssert.Contains(cut.Markup, Teksten["Map_VersieKomt", "08:00"]);
     }
 
     private static void AssertGemarkeerdNaKlik<TPagina>(IRenderedComponent<TPagina> cut)

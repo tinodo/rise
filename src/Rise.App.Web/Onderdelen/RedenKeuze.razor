@@ -2,22 +2,36 @@
 
 <label class="rise-veld">
     <span>@T["Regie_Reden"]</span>
-    <select @onchange="@(e => OnKies.InvokeAsync(Lees(e.Value)))">
-        <option value="" selected="@(Gekozen is null)">@T["Regie_KiesReden"]</option>
+    <select @onchange="@(e => OnKies.InvokeAsync(new GekozenReden(Lees<RedenCode>(e.Value))))">
+        <option value="" selected="@(Gekozen.Code is null)">@T["Regie_KiesReden"]</option>
         @foreach (var reden in Enum.GetValues<RedenCode>())
         {
-            <option value="@reden" selected="@(reden == Gekozen)">@T.Woord(reden)</option>
+            <option value="@reden" selected="@(reden == Gekozen.Code)">@T.Woord(reden)</option>
         }
     </select>
 </label>
+@if (Gekozen.Code == RedenCode.Anders)
+{
+    <label class="rise-veld">
+        <span>@T["Regie_Subreden"]</span>
+        <select @onchange="@(e => OnKies.InvokeAsync(Gekozen with { Subcode = Lees<SubRedenCode>(e.Value) }))">
+            <option value="" selected="@(Gekozen.Subcode is null)">@T["Regie_KiesSubreden"]</option>
+            @foreach (var sub in Enum.GetValues<SubRedenCode>())
+            {
+                <option value="@sub" selected="@(sub == Gekozen.Subcode)">@T.Woord(sub)</option>
+            }
+        </select>
+    </label>
+}
 
 @code {
     [Parameter]
-    public RedenCode? Gekozen { get; set; }
+    public GekozenReden Gekozen { get; set; }
 
     [Parameter]
-    public EventCallback<RedenCode?> OnKies { get; set; }
+    public EventCallback<GekozenReden> OnKies { get; set; }
 
-    private static RedenCode? Lees(object? waarde) =>
-        Enum.TryParse<RedenCode>(waarde as string, out var reden) && Enum.IsDefined(reden) ? reden : null;
+    private static TEnum? Lees<TEnum>(object? waarde)
+        where TEnum : struct, Enum =>
+        Enum.TryParse<TEnum>(waarde as string, out var code) && Enum.IsDefined(code) ? code : null;
 }

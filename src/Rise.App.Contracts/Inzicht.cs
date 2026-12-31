@@ -110,7 +110,7 @@ public sealed record CertificaatRegelDto(
     BerichtDto? Uitleg = null);
 
 /// <summary>Een gebeurtenis tijdens het examen; alleen medewerkercodes, nooit namen.</summary>
-public sealed record TijdregelDto(DateTimeOffset Tijdstip, BerichtDto Bericht, string? Medewerker, RedenCode? Reden);
+public sealed record TijdregelDto(DateTimeOffset Tijdstip, BerichtDto Bericht, string? Medewerker, RedenCode? Reden, SubRedenCode? Subreden = null);
 
 /// <summary>Het opruimcertificaat: wat is verwijderd en gecontroleerd, en wat het niet verklaart.</summary>
 public sealed record CertificaatDto(
@@ -132,6 +132,7 @@ public sealed record CertificaatDto(
     int EntraGebleven,
     string ProfielNaam,
     string Imageversie,
+    IReadOnlyList<AkkoordDto> Akkoorden,
     IReadOnlyList<VoorbeeldMomentDto> Voorbeeldmomenten);
 
 public sealed record LeerExamenDto(
@@ -160,7 +161,9 @@ public sealed record AuditRegelDto(
     string? Code,
     AuditSoort Soort,
     BerichtDto Bericht,
-    string? Examen);
+    string? Examen,
+    RedenCode? Reden = null,
+    SubRedenCode? Subreden = null);
 
 public sealed record AuditDto(
     IReadOnlyList<AuditRegelDto> Regels,

@@ -153,7 +153,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
                 .. stand.Beeld.Regie.Zoeklog
                     .Where(r => r.Tijdstip <= stand.Nu && Demotijd.Dag(r.Tijdstip) == stand.Vandaag)
                     .OrderByDescending(r => r.Tijdstip)
-                    .Select(r => new ZoekLogregelDto(r.Tijdstip, r.Door, r.Plek, r.Handeling, r.Reden)),
+                    .Select(r => new ZoekLogregelDto(r.Tijdstip, r.Door, r.Plek, r.Handeling, r.Reden, r.Subreden)),
             ],
             uitslag,
             Voorbeeldmomenten()));
@@ -170,6 +170,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
             .Select(e =>
             {
                 var plekken = Draaiboek.Plekken(stand.Beeld, e, stand.Nu);
+                var bevestiging = Bevestiging(stand, e.Id);
                 return new MapExamenDto(e.Id, e.Naam, e.Start, e.Einde, e.Reserve,
                 [
                     .. Draaiboek.Groepen(e).Select(g => new MapGroepDto(
@@ -177,10 +178,51 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
                         stand.Netwerk(g.NetwerkId).Naam,
                         g.Plekken,
                         Klok(plekken.Where(p => p.Stoel.Groep == g.Naam).Max(p => p.Einde)))),
-                ]);
+                ],
+                VersieT60(e),
+                bevestiging is null && stand.Nu >= VersieT60(e) && stand.Nu < e.Eind,
+                bevestiging?.Tijdstip,
+                bevestiging?.Door);
             });
         return ValueTask.FromResult(new RegieExamenmapDto(dag, [.. examens], Voorbeeldmomenten()));
     }
+
+    public ValueTask<OpdrachtResultaat> BevestigExamenmapAsync(MapBevestigenDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken)
+    {
+        var stand = Stand(nu);
+        if (stand.Gepubliceerd.FirstOrDefault(e => e.Id == opdracht.ExamenId) is not { } examen)
+        {
+            return ValueTask.FromResult(OpdrachtResultaat.NietGevonden);
+        }
+
+        if (stand.Nu < VersieT60(examen))
+        {
+            return Weiger(BerichtSoort.RegelExamenmapTeVroeg, null, Klok(VersieT60(examen)));
+        }
+
+        if (stand.Nu >= examen.Eind)
+        {
+            return Weiger(BerichtSoort.RegelExamenmapVoorbij, null, Klok(examen.Eind));
+        }
+
+        var nieuw = wereld.Wijzig(staat =>
+        {
+            if (staat.Regie.Mapbevestigingen.Any(b => b.ExamenId == examen.Id && b.Tijdstip <= stand.Nu))
+            {
+                return false;
+            }
+
+            staat.Regie.Mapbevestigingen.Add(new(examen.Id, door.Code, stand.Nu));
+            return true;
+        });
+        return nieuw ? Klaar(examen.Id, BerichtSoort.GedaanExamenmap) : Weiger(BerichtSoort.RegelAlGedaan, null);
+    }
+
+    private static DateTimeOffset VersieT60(Examen examen) => examen.Begin.AddMinutes(-60);
+
+    private static Mapbevestiging? Bevestiging(Examenstand stand, string examenId) => stand.Beeld.Regie.Mapbevestigingen
+        .Where(b => b.ExamenId == examenId && b.Tijdstip <= stand.Nu)
+        .MinBy(b => b.Tijdstip);
 
     public ValueTask<OpdrachtResultaat> VervangAsync(VervangOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken)
     {
@@ -190,7 +232,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
             return Weiger(BerichtSoort.RegelPlekOnbekend, "plek");
         }
 
-        if (opdracht.Reden is { } reden && !Enum.IsDefined(reden))
+        if (!RedenRegel.Klopt(opdracht.Reden, opdracht.Subreden))
         {
             return Weiger(BerichtSoort.RegelReden, "reden");
         }
@@ -207,8 +249,9 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
 
         wereld.Wijzig(staat =>
         {
-            staat.Regie.Vervangingen.Add(new(staat.NieuwRegieId(), opdracht.ExamenId, plek.Code, opdracht.Reden, door.Code, stand.Nu));
-            staat.Regie.Zoeklog.Add(new(stand.Nu, door.Code, plek.Code, ZoekHandeling.Vervangen, opdracht.Reden));
+            staat.Regie.Vervangingen.Add(new(
+                staat.NieuwRegieId(), opdracht.ExamenId, plek.Code, opdracht.Reden, opdracht.Subreden, door.Code, stand.Nu));
+            staat.Regie.Zoeklog.Add(new(stand.Nu, door.Code, plek.Code, ZoekHandeling.Vervangen, opdracht.Reden, opdracht.Subreden));
             return true;
         });
         return Klaar(plek.Code, BerichtSoort.GedaanVervangen, plek.Code);
@@ -225,7 +268,8 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
         wereld.Wijzig(staat =>
         {
             staat.Regie.Verlengingen.Add(new(
-                staat.NieuwRegieId(), opdracht.ExamenId, plek!.Code, opdracht.Minuten, opdracht.Reden, door.Code, stand.Nu));
+                staat.NieuwRegieId(), opdracht.ExamenId, plek!.Code, opdracht.Minuten, opdracht.Reden, opdracht.Subreden, door.Code, stand.Nu));
+            staat.Regie.Zoeklog.Add(new(stand.Nu, door.Code, plek.Code, ZoekHandeling.Verlengd, opdracht.Reden, opdracht.Subreden));
             return true;
         });
         return Klaar(plek!.Code, BerichtSoort.GedaanVerlengd, plek.Code, opdracht.Minuten);
@@ -242,8 +286,9 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
         wereld.Wijzig(staat =>
         {
             staat.Regie.Voorstellen.Add(new(
-                staat.NieuwRegieId(), opdracht.ExamenId, plek!.Code, opdracht.Minuten, opdracht.Reden, door.Code, stand.Nu));
-            staat.Regie.Zoeklog.Add(new(stand.Nu, door.Code, plek.Code, ZoekHandeling.VerlengingVoorgesteld, opdracht.Reden));
+                staat.NieuwRegieId(), opdracht.ExamenId, plek!.Code, opdracht.Minuten, opdracht.Reden, opdracht.Subreden, door.Code, stand.Nu));
+            staat.Regie.Zoeklog.Add(new(
+                stand.Nu, door.Code, plek.Code, ZoekHandeling.VerlengingVoorgesteld, opdracht.Reden, opdracht.Subreden));
             return true;
         });
         return Klaar(plek!.Code, BerichtSoort.GedaanVoorstel, plek.Code);
@@ -272,7 +317,9 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
         wereld.Wijzig(staat =>
         {
             staat.Regie.Verlengingen.Add(new(
-                staat.NieuwRegieId(), voorstel.ExamenId, voorstel.Plek, voorstel.Minuten, voorstel.Reden, door.Code, stand.Nu, voorstel.Id));
+                staat.NieuwRegieId(), voorstel.ExamenId, voorstel.Plek, voorstel.Minuten, voorstel.Reden, voorstel.Subreden,
+                door.Code, stand.Nu, voorstel.Id));
+            staat.Regie.Zoeklog.Add(new(stand.Nu, door.Code, voorstel.Plek, ZoekHandeling.Verlengd, voorstel.Reden, voorstel.Subreden));
             return true;
         });
         return Klaar(voorstel.Plek, BerichtSoort.GedaanVerlengd, voorstel.Plek, voorstel.Minuten);
@@ -403,7 +450,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
             return Weiger(BerichtSoort.RegelZoekwaarde, "waarde");
         }
 
-        if (!Enum.IsDefined(opdracht.Reden))
+        if (!RedenRegel.Klopt(opdracht.Reden, opdracht.Subreden))
         {
             return Weiger(BerichtSoort.RegelReden, "reden");
         }
@@ -418,19 +465,20 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
         }
 
         var plek = bezet[(int)(Hash(waarde) % (uint)bezet.Count)].Code;
-        Log(stand.Nu, door, plek, ZoekHandeling.Gezocht, opdracht.Reden);
+        Log(stand.Nu, door, plek, ZoekHandeling.Gezocht, opdracht.Reden, opdracht.Subreden);
         return Klaar(plek, BerichtSoort.GedaanGevonden, plek);
     }
 
     public ValueTask<IdentiteitDto?> IdentiteitAsync(IdentiteitOpdrachtDto opdracht, Gebruiker door, DateTimeOffset nu, CancellationToken cancellationToken)
     {
         var stand = Stand(nu);
-        if (!Enum.IsDefined(opdracht.Reden) || ZoekPlek(stand, opdracht.ExamenId, opdracht.Plek) is not { Stoel.Reserve: false } plek)
+        if (!RedenRegel.Klopt(opdracht.Reden, opdracht.Subreden)
+            || ZoekPlek(stand, opdracht.ExamenId, opdracht.Plek) is not { Stoel.Reserve: false } plek)
         {
             return ValueTask.FromResult<IdentiteitDto?>(null);
         }
 
-        Log(stand.Nu, door, plek.Code, ZoekHandeling.IdentiteitGetoond, opdracht.Reden);
+        Log(stand.Nu, door, plek.Code, ZoekHandeling.IdentiteitGetoond, opdracht.Reden, opdracht.Subreden);
         return ValueTask.FromResult<IdentiteitDto?>(new(BerichtDto.Van(BerichtSoort.RegieVoorbeeldStudent, plek.Code)));
     }
 
@@ -452,10 +500,10 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
 
     private Examenstand Stand(DateTimeOffset nu) => new(wereld.Lees(), nu.ToOffset(Demotijd.Offset));
 
-    private void Log(DateTimeOffset nu, Gebruiker door, string plek, ZoekHandeling handeling, RedenCode reden) =>
+    private void Log(DateTimeOffset nu, Gebruiker door, string plek, ZoekHandeling handeling, RedenCode reden, SubRedenCode? subreden) =>
         wereld.Wijzig(staat =>
         {
-            staat.Regie.Zoeklog.Add(new(nu, door.Code, plek, handeling, reden));
+            staat.Regie.Zoeklog.Add(new(nu, door.Code, plek, handeling, reden, subreden));
             return true;
         });
 
@@ -478,7 +526,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
             return OpdrachtResultaat.Weiger(BerichtDto.Van(BerichtSoort.RegelMinuten, 1, MaximaalVerlengen), "minuten");
         }
 
-        if (!Enum.IsDefined(opdracht.Reden))
+        if (!RedenRegel.Klopt(opdracht.Reden, opdracht.Subreden))
         {
             return OpdrachtResultaat.Weiger(BerichtDto.Van(BerichtSoort.RegelReden), "reden");
         }
@@ -531,7 +579,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
             Klok(begin),
             Klok(begin.AddMinutes(examen.DuurMinuten)),
             examen.Studenten,
-            Examenstand.Gpu(examen),
+            stand.Gpu(examen),
             fase,
             bewijs.NaarDto(),
             Tel(lopende.Plekken));
@@ -646,7 +694,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
                orderby voorstel.Tijdstip
                select new VoorstelDto(
                    voorstel.Id, voorstel.ExamenId, lopende.Examen.Naam, voorstel.Plek, voorstel.Minuten, voorstel.Reden,
-                   voorstel.Door, voorstel.Tijdstip),
+                   voorstel.Door, voorstel.Tijdstip, voorstel.Subreden),
         ];
     }
 
@@ -900,7 +948,7 @@ public sealed partial class DemoRegie(DemoWereld wereld) : IRegieBron
         var reserve = stand.Netwerk(examen.Netwerken[0]).Naam;
         var fout = IncidentDonderdag.Plekken;
         var goed = groep.Plekken - fout;
-        var versie = stand.Atelier.VersieVan(Voorbeeldinstelling.Profiel(examen.ProfielId), examen.Begin);
+        var versie = stand.Atelier.VersieVan(stand.Atelier.Profiel(examen.ProfielId), examen.Begin);
         return new(
             IncidentDonderdag.Id,
             Omschrijving(),

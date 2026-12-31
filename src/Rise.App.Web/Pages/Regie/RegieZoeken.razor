@@ -25,7 +25,7 @@
                             <input type="text" autocomplete="off" value="@_waarde" @oninput="@(e => _waarde = e.Value as string ?? string.Empty)" />
                         </label>
                         <RedenKeuze Gekozen="_reden" OnKies="@(r => _reden = r)" />
-                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Opdracht || _reden is null || string.IsNullOrWhiteSpace(_waarde))" OnClick="ZoekAsync">@T["Zoeken_Zoek"]</FluentButton>
+                        <FluentButton Appearance="ButtonAppearance.Primary" Disabled="@(Opdracht || !_reden.Volledig || string.IsNullOrWhiteSpace(_waarde))" OnClick="ZoekAsync">@T["Zoeken_Zoek"]</FluentButton>
                     }
                 </FluentCard>
 
@@ -51,14 +51,14 @@
                         <div class="rise-keuzes">
                             @if (plek.Vervangbaar && Mag(RolToegang.PlekVervangen))
                             {
-                                <FluentButton Appearance="ButtonAppearance.Primary" Disabled="Opdracht || _reden is null" OnClick="@(() => VervangAsync(gevonden))">@T["Regie_VervangPlek", plek.Code]</FluentButton>
+                                <FluentButton Appearance="ButtonAppearance.Primary" Disabled="Opdracht || !_reden.Volledig" OnClick="@(() => VervangAsync(gevonden))">@T["Regie_VervangPlek", plek.Code]</FluentButton>
                                 <span class="rise-zacht">@Vervangtijd(plek.Vervangen)</span>
                             }
                         </div>
                         @if (Mag(RolToegang.VerlengingVoorstellen) && plek.Toestand != PlekToestand.Afgelopen)
                         {
                             <MinutenKeuze Gekozen="_minuten" OnKies="@(m => _minuten = m)" />
-                            <FluentButton Appearance="ButtonAppearance.Outline" Disabled="Opdracht || _reden is null" OnClick="@(() => VoorstelAsync(gevonden))">@T["Zoeken_Voorstellen", _minuten]</FluentButton>
+                            <FluentButton Appearance="ButtonAppearance.Outline" Disabled="Opdracht || !_reden.Volledig" OnClick="@(() => VoorstelAsync(gevonden))">@T["Zoeken_Voorstellen", _minuten]</FluentButton>
                         }
 
                         @if (_identiteit is { } wie && _identiteitVan == plek.Code)
@@ -68,7 +68,7 @@
                         }
                         else
                         {
-                            <FluentButton Appearance="ButtonAppearance.Subtle" Disabled="Opdracht || _reden is null" OnClick="@(() => IdentiteitAsync(gevonden))">@T["Zoeken_ToonIdentiteit"]</FluentButton>
+                            <FluentButton Appearance="ButtonAppearance.Subtle" Disabled="Opdracht || !_reden.Volledig" OnClick="@(() => IdentiteitAsync(gevonden))">@T["Zoeken_ToonIdentiteit"]</FluentButton>
                         }
                         @if (_identiteitFout is { } fout)
                         {
@@ -108,7 +108,7 @@
                                             <td>@regel.Door</td>
                                             <td>@regel.Plek</td>
                                             <td>@T.Woord(regel.Handeling)</td>
-                                            <td>@(regel.Reden is { } reden ? T.Woord(reden) : "–")</td>
+                                            <td>@(regel.Reden is { } reden ? T.Reden(reden, regel.Subreden) : "–")</td>
                                         </tr>
                                     }
                                 </tbody>
@@ -128,7 +128,7 @@
     private string _waarde = string.Empty;
     private string? _plek;
     private string? _plekVraag;
-    private RedenCode? _reden;
+    private GekozenReden _reden;
     private int _minuten = MinutenKeuze.Standaard;
     private IdentiteitDto? _identiteit;
     private string? _identiteitVan;
@@ -165,13 +165,13 @@
 
     private async Task ZoekAsync()
     {
-        if (_reden is not { } reden)
+        if (_reden is not { Volledig: true, Code: { } code, Subcode: var subcode })
         {
             return;
         }
 
         // De zoekwaarde gaat in de opdracht, nooit in het adres, en blijft niet op het scherm staan.
-        var uitkomst = await DoeAsync("api/regie/zoeken", new ZoekOpdrachtDto(_waarde.Trim(), reden));
+        var uitkomst = await DoeAsync("api/regie/zoeken", new ZoekOpdrachtDto(_waarde.Trim(), code, subcode));
         if (uitkomst?.Id is { } plek)
         {
             _waarde = string.Empty;
@@ -181,24 +181,24 @@
     }
 
     private Task VervangAsync(ZoekUitslagDto gevonden) =>
-        DoeAsync("api/regie/plek/vervangen", new VervangOpdrachtDto(gevonden.ExamenId, gevonden.Plek.Code, _reden));
+        VervangPlekAsync(gevonden.ExamenId, gevonden.Plek.Code, _reden);
 
     private async Task VoorstelAsync(ZoekUitslagDto gevonden)
     {
-        if (_reden is { } reden)
+        if (_reden is { Volledig: true, Code: { } code, Subcode: var subcode })
         {
-            await DoeAsync("api/regie/plek/verlengvoorstel", new VerlengOpdrachtDto(gevonden.ExamenId, gevonden.Plek.Code, _minuten, reden));
+            await DoeAsync("api/regie/plek/verlengvoorstel", new VerlengOpdrachtDto(gevonden.ExamenId, gevonden.Plek.Code, _minuten, code, subcode));
         }
     }
 
     private async Task IdentiteitAsync(ZoekUitslagDto gevonden)
     {
-        if (_reden is not { } reden)
+        if (_reden is not { Volledig: true, Code: { } code, Subcode: var subcode })
         {
             return;
         }
 
-        var antwoord = await VraagAsync<IdentiteitDto>("api/regie/identiteit", new IdentiteitOpdrachtDto(gevonden.ExamenId, gevonden.Plek.Code, reden));
+        var antwoord = await VraagAsync<IdentiteitDto>("api/regie/identiteit", new IdentiteitOpdrachtDto(gevonden.ExamenId, gevonden.Plek.Code, code, subcode));
         if (antwoord is null || gevonden.Plek.Code != (Waarde?.Plek?.Plek.Code ?? _plek))
         {
             return;

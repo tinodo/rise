@@ -26,6 +26,8 @@ public sealed partial class RiseApi
         routes.Add(new("GET", "/api/regie/zoeken", Beleid.RegieZoeken, c => MetRegie(async r =>
             Inhoud(c, await r.ZoekenAsync(c.Verzoek.Waarde("plek"), c.Nu, c.Annuleren)))));
 
+        RegieOpdracht<MapBevestigenDto>(routes, "/api/regie/examenmap/bevestigen", Beleid.ExamenmapBevestigen,
+            (r, o, c) => r.BevestigExamenmapAsync(o, c.Gebruiker, c.Nu, c.Annuleren));
         RegieOpdracht<VervangOpdrachtDto>(routes, "/api/regie/plek/vervangen", Beleid.PlekVervangen,
             (r, o, c) => r.VervangAsync(o, c.Gebruiker, c.Nu, c.Annuleren));
         RegieOpdracht<VerlengOpdrachtDto>(routes, "/api/regie/plek/verlengen", Beleid.Verlengen,

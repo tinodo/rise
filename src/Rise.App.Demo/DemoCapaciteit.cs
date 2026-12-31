@@ -69,7 +69,7 @@ public sealed class DemoCapaciteit(DemoWereld wereld) : ICapaciteitBron
         var dag = DrukkeDag(stand, gpu: false);
         var start = stand.Gepubliceerd.Where(e => e.Dag == dag).Select(e => e.Start).DefaultIfEmpty(new(9, 0)).Min();
         var gpuGepland = stand.Gepubliceerd
-            .Where(e => Examenstand.Gpu(e) && e.Dag == DrukkeDag(stand, gpu: true))
+            .Where(e => stand.Gpu(e) && e.Dag == DrukkeDag(stand, gpu: true))
             .Sum(e => e.Plekken) * Netwerk.VcpuPerPlek;
         var gpuQuotum = Capaciteitsmodel.GpuPool * Netwerk.VcpuPerPlek;
 
@@ -187,7 +187,7 @@ public sealed class DemoCapaciteit(DemoWereld wereld) : ICapaciteitBron
 
     /// <summary>De dag vanaf vandaag met de meeste plekken; bij gelijke stand de eerste.</summary>
     private static DateOnly DrukkeDag(Examenstand stand, bool gpu) => stand.Gepubliceerd
-        .Where(e => Examenstand.Gpu(e) == gpu && e.Dag >= stand.Vandaag)
+        .Where(e => stand.Gpu(e) == gpu && e.Dag >= stand.Vandaag)
         .GroupBy(e => e.Dag)
         .OrderByDescending(g => g.Sum(e => e.Plekken))
         .ThenBy(g => g.Key)

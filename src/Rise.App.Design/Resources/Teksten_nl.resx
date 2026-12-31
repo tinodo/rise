@@ -201,6 +201,7 @@
   <data name="Knop_OpenExamen" xml:space="preserve"><value>Open examen</value></data>
   <data name="Knop_SleepEnZie" xml:space="preserve"><value>Verschuiven en effect zien</value></data>
   <data name="Knop_Sluiten" xml:space="preserve"><value>Sluiten</value></data>
+  <data name="Knop_Annuleren" xml:space="preserve"><value>Annuleren</value></data>
   <data name="Knop_Kopieer" xml:space="preserve"><value>Kopiëren</value></data>
   <data name="Knop_Afdrukken" xml:space="preserve"><value>Afdrukken</value></data>
   <data name="Kolom_Aangeleverd" xml:space="preserve"><value>Aangeleverd</value></data>
@@ -632,6 +633,7 @@
   <data name="BerichtSoort_TeGroot" xml:space="preserve"><value>Dit examen vraagt meer plekken dan alle netwerken samen kunnen leveren.</value></data>
   <data name="BerichtSoort_SchakelNetwerk" xml:space="preserve"><value>Netwerk {0} levert {1} van de {2} plekken zonder GPU.</value></data>
   <data name="BerichtSoort_SchakelGpu" xml:space="preserve"><value>GPU-plekken komen uit de GPU-pool; het quotum bepaalt hoeveel er zijn.</value></data>
+  <data name="BerichtSoort_GeenGpuPool" xml:space="preserve"><value>Voor dit profiel is nog geen GPU-pool; vraag eerst GPU-quotum aan.</value></data>
 
   <!-- Berichten: opties, met effect, duur en kosten -->
   <data name="BerichtSoort_OptieNetwerkAanwijzen" xml:space="preserve"><value>Netwerk {0} aanwijzen</value></data>
@@ -750,6 +752,9 @@
   <data name="Voorbeeld_Momenten" xml:space="preserve"><value>Voorbeeldmomenten</value></data>
   <data name="Regie_Reden" xml:space="preserve"><value>Reden</value></data>
   <data name="Regie_KiesReden" xml:space="preserve"><value>Kies een reden</value></data>
+  <data name="Regie_Subreden" xml:space="preserve"><value>Subcode</value></data>
+  <data name="Regie_KiesSubreden" xml:space="preserve"><value>Kies een subcode</value></data>
+  <data name="Regie_RedenMetSubcode" xml:space="preserve"><value>{0}: {1}</value></data>
   <data name="Regie_Minuten" xml:space="preserve"><value>Minuten</value></data>
   <data name="Regie_Vervangtijd" xml:space="preserve"><value>{0} tot {1} min · {2} pogingen in dit netwerk</value></data>
   <data name="Regie_VervangtijdRaming" xml:space="preserve"><value>Raming {0} tot {1} min</value></data>
@@ -905,6 +910,14 @@
   <data name="Map_Servicedesk" xml:space="preserve"><value>Servicedesk</value></data>
   <data name="Map_Netwerkteam" xml:space="preserve"><value>Netwerkteam</value></data>
   <data name="Map_Telefoon" xml:space="preserve"><value>Telefoon: ________</value></data>
+  <data name="Map_VersieKomt" xml:space="preserve"><value>De versie van T-60 komt om {0}. Tot dan geldt de versie van T-1.</value></data>
+  <data name="Map_NietBevestigd" xml:space="preserve"><value>De versie van T-60 is niet bevestigd: de versie van T-1 geldt en wijzigingen gaan telefonisch.</value></data>
+  <data name="Map_Bevestigd" xml:space="preserve"><value>Versie van T-60 bevestigd om {0} door {1}.</value></data>
+  <data name="Knop_ExamenmapBevestigen" xml:space="preserve"><value>Versie van T-60 bevestigen</value></data>
+  <data name="BerichtSoort_GedaanExamenmap" xml:space="preserve"><value>De versie van T-60 is bevestigd.</value></data>
+  <data name="BerichtSoort_RegelExamenmapTeVroeg" xml:space="preserve"><value>De versie van T-60 komt pas om {0}.</value></data>
+  <data name="BerichtSoort_RegelExamenmapVoorbij" xml:space="preserve"><value>Het examen is om {0} afgelopen; er is niets meer te bevestigen.</value></data>
+  <data name="BerichtSoort_AuditExamenmapBevestigd" xml:space="preserve"><value>Versie van T-60 van de examenmap bevestigd</value></data>
   <data name="Map_Afdruk" xml:space="preserve"><value>Afgedrukt op {0} om {1}</value></data>
 
   <!-- Regiekamer: woorden van de opsommingen -->
@@ -929,6 +942,11 @@
   <data name="RedenCode_VerzoekVanSurveillant" xml:space="preserve"><value>Verzoek van de surveillant</value></data>
   <data name="RedenCode_Incident" xml:space="preserve"><value>Incident</value></data>
   <data name="RedenCode_Anders" xml:space="preserve"><value>Anders</value></data>
+  <data name="SubRedenCode_Examenvoorziening" xml:space="preserve"><value>Examenvoorziening</value></data>
+  <data name="SubRedenCode_Plaatswissel" xml:space="preserve"><value>Plaatswissel</value></data>
+  <data name="SubRedenCode_VerkeerdeIndeling" xml:space="preserve"><value>Verkeerde indeling</value></data>
+  <data name="SubRedenCode_Controle" xml:space="preserve"><value>Controle</value></data>
+  <data name="SubRedenCode_Noodsituatie" xml:space="preserve"><value>Noodsituatie</value></data>
   <data name="ZoekKenmerk_Studentnummer" xml:space="preserve"><value>Studentnummer</value></data>
   <data name="ZoekKenmerk_Aanmeldnaam" xml:space="preserve"><value>Aanmeldnaam</value></data>
   <data name="ZoekKenmerk_MedewerkerId" xml:space="preserve"><value>Medewerker-ID</value></data>
@@ -936,6 +954,7 @@
   <data name="ZoekHandeling_IdentiteitGetoond" xml:space="preserve"><value>Identiteit getoond</value></data>
   <data name="ZoekHandeling_Vervangen" xml:space="preserve"><value>Vervangen</value></data>
   <data name="ZoekHandeling_VerlengingVoorgesteld" xml:space="preserve"><value>Verlenging voorgesteld</value></data>
+  <data name="ZoekHandeling_Verlengd" xml:space="preserve"><value>Verlengd</value></data>
   <data name="BesluitOptie_ReserveInzetten" xml:space="preserve"><value>Reserve inzetten</value></data>
   <data name="BesluitOptie_ElderVersnellen" xml:space="preserve"><value>Uitrol versnellen in ander netwerk</value></data>
   <data name="BesluitOptie_StartUitstellen" xml:space="preserve"><value>Start 15 minuten uitstellen</value></data>
@@ -1049,6 +1068,18 @@
   <data name="Atelier_Licentieserver" xml:space="preserve"><value>Een licentieserver moet bereikbaar zijn.</value></data>
   <data name="Atelier_Student" xml:space="preserve"><value>Wat kan een student?</value></data>
   <data name="Atelier_StudentTekst" xml:space="preserve"><value>Een student werkt met {0}. Verder geldt: {1}.</value></data>
+  <data name="Atelier_StudentZonderRegels" xml:space="preserve"><value>Een student werkt met {0}. Er gelden geen extra beperkingen.</value></data>
+  <data name="Atelier_GeenRegels" xml:space="preserve"><value>geen extra regels</value></data>
+  <data name="Atelier_NieuwProfiel" xml:space="preserve"><value>Nieuw profiel</value></data>
+  <data name="Atelier_NieuwProfielUitleg" xml:space="preserve"><value>Een profiel versmalt het image: je kiest uit de apps die erin zitten en zet daar regels op. Nieuwe software vraagt een nieuwe imageversie.</value></data>
+  <data name="Veld_Profielimage" xml:space="preserve"><value>Imageversie</value></data>
+  <data name="Atelier_KiesApps" xml:space="preserve"><value>Apps uit deze versie</value></data>
+  <data name="Atelier_KiesEenApp" xml:space="preserve"><value>Kies minstens één app.</value></data>
+  <data name="Atelier_Regels" xml:space="preserve"><value>Regels</value></data>
+  <data name="Atelier_KiesHardware" xml:space="preserve"><value>Hardware</value></data>
+  <data name="Atelier_MetGpuKeuze" xml:space="preserve"><value>Met GPU</value></data>
+  <data name="Atelier_GpuZonderPool" xml:space="preserve"><value>Voor dit profiel is nog geen GPU-pool. Examens met dit profiel kunnen pas starten als er GPU-quotum is.</value></data>
+  <data name="Atelier_ProfielMaken" xml:space="preserve"><value>Profiel maken</value></data>
   <data name="Atelier_Goedkeuringen" xml:space="preserve"><value>Goedkeuringen</value></data>
   <data name="Atelier_NaarProef" xml:space="preserve"><value>Naar de proefzitting</value></data>
   <data name="Atelier_Maat" xml:space="preserve"><value>{0} vCPU, {1} GB</value></data>
@@ -1236,6 +1267,7 @@
   <data name="BerichtSoort_GedaanLicentieAantal" xml:space="preserve"><value>{0}-licenties: {1} vastgelegd.</value></data>
   <data name="BerichtSoort_GedaanProefGestart" xml:space="preserve"><value>De proefzitting met versie {0} is gestart.</value></data>
   <data name="BerichtSoort_GedaanProefPunt" xml:space="preserve"><value>Het punt is vastgelegd.</value></data>
+  <data name="BerichtSoort_GedaanProfielGemaakt" xml:space="preserve"><value>Profiel {0} is gemaakt. Het heeft nog akkoorden en een proefzitting nodig.</value></data>
   <data name="BerichtSoort_RegelVersieBezig" xml:space="preserve"><value>Versie {0} is nog in behandeling. Vraag daarna pas een nieuwe aan.</value></data>
   <data name="BerichtSoort_RegelNietKlaarVoorAkkoord" xml:space="preserve"><value>De imageversie is nog niet getest of is ingetrokken; akkoord kan nog niet.</value></data>
   <data name="BerichtSoort_RegelAlBesloten" xml:space="preserve"><value>Hierover is al besloten.</value></data>
@@ -1252,6 +1284,8 @@
   <data name="BerichtSoort_RegelAppBestaat" xml:space="preserve"><value>{0} staat al in de lijst.</value></data>
   <data name="BerichtSoort_RegelPoort" xml:space="preserve"><value>Kies een poort van 1 tot en met 65535.</value></data>
   <data name="BerichtSoort_RegelAantal" xml:space="preserve"><value>Kies een aantal van 1 tot en met 100.000.</value></data>
+  <data name="BerichtSoort_RegelProfielVelden" xml:space="preserve"><value>Vul een naam in, kies een imageversie en minstens één app die erin zit.</value></data>
+  <data name="BerichtSoort_RegelProfielBestaat" xml:space="preserve"><value>Er is al een profiel met de naam {0}.</value></data>
   <data name="BerichtSoort_MeldingIncidentHardware" xml:space="preserve"><value>Incident {0}: {1} start niet op een van de hardwareklassen van deze versie.</value></data>
 
   <!-- Beheer: logboek van de instellingen -->
@@ -1343,6 +1377,7 @@
   <data name="BerichtSoort_AuditVerlengvoorstel" xml:space="preserve"><value>Voorstel: {1} minuten extra voor plek {0}</value></data>
   <data name="BerichtSoort_AuditApparatenOpgeruimd" xml:space="preserve"><value>Apparaten in Entra verwijderd met de rechten van de gebruiker</value></data>
   <data name="BerichtSoort_AuditOpslagOpnieuw" xml:space="preserve"><value>Bevestiging van de opslag opnieuw gevraagd</value></data>
+  <data name="BerichtSoort_AuditProfielGemaakt" xml:space="preserve"><value>Profiel {0} gemaakt</value></data>
   <data name="BerichtSoort_GedaanApparaten" xml:space="preserve"><value>{0} apparaten uit Entra verwijderd, met jouw rechten.</value></data>
   <data name="BerichtSoort_GedaanOpslagOpnieuw" xml:space="preserve"><value>Het toetssysteem is opnieuw om een bevestiging gevraagd.</value></data>
   <data name="BerichtSoort_GedaanVoorstelOvergenomen" xml:space="preserve"><value>Het voorstel is overgenomen.</value></data>
@@ -1391,6 +1426,7 @@
   <data name="Certificaat_Gekoppeld" xml:space="preserve"><value>Profiel {0}, imageversie {1}.</value></data>
   <data name="Certificaat_Gemeten" xml:space="preserve"><value>{0} gemeten</value></data>
   <data name="Certificaat_Ingetrokken" xml:space="preserve"><value>Toegang ingetrokken</value></data>
+  <data name="Certificaat_Keten" xml:space="preserve"><value>Profiel, image en goedkeuringen</value></data>
   <data name="Certificaat_Leerpunt" xml:space="preserve"><value>Leerpunt</value></data>
   <data name="Certificaat_NaarRapport" xml:space="preserve"><value>Naar het rapport</value></data>
   <data name="Certificaat_NietAlles" xml:space="preserve"><value>Nog niet alles is opgeruimd</value></data>

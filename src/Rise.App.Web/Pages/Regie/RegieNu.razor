@@ -84,10 +84,7 @@
                                     </div>
                                     @if (u.Vervangen is { } duur && Mag(RolToegang.PlekVervangen))
                                     {
-                                        <div class="rise-actie__knop">
-                                            <FluentButton Appearance="@(eerste ? ButtonAppearance.Primary : ButtonAppearance.Outline)" Disabled="Opdracht" aria-label="@T["Regie_VervangPlek", u.Plek]" OnClick="@(() => VervangAsync(u.ExamenId, u.Plek))">@T["Regie_Vervangen"]</FluentButton>
-                                            <span class="rise-zacht">@Vervangtijd(duur)</span>
-                                        </div>
+                                        <VervangActie Plek="@u.Plek" Duur="@Vervangtijd(duur)" Opschrift="@T["Regie_Vervangen"]" Stijl="@(eerste ? ButtonAppearance.Primary : ButtonAppearance.Outline)" Bezig="Opdracht" OnVervang="@(reden => VervangPlekAsync(u.ExamenId, u.Plek, reden))" />
                                     }
                                 </li>
                             }
@@ -148,7 +145,7 @@
                                 <li class="rise-actie" @key="voorstel.Id">
                                     <div class="rise-actie__tekst">
                                         <span class="rise-actie__naam">@T["Regie_VoorstelRegel", voorstel.Plek, voorstel.Minuten, voorstel.Examen]</span>
-                                        <span class="rise-zacht">@T["Regie_VoorstelDoor", voorstel.Door, T.Woord(voorstel.Reden), O.TijdKort(voorstel.Tijdstip)]</span>
+                                        <span class="rise-zacht">@T["Regie_VoorstelDoor", voorstel.Door, T.Reden(voorstel.Reden, voorstel.Subreden), O.TijdKort(voorstel.Tijdstip)]</span>
                                     </div>
                                     @if (Mag(RolToegang.Verlengen))
                                     {
@@ -240,9 +237,6 @@
         AutopilotNiveau.Adviseren => T["Regie_AutopilotUitleg_Adviseren"],
         _ => T["Regie_AutopilotUitleg_Handelen"],
     };
-
-    private Task VervangAsync(string examen, string plek) =>
-        DoeAsync("api/regie/plek/vervangen", new VervangOpdrachtDto(examen, plek, null));
 
     private Task ToekennenAsync(string id) => DoeAsync("api/regie/plek/voorstel/toekennen", new VoorstelToekennenDto(id));
 
