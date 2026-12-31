@@ -1387,12 +1387,49 @@ function ConvertTo-VmExtensionFolderLine {
         'if ($left.Count -gt 0) { Write-Output (''left: '' + ($left -join '', '')) }')
 }
 
+# De opruiming in de gast vlak voor sysprep: elke map in C:\Packages\Plugins die niet van Microsoft.CPlat.Core is, dezelfde maatstaf als de
+# controle geen-extensies van Prepare-Capture.ps1. Op dat moment kent ARM er geen meer (de verwijderrondes zijn klaar), dus zo'n map is een
+# rest van een verwijderde extensie die de agent niet opruimde (gemeten met Guest Configuration). Eerst de services en de processen die uit de
+# map draaien, dan de map zelf. sc.exe zet $LASTEXITCODE; dat gaat weer op 0, want het omhulsel leest het als de uitslag van de stap.
+function ConvertTo-VmExtensionLeftoverLine {
+    [CmdletBinding()]
+    param(
+        [string] $Root = $script:VmExtensionRoot
+    )
+
+    return @(
+        '$ErrorActionPreference = ''Stop''',
+        "`$root = $(ConvertTo-PowerShellLiteral -Text $Root)",
+        'function Get-Leftover {',
+        '    if (-not (Test-Path -LiteralPath $root -PathType Container)) { return }',
+        '    Get-ChildItem -LiteralPath $root -Directory -Force | Where-Object { $_.Name -notlike ''Microsoft.CPlat.Core.*'' }',
+        '}',
+        '$found = @(Get-Leftover)',
+        'foreach ($folder in $found) {',
+        '    $inside = $folder.FullName + ''\*''',
+        '    $services = @(Get-CimInstance -ClassName Win32_Service -ErrorAction SilentlyContinue | Where-Object { ([string] $_.PathName).Trim(''"'') -like $inside })',
+        '    foreach ($service in $services) {',
+        '        & "$env:SystemRoot\System32\sc.exe" stop $service.Name | Out-Null',
+        '        & "$env:SystemRoot\System32\sc.exe" delete $service.Name | Out-Null',
+        '    }',
+        '    if ($services.Count -gt 0) { Start-Sleep -Seconds 5 }',
+        '    Get-Process | Where-Object { ([string] $_.Path) -like $inside } | Stop-Process -Force -ErrorAction SilentlyContinue',
+        '    Remove-Item -LiteralPath $folder.FullName -Recurse -Force -ErrorAction SilentlyContinue',
+        '}',
+        '$left = @(Get-Leftover)',
+        '$global:LASTEXITCODE = 0',
+        'Write-Output (''RISE-FOLDERS {"left":'' + $left.Count + '',"removed":'' + ($found.Count - $left.Count) + ''}'')',
+        'foreach ($folder in $found) { Write-Output (''found: '' + $folder.Name) }')
+}
+
 # Verwijdert alles op de bouw-VM wat niet van ons is (extensies die een beleid van het subscription zette), via ARM (az vm extension
 # delete), nooit met een Run Command. Daarna wacht ze tot de instance view de extensies niet meer toont en de agent Ready is. Een beleid
 # kan een extensie terugzetten: na het verwijderen wacht de pipeline kort en kijkt nog eens. Komt de extensie steeds terug (meer dan
 # VmExtensionMaxAttempts keer), dan stopt de build: er wordt niets vastgelegd en niets gepubliceerd.
-# FolderCheck: na het verwijderen kijkt een Run Command of hun mappen in C:\Packages\Plugins leeg zijn. fail laat de build stoppen als er na
-# de wachttijd nog bestanden staan (vlak voor sysprep: ze zouden in het image komen), warn meldt het alleen, none slaat het over.
+# FolderCheck: warn laat een Run Command na het verwijderen kijken of de mappen van deze ronde in C:\Packages\Plugins leeg zijn en meldt het
+# alleen; fail (vlak voor sysprep) ruimt in de gast elke map van een extensie op, ook die van een eerdere ronde
+# (ConvertTo-VmExtensionLeftoverLine), en laat de build stoppen als er na de wachttijd nog een staat (hij zou in het image komen); none slaat
+# het over.
 # Na sysprep verwijdert de pipeline niets meer: een extensie verwijderen laat de agent in de gast schrijven. Daar is
 # Assert-VmNoForeignExtension voor, dat alleen leest.
 function Remove-VmForeignExtension {
@@ -1457,29 +1494,34 @@ function Remove-VmForeignExtension {
     }
 
     $foldersLeft = 0
+    $foldersCleaned = 0
     $folders = @($removed | ForEach-Object { Get-VmExtensionFolder -Entry $_ } | Where-Object { $_ -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,150}$' } | Select-Object -Unique)
-    if ($FolderCheck -ne 'none' -and $folders.Count -gt 0) {
+    if ($FolderCheck -eq 'fail' -or ($FolderCheck -eq 'warn' -and $folders.Count -gt 0)) {
+        $line = if ($FolderCheck -eq 'fail') { @(ConvertTo-VmExtensionLeftoverLine) } else { @(ConvertTo-VmExtensionFolderLine -Folder $folders) }
         $deadline = (& $Session.Clock).AddMinutes($script:VmExtensionFolderWaitMinutes)
         while ($true) {
-            $answer = Invoke-VmScript -Session $Session -Label "mappen van extensies, $Stage" -MaxMinutes $script:VmFileStepMinutes -Line @(ConvertTo-VmExtensionFolderLine -Folder $folders)
+            $answer = Invoke-VmScript -Session $Session -Label "mappen van extensies, $Stage" -MaxMinutes $script:VmFileStepMinutes -Line $line
             $report = Get-VmSentinel -Output $answer.Output -Name 'FOLDERS'
             $count = if ($null -ne $report) { Get-OptionalProperty -InputObject $report -Name 'left' } else { $null }
             if ($null -eq $count) { throw 'De controle van de mappen van extensies meldde geen regel RISE-FOLDERS.' }
             $foldersLeft = [int] $count
+            $foldersCleaned += [int] (Get-OptionalProperty -InputObject $report -Name 'removed' -Default 0)
             if ($foldersLeft -eq 0 -or (& $Session.Clock) -ge $deadline) { break }
             & $Session.Sleep 30
         }
         if ($foldersLeft -gt 0 -and $FolderCheck -eq 'fail') {
-            throw "Na het verwijderen van de extensies ($Stage) staan er na $($script:VmExtensionFolderWaitMinutes) minuten nog $foldersLeft map(pen) met bestanden van extensies in $($script:VmExtensionRoot). Ze zouden in het image komen."
+            throw "Vlak voor sysprep ($Stage) staan er na $($script:VmExtensionFolderWaitMinutes) minuten opruimen nog $foldersLeft map(pen) van extensies in $($script:VmExtensionRoot). Ze zouden in het image komen."
         }
         if ($foldersLeft -gt 0) {
-            $Session.Warnings.Add("Na het verwijderen van de extensies ($Stage) staan er nog $foldersLeft map(pen) van extensies op de VM; de controle vlak voor sysprep beslist.")
+            $Session.Warnings.Add("Na het verwijderen van de extensies ($Stage) staan er nog $foldersLeft map(pen) van extensies op de VM; de opruiming vlak voor sysprep haalt ze weg.")
         }
     }
 
     $removedNames = @($removed | ForEach-Object { Get-SafeName -Value $_.Name } | Select-Object -Unique)
     $text = if ($removedNames.Count -eq 0) { 'geen extensie van een beleid gevonden' } else { "$($removedNames.Count) verwijderd ($($removedNames -join ', ')), $attempts keer geprobeerd" }
-    $folderText = if ($FolderCheck -eq 'none' -or $folders.Count -eq 0) { '' } else { "; mappen met bestanden daarna: $foldersLeft" }
+    $folderText = ''
+    if ($FolderCheck -eq 'warn' -and $folders.Count -gt 0) { $folderText = "; mappen met bestanden daarna: $foldersLeft" }
+    elseif ($FolderCheck -eq 'fail') { $folderText = "; mappen van extensies in de gast opgeruimd: $foldersCleaned, daarna: $foldersLeft" }
     $keptText = if ($kept.Count -gt 0) { "; blijft staan (Run Command): $(@($kept | Select-Object -Unique) -join ', ')" } else { '' }
     $Session.Notes.Add("Extensies op de bouw-VM ($Stage): $text$folderText$keptText.")
     Write-SafeLine "Extensies op de bouw-VM ($Stage): $text."

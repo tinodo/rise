@@ -1546,7 +1546,7 @@ function Remove-Item {
         $none = Remove-VmForeignExtension -Session $session -Stage 'voor sysprep' -FolderCheck fail
         Assert-Equal 0 @($none.Removed).Count 'zonder extensie van het beleid gebeurt er niets'
         Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'vm extension delete' }).Count 'geen verwijderopdracht'
-        Assert-Equal 0 $script:Vm.RunCreates 'en geen Run Command'
+        Assert-Equal 1 $script:Vm.RunCreates 'wel kijkt de pipeline in de gast of er geen map van een extensie is'
     }
 
     Invoke-ImageTest -Name 'Extensies: een beleid dat de extensie terugzet wordt opnieuw opgeruimd; blijft hij terugkomen, dan stopt de build; mappen die blijven staan stoppen alleen vlak voor sysprep' -Action {
@@ -1567,7 +1567,7 @@ function Remove-Item {
         New-VmFake -Options @{ FoldersLeft = @(2) }
         Set-FakeAz
         $session = New-Session
-        Assert-Failure -Action { Remove-VmForeignExtension -Session $session -Stage 'voor sysprep' -FolderCheck fail } 'nog 2 map\(pen\).*in het image' 'vlak voor sysprep stoppen mappen met bestanden de build'
+        Assert-Failure -Action { Remove-VmForeignExtension -Session $session -Stage 'voor sysprep' -FolderCheck fail } 'nog 2 map\(pen\).*in het image' 'vlak voor sysprep stoppen mappen die niet weg te krijgen zijn de build'
         New-VmFake -Options @{ FoldersLeft = @(2) }
         Set-FakeAz
         $session = New-Session
@@ -1579,6 +1579,36 @@ function Remove-Item {
         $session = New-Session
         $late = Remove-VmForeignExtension -Session $session -Stage 'voor sysprep' -FolderCheck fail
         Assert-Equal 0 $late.FoldersLeft 'mappen die na een poos verdwijnen, zijn geen fout'
+    }
+
+    Invoke-ImageTest -Name 'Extensies: vlak voor sysprep wordt in de gast elke map van een extensie opgeruimd, ook die van een eerdere ronde; die van het platform blijven staan' -Action {
+        # Wat in run 53022839022 misging: de ronde voor de pakketten verwijderde de extensie, de map bleef staan en de ronde voor sysprep keek niet meer.
+        New-VmFake
+        Set-FakeAz
+        $session = New-Session
+        [void] (Remove-VmForeignExtension -Session $session -Stage 'voor de pakketten' -FolderCheck none)
+        $second = Remove-VmForeignExtension -Session $session -Stage 'voor sysprep' -FolderCheck fail
+        Assert-Equal 0 @($second.Removed).Count 'in de ronde voor sysprep valt er via ARM niets te verwijderen'
+        Assert-Equal 'mappen van extensies, voor sysprep' ($script:Vm.Executed -join ',') 'en toch kijkt ze in de gast'
+
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('rise-plugins-' + [guid]::NewGuid().ToString('n'))
+        $scriptFile = "$root.ps1"
+        try {
+            foreach ($name in 'Microsoft.GuestConfiguration.ConfigurationforWindows\1.0', 'Microsoft.Leeg.Extensie', 'Microsoft.CPlat.Core.RunCommandWindows\1.1') {
+                [void] (New-Item -ItemType Directory -Force -Path (Join-Path $root $name))
+            }
+            Set-Content -LiteralPath (Join-Path $root 'Microsoft.GuestConfiguration.ConfigurationforWindows\1.0\gc.log') -Value 'rest'
+            Set-Content -LiteralPath $scriptFile -Encoding Ascii -Value (ConvertTo-VmRunScript -Label 'mappen van extensies, voor sysprep' -Line @(ConvertTo-VmExtensionLeftoverLine -Root $root))
+            $output = (@(& $windowsPowerShell -NoProfile -ExecutionPolicy Bypass -File $scriptFile) -join "`n")
+            $report = Get-VmSentinel -Output $output -Name 'FOLDERS'
+            Assert-True ($output -match 'EXIT=0\s*$') "het script slaagt: $output"
+            Assert-Equal 0 ([int] $report.left) 'er staat geen map van een extensie meer'
+            Assert-Equal 2 ([int] $report.removed) 'ook een lege map telt, want Prepare-Capture telt die ook'
+            Assert-Equal 'Microsoft.CPlat.Core.RunCommandWindows' ((Get-ChildItem -LiteralPath $root).Name -join ',') 'de map van het platform blijft staan'
+        }
+        finally {
+            Remove-Item -LiteralPath $root, $scriptFile -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
     Invoke-ImageTest -Name 'Extensies: na Prepare-Capture alleen lezen via ARM: een extensie van een beleid stopt de build zonder iets te verwijderen; onze Run Command-extensie mag blijven staan' -Action {
@@ -1658,12 +1688,12 @@ function Remove-Item {
         $session = New-Session
         $session.BootTime = Get-VmBootTime -Session $session
         Invoke-VmCapture -Session $session -CaptureStep $captureSteps
-        Assert-Equal 'boottijd,boottijd,file-prepare-capture,prepare-capture' (@($script:Vm.Executed) -join ',') 'alleen de boottijd na de herstart (de eerste is die van de opzet van deze test), het ophalen en het uitvoeren van Prepare-Capture draaien op de VM (zonder extensies is er geen mappencontrole)'
+        Assert-Equal 'boottijd,boottijd,mappen van extensies, voor sysprep,file-prepare-capture,prepare-capture' (@($script:Vm.Executed) -join ',') 'alleen de boottijd na de herstart (de eerste is die van de opzet van deze test), de mappen van extensies (ook zonder extensie), het ophalen en het uitvoeren van Prepare-Capture draaien op de VM'
         $calls = @($script:Calls)
         Assert-Equal 1 $script:Vm.Restarts 'de VM is precies een keer herstart: voor het vastleggen'
         $restartAt = [array]::IndexOf($calls, 'vm restart')
         $firstExtensionRead = [array]::IndexOf($calls, 'vm extension list')
-        $firstFileStep = @(0..($calls.Count - 1) | Where-Object { $calls[$_] -eq 'vm run-command create' })[2]
+        $firstFileStep = @(0..($calls.Count - 1) | Where-Object { $calls[$_] -eq 'vm run-command create' })[3]
         Assert-True ($restartAt -ge 0 -and $restartAt -lt $firstExtensionRead -and $restartAt -lt $firstFileStep) 'de herstart komt voor de verwijderronde van de extensies en voor het ophalen van Prepare-Capture'
         $lastCreate = [array]::LastIndexOf($calls, 'vm run-command create')
         $after = @($calls[($lastCreate + 1)..($calls.Count - 1)])
@@ -1710,7 +1740,7 @@ function Remove-Item {
         $session = New-Session
         $session.BootTime = Get-VmBootTime -Session $session
         Invoke-VmCapture -Session $session -CaptureStep $captureSteps -MarkStep $markSteps
-        Assert-Equal 'boottijd,file-prepare-capture-mark,prepare-capture-mark,boottijd,file-prepare-capture,prepare-capture' (@($script:Vm.Executed) -join ',') 'de fase Mark (met een eigen ophaalstap) draait voor de herstart, de fase Capture (met een tweede ophaalstap) erna; de eerste boottijd is die van de opzet van deze test'
+        Assert-Equal 'boottijd,file-prepare-capture-mark,prepare-capture-mark,boottijd,mappen van extensies, voor sysprep,file-prepare-capture,prepare-capture' (@($script:Vm.Executed) -join ',') 'de fase Mark (met een eigen ophaalstap) draait voor de herstart, de fase Capture (met een tweede ophaalstap) erna; de eerste boottijd is die van de opzet van deze test'
         $timeline = @(Get-FakeTimeline)
         $restartAt = [array]::IndexOf($timeline, 'RESTART')
         Assert-Equal 1 @($timeline | Where-Object { $_ -eq 'RESTART' }).Count 'de VM is precies een keer herstart'
@@ -1789,7 +1819,7 @@ function Remove-Item {
         $session = New-Session -Diagnose $true
         $session.BootTime = Get-VmBootTime -Session $session
         Invoke-VmCapture -Session $session -CaptureStep $captureSteps -MarkStep $markSteps
-        Assert-Equal 'boottijd,file-prepare-capture-mark,diagnose-file-prepare-capture,diagnose-prepare-capture' (@($script:Vm.Executed) -join ',') 'de fase Mark faalde in de laatste stap; de fase Capture draait als diagnose'
+        Assert-Equal 'boottijd,file-prepare-capture-mark,mappen van extensies, voor sysprep,diagnose-file-prepare-capture,diagnose-prepare-capture' (@($script:Vm.Executed) -join ',') 'de fase Mark faalde in de laatste stap; de fase Capture draait als diagnose'
         Assert-Equal 0 $script:Vm.Restarts 'er komt geen herstart meer: zonder markering zou de eerste start van de bouw-VM het vastleggen verstoren'
         Assert-True (@($script:Calls | Where-Object { $_ -eq 'vm extension list' }).Count -ge 1) 'de wachttijd en de verwijderronde van de extensies lopen wel (daarna de controle alleen lezen)'
         Assert-Equal 0 $script:Vm.DeallocateCalls 'geen deallocate'
@@ -1804,7 +1834,7 @@ function Remove-Item {
         $session = New-Session -Diagnose $true
         $session.BootTime = Get-VmBootTime -Session $session
         Invoke-VmCapture -Session $session -CaptureStep $captureSteps -MarkStep $markSteps
-        Assert-Equal 'boottijd,diagnose-prepare-capture-mark,diagnose-file-prepare-capture,diagnose-prepare-capture' (@($script:Vm.Executed) -join ',') 'de overige stappen van de vastlegfase draaien als diagnose'
+        Assert-Equal 'boottijd,diagnose-prepare-capture-mark,mappen van extensies, voor sysprep,diagnose-file-prepare-capture,diagnose-prepare-capture' (@($script:Vm.Executed) -join ',') 'de overige stappen van de vastlegfase draaien als diagnose'
         Assert-Equal 0 $script:Vm.Restarts 'ook dan geen herstart'
 
         # Zonder diagnosemodus verandert er niets: de eerste mislukte stap stopt de build (zie hierboven), ook als de sessie het niet vraagt.
@@ -1821,7 +1851,7 @@ function Remove-Item {
         $session = New-Session -Diagnose $true
         $session.BootTime = Get-VmBootTime -Session $session
         Invoke-VmDiagnoseCapture -Session $session -CaptureStep $captureSteps -MarkStep $markSteps
-        Assert-Equal 'boottijd,diagnose-file-prepare-capture-mark,diagnose-prepare-capture-mark,boottijd,diagnose-file-prepare-capture,diagnose-prepare-capture' (@($script:Vm.Executed) -join ',') 'de fase Mark als diagnose, de herstart, dan de fase Capture als diagnose'
+        Assert-Equal 'boottijd,diagnose-file-prepare-capture-mark,diagnose-prepare-capture-mark,boottijd,mappen van extensies, voor sysprep,diagnose-file-prepare-capture,diagnose-prepare-capture' (@($script:Vm.Executed) -join ',') 'de fase Mark als diagnose, de herstart, dan de fase Capture als diagnose'
         Assert-Equal 1 $script:Vm.Restarts 'precies een herstart'
         Assert-True ($session.MarkOutput.Count -gt 0 -and $session.MarkOutput[-1] -eq 'RISE-MARK {"ok":true,"marked":true}') 'de uitvoer van de fase Mark staat in de sessie'
 
