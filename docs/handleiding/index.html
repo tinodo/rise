@@ -40,7 +40,7 @@
 <ul>
 <li>Er wordt niets in Azure gemaakt of verwijderd. Ook <strong>Publiceren</strong> maakt geen pc's.</li>
 <li>Wat je invoert, ben je kwijt zodra de app opnieuw start.</li>
-<li>Aanmelden met het account van je instelling is nog niet gebouwd. Iedereen is dezelfde testgebruiker.</li>
+<li>De app herkent je nog niet. Iedereen is dezelfde testgebruiker, ook na het inloggen op de online demo.</li>
 </ul>
 </div>
 
@@ -56,10 +56,10 @@ dotnet run --project src\Rise.App.Host.Dev</code></pre>
 <h3 id="online">Online</h3>
 <p>De workflow <strong>App demo</strong> op GitHub zet de app in Azure, op een gratis <span lang="en">Static Web App</span>. Zo werkt het:</p>
 <ol>
-<li>Start de workflow op <code>main</code>, met <code>actie</code> op <em>uitrollen</em> en <code>toegang</code> op <em>alleen-genodigden</em>.</li>
+<li>Start de workflow op <code>main</code>, met <code>actie</code> op <em>uitrollen</em> en <code>toegang</code> op <em>entra</em>.</li>
 <li>De workflow bouwt en test de app en wacht daarna op goedkeuring voor de omgeving <code>azure-proof</code>.</li>
 <li>Na de goedkeuring staat de app in resource group <code>rg-rise-app-demo-we</code>, als <code>swa-rise-app-demo</code>. Het adres staat in de Azure-portal.</li>
-<li>Nodig jezelf uit: open de Static Web App in de Azure-portal, kies <strong>Role management</strong> en daarna <strong>Invite</strong>. Kies GitHub, vul je gebruikersnaam in en geef de rol <code>rise_demo</code>.</li>
+<li>Open het adres en log in met Entra ID. Let op: elk Microsoft-account komt erin, ook van buiten je organisatie.</li>
 </ol>
 <p>Met <code>actie</code> op <em>opruimen</em> verwijder je de resource group weer. De workflow gebruikt de secrets <code>AZURE_CLIENT_ID</code>, <code>AZURE_TENANT_ID</code> en <code>AZURE_SUBSCRIPTION_ID</code>.</p>
 

@@ -92,7 +92,7 @@ De workflow `app-demo.yml` (handmatig, alleen op `main`) zet de app op voorbeeld
 | Invoer | Keuze |
 |---|---|
 | `actie` | `uitrollen`, of `opruimen` (verwijdert de resourcegroep van de demo, alleen met de tag `rise-owner=rise`). |
-| `toegang` | `alleen-genodigden` (standaard): alles, ook de API, vraagt de rol `rise_demo`. Nodig jezelf en anderen uit in de portal (Role management, provider GitHub, rol `rise_demo`; op Free hooguit 25 uitnodigingen). `openbaar`: iedereen met het adres. |
+| `toegang` | `entra` (standaard): alles, ook de API, vraagt een login met Entra ID. Elk Microsoft-account komt erin; alleen je eigen tenant toelaten vraagt een app-registratie en het Standard-plan. `openbaar`: iedereen met het adres. |
 
 Wat anders is dan op de ontwikkelmachine:
 

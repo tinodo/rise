@@ -4,14 +4,18 @@
   },
   "routes": [
     {
+      "route": "/.auth/login/github",
+      "statusCode": 404
+    },
+    {
       "route": "/*",
-      "allowedRoles": ["rise_demo"]
+      "allowedRoles": ["authenticated"]
     }
   ],
   "responseOverrides": {
     "401": {
       "statusCode": 302,
-      "redirect": "/.auth/login/github"
+      "redirect": "/.auth/login/aad?post_login_redirect_uri=.referrer"
     }
   },
   "navigationFallback": {

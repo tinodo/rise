@@ -27,7 +27,7 @@ public sealed class HostingConfiguratieTests
     }
 
     [TestMethod]
-    [DataRow("alleen-genodigden")]
+    [DataRow("entra")]
     [DataRow("openbaar")]
     public void De_statische_bestanden_krijgen_dezelfde_beveiligingskoppen_als_de_api(string toegang)
     {
@@ -38,15 +38,15 @@ public sealed class HostingConfiguratieTests
     }
 
     [TestMethod]
-    public void Alleen_genodigden_beschermt_alles_met_de_rol_en_openbaar_niets()
+    public void Entra_vraagt_voor_alles_een_login_en_sluit_GitHub_uit_en_openbaar_vraagt_niets()
     {
-        var besloten = Lees("alleen-genodigden");
+        var entra = Lees("entra");
         var openbaar = Lees("openbaar");
 
-        var route = besloten.GetProperty("routes").EnumerateArray().Single();
-        Assert.AreEqual("/*", route.GetProperty("route").GetString());
-        Assert.AreEqual("rise_demo", route.GetProperty("allowedRoles").EnumerateArray().Single().GetString());
-        Assert.AreEqual("/.auth/login/github", besloten.GetProperty("responseOverrides").GetProperty("401").GetProperty("redirect").GetString());
+        var routes = entra.GetProperty("routes").EnumerateArray().ToDictionary(r => r.GetProperty("route").GetString()!);
+        Assert.AreEqual(404, routes["/.auth/login/github"].GetProperty("statusCode").GetInt32());
+        Assert.AreEqual("authenticated", routes["/*"].GetProperty("allowedRoles").EnumerateArray().Single().GetString());
+        StringAssert.StartsWith(entra.GetProperty("responseOverrides").GetProperty("401").GetProperty("redirect").GetString(), "/.auth/login/aad");
         Assert.IsFalse(openbaar.TryGetProperty("routes", out _));
     }
 }
