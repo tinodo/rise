@@ -1201,6 +1201,136 @@ Invoke-ImageTest -Name 'Updates: Get-RiseHostUpdateState leest de kern en wat de
     }
 }
 
+# Een nepwereld voor de bewaker: wuauserv en UsoSvc weer op Handmatig, de taak van de Office-updates aan. Disable en DisableTask veranderen de tabel, tenzij
+# World.Protected waar is (een beschermde dienst of taak).
+function New-GuardWorld {
+    param([string] $Workspace)
+    New-Item -ItemType Directory -Path (Join-Path $Workspace 'state') -Force | Out-Null
+    $lockdown = '{"schemaVersion":1,"mode":"apply","dataSha256":"' + ('a' * 64) + '","steps":[{"name":"services","changed":["UsoSvc"],"unchanged":[],"absent":[],"skipped":[],"notes":[]},{"name":"tasks","changed":["\\Microsoft\\Windows\\WindowsUpdate\\Scheduled Start"],"unchanged":[],"absent":[],"skipped":[],"notes":[]}]}'
+    [IO.File]::WriteAllText((Join-Path $Workspace 'state\lockdown.json'), $lockdown)
+    $world = @{
+        Calls     = (New-Object System.Collections.Generic.List[string])
+        Protected = $false
+        Services  = @{ wuauserv = 'Manual'; edgeupdate = 'Disabled'; UsoSvc = 'Manual' }
+        Tasks     = [ordered]@{ '\Microsoft\Office\Office Automatic Updates 2.0' = 'Ready'; '\Microsoft\Windows\WindowsUpdate\Scheduled Start' = 'Disabled' }
+    }
+    $world.Providers = @{
+        ServiceReader = { param($Name) if ($world.Services.ContainsKey($Name)) { [pscustomobject]@{ Name = $Name; StartType = $world.Services[$Name] } } }.GetNewClosure()
+        TaskReader    = { foreach ($full in $world.Tasks.Keys) { $cut = $full.LastIndexOf('\') + 1; [pscustomobject]@{ Path = $full.Substring(0, $cut); Name = $full.Substring($cut); State = $world.Tasks[$full] } } }.GetNewClosure()
+        Service       = @{
+            Get     = { param($Name) [pscustomobject]@{ Name = $Name; Exists = $true; Status = 'Stopped'; StartType = $world.Services[$Name] } }.GetNewClosure()
+            Stop    = { param($Name) $world.Calls.Add('stop ' + $Name) }.GetNewClosure()
+            Disable = { param($Name) $world.Calls.Add('disable ' + $Name); if (-not $world.Protected) { $world.Services[$Name] = 'Disabled' } }.GetNewClosure()
+        }
+        DisableTask   = { param($Path, $Name) if ($world.Protected) { throw ('Toegang geweigerd ' + [char] 233) }; $world.Calls.Add('task ' + $Path + '|' + $Name); $world.Tasks[$Path + $Name] = 'Disabled' }.GetNewClosure()
+    }
+    return $world
+}
+
+Invoke-ImageTest -Name 'Updates: de bewaker doet niets op de bouw-VM of voor een geslaagde eerste start; een plan verandert niets en -Apply zet ze weer uit' -Action {
+    $workspace = New-RuntimeWorkspace
+    try {
+        $world = New-GuardWorld -Workspace $workspace
+        Set-RiseRoot -Path $workspace
+        $result = Invoke-RiseUpdateGuard -Apply -Providers $world.Providers
+        Assert-Equal 'first-boot-incomplete' $result.Skipped 'zonder first-boot.json'
+        [IO.File]::WriteAllText((Join-Path $workspace 'state\first-boot.json'), '{"schemaVersion":1,"result":"failed"}')
+        Assert-Equal 'first-boot-incomplete' (Invoke-RiseUpdateGuard -Apply -Providers $world.Providers).Skipped 'een mislukte eerste start'
+        [IO.File]::WriteAllText((Join-Path $workspace 'state\first-boot.json'), '{"schemaVersion":1,"result":"success"}')
+        [IO.File]::WriteAllText((Join-Path $workspace 'state\build-vm.marker'), 'x')
+        Assert-Equal 'build-vm' (Invoke-RiseUpdateGuard -Apply -Providers $world.Providers).Skipped 'de bouw-VM werkt zichzelf juist wel bij'
+        Assert-Equal 0 $world.Calls.Count 'er is niets gebeurd'
+        Remove-Item -LiteralPath (Join-Path $workspace 'state\build-vm.marker')
+
+        $expected = 'dienst UsoSvc (Stopped/Manual),dienst wuauserv (Stopped/Manual),taak \Microsoft\Office\Office Automatic Updates 2.0 (Ready)'
+        $plan = Invoke-RiseUpdateGuard -Providers $world.Providers
+        Assert-True ($plan.Skipped -ceq '' -and $plan.Failed.Count -eq 0) 'plan zonder fouten'
+        Assert-Equal $expected ($plan.Changed -join ',') 'het plan noemt wat niet uit staat'
+        Assert-Equal 0 $world.Calls.Count 'een plan verandert niets'
+
+        $apply = Invoke-RiseUpdateGuard -Apply -Providers $world.Providers
+        Assert-Equal $expected ($apply.Changed -join ',') 'de diensten en de taak zijn weer uitgezet'
+        Assert-Equal 0 $apply.Failed.Count 'niets mislukt'
+        Assert-Equal 'disable UsoSvc,disable wuauserv,task \Microsoft\Office\|Office Automatic Updates 2.0' ($world.Calls -join ',') 'de taak met haar map en haar naam'
+        $again = Invoke-RiseUpdateGuard -Apply -Providers $world.Providers
+        Assert-True ($again.Changed.Count -eq 0 -and $again.Failed.Count -eq 0) 'daarna is er niets meer te doen'
+
+        $world.Protected = $true
+        $world.Services['wuauserv'] = 'Manual'
+        $world.Tasks['\Microsoft\Office\Office Automatic Updates 2.0'] = 'Ready'
+        $failed = Invoke-RiseUpdateGuard -Apply -Providers $world.Providers
+        Assert-Equal 0 $failed.Changed.Count 'niets uitgezet'
+        Assert-Equal 'dienst wuauserv (Stopped/Manual) is nu Stopped/Manual,taak \Microsoft\Office\Office Automatic Updates 2.0 (Ready): Toegang geweigerd ?' ($failed.Failed -join ',') 'een beschermde dienst en taak staan als mislukt, in ASCII'
+    }
+    finally {
+        Set-RiseRoot -Path 'C:\RISE'
+        Remove-RuntimeWorkspace -Path $workspace
+    }
+}
+
+Invoke-ImageTest -Name 'Taak RISE Update Guard: bij het opstarten, elk kwartier en bij een nieuw opstarttype van een update-dienst, als SYSTEM; de Taakplanner accepteert de XML' -Action {
+    $xmlText = New-RiseUpdateGuardTaskXml
+    Assert-True ($xmlText -cmatch '\A[\x20-\x7e\r\n]+\z') 'ASCII'
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.LoadXml($xmlText.Substring($xmlText.IndexOf('<Task')))
+    $namespace = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+    $namespace.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+    Assert-Equal 'PT15M' $xml.SelectSingleNode('//t:BootTrigger/t:Repetition/t:Interval', $namespace).InnerText 'elk kwartier na het opstarten'
+    $query = [string] $xml.SelectSingleNode('//t:EventTrigger/t:Subscription', $namespace).InnerText
+    Assert-True ($query -match 'EventID=7040') 'bij een nieuw opstarttype van een dienst'
+    foreach ($name in 'wuauserv', 'UsoSvc', 'edgeupdate', 'edgeupdatem') { Assert-True ($query.Contains("Data[@Name='param4']='$name'")) "ook $name" }
+    Assert-Equal 'S-1-5-18' $xml.SelectSingleNode('//t:Principal/t:UserId', $namespace).InnerText 'SYSTEM'
+    Assert-Equal (New-RiseScriptCommandLine -ScriptPath 'C:\RISE\bin\update-guard.ps1' -ScriptArguments '-Apply') $xml.SelectSingleNode('//t:Exec/t:Arguments', $namespace).InnerText 'de call-operator, zonder -File'
+    $scheduler = $null
+    try { $scheduler = New-Object -ComObject Schedule.Service; $scheduler.Connect() }
+    catch { Write-Output 'METING: de Taakplanner is hier niet te benaderen; de XML is niet tegen het schema van Windows getoetst' }
+    if ($null -ne $scheduler) {
+        $definition = $scheduler.NewTask(0)
+        $definition.XmlText = $xmlText
+        Assert-Equal 2 $definition.Triggers.Count 'Windows leest beide triggers'
+    }
+}
+
+Invoke-ImageTest -Name 'update-guard.ps1 en Install-UpdateGuardTask.ps1: plan, -Apply met een regel in het logboek, en de taak alleen via de haak van de test' -Action {
+    $workspace = New-RuntimeWorkspace
+    try {
+        $lib = Join-Path $workspace 'lib'
+        New-RuntimeLib -Path $lib
+        $world = New-GuardWorld -Workspace $workspace
+        [IO.File]::WriteAllText((Join-Path $workspace 'state\first-boot.json'), '{"schemaVersion":1,"result":"success"}')
+        $guard = Join-Path $script:RuntimePayload 'scripts\update-guard.ps1'
+        $global:LASTEXITCODE = 0
+        $plan = @(& $guard -Root $workspace -LibPath $lib -Providers $world.Providers)
+        Assert-Equal 0 $global:LASTEXITCODE ('plan: afsluitcode 0: ' + ($plan -join ' '))
+        Assert-True ($plan[0] -ceq 'update-guard.ps1 (plan)' -and ($plan -join "`n") -match 'zou uitzetten: dienst wuauserv') 'het plan'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $workspace 'logs\update-guard.log'))) 'een plan schrijft geen logboek'
+        $global:LASTEXITCODE = 0
+        $apply = @(& $guard -Apply -Root $workspace -LibPath $lib -Providers $world.Providers)
+        Assert-Equal 0 $global:LASTEXITCODE ('apply: afsluitcode 0: ' + ($apply -join ' '))
+        Assert-True ((Get-Content -LiteralPath (Join-Path $workspace 'logs\update-guard.log') -Raw) -match '\[WARN\] uitgezet: dienst wuauserv') 'met een regel in het logboek'
+        $world.Protected = $true
+        $world.Services['wuauserv'] = 'Manual'
+        $global:LASTEXITCODE = 0
+        $fail = @(& $guard -Apply -Root $workspace -LibPath $lib -Providers $world.Providers)
+        Assert-Equal 1 $global:LASTEXITCODE ('niet uitgezet geeft afsluitcode 1: ' + ($fail -join ' '))
+
+        $install = Join-Path $script:RuntimePayload 'scripts\Install-UpdateGuardTask.ps1'
+        $registered = New-Object System.Collections.Generic.List[string]
+        $providers = @{ Register = { param($Name, $Xml) [void] $registered.Add($Name + '|' + ($Xml -match 'update-guard\.ps1')) }.GetNewClosure() }
+        $global:LASTEXITCODE = 0
+        $taskPlan = @(& $install -LibPath $lib)
+        Assert-True ($global:LASTEXITCODE -eq 0 -and $registered.Count -eq 0 -and ($taskPlan -join "`n") -match 'RISE Update Guard') 'een plan registreert niets'
+        $global:LASTEXITCODE = 0
+        $null = @(& $install -LibPath $lib -Apply -Providers $providers)
+        Assert-Equal 0 $global:LASTEXITCODE 'apply'
+        Assert-Equal 'RISE Update Guard|True' ($registered -join ',') 'een keer geregistreerd, met de XML van de bewaker'
+    }
+    finally {
+        Remove-RuntimeWorkspace -Path $workspace
+        Import-RuntimeModule -Path (Join-Path $script:RuntimeLib 'RiseVm.psm1')
+    }
+}
+
 # Een nepwereld voor de trefwoorden: een tabel die Windows nabootst. De resolver vult het adres van een host pas als een DNS-antwoord is gezien,
 # en alleen als de DNS-cache eerst is geleegd; de klok loopt op met elke slaap.
 function New-KeywordWorld {

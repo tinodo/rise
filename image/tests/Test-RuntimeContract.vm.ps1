@@ -592,7 +592,7 @@ Invoke-ImageTest -Name 'Contract: de scripts van de VM gebruiken geen COM-object
     Assert-True (-not ('WScript.Quit(0)' -match $pattern)) 'WScript.Quit in een aanvalsbestand is geen COM-gebruik van de scripts zelf'
 
     $payload = Join-Path $script:RuntimeRepositoryRoot 'image\payload'
-    $relative = @('probe.ps1', 'scripts\first-boot.ps1', 'scripts\apply-profile.ps1', 'scripts\prehydrate-firewall.ps1', 'scripts\register-host.ps1', 'scripts\acceptance.ps1', 'scripts\Install-FirstBootTask.ps1', 'scripts\Install-BootCanaryTask.ps1', 'scripts\lib\RiseVm.psm1', 'shell\build-shell.ps1', 'shell\RiseShell.cs')
+    $relative = @('probe.ps1', 'scripts\first-boot.ps1', 'scripts\apply-profile.ps1', 'scripts\prehydrate-firewall.ps1', 'scripts\register-host.ps1', 'scripts\acceptance.ps1', 'scripts\Install-FirstBootTask.ps1', 'scripts\Install-BootCanaryTask.ps1', 'scripts\Install-UpdateGuardTask.ps1', 'scripts\update-guard.ps1', 'scripts\lib\RiseVm.psm1', 'shell\build-shell.ps1', 'shell\RiseShell.cs')
     foreach ($file in $relative) {
         $path = Join-Path $payload $file
         Assert-True (Test-Path -LiteralPath $path) "$file bestaat"

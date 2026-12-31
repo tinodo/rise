@@ -14,7 +14,7 @@ De code die de bestanden laadt en `Registry.pol` schrijft staat in [`RisePolicy.
 | `edge.json` | machine | vaste Edge-beleidsregels | besluit 9 en 10 |
 | `office.json` | nonadmin | Office: cloud uit, macro's en ingebedde programma's, vertrouwde locaties, privacy en diagnosegegevens | besluit 8 |
 | `office-machine.json` | machine | Office: updatemeldingen en de knop Update-opties verbergen, VBA uit voor de computer (de updates zelf gaan uit in het pakket `rise-office`) | besluit 8 |
-| `shell.json` | nonadmin | beperkingen van de shell en het startprogramma van de sessie | besluit 2, bijlage B |
+| `shell.json` | nonadmin | beperkingen van de shell en de RISE-shell als vervanger van Verkenner | besluit 2, bijlage B |
 
 De websitelijst en de startpagina van Edge staan niet in `edge.json`. Ze komen uit het profiel en worden bij de eerste start gemaakt met `Get-RiseEdgeRegistrySettings`.
 
@@ -23,7 +23,8 @@ De websitelijst en de startpagina van Edge staan niet in `edge.json`. Ze komen u
 - `machine` wordt de `Registry.pol` van de computer. De sleutels staan onder HKLM.
 - `nonadmin` wordt de `Registry.pol` van de laag voor niet-beheerders (S-1-5-32-545). De sleutels staan onder HKCU en gelden alleen voor studenten.
 - Edge-beleid staat op machineniveau (besluit 9 en 17).
-- Het startprogramma van de sessie staat alleen per gebruiker (`nonadmin`). De variant per computer (`TS_START_PROGRAM_2`) is niet gebruikt: die geldt ook voor beheerders.
+- De RISE-shell staat alleen per gebruiker (`nonadmin`), als waarde `Shell` van het beleid 'Custom User Interface' (in-box `WinLogon.admx`). Beheerders houden Verkenner.
+- 'Start a program on connection' (TS `InitialProgram`) is niet gebruikt: op Windows 11 voert Windows het niet uit. Bij de eerste aanmelding in AVD startte Verkenner, die AppLocker voor studenten weigert, en bleef de aanmelding op 'Welkom' staan [GEMETEN 31 december 2026].
 
 ## Bewijsstatus in de notes
 
@@ -167,7 +168,7 @@ Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens 
 - `PackagerPrompt`: de waarde is betwist (2 volgens ASD ISM-1542, 0 volgens een GitHub-gids). Proef 6 beslist. De waarde staat buiten een Policies-sleutel. Een student kan zo'n waarde wijzigen en de engine ruimt hem niet op (beide live gemeten, met een testwaarde).
 - `d1e49aac-...` (PSExec en WMI) staat in blokmodus. De baseline voor 25H2 adviseert audit. In de bouwen van 2026.12.12 en 2026.12.13 toont `Get-MpPreference` Block [GEMETEN runs 52459684480 en 52470506762]; of Block ander beheer via WMI of PsExec hindert, is niet gemeten (proef 9).
 - Sessielimieten (`MaxConnectionTime` 8 uur, `MaxIdleTime` en `MaxDisconnectionTime` 1 uur): aannames. Het examen bepaalt de echte waarden.
-- `fInheritInitialProgram`, `InitialProgram` en `WorkDirectory` per gebruiker, in AVD met Entra-aanmelding: proef 1.
+- `Shell` per gebruiker, in AVD met Entra-aanmelding: dat de RISE-shell zelf start en dat 'Welkom' daarna verdwijnt.
 - Edge Update-beleid staat op Learn als 'alleen AD-domein'. De werking op een Entra-VM is niet vastgesteld: proef 7.
 - `RemoveDefaultMicrosoftStorePackages` staat er alleen als blokkade tegen terugkeer (besluit 10): de build verwijdert de apps zelf, in de lockdown (`image/build/vm/Lockdown.ps1`; de lijst staat in `image/policy/lockdown.json`, de uitleg in `image/policy/lockdown.md`). Het beleid werkt alleen op Enterprise en Education vanaf 24H2. Voor een gegeneraliseerde Azure-VM is het niet gedocumenteerd. De namen van de pakketten komen uit het ADMX-bestand van Windows (`AppxPackageManager.admx`). Alleen de twee Copilot-apps en Teams staan erin.
 - VBS, geheugenintegriteit en Credential Guard: op Standard_D4s_v5 en Standard_D4s_v6 meldde de probe ready=true, dus VBS en HVCI draaiden [GEMETEN runs 52459684480, 52470506762 en 52568383488]; de VM koppelde aan Entra en de host registreerde in AVD [GEMETEN runs 52459684480, 52470506762 en 52437452079]. Niet gemeten: andere toegestane VM-maten, of Credential Guard zelf draait (de probe controleert het niet) en de aanmelding van een student (proef 9).
@@ -176,4 +177,4 @@ Wat hier staat, is niet vastgesteld. Het is bewust niet als feit in de gegevens 
 
 - Lijstbeleid (Edge) wordt als subsleutel met genummerde waarden geschreven. Het formaat kent `**delvals.` om oude waarden te wissen. Dat is niet gebouwd en onder `Policies` ook niet nodig: een tweede toepassing met een kortere lijst laat de oude regel niet staan (live gemeten). Of `**delvals.` helpt voor een sleutel buiten `Policies`, is niet gemeten.
 - Waar en hoe de bestanden op de VM worden neergezet (lokale beleidslagen) is werk van de eerste start, niet van deze map. Wat de engine daarvoor nodig heeft, staat onder Live gemeten.
-- De laag Niet-beheerders is gemeten met een lokaal account via Remote Desktop op de runner. Een AVD-sessie met Entra-aanmelding en het startprogramma van de sessie per gebruiker (`InitialProgram`, proef 1) zijn niet gemeten: dat zijn echte instellingen van RISE, die de live-tests niet zetten.
+- De laag Niet-beheerders is gemeten met een lokaal account via Remote Desktop op de runner. De live-tests zetten de echte waarde `Shell` van RISE niet.

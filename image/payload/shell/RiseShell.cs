@@ -19,7 +19,9 @@
 //                                          (dezelfde lijst als whoami /priv) naar een nieuw bestand met een absoluut
 //                                          pad; een bestaand bestand wordt nooit overschreven; afsluitcode 0, 1 of 2
 // Afsluitcodes: 0 klaar, 1 ongeldige invoer (bij --privileges: het token of het bestand lukt niet), 2 verkeerd gebruik.
-// Sluit de shell af, dan eindigt de sessie (het beleid 'Start a program on connection' meldt af).
+// De RISE-shell is de Windows-shell van de student (beleid 'Custom User Interface'). Ze meldt Windows dat het bureaublad
+// klaar is (anders blijft 'Welkom' staan) en 'Afmelden' of sluiten meldt de sessie af. Draait Verkenner (een beheerder
+// die de balk test), dan sluit ze alleen.
 
 using System;
 using System.Collections.Generic;
@@ -99,6 +101,7 @@ namespace Rise.Shell
             Application.EnableVisualStyles();
             if (!result.Ok)
             {
+                SessionShell.SignalReady();
                 // Zonder interactief bureaublad (de aanvalstest start de shell in sessie 0) geeft MessageBox.Show een InvalidOperationException die het proces laat crashen
                 // (CLR-uitzondering 0xE0434352) en de reden verbergt; de afsluitcode 1 (ongeldige invoer) zegt dan hetzelfde.
                 if (Environment.UserInteractive)
@@ -106,11 +109,58 @@ namespace Rise.Shell
                     MessageBox.Show(
                         "Het profiel van dit examen klopt niet. Meld dit aan de surveillant.\r\nCode: " + string.Join(",", result.Reasons.ToArray()),
                         "RISE", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    if (SessionShell.IsShell()) { SessionShell.LogOff(); }
                 }
                 return 1;
             }
             Application.Run(new ShellForm(result.Apps, result.Tools));
             return 0;
+        }
+    }
+
+    // Windows houdt 'Welkom' op het scherm tot de shell meldt dat ze klaar is, en een afgesloten shell meldt de sessie
+    // niet vanzelf af. Verkenner meldt een bureaubladvenster aan, de RISE-shell niet: zo ziet ze of zij de shell is.
+    internal static class SessionShell
+    {
+        private const int EventModifyState = 0x0002;
+        private const uint EwxLogoff = 0x00000000;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetShellWindow();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool ExitWindowsEx(uint flags, uint reason);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr OpenEvent(int access, bool inheritHandle, string name);
+
+        [DllImport("kernel32.dll")]
+        private static extern bool SetEvent(IntPtr handle);
+
+        [DllImport("kernel32.dll")]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        public static bool IsShell()
+        {
+            return GetShellWindow() == IntPtr.Zero;
+        }
+
+        public static void SignalReady()
+        {
+            foreach (string name in new string[] { "ShellDesktopSwitchEvent", "msgina: ShellReadyEvent" })
+            {
+                IntPtr handle = OpenEvent(EventModifyState, false, name);
+                if (handle != IntPtr.Zero)
+                {
+                    SetEvent(handle);
+                    CloseHandle(handle);
+                }
+            }
+        }
+
+        public static bool LogOff()
+        {
+            return ExitWindowsEx(EwxLogoff, 0);
         }
     }
 
@@ -1125,7 +1175,7 @@ namespace Rise.Shell
             Controls.Add(panel);
             Controls.Add(exit);
             Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
-            Shown += delegate { PlaceBar(); };
+            Shown += delegate { PlaceBar(); SessionShell.SignalReady(); };
             FormClosing += OnFormClosing;
             FormClosed += delegate { RestoreWorkArea(); };
         }
@@ -1192,7 +1242,17 @@ namespace Rise.Shell
         {
             if (e.CloseReason == CloseReason.UserClosing && !allowClose)
             {
-                e.Cancel = !Confirm();
+                // Als shell: de balk blijft staan tot Windows haar bij het afmelden sluit, ook als een programma met
+                // niet-opgeslagen werk de afmelding tegenhoudt.
+                if (SessionShell.IsShell())
+                {
+                    e.Cancel = true;
+                    if (Confirm()) { LogOff(); }
+                }
+                else
+                {
+                    e.Cancel = !Confirm();
+                }
             }
         }
 
@@ -1203,11 +1263,21 @@ namespace Rise.Shell
 
         private void ConfirmExit()
         {
-            if (Confirm())
+            if (!Confirm()) { return; }
+            if (SessionShell.IsShell())
+            {
+                LogOff();
+            }
+            else
             {
                 allowClose = true;
                 Close();
             }
+        }
+
+        private void LogOff()
+        {
+            if (!SessionShell.LogOff()) { status.Text = "Afmelden lukt niet. Meld dit aan de surveillant."; }
         }
 
         private Button NewLaunchButton(AppEntry entry)

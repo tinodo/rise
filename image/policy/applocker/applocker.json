@@ -53,11 +53,57 @@
     "meting-bouw": {
       "naam": "Scan tijdens de bouw van het image (Build-Policy.ps1)",
       "toelichting": "Get-RiseWritableWindowsFolders op de build-VM, na de installatie van de pakketten. Een beschrijfbare map die nog geen uitzondering is, komt als uitzondering in het applocker.json dat naar C:\\RISE\\policy gaat. Dit bronbestand verandert daardoor niet."
+    },
+    "meting-aanmelding": {
+      "naam": "Eerste aanmeldingen op een sessiehost van Azure Virtual Desktop met het image (versie 2026.12.18, Windows 11 multi-session), 31 december 2026",
+      "toelichting": "AppLocker-gebeurtenissen van een aanmelding zonder platformregels en Get-AppLockerFileInformation voor de geweigerde bestanden en pakketten."
     }
   },
   "sids": {
     "everyone": "S-1-1-0",
-    "administrators": "S-1-5-32-544"
+    "administrators": "S-1-5-32-544",
+    "system": "S-1-5-18"
+  },
+  "platform": {
+    "uitleg": "Vaste onderdelen die moeten starten, los van het examenprofiel, en die geen andere regel toestaat: programma's buiten de map Windows (exe, op uitgever en originele bestandsnaam) en packaged apps van Windows (packagedApps, op uitgever en pakketnaam). account everyone geldt voor iedereen (ook studenten), account system alleen voor processen van SYSTEM met een ingeperkt token (die vallen niet onder de beheerdersregel). Ze mogen geen hulpprogramma uit toolRules toestaan (de generator weigert dat) en alleen wat op een echte sessie gemeten en nodig is, komt erbij. Elk nieuw proces dat een student start, beoordeelt AppLocker opnieuw.",
+    "exe": [
+      {
+        "file": "rdpstartuplauncher.exe",
+        "account": "everyone",
+        "publisher": "O=MICROSOFT CORPORATION, L=REDMOND, S=WASHINGTON, C=US",
+        "binaryName": "RDPSTARTUPLAUNCHER.EXE",
+        "origin": "meting-aanmelding",
+        "evidence": "gemeten",
+        "note": "Azure Virtual Desktop, onder C:\\Program Files\\Microsoft RDInfra\\StackSxS: geweigerd bij het aanmelden zonder deze regel."
+      },
+      {
+        "file": "DefenderSessionHelper.exe",
+        "account": "system",
+        "publisher": "O=MICROSOFT CORPORATION, L=REDMOND, S=WASHINGTON, C=US",
+        "binaryName": "DEFENDERSESSIONHELPER.EXE",
+        "origin": "meting-aanmelding",
+        "evidence": "gemeten",
+        "note": "Microsoft Defender Antivirus (bescherming van het klembord in de sessie), draait als SYSTEM onder C:\\ProgramData\\Microsoft\\Windows Defender\\Platform: geweigerd bij het aanmelden zonder deze regel."
+      },
+      {
+        "file": "DefenderAiPlatformHost.exe",
+        "account": "system",
+        "publisher": "O=MICROSOFT CORPORATION, L=REDMOND, S=WASHINGTON, C=US",
+        "binaryName": "DEFENDERAIPLATFORMHOST.EXE",
+        "origin": "meting-aanmelding",
+        "evidence": "gemeten",
+        "note": "Microsoft Defender Antivirus, draait als SYSTEM onder C:\\ProgramData\\Microsoft\\Windows Defender\\Platform: geweigerd bij elke opstart zonder deze regel."
+      }
+    ],
+    "packagedApps": [
+      {
+        "packageName": "Microsoft.AAD.BrokerPlugin",
+        "publisher": "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+        "origin": "meting-aanmelding",
+        "evidence": "gemeten",
+        "note": "Onderdeel van Windows voor aanmelden met een werk- of schoolaccount (Web Account Manager): geweigerd bij het aanmelden zonder deze regel. Office vraagt zijn token hierlangs."
+      }
+    ]
   },
   "windowsFolder": {
     "path": "%WINDIR%\\*",
