@@ -15,7 +15,6 @@ $policyRoot = Join-Path (Get-ImageRoot) 'policy'
 $workspace = New-TestWorkspace
 
 $everyone = 'S-1-1-0'
-$system = 'S-1-5-18'
 $administrators = 'S-1-5-32-544'
 $microsoft = 'O=MICROSOFT CORPORATION, L=REDMOND, S=WASHINGTON, C=US'
 
@@ -428,7 +427,7 @@ try {
         Assert-Equal 'Beheerders: alle packaged apps,Platform: Microsoft.AAD.BrokerPlugin' (($emptyRules | ForEach-Object { $_.GetAttribute('Name') } | Sort-Object) -join ',') 'zonder packaged apps: beheerders en het platform'
     }
 
-    Invoke-ImageTest -Name 'Platform: de vaste onderdelen staan er ook zonder applicaties, op uitgever en vaste naam, voor iedereen of alleen voor SYSTEM' -Action {
+    Invoke-ImageTest -Name 'Platform: de vaste onderdelen staan er ook zonder applicaties, op uitgever en vaste naam, voor iedereen' -Action {
         $empty = Get-AppLockerDocument -Xml (Get-RiseAppLockerXml -PolicyRoot $policyRoot -Apps @())
         foreach ($document in $doc, $empty) {
             $platformRules = @(@(Get-Rules -Doc $document -Collection 'Exe') + @(Get-Rules -Doc $document -Collection 'Appx') | Where-Object { $_.GetAttribute('Name') -like 'Platform:*' })
@@ -437,8 +436,9 @@ try {
                     $_.GetAttribute('UserOrGroupSid') + '|' + $_.GetAttribute('Action') + '|' + $condition.GetAttribute('PublisherName') + '|' + $condition.GetAttribute('ProductName') + '|' + $condition.GetAttribute('BinaryName')
                 } | Sort-Object)
             $expected = @(
-                "$system|Allow|$microsoft|*|DEFENDERAIPLATFORMHOST.EXE"
-                "$system|Allow|$microsoft|*|DEFENDERSESSIONHELPER.EXE"
+                # SYSTEM start deze onder de gebruiker of LOCAL SERVICE; alleen voor SYSTEM werkte nooit.
+                "$everyone|Allow|$microsoft|*|DEFENDERAIPLATFORMHOST.EXE"
+                "$everyone|Allow|$microsoft|*|DEFENDERSESSIONHELPER.EXE"
                 "$everyone|Allow|$microsoft|*|RDPSTARTUPLAUNCHER.EXE"
                 "$everyone|Allow|CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US|Microsoft.AAD.BrokerPlugin|*"
             ) | Sort-Object

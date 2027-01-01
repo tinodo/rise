@@ -78,21 +78,21 @@
       },
       {
         "file": "DefenderSessionHelper.exe",
-        "account": "system",
+        "account": "everyone",
         "publisher": "O=MICROSOFT CORPORATION, L=REDMOND, S=WASHINGTON, C=US",
         "binaryName": "DEFENDERSESSIONHELPER.EXE",
         "origin": "meting-aanmelding",
         "evidence": "gemeten",
-        "note": "Microsoft Defender Antivirus (bescherming van het klembord in de sessie), draait als SYSTEM onder C:\\ProgramData\\Microsoft\\Windows Defender\\Platform: geweigerd bij het aanmelden zonder deze regel."
+        "note": "Microsoft Defender Antivirus (bescherming van het klembord in de sessie), onder C:\\ProgramData\\Microsoft\\Windows Defender\\Platform. SYSTEM start het met het token van de aangemelde gebruiker, dus een regel voor alleen SYSTEM liet het nooit toe (gemeten op 1 januari 2027, image 2026.12.19)."
       },
       {
         "file": "DefenderAiPlatformHost.exe",
-        "account": "system",
+        "account": "everyone",
         "publisher": "O=MICROSOFT CORPORATION, L=REDMOND, S=WASHINGTON, C=US",
         "binaryName": "DEFENDERAIPLATFORMHOST.EXE",
         "origin": "meting-aanmelding",
         "evidence": "gemeten",
-        "note": "Microsoft Defender Antivirus, draait als SYSTEM onder C:\\ProgramData\\Microsoft\\Windows Defender\\Platform: geweigerd bij elke opstart zonder deze regel."
+        "note": "Microsoft Defender Antivirus, onder C:\\ProgramData\\Microsoft\\Windows Defender\\Platform. Start bij elke opstart onder LOCAL SERVICE (gemeten op 1 januari 2027, image 2026.12.19), dus een regel voor alleen SYSTEM liet het nooit toe."
       }
     ],
     "packagedApps": [
